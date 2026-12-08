@@ -3,6 +3,7 @@
 Status: **draft for review, not final**. Date: 2026-12-08. Author: Claude (Claude Code) for the Gavel owner.
 
 Revisions:
+- **v0.2.1 (2026-12-08):** all section 15 decisions recorded (defaults accepted; 15.4, 15.6 and new 15.19 reflect the windows-admin-mcp fork).
 - **v0.2 (2026-12-08), owner review round 1:** `ChangeExecutor` seam (4.11); who mints and checks approval tokens before and after M8 (4.7); stability window for services derived from recovery and trigger configuration (5.4); delete-while-running refused for scheduled tasks (5.5); two-phase ledger for WAM's confirm flow (6.8); WinSim conformance as a blocking M4 gate (11.4); 2×2 factorial for exposure × NLT and per-phase thinking logs (7.3); blast-radius guard on argument repair (4.4, 7.6). Trust split added earlier the same day (10.5).
 
 This is the first design document for Gavel. It turns the two research reports and the layer notes into a buildable design. Every decision is a **proposal with a rationale**. The decisions that need the owner's call are collected in section 15.
@@ -1552,24 +1553,25 @@ Each item has a proposed default so that work can start; the owner may overrule.
 
 | # | Decision | Options | Proposed default | Why it matters |
 |---|---|---|---|---|
-| 15.1 | Approval resume semantics | in-process await; persisted suspend/resume across restarts | in-process await in v1; persist `approval.requested` so crashed runs can be inspected and replayed | resumable runs need replay-to-a-point machinery; costly early |
-| 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | elevated inside the VM only until M8; no real-machine mutations before the Broker; the `ChangeExecutor` seam (4.11) and `PolicyDecider` are built now, so M8 adds a `BrokerChangeExecutor` instead of rewriting the pipeline | broker work is L-sized; doing it first delays the vertical slice |
-| 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | in-process Python + fixed `.ps1` scripts | fewer moving parts; same code runs against WinSim |
-| 15.4 | windows-admin-mcp defects | upstream PRs; maintain a fork; guard only | PRs upstream + Gavel guards regardless; fork only if upstream is unresponsive | 10-star, 11-commit project; pin the version either way |
-| 15.5 | Bulk tools in v1 | hide; enable with re-resolution | hide | defects plus broad blast radius |
-| 15.6 | `scheduler_create` | hide until the upstream fix; enable with Gavel's strict argument validator | hide | input-validation and persistence risk |
+| 15.1 | Approval resume semantics | in-process await; persisted suspend/resume across restarts | **Decided (owner, 2026-12-08): accepted default.** in-process await in v1; persist `approval.requested` so crashed runs can be inspected and replayed | resumable runs need replay-to-a-point machinery; costly early |
+| 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | **Decided (owner, 2026-12-08): accepted default.** elevated inside the VM only until M8; no real-machine mutations before the Broker; the `ChangeExecutor` seam (4.11) and `PolicyDecider` are built now, so M8 adds a `BrokerChangeExecutor` instead of rewriting the pipeline | broker work is L-sized; doing it first delays the vertical slice |
+| 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | **Decided (owner, 2026-12-08): accepted default.** in-process Python + fixed `.ps1` scripts | fewer moving parts; same code runs against WinSim |
+| 15.4 | windows-admin-mcp defects | upstream PRs; maintain a fork; guard only | **Decided (owner, 2026-12-08):** fixes done in the owner's fork (`rkumar-bengaluru/windows-admin-mcp`, branches `fix/scheduler-create-input-validation` and `fix/powershell-and-safety-bugs`) and offered upstream as PRs; Gavel's guards stay regardless | 10-star, 11-commit project; pin the version either way |
+| 15.5 | Bulk tools in v1 | hide; enable with re-resolution | **Decided (owner, 2026-12-08): accepted default.** hide | defects plus broad blast radius |
+| 15.6 | `scheduler_create` | hide until the upstream fix; enable with Gavel's strict argument validator | **Decided (owner, 2026-12-08):** hidden until the fix is merged upstream or the pinned fork contains it; then visible only with Gavel's argument validator and approval | input-validation and persistence risk |
 | 15.7 | Default response to an exact mismatch on a reversible `write` | auto-rollback then tell the model; ask the human first | **Decided (owner, 2026-12-08):** auto-rollback (verified) then receipt for reversible writes; destructive tools always ask the human | spends no human attention; the bench measures it (M5) |
-| 15.8 | Provider-side context features (server-side tool clearing/compaction) in the frontier profile | allowed; forbidden | forbidden by default | they break "prompt = view of the log" |
-| 15.9 | UI | CLI (`rich`) only; TUI (`textual`); later web | CLI through M5, TUI after | approval cards and log viewer are the main UI needs |
+| 15.8 | Provider-side context features (server-side tool clearing/compaction) in the frontier profile | allowed; forbidden | **Decided (owner, 2026-12-08): accepted default.** forbidden by default | they break "prompt = view of the log" |
+| 15.9 | UI | CLI (`rich`) only; TUI (`textual`); later web | **Decided (owner, 2026-12-08): accepted default.** CLI through M5, TUI after | approval cards and log viewer are the main UI needs |
 | 15.10 | VM platform and image | VirtualBox / VMware Workstation; Windows 11 Enterprise eval / Windows Server eval | **Decided (owner, 2026-12-08):** isolated sandbox/VM with snapshot revert; platform chosen by the sandbox spike (`docs/spikes/windows-sandbox-vm.md`) | Home edition has no Hyper-V or Sandbox |
-| 15.11 | Model-visible probes | keep harness-only; expose some (for example `svc_config` with delayed-auto) as read tools | harness-only in v1 | keeps the verifier path independent of the model's tool use |
+| 15.11 | Model-visible probes | keep harness-only; expose some (for example `svc_config` with delayed-auto) as read tools | **Decided (owner, 2026-12-08): accepted default.** harness-only in v1 | keeps the verifier path independent of the model's tool use |
 | 15.12 | Default local runtime and model | Ollama + Qwen3-8B Q4_K_M; llama.cpp server | **Decided (owner, 2026-12-08):** start with a local model (Ollama + Qwen3-8B, Qwen3-4B stress case) behind a pluggable model-adapter interface so any local or hosted model can be plugged in | comparability with the paper |
-| 15.13 | AGENT-HOOKS conformance | run the kit in M9 (if it runs on a non-Agent-Framework host); align by vocabulary only | try in M9; vocabulary-aligned regardless | the spec is beta (0.1.0b3) |
-| 15.14 | Hash canonicalisation | JCS (RFC 8785); sorted-keys JSON | JCS | matches AGENT-HOOKS `jcs-sha256` |
-| 15.15 | Receipt detail default | diff-aware; fixed notice | diff-aware in product, both as bench arms | evidence is mixed (Outcome Monitors null vs STFR hypothesis) |
-| 15.16 | Session leases in v1 | two fixed leases (`diagnose`, `change`); full task-scoped leases | two fixed leases; full leases in M9 | cuts prompts early without the lease DSL |
-| 15.17 | Gavel licence | keep Apache-2.0 (current `LICENSE`); switch to MIT (as STFR) | keep Apache-2.0; copied STFR files keep their MIT notice | Apache-2.0 adds a patent grant; either works with the STFR reuse |
+| 15.13 | AGENT-HOOKS conformance | run the kit in M9 (if it runs on a non-Agent-Framework host); align by vocabulary only | **Decided (owner, 2026-12-08): accepted default.** try in M9; vocabulary-aligned regardless | the spec is beta (0.1.0b3) |
+| 15.14 | Hash canonicalisation | JCS (RFC 8785); sorted-keys JSON | **Decided (owner, 2026-12-08): accepted default.** JCS | matches AGENT-HOOKS `jcs-sha256` |
+| 15.15 | Receipt detail default | diff-aware; fixed notice | **Decided (owner, 2026-12-08): accepted default.** diff-aware in product, both as bench arms | evidence is mixed (Outcome Monitors null vs STFR hypothesis) |
+| 15.16 | Session leases in v1 | two fixed leases (`diagnose`, `change`); full task-scoped leases | **Decided (owner, 2026-12-08): accepted default.** two fixed leases; full leases in M9 | cuts prompts early without the lease DSL |
+| 15.17 | Gavel licence | keep Apache-2.0 (current `LICENSE`); switch to MIT (as STFR) | **Decided (owner, 2026-12-08): accepted default.** keep Apache-2.0; copied STFR files keep their MIT notice | Apache-2.0 adds a patent grant; either works with the STFR reuse |
 | 15.18 | Paper output | extend STFR (v2); new paper on Gavel's bench | **Decided (owner, 2026-12-08):** new pre-registered paper on Gavel's bench, reusing STFR's methods | M5 design choices depend on it (splits, pre-registration timing) |
+| 15.19 | windows-admin-mcp version Gavel pins | upstream 1.1.0 plus Gavel guards; the owner's fork with fixes | **Decided (owner, 2026-12-08):** pin the owner's fork (branches with the fixes, by commit) until upstream merges them, then return to an upstream release | decides what WinSim mimics (M3) and what M4 wraps |
 
 ---
 
