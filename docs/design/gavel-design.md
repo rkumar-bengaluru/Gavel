@@ -51,7 +51,7 @@ What Gavel does **by default** that Claude Code, Codex CLI and OpenCode do not (
 |---|---|---|
 | Post-change verification | A tool's return value is taken as truth; hooks *could* verify but nothing ships | Per-tool expected-effect model; settle-then-read-back through an independent probe; structured `Finding` |
 | Detection to repair | A failure becomes a string for the model | Harness-side rollback to snapshot or exact inverse, verified; else escalate to a human |
-| Enforcement boundary | Hooks are "a useful guardrail, not a complete enforcement boundary" (Codex docs); PreToolUse hooks fail open on timeout (Claude Code); Windows hook bugs; OpenCode deny rules reportedly skipped on Windows 11 | One in-process, sequential, fail-closed gate chain that owns the only MCP client, with a no-bypass test |
+| Enforcement boundary | Hooks are "a useful guardrail, not a complete enforcement boundary" (Codex docs); PreToolUse hooks fail open on timeout (Claude Code); Windows hook bugs; OpenCode deny rules reportedly skipped on Windows 11 | One in-process, sequential, fail-closed gate chain that owns the only MCP client, with a no-bypass test; and (M8) a trust split: Gavel runs as a standard user and cannot authorize itself, while a SYSTEM Broker enforces an admin-signed policy, renders its own approval prompt and signs verified receipts (10.5) |
 | Approvals | Per-action prompts; ~93% approval rate (Anthropic telemetry) | Evidence-first card rendered from the canonical call and real state; bound to an argument hash; spent on irreversible or anomalous actions only |
 | Prompt and loop visibility | System prompts and harness behaviour change silently (April 2026 Claude Code postmortem) | Fixed, versioned, viewable system prompt; the prompt is a computed view of the log; every interceptor decision is an event |
 | Replay | None of the surveyed tools offers deterministic record and replay | Exact replay, cut-point (policy) replay, counterfactual forks with a noise floor |
@@ -1111,22 +1111,70 @@ Merge inside the PDP is deny-overrides; the PDP's decision then merges with othe
 
 See 4.8 (`arXiv:2607.14166`).
 
-### 10.5 Privilege separation on Windows (elevated broker)
+### 10.5 Trust split: Gavel does not trust itself
 
-WAM needs admin, but the planner does not. Proposed end state (security note Q5 inference; no paper evaluates this on Windows):
+> **Gavel does not trust itself.** The policy that governs what Gavel may do does not come from Gavel. It comes from a separate, admin-managed **Policy Authority**: signed, versioned, and enforced by a small **Broker** that does not trust Gavel's requests. Gavel can propose, preview and request. It cannot authorize itself. If Gavel is compromised, the Broker still enforces the admin's policy, and a revoked permission takes effect on Gavel's next request, even mid-task. The policy cannot be rewritten without the admin's key.
 
-```
-  [gavel harness, standard user]  --named pipe, ACL = harness user SID-->  [gavel-broker, elevated]
-     planner, models, pipeline,       request = {ticket, tool, args,          re-verifies ticket + args_hash
-     read-only probes (unelevated       args_hash, approval token}            + approval token (two-person
-     where possible), event log                                                 integrity), then calls WAM
-                                                                               (stdio child) or a harness action
-```
+This is stronger than "we have approvals". Approvals shown by the agent can be socially engineered, and gates inside the agent's own process (sections 4 and 10.1–10.4) are only as strong as that process. The split moves enforcement to a place that a compromised harness cannot reach. The in-process gates stay: they give early, explainable denials and shadow-mode evaluation. The Broker is the boundary that holds when they don't.
 
-- The broker accepts only typed, schema-validated, policy-approved, hash-bound requests and re-checks the approval token itself. It logs its own events into the same run log (actor `server:broker`).
-- Read-only probes run unelevated where the cmdlet allows; some need elevation (some event logs, `Win32_Service` details for protected services); those go through the broker as read requests.
-- **Phasing** (open question 15.2): M3–M5 run everything inside a VM, with the whole of Gavel elevated in the VM. The broker lands in M8, before Gavel runs on the owner's real machine.
-- **JEA** (Just Enough Administration) is a natural fit for the broker's PowerShell side, but no paper links it to agents (security note gap). It needs Windows PowerShell remoting endpoints; evaluate after the broker works.
+#### 10.5.1 The three parties
+
+| | **Gavel** (harness) | **Policy Authority** | **Broker** |
+|---|---|---|---|
+| Runs as | dedicated standard user (`gavel`), not the owner's account | the admin, gated by a TPM-backed key with a Windows Hello PIN/biometric gesture | Windows service as `LocalSystem` (or a virtual service account, see JEA below) |
+| Can plan | yes | no | no |
+| Can write policy | no; can only *propose* a policy diff | yes, signs each version | no; reads and verifies only |
+| Can execute a system change | no | no | yes, only typed operations the current policy allows |
+| Renders the approval prompt for its requests | no | no | yes, on a surface Gavel cannot draw on |
+| Verifies the outcome and signs the receipt | no; it may *also* check, but its view is advisory | no | yes |
+| Can edit the audit log | no | no | appends only (hash-chained, ACL'd) |
+
+If any "no" becomes "yes", the model collapses. In particular, **"Gavel running as admin after a UAC prompt" is not a split**. That just gives Gavel admin rights.
+
+#### 10.5.2 Mechanisms (all available on Windows 11 Home)
+
+- **Policy location:** `%ProgramData%\Gavel\policy\` (or `HKLM\SOFTWARE\Policies\Gavel`), ACL: `Administrators` and `SYSTEM` full, `gavel` user none or read-only. Same separation as Group Policy: a user process cannot edit `HKLM\SOFTWARE\Policies`.
+- **Policy signing:** each policy version is a canonical document (JCS) with a version number, the previous version's hash and a signature. The signing key is a non-exportable key in the TPM (Microsoft Platform Crypto Provider) whose use requires a Windows Hello gesture. The Broker holds only the public key and **rejects unsigned, mis-signed or rolled-back versions** (version must increase). Signing is what makes "admin-managed" checkable. An ACL alone would trust any admin-context process that wrote the file.
+- **Revocation:** the Broker reads the policy version (file change notification plus a check on every request) and evaluates each request against the current version. A request approved under an older version is re-evaluated, and if the rule was removed it is refused.
+- **Transport:** a named pipe whose DACL allows only the `gavel` user's SID. The Broker identifies the caller (`GetNamedPipeClientProcessId` plus the token's user SID) and refuses anything else.
+- **Operation surface:** only typed operations from the tool manifest (`service.stop{name}`, `task.disable{path}`, ...), schema-validated by the Broker. **No generic "run PowerShell" or "run command" verb, ever.** The Broker runs fixed, signed `.ps1` scripts or WAM, with parameters passed as data (`-EncodedCommand` with a JSON blob, see 6.4).
+- **Approval prompt owned by the Broker:** for `escalate` decisions, the Broker renders the card from the **exact request it received**, on a surface Gavel cannot draw over or fake: Windows Hello consent (`UserConsentVerifier`) plus a Broker-drawn card, or the secure desktop. The approval is bound to `args_hash` and the policy version. The card Gavel shows in its own UI is only a preview. If a compromised Gavel showed "restart Spooler" but sent "stop WinDefend", the Broker's prompt would show "stop WinDefend".
+- **Verify and sign the receipt:** the Broker runs the snapshot, the read-back verifier and rollback (section 6) and signs the receipt. Gavel's `Finding` for a mutation is the Broker's signed receipt. Gavel cannot claim a change succeeded.
+- **Audit:** the Broker appends to its own hash-chained log under `%ProgramData%\Gavel\audit\` (Gavel has no write access) and returns event references that Gavel copies into the run log. Replay and reports reconcile the two logs.
+
+Defense in depth, optional, by edition:
+
+| Control | Home | Pro | Enterprise/Education | Use in Gavel |
+|---|---|---|---|---|
+| ACL'd policy location + SYSTEM service | yes | yes | yes | **the core mechanism** |
+| TPM key + Windows Hello for signing/consent | yes (if TPM 2.0 and Hello are set up) | yes | yes | Policy Authority key, Broker consent |
+| App Control for Business (WDAC) | [unverified for Home; check the edition table] | yes | yes | only lets the signed Broker binaries and scripts run as the service; does **not** express action policy |
+| AppLocker | not enforced | partial [unverified] | yes | same role as WDAC; not required |
+| Group Policy / Intune | no GPO editor; no Intune enrolment | yes | yes | later: deliver the signed policy in managed fleets |
+| JEA (Just Enough Administration) | needs PowerShell remoting [unverified on Home] | yes | yes | candidate Broker back end: role capabilities restrict cmdlets *and* parameter values, run as a virtual account, keep transcripts |
+
+WDAC and AppLocker decide *which programs may run*. They cannot say "may restart Spooler but not stop WinDefend". The action policy is always the signed Gavel policy that the Broker evaluates.
+
+#### 10.5.3 Single-user machines: the owner is the admin
+
+On a typical personal machine the owner's own account is an administrator, and **UAC is not a security boundary** (Microsoft's stated position; auto-elevation bypasses exist). Code running as the owner can often become admin. So:
+
+- Gavel runs as a **dedicated standard account** (`gavel`), created at install, the way Codex's Windows sandbox uses dedicated local users. It is never the owner's interactive account. Gavel's model and tool processes inherit that account.
+- Policy changes need the TPM key gesture, not just an elevated process. Malware with admin rights on the box can still replace the Broker's public key, so the guarantee is **"cannot be rewritten without the admin's key or admin compromise"**, not unconditional.
+- Owners who want the strongest setup use a standard daily account and a separate admin account. Windows' "Administrator protection" (just-in-time admin tokens) would help where available [unverified status in current builds].
+
+#### 10.5.4 What the split does not cover (state these in user docs)
+
+- **Harm inside the policy.** If the policy allows "stop any non-critical service", a compromised Gavel can still stop non-critical services. This is why destructive tools always escalate (decision 15.7) through the Broker's prompt, and why policies should be narrow and leases short.
+- **A compromised admin account or Broker.** The Broker becomes the most valuable target. Keep it small (target: under ~2k lines), with no dynamic code paths, fuzz its request parser, sign its binaries, and enforce with WDAC where the edition allows.
+- **Read-only harm.** Reads are allowed broadly, so data exfiltration is addressed by egress control (below), not by the split.
+
+#### 10.5.5 Phasing
+
+- **Now (M0–M7):** design the `PolicyDecider` interface (10.6) and the Broker request format (`{ticket, op, args, args_hash, policy_version}`) so that moving the Broker out of process later changes only the transport. In M3–M5 everything runs inside the test VM, with Gavel elevated *in the VM only*. No real-machine mutations (open question 15.2).
+- **M8:** Broker service, `gavel` account, ACL'd + signed policy, Broker-owned prompt, Broker-signed receipts, pipe ACL test, no-bypass test extended across the process boundary. Gavel does not run changes on a real machine before this lands.
+- **M9+:** JEA back end evaluation; WDAC policy for the Broker on Pro/Enterprise; GPO/Intune delivery of signed policy for managed fleets; AGT and Cedar deciders behind the same interface.
+- Read-only probes run as `gavel` where the cmdlet allows. Reads that need elevation (some event logs, protected-service details) go through the Broker as typed read operations.
 - **Egress:** an admin agent rarely needs the network. Optionally add a Windows Firewall outbound block rule for the broker's dedicated `node.exe` copy, which breaks the "untrusted input + sensitive access + egress" triad on Windows Home (`arXiv:2610.02861`, inference). Filesystem capability laundering (`arXiv:2610.22301`: 16.4% of triaged servers had undeclared FS capabilities) and OverReach `arXiv:2612.04826` show that per-call argument policies are necessary but not sufficient.
 
 ### 10.6 Governance plug-in path
@@ -1376,7 +1424,7 @@ Sizes are relative (S, M, L) for one developer. Each milestone ends with its exi
 | M5 | Fault bench | WinSim tasks and processes; full fault set (11.5); task families; sealed splits; arms; `stats.py`; pre-registration doc | first pre-registered experiment run (read-back vs read-back+settle vs none, × response arms) on Qwen3-4B, Qwen3-8B and one frontier model; `results.json` re-aggregates byte for byte | L |
 | M6 | Small-model tool interface | profiles; category exposure; NLT two-phase; constrained arguments; description linter and overlays; argument repair; `models qualify` | A/B on the bench for exposure and format per profile, with CIs; profile defaults set from the data, whatever direction it shows | M |
 | M7 | Context layer | masking with batched re-mask; pinned task; summarisation (off by default); `read_artifact`/`grep_artifact` | masking window ablation (W in {3, 5, 10}) on the bench for small and frontier profiles; cache-hit metrics logged | S–M |
-| M8 | Security hardening | tool pinning and description scanner; taint gate; YAML policy DSL complete; elevated broker over a named pipe; optional egress rule; injected-data tests over Windows tool outputs | AgentDojo-style injected-data suite reports ASR and utility per gate order; broker rejects any request whose ticket or hash does not match; **then** real-machine use is allowed | L |
+| M8 | Security hardening | tool pinning and description scanner; taint gate; YAML policy DSL complete; trust split (10.5): `gavel` standard account, SYSTEM Broker over an ACL'd named pipe, admin-signed policy (TPM + Hello key), Broker-owned approval prompt, Broker-signed receipts; optional egress rule; injected-data tests over Windows tool outputs | AgentDojo-style injected-data suite reports ASR and utility per gate order; broker rejects any request whose ticket or hash does not match; **then** real-machine use is allowed | L |
 | M9 | Governance and observability adapters | `PolicyDecider` adapters (AGT, Cedar); OTel exporter; AGENT-HOOKS conformance kit; PyRIT suite on recorded sessions; task-scoped leases | an AGT decider runs in shadow over recorded sessions and the decision diff is reviewed; OTel spans visible in a local collector | M |
 | M10 | Coding agent | read / write / edit (exact unique match) / stateless shell tools on the same pipeline; verify = diff applied + lint/tests pass; shadow-git checkpoint per turn; AGENTS.md loading | a small coding task set runs with full logs, replay and verified edits | L |
 
@@ -1391,7 +1439,7 @@ Each item has a proposed default so that work can start; the owner may overrule.
 | # | Decision | Options | Proposed default | Why it matters |
 |---|---|---|---|---|
 | 15.1 | Approval resume semantics | in-process await; persisted suspend/resume across restarts | in-process await in v1; persist `approval.requested` so crashed runs can be inspected and replayed | resumable runs need replay-to-a-point machinery; costly early |
-| 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | elevated inside the VM only until M8; no real-machine mutations before the broker | broker work is L-sized; doing it first delays the vertical slice |
+| 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | elevated inside the VM only until M8; no real-machine mutations before the Broker; the Broker request format and `PolicyDecider` are designed now so M8 only changes the transport | broker work is L-sized; doing it first delays the vertical slice |
 | 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | in-process Python + fixed `.ps1` scripts | fewer moving parts; same code runs against WinSim |
 | 15.4 | windows-admin-mcp defects | upstream PRs; maintain a fork; guard only | PRs upstream + Gavel guards regardless; fork only if upstream is unresponsive | 10-star, 11-commit project; pin the version either way |
 | 15.5 | Bulk tools in v1 | hide; enable with re-resolution | hide | defects plus broad blast radius |
@@ -1426,7 +1474,9 @@ Each item has a proposed default so that work can start; the owner may overrule.
 | PowerShell and encoding quirks (5.1 vs 7, code pages, stderr warnings) | high | medium | fixed scripts, `-EncodedCommand`, UTF-8 forcing, both PowerShell versions tested, non-ASCII fixture, verifier decides outcome even on error |
 | Replay nondeterminism makes live forks noisy | medium | low | exact replay serves recorded outputs; forks always paired with a noise-floor run (`arXiv:2606.15621`) |
 | Two-phase calling adds latency on local hardware | medium | low–medium | per-profile switch; measured in M6; constrained second phase is short |
-| In-process interceptors are not a security boundary | certain | medium | stated as a cooperative boundary; the broker (M8) re-verifies tickets out of process |
+| In-process interceptors are not a security boundary | certain | medium | stated as a cooperative boundary; the Broker (M8, 10.5) enforces an admin-signed policy out of process and owns the approval prompt |
+| The Broker becomes the high-value target | medium | very high | typed operations only (no generic command verb); small code size; fuzzed request parser; signed binaries; WDAC where the edition allows; pipe DACL plus caller SID check |
+| Owner is a local admin, so UAC can be bypassed | high on personal machines | high | Gavel runs as a dedicated standard account; policy changes need the TPM/Hello key; docs recommend a separate admin account (10.5.3) |
 | Literature claims are weaker than they look (abstract-level reads, [unverified] items, vendor numbers) | medium | medium for positioning | every paper-derived default is a bench arm, not an assumption; re-check claims before public positioning |
 | AGENT-HOOKS or AGT churn | high | low | vocabulary alignment only; adapters behind optional extras |
 | The claim "no incumbent verifies by default" turns out wrong | low–medium | medium for positioning | re-check vendor docs before publishing; the bench result stands regardless |
@@ -1491,7 +1541,7 @@ The research notes used different hook vocabularies. This design uses AGENT-HOOK
 | Taint on tool outputs, argument provenance | `2505.23643`, `2503.18813`, `2611.35150`, `2403.14720` | security | `post_tool_call`, `pre_tool_call` | M8 |
 | Tool-definition pinning, description scanner | `2506.01333`, `2611.03555`, `2608.23763` | security | `gavel.tools_list` | M4, M8 |
 | Approval barrier for parallel calls | `2607.14166` | security | `pre_tool_call` | M2 |
-| Elevated broker, egress deny | `2610.22301`, `2612.04826`, `2610.02861`, `2608.21069` | security | deployment | M8 |
+| Trust split (Gavel / Policy Authority / Broker), egress deny | `2610.22301`, `2612.04826`, `2610.02861`, `2608.21069` | security | deployment | M8 |
 | Gate-composition testing with utility | `2611.37071`, `2510.09023` | security / eval | bench | M8 |
 | Exact replay with fidelity check | `2607.16200` | evaluation | `wrap_model`, `wrap_tool` | M1, M3 |
 | Cut-point policy replay | `2609.20625`, `2609.24130` | evaluation | pipeline | M3 |
