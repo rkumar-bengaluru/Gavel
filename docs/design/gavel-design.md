@@ -755,7 +755,7 @@ Two execution paths, with the same rules where Gavel controls them:
 1. **WAM tools** run in WAM's own `powershell.exe -NoProfile -NonInteractive -Command` child. Gavel controls the MCP call only: a deadline, and outcome `unknown` on expiry.
 2. **Gavel probes and harness actions** (such as `task_restore_xml`) run through `gavel.windows.ps.run(script_id, params, timeout_s)`:
    - `powershell.exe` 5.1 by default, which matches WAM's cmdlet set and enum behaviour (`Get-WmiObject` is missing in pwsh 7); `pwsh` optional; both tested.
-   - `-NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE>`. Parameters are passed as a JSON blob decoded inside the script and are never interpolated, which removes the quoting and injection class seen in `scheduler_create`.
+   - `-NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE>`. Parameters are passed as a JSON blob decoded inside the script and are never interpolated, which removes the whole class of argument-quoting defects.
    - Script prelude: `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $ProgressPreference='SilentlyContinue'`.
    - Output contract: `@(...) | ConvertTo-Json -Depth 6 -Compress`, enums via `.ToString()`, always an array; stderr captured separately.
    - Subprocess timeout with a process-tree kill on expiry; no console window.
