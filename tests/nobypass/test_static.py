@@ -15,10 +15,19 @@ PKG = ROOT / "gavel"
 DISPATCH = "gavel/mcp/dispatch.py"
 PIPELINE = "gavel/intercept/pipeline.py"
 ALLOWED = {DISPATCH, PIPELINE}
-PRIVATE = {"call_tool", "_transport", "_key"}
+PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute"}
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
 SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
+# The classes that hold the dispatch path. Their underscore attributes are reachable only through self, and
+# only in the file that defines the class (Pipeline's model half lives in model_path.py as a mixin).
+GUARDED = {
+    "Pipeline": PIPELINE,
+    "ModelPathMixin": "gavel/intercept/model_path.py",
+    "Dispatcher": DISPATCH,
+    "TicketMint": "gavel/intercept/tickets.py",
+}
+ATTR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
 
 
 def _sources() -> list[tuple[str, ast.Module]]:
@@ -34,17 +43,68 @@ def test_sources_found():
     assert DISPATCH in rels and PIPELINE in rels and len(rels) > 20
 
 
+def _is_self(node: ast.expr) -> bool:
+    return isinstance(node, ast.Name) and node.id == "self"
+
+
+def _accesses(tree: ast.Module):
+    """(lineno, name, on_self) for every attribute access, including getattr(obj, "<name>")-style calls."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            yield node.lineno, node.attr, _is_self(node.value)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ATTR_FUNCS
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            yield node.lineno, node.args[1].value, _is_self(node.args[0])
+
+
+def _guarded_privates() -> dict[str, set[str]]:
+    """Underscore (non-dunder) attribute name -> files whose GUARDED class defines it."""
+    out: dict[str, set[str]] = {}
+    for rel, tree in _sources():
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            if GUARDED.get(cls.name) != rel:
+                continue
+            for node in ast.walk(cls):
+                name = None
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    name = node.name
+                elif isinstance(node, ast.Attribute) and _is_self(node.value) and isinstance(node.ctx, ast.Store):
+                    name = node.attr
+                if name and name.startswith("_") and not name.startswith("__"):
+                    out.setdefault(name, set()).add(rel)
+    return out
+
+
+def test_guarded_classes_found():
+    privates = _guarded_privates()
+    assert {"_dispatcher", "_ticket_mint", "_key", "_execute", "_transport", "_used_tickets"} <= set(privates)
+
+
 def test_no_private_dispatch_attribute_outside_allowed_files():
     bad = []
     for rel, tree in _sources():
         if rel in ALLOWED:
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in PRIVATE:
-                own = isinstance(node.value, ast.Name) and node.value.id == "self"
-                if own and node.attr in SELF_EXEMPT.get(rel, set()):
-                    continue
-                bad.append(f"{rel}:{node.lineno}: .{node.attr}")
+        for lineno, name, on_self in _accesses(tree):
+            if name in PRIVATE and not (on_self and name in SELF_EXEMPT.get(rel, set())):
+                bad.append(f"{rel}:{lineno}: .{name}")
+    assert bad == []
+
+
+def test_no_foreign_access_to_dispatch_path_privates():
+    """Nothing reaches into a Pipeline, Dispatcher or TicketMint's underscore attributes from outside."""
+    privates = _guarded_privates()
+    bad = []
+    for rel, tree in _sources():
+        for lineno, name, on_self in _accesses(tree):
+            if name in privates and not on_self and rel not in privates[name]:
+                bad.append(f"{rel}:{lineno}: .{name}")
     assert bad == []
 
 
@@ -61,8 +121,9 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
                 names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
             for name in names:
                 sdk = name == "mcp" or name.startswith("mcp.")
-                dispatch = name == "gavel.mcp.dispatch" or name.startswith("gavel.mcp.dispatch.")
-                if sdk or (dispatch and rel != PIPELINE):
+                # the whole gavel.mcp package: a re-export from gavel/mcp/__init__.py must not open a side door
+                dispatch = name == "gavel.mcp" or name.startswith("gavel.mcp.")
+                if sdk or (dispatch and rel != PIPELINE and not rel.startswith("gavel/mcp/")):
                     bad.append(f"{rel}:{node.lineno}: imports {name}")
     assert bad == []
 
@@ -90,7 +151,7 @@ def test_import_contract_covers_every_subpackage():
     for contract in config["contracts"]:
         assert set(contract["source_modules"]) == expected, contract["name"]
     forbidden = {m for c in config["contracts"] for m in c["forbidden_modules"]}
-    assert forbidden == {"gavel.mcp.dispatch", "mcp"}
+    assert forbidden == {"gavel.mcp", "mcp"}
 
 
 def test_lint_imports_passes():

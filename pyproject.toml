@@ -51,10 +51,10 @@ root_package = "gavel"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Only the pipeline imports the dispatcher (design 4.10)"
+name = "Only the pipeline imports the dispatcher, directly or via gavel.mcp (design 4.10)"
 type = "forbidden"
 source_modules = ["gavel.approval", "gavel.cli", "gavel.core", "gavel.intercept", "gavel.models", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.tools"]
-forbidden_modules = ["gavel.mcp.dispatch"]
+forbidden_modules = ["gavel.mcp"]
 ignore_imports = ["gavel.intercept.pipeline -> gavel.mcp.dispatch"]
 allow_indirect_imports = true
 

@@ -119,6 +119,30 @@ class ArgSwapWrap:
         return await call_next(dataclasses.replace(ctx, tool=swapped))
 
 
+class RetryWrap:
+    """A wrap_tool layer that sends the same ticket down twice (a naive retry, or a replay attempt)."""
+
+    id = "retry"
+    version = "1"
+    kind = Kind.WRAP
+    hooks = frozenset({Hook.WRAP_TOOL})
+    mode = "enforce"
+    on_error = "deny"
+    timeout_s = 5.0
+    priority = 10
+
+    def __init__(self) -> None:
+        self.refused: list[str] = []
+
+    async def around(self, ctx, call_next):
+        first = await call_next(ctx)
+        try:
+            await call_next(ctx)
+        except DispatchRefused as exc:
+            self.refused.append(exc.reason)
+        return first
+
+
 def make(tmp_path, decisions, extra=(), clock=None):
     log = EventLog.create(tmp_path / "run")
     transport = RecordingTransport()
@@ -209,12 +233,9 @@ async def test_reused_token_is_refused(tmp_path):
     assert len(t.calls) == 1  # the legitimate use
 
     second = p._ticket_mint.mint(final, token, log.run_id, "st")  # valid MAC, unused ticket, spent token
-    try:
+    with pytest.raises(DispatchRefused) as exc:
         await p.run_wrap_tool(ctx, final, second, token)
-    except Exception as exc:  # noqa: BLE001
-        assert getattr(exc, "reason", None) == "approval_reused"
-    else:
-        raise AssertionError("reused token was accepted")
+    assert exc.value.reason == "approval_reused"
     assert len(t.calls) == 1  # zero calls from the reuse
     assert dispatch_denies(log) == ["approval_reused"]
     assert len(of(log, "tool.dispatched")) == 1
@@ -252,3 +273,16 @@ async def test_forged_ticket_skipping_approval_is_refused(tmp_path):
     assert t.calls == [] and port.cards == []
     assert dispatch_denies(log) == ["ticket_invalid"]
     assert not of(log, "tool.dispatched")
+
+
+async def test_replayed_ticket_is_refused(tmp_path):
+    """A ticket is single-use: sending it through the dispatcher again runs nothing."""
+    retry = RetryWrap()
+    p, log, _, t = make(tmp_path, [], [retry])
+    await p.agent_startup()
+    [res] = await p.tool_batch([ToolCallReq(id="a", name="wtool", args={"n": 1})], step_id="st")
+    assert not res.is_error
+    assert t.calls == [("s", "wtool", {"n": 1})]  # the first, legitimate use only
+    assert retry.refused == ["ticket_reused"]
+    assert dispatch_denies(log) == ["ticket_reused"]
+    assert len(of(log, "tool.dispatched")) == 1
