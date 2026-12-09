@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 # Interceptors without a timeout_s attribute use this (pipeline: getattr(i, "timeout_s", DEFAULT_TIMEOUT_S)).
 DEFAULT_TIMEOUT_S = 5.0
 
+# Label on every CLI approval card before the broker exists (design 4.7).
+APPROVAL_LABEL = "local approval (development mode, VM only)"
+
 
 class Hook(StrEnum):
     AGENT_STARTUP = "agent_startup"
