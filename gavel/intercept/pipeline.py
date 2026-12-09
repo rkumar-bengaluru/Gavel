@@ -1,13 +1,15 @@
-"""Gate chain: ordering, merge, fail-closed, modes and observers (design 4.4, 4.5, 4.9)."""
+"""Gate chain, wrap_tool nesting and the batch barrier (design 4.4, 4.5, 4.8, 4.9, 4.10)."""
 
 from __future__ import annotations
 
 import asyncio
 import copy
 import dataclasses
+import json
+import secrets
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,6 +18,7 @@ import jsonpatch
 from gavel.approval.cards import build_card
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.core.ports import ToolResult
 from gavel.core.ulid import new_ulid
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
@@ -31,17 +34,23 @@ from gavel.intercept.contract import (
     InterceptContext,
     Interceptor,
     Kind,
+    Substitute,
     ToolCall,
+    ToolOutcome,
     Transform,
     Verdict,
     Warn,
     merge,
 )
+from gavel.intercept.tickets import DispatchTicket, TicketMint
+from gavel.mcp.dispatch import Dispatcher, DispatchRefused, LocalToolTransport, ToolTransport
+from gavel.tools.manifest import ToolManifest
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import Principal
+    from gavel.models.base import ToolCallReq, ToolSpec
 
 ACTOR = "harness"
 
@@ -62,6 +71,17 @@ class CallDecision:
 
 
 MAX_TRANSFORM_RESTARTS = 3
+CANCELLED_TEXT = "cancelled: sibling rejected"
+
+
+def _unknown_manifest(name: str) -> ToolManifest:
+    """A tool missing from the manifests is treated as destructive and hidden (fail closed, R4)."""
+    return ToolManifest(tool=name, server="unknown", risk="destructive", model_visible=False, category="unknown")
+
+
+def _stops_batch(verdict: Verdict) -> bool:
+    """A human rejection or a Halt cancels every sibling in the batch (design 4.8)."""
+    return isinstance(verdict, Halt) or (isinstance(verdict, Deny) and verdict.reason == "rejected_by_human")
 
 
 def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
@@ -94,6 +114,10 @@ class Pipeline:
         *,
         clock: Callable[[], float] = time.time,
         max_escalations: int = 5,
+        tools: Mapping[str, Callable[[dict], Any]] | None = None,
+        transport: ToolTransport | None = None,
+        manifests: Mapping[str, ToolManifest] | None = None,
+        specs: Sequence[ToolSpec] = (),
     ) -> None:
         self.interceptors = tuple(interceptors)
         self.log = log
@@ -103,6 +127,26 @@ class Pipeline:
         self.clock = clock
         self.max_escalations = max_escalations
         self.escalations_requested = 0
+        self.manifests = dict(manifests or {})
+        self._specs = tuple(specs)
+        self.halted: str | None = None
+        self._approval_lock = asyncio.Lock()
+        # The ticket key and the dispatcher are private: only this Pipeline can mint a valid ticket (4.10).
+        self._key = secrets.token_bytes(32)
+        self._ticket_mint = TicketMint(self._key)
+        self._dispatcher = Dispatcher(
+            transport if transport is not None else LocalToolTransport(tools or {}),
+            self._key,
+            log,
+            clock,
+            on_behalf_of=principal.user,
+            mode=run_mode,
+            emit=self.emit,
+        )
+
+    @property
+    def specs(self) -> tuple[ToolSpec, ...]:
+        return self._specs
 
     # --- event append and observer notification -------------------------------------
 
@@ -265,22 +309,8 @@ class Pipeline:
             if not isinstance(sem_args, dict):
                 return Deny("invalid_semantic_transform"), None, call
         if self.escalations_requested >= self.max_escalations:
-            deny = Deny("escalation_budget")
-            await self.append(
-                kinds.DECISION_MADE,
-                {
-                    "interceptor": "escalation_budget@1",
-                    "hook": Hook.PRE_TOOL_CALL.value,
-                    "verdict": "Deny",
-                    "reason": deny.reason,
-                    "latency_ms": 0,
-                    "mode": "enforce",
-                    "effective": "Deny",
-                    "args_hash": call.args_hash,
-                },
-                ctx=ctx,
-            )
-            return deny, None, call
+            await self._append_deny("escalation_budget@1", "escalation_budget", call.args_hash, ctx)
+            return Deny("escalation_budget"), None, call
         self.escalations_requested += 1
         card = build_card(call, escalations)
         approval_id = new_ulid()
@@ -293,7 +323,8 @@ class Pipeline:
         )
         start = time.perf_counter()
         try:
-            decision = await self.approval_port.request(card)
+            async with self._approval_lock:  # one card at a time, even for concurrent read batches
+                decision = await self.approval_port.request(card)
         except Exception as exc:  # noqa: BLE001 - fail closed
             await self.append(
                 kinds.APPROVAL_RESOLVED,
@@ -392,3 +423,182 @@ class Pipeline:
             elif elapsed >= timeout:  # overran: a late verdict is never honoured
                 verdict = Deny("host_error:timeout")
         return verdict, int(elapsed * 1000), tb
+
+    # --- wrap_tool nesting and dispatch -------------------------------------------------
+
+    def _wraps(self) -> list[Interceptor]:
+        picked = [
+            (i.priority, n, i)
+            for n, i in enumerate(self.interceptors)
+            if i.kind == Kind.WRAP and Hook.WRAP_TOOL in i.hooks and i.mode != "off"
+        ]
+        picked.sort(key=lambda t: (t[0], t[1]))
+        return [i for _, _, i in picked]
+
+    async def run_wrap_tool(
+        self, ctx: InterceptContext, call: ToolCall, ticket: DispatchTicket, token: ApprovalToken | None
+    ) -> ToolOutcome:
+        """Nest the wraps (lower priority is outermost); the innermost call_next is the Dispatcher.
+
+        Raises DispatchRefused if the Dispatcher refuses the ticket.
+        """
+        wraps = self._wraps()
+
+        def layer(idx: int) -> Callable[[InterceptContext], Awaitable[ToolOutcome]]:
+            async def call_next(c: InterceptContext) -> ToolOutcome:
+                if idx == len(wraps):
+                    # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
+                    raw = await self._dispatcher.call(ticket, c.tool or call, token)
+                    return ToolOutcome(status="unknown", raw_result=raw)
+                out = await wraps[idx].around(  # type: ignore[attr-defined]
+                    dataclasses.replace(c, hook=Hook.WRAP_TOOL), layer(idx + 1)
+                )
+                if isinstance(out, Substitute):
+                    return ToolOutcome(status="unknown", raw_result=out.result)
+                if not isinstance(out, ToolOutcome):
+                    raise TypeError(f"wrap {wraps[idx].id} returned {type(out).__name__}")
+                return out
+
+            return call_next
+
+        return await layer(0)(dataclasses.replace(ctx, hook=Hook.WRAP_TOOL, tool=call))
+
+    # --- tool batches (design 4.8) ------------------------------------------------------
+
+    def _manifest(self, name: str) -> ToolManifest:
+        return self.manifests.get(name) or _unknown_manifest(name)
+
+    def _tool_ctx(self, step_id: str | None) -> InterceptContext:
+        return InterceptContext(
+            hook=Hook.PRE_TOOL_CALL,
+            run_id=self.log.run_id,
+            step_id=step_id,
+            seq=len(self.log.events),
+            mode="live" if self.run_mode == "live" else "replay",
+            principal=self.principal,
+            actor=ACTOR,
+            on_behalf_of=self.principal.user,
+            history=self.log,
+        )
+
+    async def _decide(
+        self, call: ToolCall, ctx: InterceptContext
+    ) -> tuple[Verdict, ApprovalToken | None, ToolCall]:
+        dec = await self.evaluate_tool_call(call, ctx)
+        if isinstance(dec.verdict, Escalate):
+            return await self.resolve_escalation(dec.call, dec.escalations, ctx)
+        return dec.verdict, None, dec.call
+
+    async def _append_deny(
+        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext
+    ) -> None:
+        """decision.made for a Deny the harness itself makes (not a configured interceptor)."""
+        await self.append(
+            kinds.DECISION_MADE,
+            {
+                "interceptor": interceptor,
+                "hook": Hook.PRE_TOOL_CALL.value,
+                "verdict": "Deny",
+                "reason": reason,
+                "latency_ms": 0,
+                "mode": "enforce",
+                "effective": "Deny",
+                "args_hash": args_hash,
+            },
+            ctx=ctx,
+        )
+
+    async def _execute(
+        self, decided: tuple[Verdict, ApprovalToken | None, ToolCall], ctx: InterceptContext
+    ) -> ToolResult:
+        verdict, token, call = decided
+
+        def res(text: str, is_error: bool) -> ToolResult:
+            return ToolResult(call_id=call.id, name=call.name, text=text, is_error=is_error)
+
+        if isinstance(verdict, Deny):
+            return res(verdict.model_message, True)
+        if isinstance(verdict, Halt):
+            return res(f"halted: {verdict.reason}", True)
+        if isinstance(verdict, Substitute):
+            return res(json.dumps(verdict.result, ensure_ascii=False), False)
+        if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
+            return res(f"error: not dispatched ({type(verdict).__name__})", True)
+        ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
+        try:
+            outcome = await self.run_wrap_tool(ctx, call, ticket, token)
+        except DispatchRefused as exc:
+            return res(f"error: {exc.reason}", True)
+        except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
+            return res(f"error: {type(exc).__name__}: {exc}", True)
+        if outcome.status in ("error", "not_executed"):
+            return res(f"error: {outcome.error or outcome.status}", True)
+        return res(json.dumps(outcome.raw_result, ensure_ascii=False), False)
+
+    async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
+        """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
+        ctx = self._tool_ctx(step_id)
+        results: list[ToolResult | None] = [None] * len(calls)
+        work: list[tuple[int, ToolCall]] = []
+        dup_of: dict[int, int] = {}
+        seen: dict[tuple[str, str, str], int] = {}
+        for n, req in enumerate(calls):
+            if req.parse_error is not None:
+                await self._append_deny("parse@1", "parse_error", None, ctx)
+                results[n] = ToolResult(
+                    call_id=req.id,
+                    name=req.name,
+                    text=f"error: could not parse arguments: {req.parse_error}",
+                    is_error=True,
+                )
+                continue
+            try:
+                call = ToolCall.from_req(req, self._manifest(req.name))
+            except ValueError as exc:  # args that JCS cannot hash cannot be bound to a ticket
+                await self._append_deny("parse@1", "unhashable_args", None, ctx)
+                results[n] = ToolResult(
+                    call_id=req.id, name=req.name, text=f"error: invalid arguments: {exc}", is_error=True
+                )
+                continue
+            key = (call.name, call.intent_key, call.args_hash)
+            if key in seen:
+                dup_of[n] = seen[key]
+                continue
+            seen[key] = n
+            work.append((n, call))
+
+        all_read = all(r is None for r in results) and all(c.manifest.risk == "read" for _, c in work)
+        if all_read:
+            decided = list(await asyncio.gather(*(self._decide(c, ctx) for _, c in work)))
+        else:
+            # Barrier: every chain (approvals included) is evaluated before anything is dispatched.
+            decided = []
+            for _, c in work:
+                decided.append(await self._decide(c, ctx))
+                if _stops_batch(decided[-1][0]):
+                    break  # the rest are cancelled; never ask the human about them
+
+        stoppers = [(n, d) for (n, _), d in zip(work, decided, strict=False) if _stops_batch(d[0])]
+        if stoppers:
+            halt = next((d[0] for _, d in stoppers if isinstance(d[0], Halt)), None)
+            if halt is not None and self.halted is None:
+                self.halted = halt.reason
+            stopped = {n for n, _ in stoppers}
+            for n, d in stoppers:
+                results[n] = await self._execute(d, ctx)
+            for n, req in enumerate(calls):
+                if n in stopped or dup_of.get(n) in stopped:
+                    continue
+                results[n] = ToolResult(call_id=req.id, name=req.name, text=CANCELLED_TEXT, is_error=True)
+        elif all_read:
+            done = await asyncio.gather(*(self._execute(d, ctx) for d in decided))
+            for (n, _), r in zip(work, done, strict=True):
+                results[n] = r
+        else:
+            for (n, _), d in zip(work, decided, strict=True):
+                results[n] = await self._execute(d, ctx)
+
+        for n, first in dup_of.items():
+            if (src := results[first]) is not None:
+                results[n] = src.model_copy(update={"call_id": calls[n].id})
+        return [r for r in results if r is not None]

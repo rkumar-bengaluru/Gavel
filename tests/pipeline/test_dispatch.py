@@ -1,0 +1,300 @@
+import asyncio
+import dataclasses
+import json
+import time
+
+import pytest
+from conftest import ScriptedApprovalPort
+
+from gavel.approval.port import ApprovalDecision
+from gavel.core.events import EventLog
+from gavel.intercept.contract import (
+    Deny,
+    Escalate,
+    Hook,
+    InterceptContext,
+    Kind,
+    Principal,
+    Substitute,
+    ToolCall,
+)
+from gavel.intercept.pipeline import Pipeline
+from gavel.intercept.tickets import TicketMint
+from gavel.mcp.dispatch import DispatchRefused
+from gavel.models.base import ToolCallReq
+from gavel.tools.manifest import ToolManifest
+
+PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
+
+
+def manifest(name, risk):
+    return ToolManifest(tool=name, server="s", risk=risk, model_visible=True, category="c")
+
+
+MANIFESTS = {
+    "r1": manifest("r1", "read"),
+    "r2": manifest("r2", "read"),
+    "w": manifest("w", "write"),
+    "d": manifest("d", "destructive"),
+}
+
+
+class RecordingTransport:
+    def __init__(self, delay=0.0):
+        self.calls = []
+        self.delay = delay
+
+    async def call(self, server, name, args):
+        self.calls.append((server, name, args))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return {"ok": name}
+
+
+class G:
+    kind = Kind.GATE
+    version = "1"
+    hooks = frozenset({Hook.PRE_TOOL_CALL})
+    mode = "enforce"
+    on_error = "deny"
+    timeout_s = 5.0
+    priority = 50
+
+    def __init__(self, id, fn):
+        self.id = id
+        self.fn = fn
+
+    async def evaluate(self, ctx):
+        return self.fn(ctx.tool)
+
+
+def escalate_destructive(call):
+    return Escalate("destructive") if call.manifest.risk == "destructive" else None
+
+
+class W:
+    kind = Kind.WRAP
+    version = "1"
+    hooks = frozenset({Hook.WRAP_TOOL})
+    mode = "enforce"
+    on_error = "deny"
+    timeout_s = 5.0
+
+    def __init__(self, id, priority, record=None, before=None, substitute=None):
+        self.id = id
+        self.priority = priority
+        self.record = record if record is not None else []
+        self.before = before
+        self.substitute = substitute
+
+    async def around(self, ctx, call_next):
+        self.record.append(("enter", self.priority))
+        if self.before:
+            self.before()
+        if self.substitute is not None:
+            return Substitute(self.substitute, "replayed")
+        out = await call_next(ctx)
+        self.record.append(("exit", self.priority))
+        return out
+
+
+def make(tmp_path, interceptors=(), decisions=(), clock=None, transport=None):
+    log = EventLog.create(tmp_path / "run")
+    port = ScriptedApprovalPort(decisions)
+    t = transport or RecordingTransport()
+    p = Pipeline(
+        list(interceptors), log, PRINCIPAL, port,
+        clock=clock or (lambda: 1000.0), transport=t, manifests=MANIFESTS,
+    )
+    return p, log, port, t
+
+
+def req(id, name, **args):
+    return ToolCallReq(id=id, name=name, args=args)
+
+
+def make_call(name="w", **args):
+    return ToolCall.from_req(req("c1", name, **args), MANIFESTS[name])
+
+
+def make_ctx():
+    return InterceptContext(
+        hook=Hook.WRAP_TOOL, run_id="r", step_id="st", seq=0, mode="live",
+        principal=PRINCIPAL, actor="harness", on_behalf_of="u",
+    )
+
+
+def dispatch_denies(log):
+    return [
+        e.payload["reason"] for e in log.events
+        if e.kind == "decision.made" and e.payload["interceptor"] == "dispatch@1"
+    ]
+
+
+async def test_forged_ticket_refused(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    forged = TicketMint(b"k" * 32).mint(call, None, log.run_id, "st")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), call, forged, None)
+    assert e.value.reason == "ticket_invalid"
+    assert t.calls == []
+    assert dispatch_denies(log) == ["ticket_invalid"]
+
+
+async def test_tampered_ticket_field_refused(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    tampered = dataclasses.replace(ticket, tool="d")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), call, tampered, None)
+    assert e.value.reason == "ticket_invalid" and t.calls == []
+
+
+async def test_ticket_single_use(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    out = await p.run_wrap_tool(make_ctx(), call, ticket, None)
+    assert out.status == "unknown" and out.raw_result == {"ok": "w"}
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), call, ticket, None)
+    assert e.value.reason == "ticket_reused"
+    assert len(t.calls) == 1
+    dispatched = [e for e in log.events if e.kind == "tool.dispatched"]
+    assert len(dispatched) == 1
+    assert dispatched[0].payload["args_hash"] == call.args_hash
+    assert dispatched[0].payload["ticket_id"] == ticket.ticket_id
+    assert dispatch_denies(log) == ["ticket_reused"]
+
+
+async def test_args_changed_after_mint_refused(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    changed = dataclasses.replace(call, args={"x": 2})  # stale args_hash: the dispatcher must recompute
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), changed, ticket, None)
+    assert e.value.reason == "args_mismatch" and t.calls == []
+    deny = [e for e in log.events if e.kind == "decision.made"][-1]
+    assert deny.payload["verdict"] == "Deny" and deny.payload["hook"] == "gavel.wrap_tool"
+
+
+async def test_expired_token_refused(tmp_path):
+    now = [1000.0]
+    advance = W("tick", 10, before=lambda: now.__setitem__(0, now[0] + 301))
+    p, log, _, t = make(
+        tmp_path,
+        [G("approve", escalate_destructive), advance],
+        [ApprovalDecision("approve", "human:x")],
+        clock=lambda: now[0],
+    )
+    [res] = await p.tool_batch([req("c1", "d", x=1)], step_id="st")
+    assert res.is_error and res.text == "error: approval_expired"
+    assert t.calls == []
+    assert dispatch_denies(log) == ["approval_expired"]
+
+
+async def test_approval_ticket_requires_matching_token(tmp_path):
+    p, log, _, t = make(tmp_path, [G("approve", escalate_destructive)], [ApprovalDecision("approve", "h")])
+    call = make_call("d", x=1)
+    ctx = dataclasses.replace(make_ctx(), hook=Hook.PRE_TOOL_CALL)
+    dec = await p.evaluate_tool_call(call, ctx)
+    _, token, final = await p.resolve_escalation(call, dec.escalations, ctx)
+    ticket = p._ticket_mint.mint(final, token, log.run_id, "st")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), final, ticket, None)
+    assert e.value.reason == "approval_mismatch"
+    await p.run_wrap_tool(make_ctx(), final, ticket, token)  # the ticket was not consumed by the refusal
+    ticket2 = p._ticket_mint.mint(final, token, log.run_id, "st")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), final, ticket2, token)
+    assert e.value.reason == "approval_reused"
+    assert len(t.calls) == 1
+
+
+async def test_reads_run_concurrently(tmp_path):
+    p, _, _, t = make(tmp_path, transport=RecordingTransport(delay=0.2))
+    start = time.perf_counter()
+    results = await p.tool_batch([req("a", "r1", q=1), req("b", "r2", q=2)], step_id="st")
+    assert time.perf_counter() - start < 0.35
+    assert [r.text for r in results] == [json.dumps({"ok": "r1"}), json.dumps({"ok": "r2"})]
+    assert [r.call_id for r in results] == ["a", "b"] and not any(r.is_error for r in results)
+    assert len(t.calls) == 2
+
+
+async def test_barrier_no_dispatch_before_all_evaluated(tmp_path):
+    p, log, _, t = make(tmp_path, [G("approve", escalate_destructive)], [ApprovalDecision("reject", "h")])
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
+    assert t.calls == []
+    assert all(r.is_error for r in results)
+    assert results[0].text == "cancelled: sibling rejected"
+    assert results[1].text == "rejected_by_human"
+    assert not [e for e in log.events if e.kind == "tool.dispatched"]
+
+
+async def test_barrier_approve_dispatches_in_model_order_after_approval(tmp_path):
+    p, log, _, t = make(tmp_path, [G("approve", escalate_destructive)], [ApprovalDecision("approve", "h")])
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
+    assert [c[1] for c in t.calls] == ["w", "d"]
+    assert not any(r.is_error for r in results)
+    kinds = [e.kind for e in log.events]
+    assert kinds.index("approval.resolved") < kinds.index("tool.dispatched")
+
+
+async def test_ordinary_deny_affects_only_its_call(tmp_path):
+    deny_w = G("deny", lambda c: Deny("nope", "not allowed here") if c.name == "w" else None)
+    p, _, _, t = make(tmp_path, [deny_w])
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "r1", y=2)], step_id="st")
+    assert results[0].is_error and results[0].text == "not allowed here"
+    assert not results[1].is_error
+    assert [c[1] for c in t.calls] == ["r1"]
+
+
+async def test_duplicates_run_once(tmp_path):
+    p, _, _, t = make(tmp_path)
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "w", x=1)], step_id="st")
+    assert len(t.calls) == 1
+    assert [r.call_id for r in results] == ["A", "B"]
+    assert results[0].text == results[1].text and not results[1].is_error
+
+
+async def test_parse_error_never_dispatched(tmp_path):
+    p, log, _, t = make(tmp_path)
+    bad = ToolCallReq(id="A", name="r1", raw_args="{", parse_error="bad json")
+    results = await p.tool_batch([bad, req("B", "r1", y=1)], step_id="st")
+    assert results[0].is_error and results[0].text == "error: could not parse arguments: bad json"
+    assert not results[1].is_error and len(t.calls) == 1
+    parse = [e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "parse@1"]
+    assert parse[0].payload["reason"] == "parse_error"
+
+
+async def test_unknown_tool_fails_closed(tmp_path):
+    p, _, _, t = make(tmp_path, [G("approve", escalate_destructive)], [ApprovalDecision("reject", "h")])
+    [res] = await p.tool_batch([req("A", "mystery", x=1)], step_id="st")
+    assert res.is_error and t.calls == []
+
+
+async def test_wrap_order(tmp_path):
+    record = []
+    p, _, _, t = make(tmp_path, [W("outer", 20, record), W("inner", 10, record)])
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert not res.is_error and len(t.calls) == 1
+    assert [pr for ev, pr in record if ev == "enter"] == [10, 20]
+    assert [pr for ev, pr in record if ev == "exit"] == [20, 10]
+
+
+async def test_wrap_substitute_skips_dispatch(tmp_path):
+    p, _, _, t = make(tmp_path, [W("replay", 10, substitute={"words": 3})])
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.text == json.dumps({"words": 3}) and t.calls == []
+
+
+async def test_local_transport_and_key_never_logged(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([], log, PRINCIPAL, None, tools={"w": lambda a: {"n": a["x"]}}, manifests=MANIFESTS)
+    [res] = await p.tool_batch([req("A", "w", x=7)], step_id="st")
+    assert res.text == json.dumps({"n": 7})
+    text = (tmp_path / "run" / "events.jsonl").read_text(encoding="utf-8")
+    assert p._key.hex() not in text
