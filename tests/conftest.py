@@ -66,3 +66,14 @@ class ScriptedApprovalPort:
     async def request(self, card):
         self.cards.append(card)
         return self.decisions.pop(0)
+
+
+class RecordingTransport:
+    """ToolTransport that records every call it receives; it serves any tool name."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def call(self, server, name, args):
+        self.calls.append((server, name, args))
+        return {"ok": name, "n": len(self.calls)}
