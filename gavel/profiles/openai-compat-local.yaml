@@ -1,0 +1,10 @@
+name: openai-compat-local
+provider: openai_compat
+model: local
+base_url: http://localhost:8080/v1
+sampling: {}
+max_tokens: 4096
+num_ctx: null
+token_budget: 400000
+tool_format: native
+fallbacks: null
