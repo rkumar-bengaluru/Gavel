@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
 from gavel.models.base import ModelRequest, ModelResponse, ToolCallReq, ToolSpec
+
+if TYPE_CHECKING:
+    from gavel.core.budgets import BudgetState
 
 
 class ToolResult(BaseModel):
@@ -27,3 +30,29 @@ class ToolRunner(Protocol):
     specs: tuple[ToolSpec, ...]
 
     async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]: ...
+
+
+class PipelineHalted(Exception):
+    """A gate at a model or lifecycle hook stopped the run; the loop finishes with status "halted"."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@runtime_checkable
+class Lifecycle(Protocol):
+    """The lifecycle hooks of design 9.1. The loop calls them when its model port implements them."""
+
+    @property
+    def halted(self) -> str | None: ...
+
+    async def agent_startup(self) -> None: ...
+
+    async def input(self, task: str) -> str: ...
+
+    async def loop_tick(self, state: BudgetState) -> Any: ...  # the merged loop_tick Verdict
+
+    async def output(self, text: str) -> str: ...
+
+    async def agent_shutdown(self) -> None: ...

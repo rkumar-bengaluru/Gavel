@@ -5,19 +5,27 @@ from __future__ import annotations
 import asyncio
 import getpass
 import json
+import socket
 import tempfile
 from pathlib import Path
 
+from rich.console import Console
+
+from gavel.approval.cli import CLIApprovalPort
 from gavel.core import kinds
-from gavel.core.direct import DirectModelCaller, DirectToolRunner
+from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.core.render import render
 from gavel.core.ulid import new_ulid
-from gavel.models.cache import CachingAdapter, ModelCache
+from gavel.intercept.builtin.model_cache import ModelCacheWrap
+from gavel.intercept.bundle import BundleMissing, required_interceptors
+from gavel.intercept.contract import Interceptor, Principal
+from gavel.intercept.pipeline import Pipeline
+from gavel.models.cache import ModelCache
 from gavel.models.factory import make_adapter
 from gavel.models.profiles import load_profile
-from gavel.tools import TOOLS
+from gavel.tools import MANIFESTS, TOOLS
 
 EXIT_CODES = {
     "completed": 0,
@@ -34,21 +42,40 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
     run_id = new_ulid()
     run_dir = Path(runs_dir) / run_id
     log = EventLog.create(run_dir, run_id)
-    adapter = make_adapter(profile)
+    principal = "user:" + getpass.getuser()
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()  # shared by BudgetGate and the loop, which updates it
+    specs = [spec for spec, _ in TOOLS.values()]
+    interceptors: list[Interceptor] = required_interceptors(MANIFESTS, specs, budgets, state)
     if cache:
-        adapter = CachingAdapter(adapter, ModelCache(Path(".cache/models")))
+        interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
+    pipeline = Pipeline(
+        interceptors,
+        log,
+        Principal(user=principal, host=socket.gethostname(), elevation="standard", session_id=run_id),
+        CLIApprovalPort(Console()),
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        manifests=MANIFESTS,
+        specs=specs,
+        adapter=make_adapter(profile),
+    )
     try:
         result = asyncio.run(
             run(
                 task,
                 profile=profile,
-                model=DirectModelCaller(adapter, log),
-                tools=DirectToolRunner(TOOLS, log),
+                model=pipeline,
+                tools=pipeline,
                 log=log,
-                principal="user:" + getpass.getuser(),
+                principal=principal,
+                budgets=budgets,
+                budget_state=state,
                 extra_fingerprint={"profile_name": profile_name},
             )
         )
+    except BundleMissing as exc:
+        print(f"refused to start: missing {', '.join(exc.missing)}")
+        return 1
     except KeyboardInterrupt:
         print(f"interrupted: {run_dir}")
         return 130

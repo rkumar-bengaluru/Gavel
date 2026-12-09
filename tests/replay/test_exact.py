@@ -4,33 +4,50 @@ import asyncio
 import dataclasses
 
 import pytest
-from conftest import FakeAdapter, make_response
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
-from gavel.core.budgets import Budgets
-from gavel.core.direct import DirectModelCaller, DirectToolRunner
+from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.core.loop import run
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Principal
+from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.replay.exact import FidelityReport, ReplayDivergence, replay_exact
-from gavel.tools import TOOLS
+from gavel.tools import MANIFESTS, TOOLS
 
 
 def record(run_dir, final=None, budgets=None, status="completed"):
+    """Record a run through the default Pipeline, as `gavel run` does."""
     profile = load_profile("qwen3-8b")
     log = EventLog.create(run_dir, "RUN1")
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
     adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), final or make_response("three words")])
+    budgets = budgets or Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    specs = [spec for spec, _ in TOOLS.values()]
+    pipeline = Pipeline(
+        required_interceptors(MANIFESTS, specs, budgets, state),
+        log,
+        Principal(user="user:t", host="h", elevation="standard", session_id="s"),
+        ScriptedApprovalPort([]),
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        manifests=MANIFESTS,
+        specs=specs,
+        adapter=adapter,
+    )
     result = asyncio.run(
         run(
             "count",
             profile=profile,
-            model=DirectModelCaller(adapter, log),
-            tools=DirectToolRunner(TOOLS, log),
+            model=pipeline,
+            tools=pipeline,
             log=log,
             principal="user:t",
             extra_fingerprint={"profile_name": "qwen3-8b"},
             budgets=budgets,
+            budget_state=state,
         )
     )
     assert result.status == status

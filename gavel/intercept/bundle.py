@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Literal
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Literal
 
+from gavel.intercept.builtin.approval_gate import ApprovalGate
+from gavel.intercept.builtin.arg_validate import ArgValidate
+from gavel.intercept.builtin.budget import BudgetGate
+from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.tool_pin import ToolPin, compute_pins
 from gavel.intercept.contract import Interceptor
+
+if TYPE_CHECKING:
+    from gavel.core.budgets import Budgets, BudgetState
+    from gavel.models.base import ToolSpec
+    from gavel.tools.manifest import ToolManifest
 
 # M3 adds these members (design 4.5) as they land: ledger, policy_gate, snapshot, settle_verify, rollback.
 # The constant never lists an interceptor that does not exist yet.
@@ -28,3 +38,19 @@ def check_bundle(interceptors: Iterable[Interceptor], run_mode: Literal["live", 
             missing.append(rid)
     if missing:
         raise BundleMissing(missing)
+
+
+
+def required_interceptors(
+    manifests: Mapping[str, ToolManifest], specs: Sequence[ToolSpec], budgets: Budgets, state: BudgetState
+) -> list[Interceptor]:
+    """The five M2 built-ins, enforcing. Pass the Pipeline the same manifests object (ManifestGate and the
+    manifests attached to calls must agree) and the loop the same BudgetState (the loop updates it)."""
+    by_name = {s.name: s for s in specs}
+    return [
+        ManifestGate(manifests),  # type: ignore[arg-type]
+        ToolPin(compute_pins(specs), current=by_name),
+        ArgValidate(by_name),
+        ApprovalGate(),
+        BudgetGate(budgets, state),
+    ]

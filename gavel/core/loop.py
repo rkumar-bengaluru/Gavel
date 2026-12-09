@@ -11,8 +11,9 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.fingerprint import collect_fingerprint
-from gavel.core.ports import ModelCaller, ToolRunner
+from gavel.core.ports import Lifecycle, ModelCaller, PipelineHalted, ToolRunner
 from gavel.core.render import load_system_prompt, render
+from gavel.intercept.contract import Deny, Halt
 from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, request_hash
 from gavel.models.profiles import ModelProfile, profile_hash
 
@@ -37,13 +38,22 @@ async def run(
     budgets: Budgets | None = None,
     extra_fingerprint: dict | None = None,
     mode: str = "live",
+    budget_state: BudgetState | None = None,
 ) -> RunResult:
     budgets = budgets or Budgets(tokens=profile.token_budget)
-    state = BudgetState()
+    state = budget_state if budget_state is not None else BudgetState()
+    # With a lifecycle-capable model port (the Pipeline), the hooks of design 9.1 run and the
+    # loop_tick gates (BudgetGate) own the budget check; otherwise the M1 behaviour is unchanged.
+    life = model if isinstance(model, Lifecycle) else None
     model_actor = f"model:{profile.model}"
 
     def emit(kind: str, payload: dict[str, Any], actor: str = "harness", **kw: Any):
         return log.append(kind, payload, actor=actor, on_behalf_of=principal, mode=mode, **kw)
+
+    async def done(status: Status, final: str | None = None, **extra: Any) -> RunResult:
+        if life is not None:
+            await life.agent_shutdown()
+        return finish(status, final, **extra)
 
     def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:
         emit(kinds.RUN_FINISHED, {"status": status, "steps": state.steps, **extra})
@@ -65,13 +75,26 @@ async def run(
     emit(kinds.RUN_STARTED, {"fingerprint": collect_fingerprint(fp_extra)})
     emit(kinds.PROMPT_PINNED, {"id": "v1", "sha256": prompt_sha})
     emit(kinds.TOOLS_LISTED, {"tool_def_hashes": tool_hashes})
+    if life is not None:
+        try:
+            await life.agent_startup()  # BundleMissing propagates: the pipeline already logged run.finished
+            task = await life.input(task)
+        except PipelineHalted as exc:
+            return await done("halted", reason=exc.reason)
     emit(kinds.INPUT_RECEIVED, {"text": task})
 
     try:
         while True:
-            reason = state.exceeded(budgets)
-            if reason:
-                return finish("budget_exhausted", reason=reason)
+            if life is None:
+                reason = state.exceeded(budgets)
+                if reason:
+                    return finish("budget_exhausted", reason=reason)
+            else:
+                verdict = await life.loop_tick(state)
+                if isinstance(verdict, Halt | Deny):
+                    if verdict.reason.startswith("budget:"):
+                        return await done("budget_exhausted", reason=verdict.reason)
+                    return await done("halted", reason=verdict.reason)
             state.steps += 1
             step_id = f"step-{state.steps}"
             emit(
@@ -100,15 +123,16 @@ async def run(
             try:
                 resp = await model(rendered.request, step_id=step_id)
             except ModelRefused:
-                return finish("refused")
+                return await done("refused")
             _record_response(emit, log, profile, resp, model_actor, step_id)
             state.tokens_used += resp.usage.input + resp.usage.output
             if resp.stop_reason == "refusal":
-                return finish("refused", resp.text or None)
+                return await done("refused", resp.text or None)
             if not resp.tool_calls:
+                final = resp.text if life is None else await life.output(resp.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
                 log.sync()
-                return finish("completed", resp.text)
+                return await done("completed", final)
 
             proposals: dict[str, int] = {}
             for c in resp.tool_calls:
@@ -140,15 +164,23 @@ async def run(
                 state.parse_streak += 1
             else:
                 state.parse_streak = 0
+            if life is not None and life.halted:
+                return await done("halted", reason=life.halted)
             if state.parse_streak >= budgets.parse_failures:
-                return finish("halted", reason="parse_failures")
+                return await done("halted", reason="parse_failures")
+    except PipelineHalted as exc:
+        return await done("halted", reason=exc.reason)
     except (KeyboardInterrupt, asyncio.CancelledError):
         try:
             return finish("interrupted")
         except OSError:
             return RunResult("interrupted", None, state.steps)
     except Exception as exc:  # noqa: BLE001 - any failure ends the run without an answer (§4.5)
-        return finish("errored", error=f"{type(exc).__name__}: {exc}")
+        error = f"{type(exc).__name__}: {exc}"
+        try:
+            return await done("errored", error=error)
+        except Exception:  # noqa: BLE001 - a failing shutdown must not hide the original error
+            return finish("errored", error=error)
 
 
 def _put(log: EventLog, obj: ModelRequest | ModelResponse) -> str:

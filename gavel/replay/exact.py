@@ -8,25 +8,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gavel.approval.port import ApprovalDecision
 from gavel.core import kinds
 from gavel.core.blobs import BlobStore
-from gavel.core.budgets import Budgets
-from gavel.core.canon import sha256_hex
+from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import Event, EventLog, read_events
 from gavel.core.loop import run
-from gavel.core.ports import ToolResult
 from gavel.core.ulid import new_ulid
-from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, ToolCallReq, ToolSpec, request_hash
+from gavel.intercept.builtin.replay import ReplayDivergence, ReplayWrap
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import ApprovalCard, Principal
+from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
-from gavel.tools import TOOLS
+from gavel.tools import MANIFESTS, TOOLS
 
-
-class ReplayDivergence(Exception):
-    def __init__(self, step: int, expected: Any, got: Any) -> None:
-        super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")
-        self.step = step
-        self.expected = expected
-        self.got = got
+__all__ = ["FidelityReport", "ReplayApprovalPort", "ReplayDivergence", "compare_events", "replay_exact"]
 
 
 @dataclass(frozen=True)
@@ -36,77 +32,26 @@ class FidelityReport:
     events: int
 
 
-class ReplayModelCaller:
-    def __init__(self, recorded: Sequence[Event], blobs: BlobStore) -> None:
-        self._hashes = [e.payload["request_hash"] for e in recorded if e.kind == kinds.CONTEXT_RENDERED]
-        self._responses = [e.blobs["response"] for e in recorded if e.kind == kinds.MODEL_RESPONSE]
-        self._blobs = blobs
-        self._k = 0
-        self._finished = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), None)
-        self.divergence: ReplayDivergence | None = None
+class ReplayApprovalPort:
+    """Serves the recorded human decisions in order (approval.resolved), and the recorded approval ids.
 
-    async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
-        k = self._k
-        self._k += 1
-        got = request_hash(req)
-        if k >= len(self._hashes) or got != self._hashes[k]:
-            expected = self._hashes[k] if k < len(self._hashes) else "no recorded request"
-            self.divergence = ReplayDivergence(k + 1, expected, got)
-            raise self.divergence
-        if k >= len(self._responses):
-            self._reproduce_outcome(k, got)
-        return ModelResponse.model_validate(self._blobs.get_json(self._responses[k]))
+    Out of recorded decisions it rejects. A recorded port error is re-raised under the same type name.
+    """
 
+    def __init__(self, recorded: Sequence[Event]) -> None:
+        self._ids = [e.payload["approval_id"] for e in recorded if e.kind == kinds.APPROVAL_REQUESTED]
+        self._decisions = [e.payload for e in recorded if e.kind == kinds.APPROVAL_RESOLVED]
 
-    def _reproduce_outcome(self, k: int, got: str) -> None:
-        """The recorded run ended inside this model call: raise what the live call raised."""
-        fin = self._finished or {}
-        status = fin.get("status")
-        if fin.get("steps") == k + 1:
-            if status == "interrupted":
-                raise KeyboardInterrupt
-            if status == "refused":
-                raise ModelRefused("recorded refusal")
-            if status == "errored" and isinstance(fin.get("error"), str):
-                name, _, msg = fin["error"].partition(": ")
-                raise type(name, (Exception,), {})(msg)
-        self.divergence = ReplayDivergence(k + 1, "no recorded response", got)
-        raise self.divergence
+    def next_id(self) -> str:
+        return self._ids.pop(0) if self._ids else new_ulid()
 
-
-class ReplayToolRunner:
-    def __init__(self, recorded: Sequence[Event], specs: Sequence[ToolSpec]) -> None:
-        self.specs = tuple(specs)
-        self._proposed = [e for e in recorded if e.kind == kinds.TOOL_PROPOSED]
-        self._results = {e.parent_seq: e for e in recorded if e.kind == kinds.TOOL_RESULT}
-        self._k = 0
-        self.divergence: ReplayDivergence | None = None
-
-    async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]:
-        out: list[ToolResult] = []
-        for c in calls:
-            k = self._k
-            self._k += 1
-            step = int(step_id.rsplit("-", 1)[-1])
-            got = (c.name, sha256_hex(c.args) if c.args is not None else None)
-            if k >= len(self._proposed):
-                self.divergence = ReplayDivergence(step, "no recorded tool call", got)
-                raise self.divergence
-            p = self._proposed[k]
-            expected = (p.payload["name"], p.payload["args_hash"])
-            res = self._results.get(p.seq)
-            if got != expected or res is None:
-                self.divergence = ReplayDivergence(step, expected, got)
-                raise self.divergence
-            out.append(
-                ToolResult(
-                    call_id=res.payload["call_id"],
-                    name=res.payload["name"],
-                    text=res.payload["text"],
-                    is_error=res.payload["is_error"],
-                )
-            )
-        return out
+    async def request(self, card: ApprovalCard) -> ApprovalDecision:
+        if not self._decisions:
+            return ApprovalDecision("reject", "replay")
+        d = self._decisions.pop(0)
+        if d["action"] == "error":
+            raise type(str(d.get("error", "ApprovalError")), (Exception,), {})("recorded approval error")
+        return ApprovalDecision(d["action"], d["approver"], d.get("edited_args"))
 
 
 _ENVELOPE_IGNORED = {"ts", "run_id", "hash", "prev_hash", "mode"}
@@ -122,6 +67,11 @@ def _comparable(e: Event) -> dict[str, Any]:
         }
     if e.kind == kinds.BUDGET_TICK:
         payload.pop("elapsed_ms", None)
+    if e.kind in (kinds.DECISION_MADE, kinds.APPROVAL_RESOLVED):
+        payload.pop("latency_ms", None)
+    if e.kind == kinds.APPROVAL_RESOLVED and isinstance(payload.get("token"), dict):
+        # expires_at reads the clock; run_id is the replay log's own id (the envelope run_id is ignored too).
+        payload["token"] = {k: v for k, v in payload["token"].items() if k not in ("expires_at", "run_id")}
     d["payload"] = payload
     return d
 
@@ -156,24 +106,44 @@ def replay_exact(run_dir: Path, out_dir: Path) -> FidelityReport:
         raise ReplayDivergence(0, fp["profile_hash"], profile_hash(profile))
 
     log = EventLog.create(Path(out_dir), run_id=new_ulid())
-    model = ReplayModelCaller(recorded, BlobStore(run_dir / "blobs"))
-    tools = ReplayToolRunner(recorded, [spec for spec, _ in TOOLS.values()])
+    budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
+    state = BudgetState()
+    specs = [spec for spec, _ in TOOLS.values()]
+    wrap = ReplayWrap(recorded, BlobStore(run_dir / "blobs"))
+    approvals = ReplayApprovalPort(recorded)
+    principal = recorded[0].on_behalf_of
+    # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
+    # innermost layer would raise. The tool functions are registered but never reached (ReplayWrap substitutes).
+    pipeline = Pipeline(
+        [*required_interceptors(MANIFESTS, specs, budgets, state), wrap],
+        log,
+        Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
+        approvals,
+        "replay",
+        clock=lambda: 0.0,  # approval tokens never expire in replay
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        manifests=MANIFESTS,
+        specs=specs,
+        adapter=None,
+        id_source=approvals.next_id,
+    )
     try:
         asyncio.run(
             run(
                 task,
                 profile=profile,
-                model=model,
-                tools=tools,
+                model=pipeline,
+                tools=pipeline,
                 log=log,
-                principal=recorded[0].on_behalf_of,
-                budgets=Budgets(tokens=profile.token_budget, wall_s=float("inf")),
+                principal=principal,
+                budgets=budgets,
+                budget_state=state,
                 extra_fingerprint={"profile_name": fp["profile_name"]},
                 mode="replay",
             )
         )
     finally:
         log.close()
-    if model.divergence or tools.divergence:
-        raise (model.divergence or tools.divergence)
+    if wrap.divergence:
+        raise wrap.divergence
     return compare_events(recorded, log.events)

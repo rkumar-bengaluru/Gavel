@@ -20,7 +20,6 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ports import ToolResult
 from gavel.core.ulid import new_ulid
-from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
@@ -43,6 +42,7 @@ from gavel.intercept.contract import (
     Warn,
     merge,
 )
+from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.mcp.dispatch import Dispatcher, DispatchRefused, LocalToolTransport, ToolTransport
 from gavel.tools.manifest import ToolManifest
@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import Principal
-    from gavel.models.base import ToolCallReq, ToolSpec
+    from gavel.models.base import ModelAdapter, ToolCallReq, ToolSpec
 
 ACTOR = "harness"
 
@@ -73,6 +73,10 @@ class CallDecision:
 
 MAX_TRANSFORM_RESTARTS = 3
 CANCELLED_TEXT = "cancelled: sibling rejected"
+HALTED_TEXT = "cancelled: run halted"
+# Infrastructure wraps that change no allow/deny outcome; they are left out of the token policy_hash so a
+# replay (ReplayWrap) or a cached run (ModelCacheWrap) binds approvals to the same policy as the live run.
+POLICY_NEUTRAL = frozenset({"replay", "model_cache"})
 
 
 def _unknown_manifest(name: str) -> ToolManifest:
@@ -109,7 +113,7 @@ def _timeout(i: Any) -> float:
     return getattr(i, "timeout_s", DEFAULT_TIMEOUT_S)
 
 
-class Pipeline:
+class Pipeline(ModelPathMixin):
     def __init__(
         self,
         interceptors: Sequence[Interceptor],
@@ -124,17 +128,24 @@ class Pipeline:
         transport: ToolTransport | None = None,
         manifests: Mapping[str, ToolManifest] | None = None,
         specs: Sequence[ToolSpec] = (),
+        adapter: ModelAdapter | None = None,
+        id_source: Callable[[], str] = new_ulid,
     ) -> None:
         self.interceptors = tuple(interceptors)
         self.log = log
         self.principal = principal
         self.approval_port = approval_port
         self.run_mode = run_mode
+        # The envelope allows live|replay|shadow: a bench run is recorded as live.
+        self._event_mode = "live" if run_mode == "bench" else run_mode
         self.clock = clock
         self.max_escalations = max_escalations
         self.escalations_requested = 0
-        self.manifests = dict(manifests or {})
+        # Kept by reference: ManifestGate and the manifests attached to calls must be the same object.
+        self.manifests: Mapping[str, ToolManifest] = manifests if manifests is not None else {}
         self._specs = tuple(specs)
+        self.adapter = adapter
+        self._new_approval_id = id_source  # replay serves the recorded approval ids
         self.halted: str | None = None
         self._approval_lock = asyncio.Lock()
         # The ticket key and the dispatcher are private: only this Pipeline can mint a valid ticket (4.10).
@@ -146,22 +157,13 @@ class Pipeline:
             log,
             clock,
             on_behalf_of=principal.user,
-            mode=run_mode,
+            mode=self._event_mode,
             emit=self.emit,
         )
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
         return self._specs
-
-    async def agent_startup(self) -> None:
-        """Refuse to start unless the required bundle is present (design 4.5)."""
-        try:
-            check_bundle(self.interceptors, self.run_mode)
-        except BundleMissing as exc:
-            await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
-            self.log.sync()
-            raise
 
     # --- event append and observer notification -------------------------------------
 
@@ -185,7 +187,7 @@ class Pipeline:
             payload,
             actor=ACTOR,
             on_behalf_of=self.principal.user,
-            mode=self.run_mode,
+            mode=self._event_mode,
             **kw,
         )
         await self.emit(event)
@@ -207,7 +209,7 @@ class Pipeline:
                     {"interceptor": f"{o.id}@{o.version}", "error": f"{type(exc).__name__}: {exc}"},
                     actor=ACTOR,
                     on_behalf_of=self.principal.user,
-                    mode=self.run_mode,
+                    mode=self._event_mode,
                 )
 
         await asyncio.gather(*(one(o) for o in obs))
@@ -328,7 +330,7 @@ class Pipeline:
             return Deny("escalation_budget"), None, call
         self.escalations_requested += 1
         card = build_card(call, escalations)
-        approval_id = new_ulid()
+        approval_id = self._new_approval_id()
         await self.append(
             kinds.APPROVAL_REQUESTED,
             {"approval_id": approval_id, "args_hash": call.args_hash, "tool": call.name},
@@ -367,6 +369,7 @@ class Pipeline:
         edited: dict | None = None
         if decision.action == "edit":
             edited = decision.edited_args
+            payload["edited_args"] = copy.deepcopy(edited)  # a human decision is a recorded boundary (11.1)
         elif decision.action == "approve" and sem_args is not None:
             # Approving a semantic transform approves the transformed args, so the token binds their hash (4.4).
             edited = sem_args
@@ -400,7 +403,9 @@ class Pipeline:
             tool=call.name,
             args_hash=call.args_hash,
             manifest_hash=sha256_hex(dataclasses.asdict(call.manifest)),
-            policy_hash=sha256_hex(sorted(f"{i.id}@{i.version}" for i in self.interceptors)),
+            policy_hash=sha256_hex(
+                sorted(f"{i.id}@{i.version}" for i in self.interceptors if i.id not in POLICY_NEUTRAL)
+            ),
             preview_hash=sha256_hex(card.preview) if card.preview else "",
             approver=approver,
             expires_at=self.clock() + 300,
@@ -441,11 +446,11 @@ class Pipeline:
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 
-    def _wraps(self) -> list[Interceptor]:
+    def _wraps(self, hook: Hook = Hook.WRAP_TOOL) -> list[Interceptor]:
         picked = [
             (i.priority, n, i)
             for n, i in enumerate(self.interceptors)
-            if i.kind == Kind.WRAP and Hook.WRAP_TOOL in i.hooks and i.mode != "off"
+            if i.kind == Kind.WRAP and hook in i.hooks and i.mode != "off"
         ]
         picked.sort(key=lambda t: (t[0], t[1]))
         return [i for _, _, i in picked]
@@ -483,9 +488,9 @@ class Pipeline:
     def _manifest(self, name: str) -> ToolManifest:
         return self.manifests.get(name) or _unknown_manifest(name)
 
-    def _tool_ctx(self, step_id: str | None) -> InterceptContext:
+    def _ctx(self, hook: Hook, step_id: str | None, *, attrs: dict | None = None, **kw: Any) -> InterceptContext:
         return InterceptContext(
-            hook=Hook.PRE_TOOL_CALL,
+            hook=hook,
             run_id=self.log.run_id,
             step_id=step_id,
             seq=len(self.log.events),
@@ -494,7 +499,12 @@ class Pipeline:
             actor=ACTOR,
             on_behalf_of=self.principal.user,
             history=self.log,
+            attrs={"run_mode": self.run_mode, **(attrs or {})},
+            **kw,
         )
+
+    def _tool_ctx(self, step_id: str | None) -> InterceptContext:
+        return self._ctx(Hook.PRE_TOOL_CALL, step_id)
 
     async def _decide(
         self, call: ToolCall, ctx: InterceptContext
@@ -559,6 +569,8 @@ class Pipeline:
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
+        if self.halted is not None:  # nothing dispatches once the run is halted
+            return [ToolResult(call_id=r.id, name=r.name, text=HALTED_TEXT, is_error=True) for r in calls]
         ctx = self._tool_ctx(step_id)
         results: list[ToolResult | None] = [None] * len(calls)
         work: list[tuple[int, ToolCall]] = []
