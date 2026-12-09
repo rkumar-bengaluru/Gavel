@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from dataclasses import asdict, dataclass, field
@@ -195,6 +196,8 @@ class EventLog:
     ) -> Event:
         if kind not in ALL_KINDS:
             raise ValueError(f"unknown event kind: {kind!r}")
+        if kind == RUN_FINISHED and any(e.kind == RUN_FINISHED for e in self.events):
+            raise ValueError("log already sealed by run.finished")
         body: dict[str, Any] = {
             "v": SCHEMA_VERSION,
             "run_id": self.run_id,
@@ -207,7 +210,7 @@ class EventLog:
             "on_behalf_of": on_behalf_of,
             "approval_id": approval_id,
             "mode": mode,
-            "payload": payload,
+            "payload": copy.deepcopy(payload),  # a caller mutating its dict later must not desync memory and disk
             "blobs": dict(blobs or {}),
             "prev_hash": self.last.hash if self.last else GENESIS,
         }

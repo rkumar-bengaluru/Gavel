@@ -638,3 +638,26 @@ async def test_mixed_wiring_refused_before_anything_is_logged(tmp_path, profile,
         await run("t", profile=profile, model=model, tools=tools, log=log, principal="tester")
     log.close()
     assert log.events == [] and adapter.requests == []
+
+
+# --- final review cheap item: a failed sync in finish() leaves exactly one run.finished ------------
+
+
+async def test_sync_failure_in_finish_seals_once(tmp_path, profile):
+    log = EventLog.create(tmp_path / "run")
+    budgets = Budgets(tokens=profile.token_budget)
+    p = make_pipeline(log, FakeAdapter(profile, [make_response("ok")]), budgets, BudgetState())
+    real_sync, failed = log.sync, []
+
+    def flaky_sync():
+        if log.last is not None and log.last.kind == "run.finished" and not failed:
+            failed.append(True)
+            raise OSError("disk gone")
+        real_sync()
+
+    log.sync = flaky_sync
+    result = await run("t", profile=profile, model=p, tools=p, log=log, principal="tester", budgets=budgets)
+    log.close()
+    finished = [e for e in log.events if e.kind == "run.finished"]
+    assert failed and len(finished) == 1
+    assert result.status == finished[0].payload["status"]

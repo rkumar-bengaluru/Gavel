@@ -90,6 +90,10 @@ def _stops_batch(decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool]) 
     return isinstance(verdict, Halt) or (escalated and not isinstance(verdict, Allow | Warn))
 
 
+# A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.
+_SERIALISE_ERRORS = (TypeError, ValueError, RecursionError)
+
+
 def _dumps(result: Any) -> str:
     return json.dumps(result, ensure_ascii=False)
 
@@ -551,7 +555,7 @@ class Pipeline(ModelPathMixin):
         if isinstance(verdict, Substitute):
             try:
                 return res(_dumps(verdict.result), False)
-            except (TypeError, ValueError) as exc:
+            except _SERIALISE_ERRORS as exc:
                 return res(f"error: result not serialisable: {type(exc).__name__}", True)
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
             return res(f"error: not dispatched ({type(verdict).__name__})", True)
@@ -568,7 +572,7 @@ class Pipeline(ModelPathMixin):
             return res(f"error: {outcome.error or outcome.status}", True, actor)
         try:
             return res(_dumps(outcome.raw_result), False, actor)
-        except (TypeError, ValueError) as exc:
+        except _SERIALISE_ERRORS as exc:
             return res(f"error: result not serialisable: {type(exc).__name__}", True, actor)
 
     def _result_actor(self, start: int, call: ToolCall) -> str:
@@ -644,8 +648,8 @@ class Pipeline(ModelPathMixin):
             for n, d in stoppers:
                 results[n] = await self._execute(d, ctx)
             for n, req in enumerate(calls):
-                if n in stopped or dup_of.get(n) in stopped:
-                    continue
+                if n in stopped or dup_of.get(n) in stopped or results[n] is not None:
+                    continue  # stoppers, their duplicates and parse/floor errors keep their own result
                 results[n] = ToolResult(call_id=req.id, name=req.name, text=CANCELLED_TEXT, is_error=True)
         elif all_read:
             done = await asyncio.gather(*(self._execute(d, ctx) for d in decided))

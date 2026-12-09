@@ -205,3 +205,28 @@ def test_sealed_only_when_run_finished_last(tmp_path):
     d = tmp_path / "sealed"
     p2, _ = _make(d, finish=True)
     assert verify_log(p2).sealed is True
+
+
+# --- final review cheap items: payload copy and a single seal ------------------------------------
+
+
+def test_append_deep_copies_payload(tmp_path):
+    log = EventLog.create(tmp_path / "r")
+    payload = {"args": {"text": "a"}, "list": [1, {"x": 2}]}
+    ev = log.append("input.received", payload, actor="harness", on_behalf_of="u")
+    payload["args"]["text"] = "mutated"
+    payload["list"][1]["x"] = 99
+    log.close()
+    assert ev.payload == {"args": {"text": "a"}, "list": [1, {"x": 2}]}
+    on_disk, _ = read_events(tmp_path / "r" / "events.jsonl")
+    assert on_disk[0].payload == log.events[0].payload
+
+
+def test_second_run_finished_refused(tmp_path):
+    log = EventLog.create(tmp_path / "r")
+    log.append("run.finished", {"status": "completed"}, actor="harness", on_behalf_of="u")
+    with pytest.raises(ValueError, match="already sealed"):
+        log.append("run.finished", {"status": "errored"}, actor="harness", on_behalf_of="u")
+    log.close()
+    assert [e.kind for e in log.events] == ["run.finished"]
+    assert verify_log(tmp_path / "r" / "events.jsonl").status == "intact"

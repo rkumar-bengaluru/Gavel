@@ -54,8 +54,10 @@ async def run(
     def emit(kind: str, payload: dict[str, Any], actor: str = "harness", **kw: Any):
         return log.append(kind, payload, actor=actor, on_behalf_of=principal, mode=mode, **kw)
 
+    sealed: list[RunResult] = []  # exactly one run.finished, even if a sync after it fails
+
     async def done(status: Status, final: str | None = None, **extra: Any) -> RunResult:
-        if life is not None:
+        if life is not None and not sealed:
             try:
                 await life.agent_shutdown()
             except Exception as exc:  # noqa: BLE001 - the log is always sealed with run.finished
@@ -63,9 +65,12 @@ async def run(
         return finish(status, final, **extra)
 
     def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:
+        if sealed:  # already sealed: report what the log says
+            return sealed[0]
         emit(kinds.RUN_FINISHED, {"status": status, "steps": state.steps, **extra})
+        sealed.append(RunResult(status, final, state.steps))
         log.sync()
-        return RunResult(status, final, state.steps)
+        return sealed[0]
 
     _, prompt_sha = load_system_prompt()
     tool_hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in tools.specs}

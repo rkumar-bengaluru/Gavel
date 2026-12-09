@@ -488,3 +488,39 @@ async def test_result_actor_harness_for_cancel_refusal_and_wrap_substitute(tmp_p
     p, _, _, t = make(tmp_path / "c", [W("sub", 10, substitute={"words": 3})])
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
     assert res.actor == "harness" and t.calls == []
+
+
+# --- final review cheap items: cancel keeps earlier errors; deep results are an error, not a crash ---
+
+
+async def test_sibling_cancel_keeps_parse_and_floor_errors(tmp_path):
+    p, _, _, t = make(tmp_path, [G("approve", escalate_destructive)], [ApprovalDecision("reject", "h")])
+    results = await p.tool_batch(
+        [ToolCallReq(id="P", name="w", args=None, raw_args="{", parse_error="bad json"),
+         req("F", "ghost", x=1), req("A", "w", x=1), req("D", "d", y=2)],
+        step_id="st",
+    )
+    assert results[0].text == "error: could not parse arguments: bad json"
+    assert results[1].text == "Tool 'ghost' is not available."
+    assert results[2].text == "cancelled: sibling rejected"
+    assert results[3].is_error and t.calls == []
+
+
+def _deep(n=100_000):
+    out: dict = {}
+    for _ in range(n):
+        out = {"a": out}
+    return out
+
+
+async def test_too_deep_result_is_error_not_crash(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([], log, PRINCIPAL, None, manifests=MANIFESTS, tools={"w": lambda a: _deep()})
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.is_error and res.text == "error: result not serialisable: RecursionError"
+
+
+async def test_too_deep_substitute_is_error(tmp_path):
+    p, _, _, t = make(tmp_path, [W("sub", 10, substitute=_deep())])
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.is_error and res.text == "error: result not serialisable: RecursionError" and t.calls == []
