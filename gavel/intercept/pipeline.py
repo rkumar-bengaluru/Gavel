@@ -161,6 +161,7 @@ class Pipeline:
         for i in self._chain(hook):
             verdict, latency_ms, tb = await self._evaluate(i, ctx)
             applied: Verdict | None = Allow() if (i.mode == "shadow" and verdict is not None) else verdict
+            applied = self._resolve_transform(i, applied, ctx)
             blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else None
             await self.append(
                 kinds.DECISION_MADE,
@@ -182,34 +183,34 @@ class Pipeline:
             if isinstance(applied, (Halt, Deny)):
                 return GateResult(applied, tuple(escalations))
             if isinstance(applied, Transform):
-                if applied.target == "result" and hook == Hook.PRE_TOOL_CALL:
-                    continue  # result transforms belong to post_tool_call
-                src = f"{i.id}@{i.version}"
-                if ctx.tool is None:
-                    return GateResult(applied, tuple(escalations), src)
-                if applied.semantic and ctx.tool.manifest.risk in ("write", "destructive"):
-                    new_args = _apply_patch(ctx.tool.args, applied.patch)
-                    if new_args is None:
-                        return GateResult(Deny("host_error:transform_patch"), tuple(escalations))
-                    esc = Escalate(
-                        f"semantic_transform:{i.id}",
-                        ApprovalCard(
-                            tool=ctx.tool.name,
-                            args=ctx.tool.args,
-                            args_hash=ctx.tool.args_hash,
-                            reasons=(applied.reason,),
-                            label=APPROVAL_LABEL,
-                            preview={"transformed_args": new_args},
-                        ),
-                    )
-                    escalations.append(esc)
-                    effective.append(esc)
-                    continue
-                return GateResult(applied, tuple(escalations), src)
+                return GateResult(applied, tuple(escalations), f"{i.id}@{i.version}")
             if isinstance(applied, Escalate):
                 escalations.append(applied)
             effective.append(applied)
         return GateResult(merge(effective), tuple(escalations))
+
+    def _resolve_transform(self, i: Interceptor, applied: Verdict | None, ctx: InterceptContext) -> Verdict | None:
+        """Decide what a Transform actually becomes, so decision.made logs the applied verdict."""
+        if not isinstance(applied, Transform):
+            return applied
+        if applied.target == "result" and ctx.hook == Hook.PRE_TOOL_CALL:
+            return None  # result transforms belong to post_tool_call
+        if ctx.tool is None or not applied.semantic or ctx.tool.manifest.risk == "read":
+            return applied
+        new_args = _apply_patch(ctx.tool.args, applied.patch)
+        if new_args is None:
+            return Deny("host_error:transform_patch")
+        return Escalate(
+            f"semantic_transform:{i.id}",
+            ApprovalCard(
+                tool=ctx.tool.name,
+                args=copy.deepcopy(ctx.tool.args),
+                args_hash=ctx.tool.args_hash,
+                reasons=(applied.reason,),
+                label=APPROVAL_LABEL,
+                preview={"transformed_args": new_args},
+            ),
+        )
 
     async def evaluate_tool_call(self, call: ToolCall, ctx: InterceptContext) -> CallDecision:
         """Run pre_tool_call, applying transforms and restarting the chain (design 4.4)."""

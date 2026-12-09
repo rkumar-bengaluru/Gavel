@@ -156,3 +156,52 @@ async def test_result_transform_ignored(tmp_path):
     dec = await p.evaluate_tool_call(make_call({}), make_ctx())
     assert dec.call.args == {}
     assert isinstance(dec.verdict, Allow)
+
+
+def eff(log):
+    return [(e.payload["interceptor"], e.payload["verdict"], e.payload["effective"])
+            for e in log.events if e.kind == "decision.made"]
+
+
+async def test_semantic_effective_logged_as_escalate(tmp_path):
+    p, log = make_pipeline(tmp_path, [TG("fuzzy", semantic)])
+    await p.evaluate_tool_call(make_call({"name": "spool"}, risk="destructive"), make_ctx())
+    assert eff(log) == [("fuzzy@1", "Transform", "Escalate")]
+
+
+async def test_shadow_effective_logged_as_allow(tmp_path):
+    g = TG("coerce", coerce)
+    g.mode = "shadow"
+    p, log = make_pipeline(tmp_path, [g])
+    await p.evaluate_tool_call(make_call({"flag": "true"}), make_ctx())
+    assert eff(log) == [("coerce@1", "Transform", "Allow")]
+
+
+async def test_result_transform_effective_logged_as_abstain(tmp_path):
+    g = TG("r", lambda a: Transform([{"op": "add", "path": "/x", "value": 1}], "r", target="result"))
+    p, log = make_pipeline(tmp_path, [g])
+    await p.evaluate_tool_call(make_call({}), make_ctx())
+    assert eff(log) == [("r@1", "Transform", "Abstain")]
+
+
+async def test_semantic_write_and_unknown_risk_escalate(tmp_path):
+    for risk in ("write", "unknown"):
+        p, _ = make_pipeline(tmp_path / risk, [TG("fuzzy", semantic)])
+        dec = await p.evaluate_tool_call(make_call({"name": "spool"}, risk=risk), make_ctx())
+        assert isinstance(dec.verdict, Escalate), risk
+        assert dec.call.args == {"name": "spool"}
+
+
+async def test_lower_priority_gate_sees_new_args_on_restart(tmp_path):
+    early = TG("early", lambda a: None, priority=5)
+    p, _ = make_pipeline(tmp_path, [early, TG("coerce", coerce, priority=10)])
+    dec = await p.evaluate_tool_call(make_call({"flag": "true"}), make_ctx())
+    assert early.seen == [{"flag": "true"}, {"flag": True}]
+    assert dec.restarts == 1
+
+
+async def test_semantic_escalation_then_later_deny_wins(tmp_path):
+    p, _ = make_pipeline(tmp_path, [TG("fuzzy", semantic, 10), TG("d", lambda a: Deny("no"), 20)])
+    dec = await p.evaluate_tool_call(make_call({"name": "spool"}, risk="write"), make_ctx())
+    assert dec.verdict == Deny("no")
+    assert len(dec.escalations) == 1
