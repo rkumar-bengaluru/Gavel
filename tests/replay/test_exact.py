@@ -7,7 +7,7 @@ import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
 from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.events import EventLog
+from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Principal
@@ -107,3 +107,130 @@ def test_replay_budget_wall_not_replayable(tmp_path):
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
     with pytest.raises(ReplayDivergence, match="not exactly replayable"):
         replay_exact(run_dir, tmp_path / "out")
+
+
+# --- final review I1 / T14: replay refuses a broken or malformed source log ----------------------
+
+
+def _forge_append(run_dir):
+    """Append a forged, non-canonical tool.dispatched line (the reviewer's I1 reproducer)."""
+    path = run_dir / "events.jsonl"
+    with open(path, "ab") as fh:
+        fh.write(b'{"kind": "tool.dispatched", "payload": {"tool": "forged"}}\n')
+
+
+def test_replay_refuses_forged_appended_line(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    n = len(read_events(run_dir / "events.jsonl")[0])
+    _forge_append(run_dir)
+    with pytest.raises(ReplayRefused, match=f"source log broken at seq {n}"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+def test_replay_refuses_tampered_mid_log(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    path = run_dir / "events.jsonl"
+    lines = path.read_bytes().split(b"\n")
+    lines[5] = lines[5].replace(b'"seq":5', b'"seq": 5')
+    path.write_bytes(b"\n".join(lines))
+    with pytest.raises(ReplayRefused, match="source log broken at seq 5"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+def test_cli_replay_refuses_broken_log(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1")
+    _forge_append(run_dir)
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("refused: source log broken at seq ")
+    assert "Traceback" not in out
+
+
+def test_replay_truncated_log_replays_prefix_with_warning(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1")
+    path = run_dir / "events.jsonl"
+    path.write_bytes(path.read_bytes()[:-1])  # the final line loses its newline: a crashed writer
+    report = replay_exact(run_dir, tmp_path / "out")
+    assert report.warning is not None and "truncated" in report.warning
+    assert main(["replay", "--exact", str(run_dir)]) == 1  # the prefix lacks run.finished: event_count
+    out = capsys.readouterr().out
+    assert out.startswith("warning: source log truncated")
+
+
+def _fake_log(run_dir, events):
+    log = EventLog.create(run_dir, run_dir.name)
+    for kind, payload in events:
+        log.append(kind, payload, actor="harness", on_behalf_of="user:t")
+    log.close()
+    return run_dir
+
+
+@pytest.mark.parametrize(
+    ("events", "match"),
+    [
+        ([("input.received", {"text": "x"})], "no run.started"),
+        ([("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}})], "no input.received"),
+        ([("run.started", {}), ("input.received", {"text": "x"})], "fingerprint"),
+        ([("run.started", {"fingerprint": {}}), ("input.received", {"text": "x"})], "profile_name"),
+        (
+            [("run.started", {"fingerprint": {"profile_name": "no-such-profile", "profile_hash": "x"}}),
+             ("input.received", {"text": "x"})],
+            "profile",
+        ),
+        (
+            [("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}}), ("input.received", {"text": "x"})],
+            "profile_hash",
+        ),
+        ([("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}}), ("input.received", {})], "text"),
+    ],
+)
+def test_replay_malformed_run_is_refused_cleanly(tmp_path, events, match):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = _fake_log(tmp_path / "RUNX", events)
+    with pytest.raises(ReplayRefused, match=match):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+def test_cli_replay_malformed_run_has_no_traceback(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = _fake_log(tmp_path / "RUNX", [("input.received", {"text": "x"})])
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert capsys.readouterr().out.startswith("refused: ")
+
+
+def test_cli_replay_empty_log_refused(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    (tmp_path / "RUNX").mkdir()
+    (tmp_path / "RUNX" / "events.jsonl").write_bytes(b"")
+    assert main(["replay", "--exact", str(tmp_path / "RUNX")]) == 1
+    assert capsys.readouterr().out.startswith("refused: ")
+
+
+def test_replay_refuses_folder_run_id_mismatch(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    moved = run_dir.rename(tmp_path / "OTHER")
+    with pytest.raises(ReplayRefused, match="run_id"):
+        replay_exact(moved, tmp_path / "out")
+
+
+def test_cli_replay_dir_name_is_replay_run_id(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1")
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    (out_dir,) = [p for p in tmp_path.iterdir() if ".replay-" in p.name]
+    replayed, _ = read_events(out_dir / "events.jsonl")
+    assert replayed[0].run_id == out_dir.name.split(".replay-", 1)[1]

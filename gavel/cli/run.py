@@ -103,15 +103,21 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
 
 
 def cmd_replay_exact(run_dir: str) -> int:
-    from gavel.replay.exact import ReplayDivergence, replay_exact
+    from gavel.replay.exact import ReplayDivergence, ReplayRefused, replay_exact
 
     src = Path(run_dir).resolve()
-    out_dir = src.parent / f"{src.name}.replay-{new_ulid()}"
+    replay_id = new_ulid()  # one ULID names both the replay folder and the replay log's run_id
+    out_dir = src.parent / f"{src.name}.replay-{replay_id}"
     try:
-        report = replay_exact(src, out_dir)
+        report = replay_exact(src, out_dir, run_id=replay_id)
+    except ReplayRefused as exc:
+        print(f"refused: {exc}")
+        return 1
     except ReplayDivergence as div:
         print(f"divergence: {div}")
         return 1
+    if report.warning:
+        print(f"warning: {report.warning}")
     if report.equal:
         print(f"fidelity: equal ({report.events} events)")
         return 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from gavel.approval.port import ApprovalDecision
 from gavel.core import kinds
 from gavel.core.blobs import BlobStore
 from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.events import Event, EventLog, read_events
+from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ulid import new_ulid
 from gavel.intercept.builtin.replay import ReplayDivergence, ReplayWrap
@@ -22,7 +23,18 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
 from gavel.tools import MANIFESTS, TOOLS
 
-__all__ = ["FidelityReport", "ReplayApprovalPort", "ReplayDivergence", "compare_events", "replay_exact"]
+__all__ = [
+    "FidelityReport",
+    "ReplayApprovalPort",
+    "ReplayDivergence",
+    "ReplayRefused",
+    "compare_events",
+    "replay_exact",
+]
+
+
+class ReplayRefused(Exception):
+    """The source run cannot be replayed: a broken chain (design 3.2) or a malformed run."""
 
 
 @dataclass(frozen=True)
@@ -30,6 +42,7 @@ class FidelityReport:
     equal: bool
     first_diff: dict | None
     events: int
+    warning: str | None = None  # set when the source log was truncated and only its valid prefix replayed
 
 
 class ReplayApprovalPort:
@@ -90,23 +103,67 @@ def compare_events(recorded: Sequence[Event], replayed: Sequence[Event]) -> Fide
     return FidelityReport(True, None, len(recorded))
 
 
-def replay_exact(run_dir: Path, out_dir: Path, *, extra_interceptors: Sequence[Interceptor] = ()) -> FidelityReport:
-    """Replay through the default `gavel run` pipeline; extra_interceptors adds any the run was recorded with."""
-    run_dir = Path(run_dir)
-    recorded, warning = read_events(run_dir / "events.jsonl")
+def _source(run_dir: Path) -> tuple[list[Event], str | None]:
+    """The recorded events, refusing a broken chain (design 3.2). A truncated log (a crashed run) replays
+    its valid prefix with a warning, so it stays inspectable (4.7)."""
+    report = verify_log(run_dir / "events.jsonl")
+    if report.status == "broken":
+        raise ReplayRefused(f"source log broken at seq {report.first_bad_seq}: {report.reason}")
+    recorded, _ = read_events(run_dir / "events.jsonl")
     if not recorded:
-        raise ReplayDivergence(0, "a readable event log", warning)
-    started = next(e for e in recorded if e.kind == kinds.RUN_STARTED)
-    fp = started.payload["fingerprint"]
-    task = next(e for e in recorded if e.kind == kinds.INPUT_RECEIVED).payload["text"]
+        raise ReplayRefused(f"source log has no events: {report.reason or 'empty'}")
+    if report.status == "intact":
+        return recorded, None
+    return recorded, f"source log truncated after {len(recorded)} events: {report.reason}"
+
+
+def _first(recorded: Sequence[Event], kind: str) -> Event:
+    ev = next((e for e in recorded if e.kind == kind), None)
+    if ev is None:
+        raise ReplayRefused(f"malformed run: no {kind} event")
+    return ev
+
+
+def _field(payload: Any, key: str, where: str, typ: type = str) -> Any:
+    val = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(val, typ):
+        raise ReplayRefused(f"malformed run: {where} has no {key}")
+    return val
+
+
+def replay_exact(
+    run_dir: Path,
+    out_dir: Path,
+    *,
+    extra_interceptors: Sequence[Interceptor] = (),
+    run_id: str | None = None,
+) -> FidelityReport:
+    """Replay through the default `gavel run` pipeline; extra_interceptors adds any the run was recorded with.
+
+    run_id names the replay log (the CLI passes the ULID it used for the replay folder). Raises ReplayRefused
+    for a broken or malformed source run, and ReplayDivergence when replay cannot follow the recording.
+    """
+    run_dir = Path(run_dir)
+    recorded, warning = _source(run_dir)
+    if recorded[0].run_id != run_dir.name:
+        raise ReplayRefused(
+            f"run folder {run_dir.name!r} does not match the log's run_id {recorded[0].run_id!r}"
+        )
+    fp = _field(_first(recorded, kinds.RUN_STARTED).payload, "fingerprint", "run.started", dict)
+    task = _field(_first(recorded, kinds.INPUT_RECEIVED).payload, "text", "input.received")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
-    profile = load_profile(fp["profile_name"])
-    if profile_hash(profile) != fp["profile_hash"]:
-        raise ReplayDivergence(0, fp["profile_hash"], profile_hash(profile))
+    profile_name = _field(fp, "profile_name", "the fingerprint")
+    try:
+        profile = load_profile(profile_name)
+    except Exception as exc:  # any unreadable profile refuses the replay
+        raise ReplayRefused(f"cannot load profile {profile_name!r}: {type(exc).__name__}: {exc}") from exc
+    recorded_hash = _field(fp, "profile_hash", "the fingerprint")
+    if profile_hash(profile) != recorded_hash:
+        raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
 
-    log = EventLog.create(Path(out_dir), run_id=new_ulid())
+    log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     specs = [spec for spec, _ in TOOLS.values()]
@@ -139,7 +196,7 @@ def replay_exact(run_dir: Path, out_dir: Path, *, extra_interceptors: Sequence[I
                 principal=principal,
                 budgets=budgets,
                 budget_state=state,
-                extra_fingerprint={"profile_name": fp["profile_name"]},
+                extra_fingerprint={"profile_name": profile_name},
                 mode="replay",
             )
         )
@@ -147,4 +204,4 @@ def replay_exact(run_dir: Path, out_dir: Path, *, extra_interceptors: Sequence[I
         log.close()
     if wrap.divergence:
         raise wrap.divergence
-    return compare_events(recorded, log.events)
+    return dataclasses.replace(compare_events(recorded, log.events), warning=warning)

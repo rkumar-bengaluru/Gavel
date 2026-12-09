@@ -400,7 +400,7 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
             ApprovalDecision("approve", "human:a"),
         ]
     )
-    log = EventLog.create(tmp_path / "rec", "RUN1")
+    log = EventLog.create(tmp_path / "RUN1", "RUN1")
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     p = make_pipeline(log, FakeAdapter(profile, script), budgets, state, port=port, principal="user:t")
@@ -422,7 +422,7 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 2
 
     monkeypatch.setitem(TOOLS, "word_count", (TOOLS["word_count"][0], _boom))
-    report = replay_exact(tmp_path / "rec", tmp_path / "out")
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
     assert report.equal is True, report.first_diff
 
 
@@ -471,7 +471,7 @@ def test_post_model_halt_records_response_and_replays(tmp_path, profile):
     def gate():
         return Gate("post_stop", Hook.POST_MODEL_CALL, Deny("bad_output"))
 
-    log = EventLog.create(tmp_path / "rec", "RUN1")
+    log = EventLog.create(tmp_path / "RUN1", "RUN1")
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     adapter = FakeAdapter(profile, [make_response("leaked")])
@@ -488,7 +488,7 @@ def test_post_model_halt_records_response_and_replays(tmp_path, profile):
     assert ks[-2:] == ["model.response", "run.finished"]
     assert log.events[-1].payload["reason"] == "bad_output"
     assert "response" in log.events[-2].blobs
-    report = replay_exact(tmp_path / "rec", tmp_path / "out", extra_interceptors=[gate()])
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[gate()])
     assert report.equal is True, report.first_diff
 
 
