@@ -94,6 +94,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "jsonpatch" },
     { name = "jsonschema" },
     { name = "openai" },
@@ -116,6 +117,7 @@ dev = [
 requires-dist = [
     { name = "anthropic" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "jsonpatch" },
     { name = "jsonschema" },
     { name = "openai" },

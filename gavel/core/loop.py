@@ -36,13 +36,14 @@ async def run(
     principal: str,
     budgets: Budgets | None = None,
     extra_fingerprint: dict | None = None,
+    mode: str = "live",
 ) -> RunResult:
     budgets = budgets or Budgets(tokens=profile.token_budget)
     state = BudgetState()
     model_actor = f"model:{profile.model}"
 
     def emit(kind: str, payload: dict[str, Any], actor: str = "harness", **kw: Any):
-        return log.append(kind, payload, actor=actor, on_behalf_of=principal, **kw)
+        return log.append(kind, payload, actor=actor, on_behalf_of=principal, mode=mode, **kw)
 
     def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:
         emit(kinds.RUN_FINISHED, {"status": status, "steps": state.steps, **extra})

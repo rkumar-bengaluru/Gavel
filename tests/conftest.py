@@ -38,7 +38,7 @@ def make_response(text="", tool_calls=(), stop_reason=None, model="fake-model"):
 
 
 class FakeAdapter:
-    """Scripted ModelAdapter: items are ModelResponse (returned) or Exception (raised)."""
+    """Scripted ModelAdapter: items are ModelResponse (returned) or BaseException (raised)."""
 
     def __init__(self, profile, script):
         self.profile = profile
@@ -51,6 +51,6 @@ class FakeAdapter:
     async def complete(self, req):
         self.requests.append(req)
         item = self.script.pop(0)
-        if isinstance(item, Exception):
+        if isinstance(item, BaseException):
             raise item
         return item

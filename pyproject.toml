@@ -9,6 +9,7 @@ description = "Gavel: an agent harness with an interceptor pipeline"
 requires-python = ">=3.12"
 dependencies = [
     "httpx",
+    "httpx2",
     "openai",
     "anthropic",
     "pydantic>=2",
