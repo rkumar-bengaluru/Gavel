@@ -54,3 +54,15 @@ class FakeAdapter:
         if isinstance(item, BaseException):
             raise item
         return item
+
+
+class ScriptedApprovalPort:
+    """ApprovalPort that replays scripted decisions and records the cards it received."""
+
+    def __init__(self, decisions):
+        self.decisions = list(decisions)
+        self.cards = []
+
+    async def request(self, card):
+        self.cards.append(card)
+        return self.decisions.pop(0)

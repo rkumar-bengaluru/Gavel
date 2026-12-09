@@ -7,20 +7,23 @@ import copy
 import dataclasses
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import jsonpatch
 
+from gavel.approval.cards import build_card
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.core.ulid import new_ulid
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
     SEVERITY,
     Allow,
     ApprovalCard,
+    ApprovalToken,
     Deny,
     Escalate,
     Halt,
@@ -35,6 +38,7 @@ from gavel.intercept.contract import (
 )
 
 if TYPE_CHECKING:
+    from gavel.approval.port import ApprovalPort
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import Principal
 
@@ -84,14 +88,20 @@ class Pipeline:
         interceptors: Sequence[Interceptor],
         log: EventLog,
         principal: Principal,
-        approval_port: Any | None,
+        approval_port: ApprovalPort | None,
         run_mode: Literal["live", "replay", "bench"] = "live",
+        *,
+        clock: Callable[[], float] = time.time,
+        max_escalations: int = 5,
     ) -> None:
         self.interceptors = tuple(interceptors)
         self.log = log
         self.principal = principal
         self.approval_port = approval_port
         self.run_mode = run_mode
+        self.clock = clock
+        self.max_escalations = max_escalations
+        self.escalations_requested = 0
 
     # --- event append and observer notification -------------------------------------
 
@@ -237,6 +247,69 @@ class Pipeline:
             )
             call = dataclasses.replace(call, args=new_args, args_hash=sha256_hex(new_args))
             restarts += 1
+
+    async def resolve_escalation(
+        self, call: ToolCall, escalations: Sequence[Escalate], ctx: InterceptContext
+    ) -> tuple[Verdict, ApprovalToken | None, ToolCall]:
+        """Ask the human; mint a hash-bound token on approve, re-run the full chain on edit (design 4.7)."""
+        if self.approval_port is None:
+            return Deny("no_approval_port"), None, call
+        if self.escalations_requested >= self.max_escalations:
+            return Deny("escalation_budget"), None, call
+        self.escalations_requested += 1
+        card = build_card(call, escalations)
+        approval_id = new_ulid()
+        await self.append(
+            kinds.APPROVAL_REQUESTED,
+            {"approval_id": approval_id, "args_hash": call.args_hash, "tool": call.name},
+            ctx=ctx,
+            approval_id=approval_id,
+            blobs={"card": self.log.blobs.put_json(dataclasses.asdict(card))},
+        )
+        start = time.perf_counter()
+        decision = await self.approval_port.request(card)
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        edited = decision.edited_args if decision.action == "edit" else None
+        if decision.action == "approve" and card.preview and any(
+            e.reason.startswith("semantic_transform:") for e in escalations
+        ):
+            # Approving a semantic transform approves the transformed args, so the token binds their hash (4.4).
+            edited = card.preview.get("transformed_args")
+        await self.append(
+            kinds.APPROVAL_RESOLVED,
+            {
+                "approval_id": approval_id,
+                "action": decision.action,
+                "approver": decision.approver,
+                "latency_ms": latency_ms,
+            },
+            ctx=ctx,
+            approval_id=approval_id,
+        )
+        if decision.action == "reject":
+            return Deny("rejected_by_human"), None, call
+        if edited is not None:
+            new_call = dataclasses.replace(call, args=copy.deepcopy(edited), args_hash=sha256_hex(edited))
+            dec = await self.evaluate_tool_call(new_call, ctx)
+            if isinstance(dec.verdict, Escalate):
+                return await self.resolve_escalation(dec.call, dec.escalations, ctx)
+            return dec.verdict, None, dec.call
+        if decision.action != "approve":
+            return Deny("invalid_approval_decision"), None, call
+        token = ApprovalToken(
+            approval_id=approval_id,
+            run_id=self.log.run_id,
+            step_id=ctx.step_id,
+            tool=call.name,
+            args_hash=call.args_hash,
+            manifest_hash=sha256_hex(dataclasses.asdict(call.manifest)),
+            policy_hash=sha256_hex(sorted(f"{i.id}@{i.version}" for i in self.interceptors)),
+            preview_hash=sha256_hex(card.preview) if card.preview else "",
+            approver=decision.approver,
+            expires_at=self.clock() + 300,
+            single_use=True,
+        )
+        return Allow(), token, call
 
     async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
         timeout = _timeout(i)
