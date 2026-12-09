@@ -79,9 +79,14 @@ def _unknown_manifest(name: str) -> ToolManifest:
     return ToolManifest(tool=name, server="unknown", risk="destructive", model_visible=False, category="unknown")
 
 
-def _stops_batch(verdict: Verdict) -> bool:
-    """A human rejection or a Halt cancels every sibling in the batch (design 4.8)."""
-    return isinstance(verdict, Halt) or (isinstance(verdict, Deny) and verdict.reason == "rejected_by_human")
+def _stops_batch(decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool]) -> bool:
+    """A Halt, or an escalation that did not end allowed, cancels every sibling (design 4.8, R26)."""
+    verdict, _, _, escalated = decided
+    return isinstance(verdict, Halt) or (escalated and not isinstance(verdict, Allow | Warn))
+
+
+def _dumps(result: Any) -> str:
+    return json.dumps(result, ensure_ascii=False)
 
 
 def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
@@ -483,11 +488,12 @@ class Pipeline:
 
     async def _decide(
         self, call: ToolCall, ctx: InterceptContext
-    ) -> tuple[Verdict, ApprovalToken | None, ToolCall]:
+    ) -> tuple[Verdict, ApprovalToken | None, ToolCall, bool]:
+        """Final (verdict, token, call, escalated) for one call, approvals included."""
         dec = await self.evaluate_tool_call(call, ctx)
         if isinstance(dec.verdict, Escalate):
-            return await self.resolve_escalation(dec.call, dec.escalations, ctx)
-        return dec.verdict, None, dec.call
+            return (*await self.resolve_escalation(dec.call, dec.escalations, ctx), True)
+        return dec.verdict, None, dec.call, False
 
     async def _append_deny(
         self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext
@@ -509,9 +515,9 @@ class Pipeline:
         )
 
     async def _execute(
-        self, decided: tuple[Verdict, ApprovalToken | None, ToolCall], ctx: InterceptContext
+        self, decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool], ctx: InterceptContext
     ) -> ToolResult:
-        verdict, token, call = decided
+        verdict, token, call, _ = decided
 
         def res(text: str, is_error: bool) -> ToolResult:
             return ToolResult(call_id=call.id, name=call.name, text=text, is_error=is_error)
@@ -521,7 +527,10 @@ class Pipeline:
         if isinstance(verdict, Halt):
             return res(f"halted: {verdict.reason}", True)
         if isinstance(verdict, Substitute):
-            return res(json.dumps(verdict.result, ensure_ascii=False), False)
+            try:
+                return res(_dumps(verdict.result), False)
+            except (TypeError, ValueError) as exc:
+                return res(f"error: result not serialisable: {type(exc).__name__}", True)
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
             return res(f"error: not dispatched ({type(verdict).__name__})", True)
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
@@ -533,7 +542,10 @@ class Pipeline:
             return res(f"error: {type(exc).__name__}: {exc}", True)
         if outcome.status in ("error", "not_executed"):
             return res(f"error: {outcome.error or outcome.status}", True)
-        return res(json.dumps(outcome.raw_result, ensure_ascii=False), False)
+        try:
+            return res(_dumps(outcome.raw_result), False)
+        except (TypeError, ValueError) as exc:
+            return res(f"error: result not serialisable: {type(exc).__name__}", True)
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
@@ -560,6 +572,13 @@ class Pipeline:
                     call_id=req.id, name=req.name, text=f"error: invalid arguments: {exc}", is_error=True
                 )
                 continue
+            if not call.manifest.model_visible or call.manifest.server == "unknown":
+                # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
+                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx)
+                results[n] = ToolResult(
+                    call_id=req.id, name=req.name, text=f"Tool '{req.name}' is not available.", is_error=True
+                )
+                continue
             key = (call.name, call.intent_key, call.args_hash)
             if key in seen:
                 dup_of[n] = seen[key]
@@ -575,10 +594,10 @@ class Pipeline:
             decided = []
             for _, c in work:
                 decided.append(await self._decide(c, ctx))
-                if _stops_batch(decided[-1][0]):
+                if _stops_batch(decided[-1]):
                     break  # the rest are cancelled; never ask the human about them
 
-        stoppers = [(n, d) for (n, _), d in zip(work, decided, strict=False) if _stops_batch(d[0])]
+        stoppers = [(n, d) for (n, _), d in zip(work, decided, strict=False) if _stops_batch(d)]
         if stoppers:
             halt = next((d[0] for _, d in stoppers if isinstance(d[0], Halt)), None)
             if halt is not None and self.halted is None:
@@ -601,4 +620,7 @@ class Pipeline:
         for n, first in dup_of.items():
             if (src := results[first]) is not None:
                 results[n] = src.model_copy(update={"call_id": calls[n].id})
+        missing = [calls[n].id for n, r in enumerate(results) if r is None]
+        if missing:
+            raise RuntimeError(f"tool_batch produced no result for calls {missing}")
         return [r for r in results if r is not None]

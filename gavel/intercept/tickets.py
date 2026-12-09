@@ -20,6 +20,7 @@ class DispatchTicket:
     ticket_id: str
     run_id: str
     step_id: str | None
+    server: str
     tool: str
     args_hash: str
     approval_id: str | None
@@ -50,6 +51,7 @@ class TicketMint:
             ticket_id=new_ulid(),
             run_id=run_id,
             step_id=step_id,
+            server=call.server,
             tool=call.name,
             args_hash=call.args_hash,
             approval_id=token.approval_id if token else None,

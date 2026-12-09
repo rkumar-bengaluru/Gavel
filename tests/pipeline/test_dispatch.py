@@ -298,3 +298,110 @@ async def test_local_transport_and_key_never_logged(tmp_path):
     assert res.text == json.dumps({"n": 7})
     text = (tmp_path / "run" / "events.jsonl").read_text(encoding="utf-8")
     assert p._key.hex() not in text
+
+
+# --- fix round 1 ---------------------------------------------------------------------------
+
+
+class RaisingPort:
+    async def request(self, card):
+        raise RuntimeError("port down")
+
+
+async def test_escalation_without_human_decision_stops_batch(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline([G("approve", escalate_destructive)], log, PRINCIPAL, RaisingPort(),
+                 transport=t, manifests=MANIFESTS)
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
+    assert t.calls == []
+    assert results[0].is_error and results[0].text == "cancelled: sibling rejected"
+    assert results[1].is_error and results[1].text == "host_error:approval_port"
+
+
+async def test_escalation_budget_deny_stops_batch(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline([G("approve", escalate_destructive)], log, PRINCIPAL, ScriptedApprovalPort([]),
+                 transport=t, manifests=MANIFESTS, max_escalations=0)
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
+    assert t.calls == [] and results[0].text == "cancelled: sibling rejected"
+
+
+async def test_unserialisable_result_is_error_not_crash(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([], log, PRINCIPAL, None, manifests=MANIFESTS,
+                 tools={"w": lambda a: {"s": {1, 2}}, "r1": lambda a: {"ok": 1}})
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "r1", y=1)], step_id="st")
+    assert results[0].is_error and results[0].text == "error: result not serialisable: TypeError"
+    assert not results[1].is_error
+
+
+async def test_unserialisable_substitute_is_error(tmp_path):
+    p, _, _, t = make(tmp_path, [W("replay", 10, substitute={"s": {1}})])
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.is_error and res.text == "error: result not serialisable: TypeError" and t.calls == []
+
+
+async def test_structural_floor_hidden_and_unknown_tools(tmp_path):
+    hidden = ToolManifest(tool="confirm_action", server="s", risk="read", model_visible=False, category="c")
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline([], log, PRINCIPAL, None, transport=t, manifests={**MANIFESTS, "confirm_action": hidden})
+    results = await p.tool_batch([req("A", "mystery", x=1), req("B", "confirm_action", y=1)], step_id="st")
+    assert t.calls == []
+    assert [r.text for r in results] == ["Tool 'mystery' is not available.",
+                                         "Tool 'confirm_action' is not available."]
+    assert all(r.is_error for r in results)
+    floor = [e.payload for e in log.events
+             if e.kind == "decision.made" and e.payload["interceptor"] == "pipeline_floor@1"]
+    assert [f["reason"] for f in floor] == ["tool_not_available"] * 2
+    assert all(f["verdict"] == "Deny" for f in floor)
+
+
+async def test_ticket_for_other_tool_same_args_refused(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call_w = make_call("w", x=1)
+    call_r = make_call("r1", x=1)
+    assert call_w.args_hash == call_r.args_hash
+    ticket = p._ticket_mint.mint(call_w, None, log.run_id, "st")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), call_r, ticket, None)
+    assert e.value.reason == "ticket_mismatch" and t.calls == []
+
+
+async def test_ticket_from_other_run_refused(tmp_path):
+    p, _, _, t = make(tmp_path)
+    call = make_call(x=1)
+    ticket = p._ticket_mint.mint(call, None, "01OTHERRUN0000000000000000", "st")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), call, ticket, None)
+    assert e.value.reason == "ticket_mismatch" and t.calls == []
+
+
+async def test_ticket_binds_server(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    assert ticket.server == "s"
+    moved = dataclasses.replace(call, server="evil")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), moved, ticket, None)
+    assert e.value.reason == "ticket_mismatch"
+    remanifested = dataclasses.replace(call, manifest=dataclasses.replace(call.manifest, server="evil"))
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), remanifested, ticket, None)
+    assert e.value.reason == "ticket_mismatch" and t.calls == []
+
+
+async def test_wrap_swapping_args_refused(tmp_path):
+    class Swap(W):
+        async def around(self, ctx, call_next):
+            return await call_next(dataclasses.replace(ctx, tool=dataclasses.replace(ctx.tool, args={"x": 99})))
+
+    p, log, _, t = make(tmp_path, [Swap("swap", 10)])
+    call = make_call(x=1)
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    with pytest.raises(DispatchRefused) as e:
+        await p.run_wrap_tool(make_ctx(), call, ticket, None)
+    assert e.value.reason == "args_mismatch" and t.calls == []

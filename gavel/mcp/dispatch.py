@@ -119,7 +119,11 @@ class Dispatcher:
             return "ticket_reused"
         if args_hash is None or args_hash != ticket.args_hash:
             return "args_mismatch"
-        if ticket.tool != call.name or ticket.run_id != self._log.run_id:
+        if (
+            ticket.tool != call.name
+            or ticket.run_id != self._log.run_id
+            or not (ticket.server == call.server == call.manifest.server)
+        ):
             return "ticket_mismatch"
         if ticket.approval_id is not None:
             if (
