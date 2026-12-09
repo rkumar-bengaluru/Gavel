@@ -161,3 +161,19 @@ def test_lint_imports_passes():
         env={**os.environ, "PYTHONUTF8": "1"}, timeout=300,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_no_tool_runner_outside_the_pipeline():
+    """Final review I5: the only ToolRunner (run_batch) in the package is the Pipeline's, so no runner can
+    call tool functions around the gates; the M1 direct runner lives under tests/."""
+    bad = []
+    for rel, tree in _sources():
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            if any(isinstance(b, ast.Name) and b.id == "Protocol" for b in cls.bases):
+                continue  # the ToolRunner port declaration itself (core/ports.py)
+            for fn in cls.body:
+                is_runner = isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and fn.name == "run_batch"
+                if is_runner and rel != "gavel/intercept/model_path.py":
+                    bad.append(f"{rel}:{fn.lineno}: {cls.name}.run_batch")
+    assert bad == []
+    assert not (PKG / "core" / "direct.py").exists()

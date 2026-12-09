@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from conftest import DirectModelCaller, DirectToolRunner, FakeAdapter, ScriptedApprovalPort, make_response
 
 from gavel.approval.port import ApprovalDecision
 from gavel.cli.main import main
 from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.direct import DirectModelCaller, DirectToolRunner
 from gavel.core.events import EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ports import Lifecycle
@@ -621,3 +620,21 @@ def test_tool_result_actor_harness_unless_dispatched_and_replays_equal(tmp_path,
     assert actors == [("ghost", "harness"), ("word_count", "server:toy"), ("word_count", "harness")]
     report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
     assert report.equal is True, report.first_diff
+
+
+# --- final review I5: a governed run is one object ----------------------------------------------
+
+
+@pytest.mark.parametrize("wiring", ["pipeline_model_direct_tools", "direct_model_pipeline_tools"])
+async def test_mixed_wiring_refused_before_anything_is_logged(tmp_path, profile, wiring):
+    log = EventLog.create(tmp_path / "run")
+    adapter = FakeAdapter(profile, [make_response("x")])
+    budgets = Budgets(tokens=profile.token_budget)
+    p = make_pipeline(log, adapter, budgets, BudgetState())
+    direct_model = DirectModelCaller(adapter, log)
+    direct_tools = DirectToolRunner({"word_count": (toy.WORD_COUNT, toy.word_count)}, log)
+    model, tools = (p, direct_tools) if wiring == "pipeline_model_direct_tools" else (direct_model, p)
+    with pytest.raises(TypeError, match="same Pipeline"):
+        await run("t", profile=profile, model=model, tools=tools, log=log, principal="tester")
+    log.close()
+    assert log.events == [] and adapter.requests == []

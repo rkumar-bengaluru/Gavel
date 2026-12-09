@@ -40,6 +40,10 @@ async def run(
     mode: str = "live",
     budget_state: BudgetState | None = None,
 ) -> RunResult:
+    # A governed run is one object: a Pipeline must be both ports, or the gates on one side are skipped
+    # (a direct tool runner beside a Pipeline model bypasses every tool gate; the reverse skips startup).
+    if (isinstance(model, Lifecycle) or isinstance(tools, Lifecycle)) and model is not tools:
+        raise TypeError("a Pipeline run must pass the same Pipeline as both model and tools")
     budgets = budgets or Budgets(tokens=profile.token_budget)
     state = budget_state if budget_state is not None else BudgetState()
     # With a lifecycle-capable model port (the Pipeline), the hooks of design 9.1 run and the
