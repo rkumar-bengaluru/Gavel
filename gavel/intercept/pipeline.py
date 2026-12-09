@@ -20,6 +20,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ports import ToolResult
 from gavel.core.ulid import new_ulid
+from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
@@ -152,6 +153,15 @@ class Pipeline:
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
         return self._specs
+
+    async def agent_startup(self) -> None:
+        """Refuse to start unless the required bundle is present (design 4.5)."""
+        try:
+            check_bundle(self.interceptors, self.run_mode)
+        except BundleMissing as exc:
+            await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
+            self.log.sync()
+            raise
 
     # --- event append and observer notification -------------------------------------
 
