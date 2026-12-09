@@ -1,0 +1,243 @@
+"""Interceptor contract types (design section 4.3)."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from gavel.core.canon import sha256_hex
+
+if TYPE_CHECKING:
+    from gavel.core.events import Event, EventLog
+    from gavel.models.base import ToolCallReq
+    from gavel.tools.manifest import ToolManifest
+
+
+class Hook(StrEnum):
+    AGENT_STARTUP = "agent_startup"
+    INPUT = "input"
+    PRE_MODEL_CALL = "pre_model_call"
+    POST_MODEL_CALL = "post_model_call"
+    PRE_TOOL_CALL = "pre_tool_call"
+    POST_TOOL_CALL = "post_tool_call"
+    OUTPUT = "output"
+    AGENT_SHUTDOWN = "agent_shutdown"
+    TOOLS_LIST = "gavel.tools_list"
+    WRAP_MODEL = "gavel.wrap_model"
+    WRAP_TOOL = "gavel.wrap_tool"
+    LOOP_TICK = "gavel.loop_tick"
+
+
+class Kind(StrEnum):
+    GATE = "gate"
+    WRAP = "wrap"
+    OBSERVER = "observer"
+
+
+Mode = Literal["enforce", "shadow", "off"]
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    detector: str
+    certainty: Literal["exact", "heuristic"]
+    severity: Literal["info", "warn", "error"]
+    expected: dict[str, Any]
+    observed: dict[str, Any]
+    diff: list[dict]
+    settle_attempts: int
+    outcome: Literal["verified", "mismatch", "unknown"]
+    recovery_tools: list[str]
+    rollback_available: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalCard:
+    tool: str
+    args: dict
+    args_hash: str
+    reasons: tuple[str, ...]
+    label: str
+    preview: dict | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalToken:
+    approval_id: str
+    run_id: str
+    step_id: str | None
+    tool: str
+    args_hash: str
+    manifest_hash: str
+    policy_hash: str
+    preview_hash: str
+    approver: str
+    expires_at: float
+    single_use: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class Allow:
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Warn:
+    finding: Finding | None = None
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Deny:
+    reason: str
+    model_message: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.model_message:
+            object.__setattr__(self, "model_message", self.reason)
+
+
+@dataclass(frozen=True, slots=True)
+class Escalate:
+    reason: str
+    card: ApprovalCard | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Transform:
+    patch: list[dict]
+    reason: str
+    semantic: bool = False
+    target: Literal["args", "result"] = "args"
+
+
+@dataclass(frozen=True, slots=True)
+class Substitute:
+    value: Any
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class Retry:
+    reason: str
+    after_s: float = 0.0
+    max_attempts: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Halt:
+    reason: str
+
+
+Verdict = Allow | Warn | Deny | Escalate | Transform | Substitute | Retry | Halt
+
+SEVERITY: dict[type, int] = {
+    Halt: 7,
+    Deny: 6,
+    Escalate: 5,
+    Substitute: 4,
+    Transform: 3,
+    Retry: 2,
+    Warn: 1,
+    Allow: 0,
+}
+
+
+def merge(verdicts: Iterable[Verdict | None]) -> Verdict:
+    """Most severe verdict wins; ties go to the first seen; abstentions are ignored."""
+    best: Verdict | None = None
+    for v in verdicts:
+        if v is None:
+            continue
+        if best is None or SEVERITY[type(v)] > SEVERITY[type(best)]:
+            best = v
+    return best if best is not None else Allow()
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    user: str
+    host: str
+    elevation: Literal["standard", "elevated"]
+    session_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    id: str
+    name: str
+    args: dict
+    args_hash: str
+    manifest: ToolManifest
+    intent_key: str = ""
+
+    @classmethod
+    def from_req(cls, req: ToolCallReq, manifest: ToolManifest) -> ToolCall:
+        args = dict(req.args or {})
+        return cls(
+            id=req.id,
+            name=req.name,
+            args=args,
+            args_hash=sha256_hex(args),
+            manifest=manifest,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InterceptContext:
+    hook: Hook
+    run_id: str
+    step_id: str | None
+    seq: int
+    mode: Literal["live", "replay", "shadow"]
+    principal: Principal
+    actor: str
+    on_behalf_of: str
+    tool: ToolCall | None = None
+    model_request: dict | None = None
+    model_response: dict | None = None
+    preview: dict | None = None
+    snapshot_ref: str | None = None
+    findings: tuple[Finding, ...] = ()
+    history: EventLog | None = None
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutcome:
+    status: Literal["verified", "mismatch", "unknown", "not_executed", "error"]
+    raw_result: dict | None = None
+    error: str | None = None
+    finding: Finding | None = None
+    rolled_back: bool = False
+    rollback_verified: bool | None = None
+
+
+class Interceptor(Protocol):
+    id: str
+    version: int
+    kind: Kind
+    hooks: frozenset[Hook]
+    priority: int
+    mode: Mode
+    on_error: Literal["deny", "continue"]
+    timeout_s: float  # default 5.0 for gates
+
+
+class Gate(Interceptor, Protocol):
+    async def evaluate(self, hook: Hook, ctx: InterceptContext) -> Verdict | None: ...
+
+
+class Wrap(Interceptor, Protocol):
+    async def around(
+        self,
+        hook: Hook,
+        ctx: InterceptContext,
+        call_next: Callable[[InterceptContext], Awaitable[ToolOutcome]],
+    ) -> ToolOutcome: ...
+
+
+class Observer(Interceptor, Protocol):
+    async def notify(self, event: Event) -> None: ...
