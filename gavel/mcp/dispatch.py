@@ -158,4 +158,6 @@ class Dispatcher:
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "tool": call.name},
             ticket,
         )
+        # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
+        self._log.sync()
         return await self._transport.call(call.server, call.name, args)

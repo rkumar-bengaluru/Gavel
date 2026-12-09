@@ -420,3 +420,27 @@ async def test_decision_made_carries_tool_name(tmp_path):
     assert ("deny@1", "w") in made and ("deny@1", "r1") in made
     assert ("pipeline_floor@1", "mystery") in made
     assert made[-1] == ("dispatch@1", "w")
+
+
+# --- final review I3: fsync after tool.dispatched and before the transport call (design 3.2) ----
+
+
+async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
+    order = []
+
+    class OrderTransport:
+        async def call(self, server, name, args):
+            order.append(("transport", log.last.kind))
+            return {"ok": name}
+
+    p, log, _, _ = make(tmp_path, transport=OrderTransport())
+    real_sync = log.sync
+
+    def spy_sync():
+        order.append(("sync", log.last.kind if log.last else None))
+        real_sync()
+
+    log.sync = spy_sync
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert not res.is_error
+    assert order[-2:] == [("sync", "tool.dispatched"), ("transport", "tool.dispatched")]
