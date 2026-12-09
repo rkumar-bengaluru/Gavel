@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from gavel.core.events import EventLog
 from gavel.intercept.contract import (
     Allow,
@@ -226,3 +228,65 @@ async def test_hook_not_listed_not_called(tmp_path):
     res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
     assert calls == []
     assert isinstance(res.verdict, Allow)
+
+
+async def test_gate_swallowing_cancel_still_times_out(tmp_path):
+    async def stubborn():
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            return Allow()
+
+    p, _ = make_pipeline(tmp_path, [G("a", 10, stubborn, timeout_s=0.05)])
+    res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
+    assert res.verdict == Deny("host_error:timeout")
+
+
+async def test_blocking_gate_late_verdict_is_timeout(tmp_path):
+    import time
+
+    async def blocking():
+        time.sleep(0.2)  # noqa: ASYNC251
+        return Allow()
+
+    p, log = make_pipeline(tmp_path, [G("a", 10, blocking, timeout_s=0.05)])
+    res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
+    assert res.verdict == Deny("host_error:timeout")
+    assert decisions(log)[0].payload["reason"] == "host_error:timeout"
+
+
+async def test_gate_raising_cancelled_error_is_deny(tmp_path):
+    p, log = make_pipeline(tmp_path, [G("a", 10, asyncio.CancelledError())])
+    res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
+    assert res.verdict == Deny("host_error:CancelledError")
+    assert "traceback" in decisions(log)[0].blobs
+
+
+async def test_outer_cancellation_propagates(tmp_path):
+    async def slow():
+        await asyncio.sleep(5)
+
+    p, _ = make_pipeline(tmp_path, [G("a", 10, slow, timeout_s=10)])
+    task = asyncio.create_task(p.run_gates(Hook.PRE_TOOL_CALL, make_ctx()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_gate_raising_own_timeout_error_is_labelled(tmp_path):
+    p, log = make_pipeline(tmp_path, [G("a", 10, TimeoutError("inner"))])
+    res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
+    assert res.verdict == Deny("host_error:TimeoutError")
+    assert "traceback" in decisions(log)[0].blobs
+
+
+async def test_observer_cancelled_error_fails_open(tmp_path):
+    class Cancel(Obs):
+        async def on_event(self, event):
+            raise asyncio.CancelledError
+
+    p, log = make_pipeline(tmp_path, [G("a", 10, Allow()), Cancel("c")])
+    res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
+    assert isinstance(res.verdict, Allow)
+    assert any(e.kind == "observer.failed" for e in log.events)
