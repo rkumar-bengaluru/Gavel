@@ -1,0 +1,172 @@
+"""The ReAct loop (design §9.1). Appends every core event; ports do the work."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from gavel.core import kinds
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
+from gavel.core.events import EventLog
+from gavel.core.fingerprint import collect_fingerprint
+from gavel.core.ports import ModelCaller, ToolRunner
+from gavel.core.render import load_system_prompt, render
+from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, request_hash
+from gavel.models.profiles import ModelProfile, profile_hash
+
+Status = Literal["completed", "budget_exhausted", "halted", "errored", "refused", "interrupted"]
+
+
+@dataclass(frozen=True)
+class RunResult:
+    status: Status
+    final_text: str | None
+    steps: int
+
+
+async def run(
+    task: str,
+    *,
+    profile: ModelProfile,
+    model: ModelCaller,
+    tools: ToolRunner,
+    log: EventLog,
+    principal: str,
+    budgets: Budgets | None = None,
+    extra_fingerprint: dict | None = None,
+) -> RunResult:
+    budgets = budgets or Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    model_actor = f"model:{profile.model}"
+
+    def emit(kind: str, payload: dict[str, Any], actor: str = "harness", **kw: Any):
+        return log.append(kind, payload, actor=actor, on_behalf_of=principal, **kw)
+
+    def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:
+        emit(kinds.RUN_FINISHED, {"status": status, "steps": state.steps, **extra})
+        log.sync()
+        return RunResult(status, final, state.steps)
+
+    _, prompt_sha = load_system_prompt()
+    tool_hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in tools.specs}
+    fp_extra = {
+        "system_prompt_hash": prompt_sha,
+        "render_policy": "v1",
+        "model_id": profile.model,
+        "provider": profile.provider,
+        "sampling": profile.sampling,
+        "profile_hash": profile_hash(profile),
+        "tool_def_hashes": tool_hashes,
+        "interceptors": [],
+    } | (extra_fingerprint or {})
+    emit(kinds.RUN_STARTED, {"fingerprint": collect_fingerprint(fp_extra)})
+    emit(kinds.PROMPT_PINNED, {"id": "v1", "sha256": prompt_sha})
+    emit(kinds.TOOLS_LISTED, {"tool_def_hashes": tool_hashes})
+    emit(kinds.INPUT_RECEIVED, {"text": task})
+
+    try:
+        while True:
+            reason = state.exceeded(budgets)
+            if reason:
+                return finish("budget_exhausted", reason=reason)
+            state.steps += 1
+            step_id = f"step-{state.steps}"
+            emit(
+                kinds.BUDGET_TICK,
+                {"step": state.steps, "tokens_used": state.tokens_used, "elapsed_ms": state.elapsed_ms()},
+                step_id=step_id,
+            )
+            rendered = render(log.events, profile, tools.specs, log.blobs)
+            req_hash = request_hash(rendered.request)
+            emit(
+                kinds.CONTEXT_RENDERED,
+                {
+                    "render_policy": rendered.render_policy,
+                    "message_hashes": list(rendered.message_hashes),
+                    "request_hash": req_hash,
+                },
+                step_id=step_id,
+            )
+            emit(
+                kinds.MODEL_REQUEST,
+                {"request_hash": req_hash, "provider": profile.provider, "model": profile.model},
+                actor=model_actor,
+                step_id=step_id,
+                blobs={"request": _put(log, rendered.request)},
+            )
+            try:
+                resp = await model(rendered.request, step_id=step_id)
+            except ModelRefused:
+                return finish("refused")
+            _record_response(emit, log, profile, resp, model_actor, step_id)
+            state.tokens_used += resp.usage.input + resp.usage.output
+            if resp.stop_reason == "refusal":
+                return finish("refused", resp.text or None)
+            if not resp.tool_calls:
+                emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
+                log.sync()
+                return finish("completed", resp.text)
+
+            proposals: dict[str, int] = {}
+            for c in resp.tool_calls:
+                args_hash = sha256_hex(c.args) if c.args is not None else None
+                ev = emit(
+                    kinds.TOOL_PROPOSED,
+                    {
+                        "call_id": c.id,
+                        "name": c.name,
+                        "args": c.args,
+                        "args_hash": args_hash,
+                        "parse_error": c.parse_error,
+                    },
+                    step_id=step_id,
+                )
+                proposals[c.id] = ev.seq
+            results = await tools.run_batch(resp.tool_calls, step_id=step_id)
+            for r in results:
+                emit(
+                    kinds.TOOL_RESULT,
+                    {"call_id": r.call_id, "name": r.name, "text": r.text, "is_error": r.is_error},
+                    actor="server:toy",
+                    step_id=step_id,
+                    parent_seq=proposals.get(r.call_id),
+                )
+            emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
+            log.sync()
+            if all(c.parse_error is not None for c in resp.tool_calls):
+                state.parse_streak += 1
+            else:
+                state.parse_streak = 0
+            if state.parse_streak >= budgets.parse_failures:
+                return finish("halted", reason="parse_failures")
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        try:
+            return finish("interrupted")
+        except OSError:
+            return RunResult("interrupted", None, state.steps)
+    except Exception as exc:  # noqa: BLE001 - any failure ends the run without an answer (§4.5)
+        return finish("errored", error=f"{type(exc).__name__}: {exc}")
+
+
+def _put(log: EventLog, obj: ModelRequest | ModelResponse) -> str:
+    return log.blobs.put_json(obj.model_dump(mode="json"))
+
+
+def _record_response(emit, log: EventLog, profile: ModelProfile, resp: ModelResponse, actor: str, step_id: str):
+    emit(
+        kinds.MODEL_RESPONSE,
+        {
+            "provider": profile.provider,
+            "model": resp.model,
+            "stop_reason": resp.stop_reason,
+            "usage": resp.usage.model_dump(mode="json"),
+            "latency_ms": resp.latency_ms,
+            "text": resp.text,
+            "tool_calls": [c.model_dump(mode="json") for c in resp.tool_calls],
+        },
+        actor=actor,
+        step_id=step_id,
+        blobs={"response": _put(log, resp)},
+    )

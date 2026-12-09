@@ -19,3 +19,38 @@ def line_count(path) -> int:
         return open(path, "rb").read().count(b"\n")
     except OSError:
         return 0
+
+
+def make_response(text="", tool_calls=(), stop_reason=None, model="fake-model"):
+    from gavel.models.base import ModelResponse, Usage
+
+    return ModelResponse(
+        text=text,
+        tool_calls=tuple(tool_calls),
+        usage=Usage(input=10, output=5),
+        latency_ms=1,
+        provider_request_id=None,
+        stop_reason=stop_reason or ("tool_use" if tool_calls else "end_turn"),
+        model=model,
+        provider_blocks=None,
+        raw={},
+    )
+
+
+class FakeAdapter:
+    """Scripted ModelAdapter: items are ModelResponse (returned) or Exception (raised)."""
+
+    def __init__(self, profile, script):
+        self.profile = profile
+        self.script = list(script)
+        self.requests = []
+
+    def build_payload(self, req) -> dict:
+        return {"fake": True, "request": req.model_dump(mode="json")}
+
+    async def complete(self, req):
+        self.requests.append(req)
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
