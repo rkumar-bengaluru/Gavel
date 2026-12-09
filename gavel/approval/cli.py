@@ -22,13 +22,18 @@ class CLIApprovalPort:
         # No truncation: fold long lines, never ellipsize; markup/highlight off so text is verbatim.
         self.console.print(text, overflow="fold", crop=False, markup=False, highlight=False)
 
+    @staticmethod
+    def _safe(text: str) -> str:
+        """Escape control characters so model-chosen text cannot forge card lines."""
+        return "".join(c if c.isprintable() else "\\x" + format(ord(c), "02x") for c in text)
+
     def render(self, card: ApprovalCard) -> None:
         self._out(f"[{card.label}]")
-        self._out(f"Tool: {card.tool}")
+        self._out(f"Tool: {self._safe(card.tool)}")
         self._out("Args: " + json.dumps(card.args, indent=2, ensure_ascii=False, sort_keys=True))
         self._out(f"Args hash: {card.args_hash}")
         for reason in card.reasons:
-            self._out(f"Reason: {reason}")
+            self._out(f"Reason: {self._safe(reason)}")
         if card.preview:
             self._out("Preview: " + json.dumps(card.preview, indent=2, ensure_ascii=False, sort_keys=True))
 

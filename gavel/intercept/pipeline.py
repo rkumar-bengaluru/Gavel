@@ -34,6 +34,7 @@ from gavel.intercept.contract import (
     ToolCall,
     Transform,
     Verdict,
+    Warn,
     merge,
 )
 
@@ -254,8 +255,32 @@ class Pipeline:
         """Ask the human; mint a hash-bound token on approve, re-run the full chain on edit (design 4.7)."""
         if self.approval_port is None:
             return Deny("no_approval_port"), None, call
+        semantic = [e for e in escalations if e.reason.startswith("semantic_transform:")]
+        if len(semantic) > 1:
+            return Deny("multiple_semantic_transforms"), None, call
+        sem_args: dict | None = None
+        if semantic:
+            sem_card = semantic[0].card
+            sem_args = sem_card.preview.get("transformed_args") if sem_card and sem_card.preview else None
+            if not isinstance(sem_args, dict):
+                return Deny("invalid_semantic_transform"), None, call
         if self.escalations_requested >= self.max_escalations:
-            return Deny("escalation_budget"), None, call
+            deny = Deny("escalation_budget")
+            await self.append(
+                kinds.DECISION_MADE,
+                {
+                    "interceptor": "escalation_budget@1",
+                    "hook": Hook.PRE_TOOL_CALL.value,
+                    "verdict": "Deny",
+                    "reason": deny.reason,
+                    "latency_ms": 0,
+                    "mode": "enforce",
+                    "effective": "Deny",
+                    "args_hash": call.args_hash,
+                },
+                ctx=ctx,
+            )
+            return deny, None, call
         self.escalations_requested += 1
         card = build_card(call, escalations)
         approval_id = new_ulid()
@@ -267,36 +292,62 @@ class Pipeline:
             blobs={"card": self.log.blobs.put_json(dataclasses.asdict(card))},
         )
         start = time.perf_counter()
-        decision = await self.approval_port.request(card)
+        try:
+            decision = await self.approval_port.request(card)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            await self.append(
+                kinds.APPROVAL_RESOLVED,
+                {
+                    "approval_id": approval_id,
+                    "action": "error",
+                    "approver": "",
+                    "latency_ms": int((time.perf_counter() - start) * 1000),
+                    "error": type(exc).__name__,
+                },
+                ctx=ctx,
+                approval_id=approval_id,
+            )
+            return Deny("host_error:approval_port"), None, call
         latency_ms = int((time.perf_counter() - start) * 1000)
-        edited = decision.edited_args if decision.action == "edit" else None
-        if decision.action == "approve" and card.preview and any(
-            e.reason.startswith("semantic_transform:") for e in escalations
-        ):
+        payload: dict[str, Any] = {
+            "approval_id": approval_id,
+            "action": decision.action,
+            "approver": decision.approver,
+            "latency_ms": latency_ms,
+        }
+        if decision.action not in ("approve", "edit", "reject"):
+            await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
+            return Deny("invalid_approval_decision"), None, call
+        edited: dict | None = None
+        if decision.action == "edit":
+            edited = decision.edited_args
+        elif decision.action == "approve" and sem_args is not None:
             # Approving a semantic transform approves the transformed args, so the token binds their hash (4.4).
-            edited = card.preview.get("transformed_args")
-        await self.append(
-            kinds.APPROVAL_RESOLVED,
-            {
-                "approval_id": approval_id,
-                "action": decision.action,
-                "approver": decision.approver,
-                "latency_ms": latency_ms,
-            },
-            ctx=ctx,
-            approval_id=approval_id,
-        )
+            edited = sem_args
         if decision.action == "reject":
+            await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
             return Deny("rejected_by_human"), None, call
         if edited is not None:
             new_call = dataclasses.replace(call, args=copy.deepcopy(edited), args_hash=sha256_hex(edited))
+            if decision.action == "approve":
+                token = self._mint_token(new_call, card, decision.approver, approval_id, ctx)
+                payload["token"] = dataclasses.asdict(token)
+            await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
             dec = await self.evaluate_tool_call(new_call, ctx)
             if isinstance(dec.verdict, Escalate):
                 return await self.resolve_escalation(dec.call, dec.escalations, ctx)
+            if decision.action == "approve" and isinstance(dec.verdict, Allow | Warn):
+                return dec.verdict, token, dec.call
             return dec.verdict, None, dec.call
-        if decision.action != "approve":
-            return Deny("invalid_approval_decision"), None, call
-        token = ApprovalToken(
+        token = self._mint_token(call, card, decision.approver, approval_id, ctx)
+        payload["token"] = dataclasses.asdict(token)
+        await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
+        return Allow(), token, call
+
+    def _mint_token(
+        self, call: ToolCall, card: ApprovalCard, approver: str, approval_id: str, ctx: InterceptContext
+    ) -> ApprovalToken:
+        return ApprovalToken(
             approval_id=approval_id,
             run_id=self.log.run_id,
             step_id=ctx.step_id,
@@ -305,11 +356,10 @@ class Pipeline:
             manifest_hash=sha256_hex(dataclasses.asdict(call.manifest)),
             policy_hash=sha256_hex(sorted(f"{i.id}@{i.version}" for i in self.interceptors)),
             preview_hash=sha256_hex(card.preview) if card.preview else "",
-            approver=decision.approver,
+            approver=approver,
             expires_at=self.clock() + 300,
             single_use=True,
         )
-        return Allow(), token, call
 
     async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
         timeout = _timeout(i)
