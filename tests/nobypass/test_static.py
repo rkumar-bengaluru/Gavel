@@ -1,0 +1,179 @@
+"""No-bypass, static half (design 4.10 test 1): only the pipeline reaches the dispatcher."""
+
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "gavel"
+DISPATCH = "gavel/mcp/dispatch.py"
+PIPELINE = "gavel/intercept/pipeline.py"
+ALLOWED = {DISPATCH, PIPELINE}
+PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute"}
+# tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
+# never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
+SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
+# The classes that hold the dispatch path. Their underscore attributes are reachable only through self, and
+# only in the file that defines the class (Pipeline's model half lives in model_path.py as a mixin).
+GUARDED = {
+    "Pipeline": PIPELINE,
+    "ModelPathMixin": "gavel/intercept/model_path.py",
+    "Dispatcher": DISPATCH,
+    "TicketMint": "gavel/intercept/tickets.py",
+}
+ATTR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
+
+
+def _sources() -> list[tuple[str, ast.Module]]:
+    out = []
+    for path in sorted(PKG.rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        out.append((rel, ast.parse(path.read_text(encoding="utf-8"), filename=rel)))
+    return out
+
+
+def test_sources_found():
+    rels = {rel for rel, _ in _sources()}
+    assert DISPATCH in rels and PIPELINE in rels and len(rels) > 20
+
+
+def _is_self(node: ast.expr) -> bool:
+    return isinstance(node, ast.Name) and node.id == "self"
+
+
+def _accesses(tree: ast.Module):
+    """(lineno, name, on_self) for every attribute access, including getattr(obj, "<name>")-style calls."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            yield node.lineno, node.attr, _is_self(node.value)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ATTR_FUNCS
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            yield node.lineno, node.args[1].value, _is_self(node.args[0])
+
+
+def _guarded_privates() -> dict[str, set[str]]:
+    """Underscore (non-dunder) attribute name -> files whose GUARDED class defines it."""
+    out: dict[str, set[str]] = {}
+    for rel, tree in _sources():
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            if GUARDED.get(cls.name) != rel:
+                continue
+            for node in ast.walk(cls):
+                name = None
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    name = node.name
+                elif isinstance(node, ast.Attribute) and _is_self(node.value) and isinstance(node.ctx, ast.Store):
+                    name = node.attr
+                if name and name.startswith("_") and not name.startswith("__"):
+                    out.setdefault(name, set()).add(rel)
+    return out
+
+
+def test_guarded_classes_found():
+    privates = _guarded_privates()
+    assert {"_dispatcher", "_ticket_mint", "_key", "_execute", "_transport", "_used_tickets"} <= set(privates)
+
+
+def test_no_private_dispatch_attribute_outside_allowed_files():
+    bad = []
+    for rel, tree in _sources():
+        if rel in ALLOWED:
+            continue
+        for lineno, name, on_self in _accesses(tree):
+            if name in PRIVATE and not (on_self and name in SELF_EXEMPT.get(rel, set())):
+                bad.append(f"{rel}:{lineno}: .{name}")
+    assert bad == []
+
+
+def test_no_foreign_access_to_dispatch_path_privates():
+    """Nothing reaches into a Pipeline, Dispatcher or TicketMint's underscore attributes from outside."""
+    privates = _guarded_privates()
+    bad = []
+    for rel, tree in _sources():
+        for lineno, name, on_self in _accesses(tree):
+            if name in privates and not on_self and rel not in privates[name]:
+                bad.append(f"{rel}:{lineno}: .{name}")
+    assert bad == []
+
+
+def test_no_dispatch_or_mcp_import_outside_allowed_files():
+    bad = []
+    for rel, tree in _sources():
+        if rel == DISPATCH:
+            continue
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+            for name in names:
+                sdk = name == "mcp" or name.startswith("mcp.")
+                # the whole gavel.mcp package: a re-export from gavel/mcp/__init__.py must not open a side door
+                dispatch = name == "gavel.mcp" or name.startswith("gavel.mcp.")
+                if sdk or (dispatch and rel != PIPELINE and not rel.startswith("gavel/mcp/")):
+                    bad.append(f"{rel}:{node.lineno}: imports {name}")
+    assert bad == []
+
+
+def test_no_tool_transport_implementation_outside_dispatch():
+    """A class with the ToolTransport shape (async call(self, server, name, args)) lives only in dispatch.py."""
+    bad = []
+    for rel, tree in _sources():
+        if rel == DISPATCH:
+            continue
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            for fn in cls.body:
+                if isinstance(fn, ast.AsyncFunctionDef) and fn.name == "call":
+                    params = [a.arg for a in fn.args.args]
+                    if params[:4] == ["self", "server", "name", "args"]:
+                        bad.append(f"{rel}:{fn.lineno}: {cls.name}.call")
+    assert bad == []
+
+
+def test_import_contract_covers_every_subpackage():
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["importlinter"]
+    subpackages = {f"gavel.{p.name}" for p in PKG.iterdir() if (p / "__init__.py").is_file()}
+    subpackages |= {f"gavel.{p.stem}" for p in PKG.glob("*.py") if p.stem != "__init__"}
+    expected = subpackages - {"gavel.mcp"}
+    for contract in config["contracts"]:
+        assert set(contract["source_modules"]) == expected, contract["name"]
+    forbidden = {m for c in config["contracts"] for m in c["forbidden_modules"]}
+    assert forbidden == {"gavel.mcp", "mcp"}
+
+
+def test_lint_imports_passes():
+    exe = shutil.which("lint-imports") or str(Path(sys.executable).parent / "lint-imports")
+    proc = subprocess.run(
+        [exe], check=False, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PYTHONUTF8": "1"}, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_no_tool_runner_outside_the_pipeline():
+    """Final review I5: the only ToolRunner (run_batch) in the package is the Pipeline's, so no runner can
+    call tool functions around the gates; the M1 direct runner lives under tests/."""
+    bad = []
+    for rel, tree in _sources():
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            if any(isinstance(b, ast.Name) and b.id == "Protocol" for b in cls.bases):
+                continue  # the ToolRunner port declaration itself (core/ports.py)
+            for fn in cls.body:
+                is_runner = isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and fn.name == "run_batch"
+                if is_runner and rel != "gavel/intercept/model_path.py":
+                    bad.append(f"{rel}:{fn.lineno}: {cls.name}.run_batch")
+    assert bad == []
+    assert not (PKG / "core" / "direct.py").exists()

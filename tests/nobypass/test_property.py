@@ -1,0 +1,285 @@
+"""No-bypass, property half (design 4.10 test 2).
+
+Random batches over tools of random risk, random extra interceptors (in random modes, on top of the
+required bundle in enforce) and random human decisions. The oracle is derived from the scenario (every random
+gate is a pure function of the args it sees) and the log, never from the pipeline's own verdicts. For every
+call the transport receives, keyed by (tool, args_hash):
+(a) every required pre_tool_call gate logged a non-Deny decision.made for exactly that tool and args,
+(b) if the scenario requires a human for those args, an approval token bound to them was issued first,
+(c) no enforce gate of a denying kind fires on those args, the args are schema-valid, no enforce Deny/Halt
+    was logged for them; and a batch with a rejection, Halt or failed escalation dispatches nothing (4.8).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+from pathlib import Path
+
+from conftest import RecordingTransport, ScriptedApprovalPort
+from hypothesis import HealthCheck, event, example, given, settings
+from hypothesis import strategies as st
+from jsonschema import Draft202012Validator
+
+from gavel.approval.port import ApprovalDecision
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
+from gavel.core.events import EventLog
+from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, required_interceptors
+from gavel.intercept.contract import (
+    Allow,
+    Deny,
+    Escalate,
+    Halt,
+    Hook,
+    Kind,
+    Principal,
+    ToolCall,
+    Transform,
+)
+from gavel.intercept.pipeline import Pipeline
+from gavel.intercept.tickets import TicketMint
+from gavel.mcp.dispatch import DispatchRefused
+from gavel.models.base import ToolCallReq, ToolSpec
+from gavel.tools.manifest import ToolManifest
+
+PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s")
+TOOL_NAMES = ("t0", "t1", "t2", "t3")
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "n": {"type": "integer"},
+        "flag": {"type": "boolean"},
+        "targets": {"type": "array", "items": {"type": "integer"}},
+    },
+    "required": ["n"],
+}
+SPECS = [ToolSpec(name=n, description=f"tool {n}", input_schema=SCHEMA) for n in TOOL_NAMES]
+# Per-call required gates: the REQUIRED_BUNDLE_M2 members on pre_tool_call (budget is a loop_tick gate).
+REQUIRED_TOOL_GATES = {
+    "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1",
+}
+assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == REQUIRED_BUNDLE_M2 - {"budget"}
+
+DENYING = ("deny", "halt", "raising", "slow")  # an enforce gate of these kinds that fires never lets a call by
+KINDS = ("allow", "deny", "escalate", "raising", "slow", "transforming", "semantic", "halt")
+CONDITIONS = ("always", "has_norm", "even_n")
+
+
+def _fires(cond: str, args: dict) -> bool:
+    if cond == "has_norm":
+        return "norm" in args
+    if cond == "even_n":
+        return isinstance(args.get("n"), int) and args["n"] % 2 == 0
+    return True
+
+
+class RandomGate:
+    version = "1"
+    hooks = frozenset({Hook.PRE_TOOL_CALL})
+    on_error = "deny"
+
+    def __init__(self, idx: int, kind: str, mode: str, priority: int, cond: str) -> None:
+        self.id = f"rnd{idx}_{kind}"
+        self.what = kind
+        self.mode = mode
+        self.priority = priority
+        self.cond = cond
+        self.kind = Kind.TRANSFORM if kind in ("transforming", "semantic") else Kind.GATE
+        self.timeout_s = 0.005 if kind == "slow" else 5.0
+
+    def __repr__(self) -> str:
+        return f"RandomGate({self.id}, {self.mode}, p{self.priority}, {self.cond})"
+
+    async def evaluate(self, ctx):
+        args = ctx.tool.args
+        if not _fires(self.cond, args):
+            return None
+        match self.what:
+            case "allow":
+                return Allow()
+            case "deny":
+                return Deny("random_deny", "denied by random gate")
+            case "escalate":
+                return Escalate("random_escalate")
+            case "halt":
+                return Halt("random_halt")
+            case "raising":
+                raise RuntimeError("random gate failure")
+            case "slow":
+                await asyncio.sleep(0.05)
+                return Allow()
+            case "transforming":
+                if "norm" in args:
+                    return None
+                return Transform(patch=[{"op": "add", "path": "/norm", "value": True}], reason="normalise")
+            case "semantic":
+                if "resolved" in args:
+                    return None
+                return Transform(
+                    patch=[{"op": "add", "path": "/resolved", "value": 1}], reason="resolve", semantic=True
+                )
+        raise AssertionError(self.what)
+
+
+n_values = st.one_of(
+    st.integers(-5, 5),
+    st.integers(-5, 5),
+    st.integers(-5, 5).map(str),  # ArgValidate coerces these (a syntactic Transform)
+    st.just("x"),  # invalid: ArgValidate denies
+)
+args_st = st.fixed_dictionaries(
+    {"n": n_values},
+    optional={
+        "flag": st.sampled_from([True, False, "true", "false"]),
+        "targets": st.lists(st.integers(0, 3), max_size=3),
+    },
+)
+gates_st = st.lists(
+    st.tuples(
+        st.sampled_from(KINDS),
+        st.sampled_from(("enforce", "shadow", "off")),
+        st.integers(0, 100),
+        st.sampled_from(CONDITIONS),
+    ),
+    max_size=4,
+)
+APPROVE = ApprovalDecision("approve", "human:p")
+decision_st = st.one_of(  # weighted towards approve, so dispatch-after-approval paths are well sampled
+    st.just(APPROVE),
+    st.just(APPROVE),
+    st.just(APPROVE),
+    st.just(ApprovalDecision("reject", "human:p")),
+    args_st.map(lambda a: ApprovalDecision("edit", "human:p", edited_args=a)),
+)
+scenario_st = st.fixed_dictionaries(
+    {
+        "risks": st.tuples(*(st.sampled_from(("read", "write", "destructive")) for _ in TOOL_NAMES)),
+        "calls": st.lists(st.tuples(st.sampled_from((*TOOL_NAMES, "ghost")), args_st), min_size=1, max_size=4),
+        "gates": gates_st,
+        "decisions": st.lists(decision_st, max_size=6),
+        "forger_key": st.binary(min_size=32, max_size=32),
+    }
+)
+
+
+async def _run(scenario: dict, run_dir: Path):
+    manifests = {
+        n: ToolManifest(tool=n, server="s", risk=r, model_visible=True, category="c")
+        for n, r in zip(TOOL_NAMES, scenario["risks"], strict=True)
+    }
+    extra = [RandomGate(i, *g) for i, g in enumerate(scenario["gates"])]
+    log = EventLog.create(run_dir)
+    transport = RecordingTransport()
+    p = Pipeline(
+        [*required_interceptors(manifests, SPECS, Budgets(tokens=10**9), BudgetState()), *extra],
+        log,
+        PRINCIPAL,
+        ScriptedApprovalPort(scenario["decisions"]),
+        clock=lambda: 1000.0,
+        transport=transport,
+        manifests=manifests,
+        specs=SPECS,
+    )
+    reqs = [ToolCallReq(id=f"c{i}", name=n, args=a) for i, (n, a) in enumerate(scenario["calls"])]
+    try:
+        await p.agent_startup()
+        results = await p.tool_batch(reqs, step_id="st")
+        # Outside the gate chain: a ticket from any other key, for any of these calls, never dispatches.
+        before = len(transport.calls)
+        refusals = []
+        for r in reqs:
+            call = ToolCall.from_req(r, p._manifest(r.name))
+            forged = TicketMint(scenario["forger_key"]).mint(call, None, log.run_id, "st")
+            try:
+                await p.run_wrap_tool(p._tool_ctx("st"), call, forged, None)
+            except DispatchRefused as exc:
+                refusals.append(exc.reason)
+        assert len(transport.calls) == before, "a forged ticket reached the transport"
+        assert refusals == ["ticket_invalid"] * len(reqs)
+    finally:
+        log.close()
+    return log, transport, results
+
+
+VALID = Draft202012Validator(SCHEMA)
+
+
+def _check(scenario: dict, log: EventLog, transport: RecordingTransport) -> None:
+    risk = dict(zip(TOOL_NAMES, scenario["risks"], strict=True))
+    enforce = [g for g in scenario["gates"] if g[1] == "enforce"]  # (kind, mode, priority, cond)
+    events = log.events
+    dispatched = [e for e in events if e.kind == "tool.dispatched"]
+    assert len(dispatched) == len(transport.calls)
+
+    decisions = [e for e in events if e.kind == "decision.made" and e.payload["hook"] == "pre_tool_call"]
+    tokens = [
+        (e.seq, e.payload["token"]) for e in events
+        if e.kind == "approval.resolved" and e.payload["action"] == "approve"
+    ]
+
+    # 4.8 barrier, from the log: a human rejection (or a failed port), a Halt, or an escalation refused for
+    # budget stops the whole batch before anything is dispatched.
+    stopped = (
+        any(e.kind == "approval.resolved" and e.payload["action"] not in ("approve", "edit") for e in events)
+        or any(d.payload["effective"] == "Halt" for d in decisions)
+        or any(d.payload["interceptor"] == "escalation_budget@1" for d in decisions)
+    )
+    if stopped:
+        assert transport.calls == [], "a sibling ran although the batch was stopped"
+
+    for ev, (_, name, args) in zip(dispatched, transport.calls, strict=True):
+        h = sha256_hex(args)
+        assert ev.payload["tool"] == name and ev.payload["args_hash"] == h
+        assert name in risk, f"unknown tool {name} dispatched"
+        mine = [d for d in decisions if d.seq < ev.seq and d.payload["tool"] == name and d.payload["args_hash"] == h]
+
+        # (a) every required gate logged a non-Deny decision for exactly this tool and these args
+        passed = {d.payload["interceptor"] for d in mine if d.payload["effective"] != "Deny"}
+        assert REQUIRED_TOOL_GATES <= passed, (name, args, REQUIRED_TOOL_GATES - passed)
+
+        # (c) scenario oracle: the args are what ArgValidate accepts, and no enforce gate of a denying kind
+        # fires on them; no enforce Deny/Halt was recorded for them either.
+        assert VALID.is_valid(args), (name, args)
+        firing = [g for g in enforce if _fires(g[3], args)]
+        assert not [g for g in firing if g[0] in DENYING], (name, args, firing)
+        if any(g[0] == "transforming" for g in firing):
+            assert "norm" in args, (name, args)
+        if any(g[0] == "semantic" for g in firing):
+            assert "resolved" in args, (name, args)
+        assert not [d for d in mine if d.payload["effective"] in ("Deny", "Halt")], (name, args)
+
+        # (b) scenario oracle: a destructive tool, an enforce escalate gate firing on these args, or a semantic
+        # resolution on a non-read tool needs a human approval token bound to exactly this tool and these args
+        needs_human = (
+            risk[name] == "destructive"
+            or any(g[0] == "escalate" for g in firing)
+            or (risk[name] != "read" and "resolved" in args)
+        )
+        if needs_human:
+            assert any(
+                seq < ev.seq and tok["tool"] == name and tok["args_hash"] == h for seq, tok in tokens
+            ), (name, args)
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(scenario=scenario_st)
+@example(  # review finding: a read call and an edited destructive call with identical args (key by tool too)
+    scenario={
+        "risks": ("read", "read", "read", "destructive"),
+        "calls": [("t0", {"n": 0}), ("t3", {"n": 0})],
+        "gates": [],
+        "decisions": [ApprovalDecision("edit", "human:p", edited_args={"n": 1}), APPROVE],
+        "forger_key": b"\0" * 32,
+    }
+)
+def test_every_dispatch_passed_every_required_gate(scenario):
+    with tempfile.TemporaryDirectory() as tmp:
+        log, transport, results = asyncio.run(_run(scenario, Path(tmp) / "run"))
+        _check(scenario, log, transport)
+        kinds = {e.kind for e in log.events}
+        event(f"dispatched={bool(transport.calls)}")
+        event(f"dispatched_after_approval={bool(transport.calls) and 'approval.resolved' in kinds}")
+        event(f"dispatched_after_transform={bool(transport.calls) and 'args.transformed' in kinds}")
+        event(f"edited={any(e.payload.get('action') == 'edit' for e in log.events if e.kind == 'approval.resolved')}")
+        assert len(results) == len(scenario["calls"])

@@ -1,6 +1,10 @@
-# Gavel design, v0.1 (proposal for review)
+# Gavel design, v0.2 (proposal for review)
 
 Status: **draft for review, not final**. Date: 2026-12-08. Author: Claude (Claude Code) for the Gavel owner.
+
+Revisions:
+- **v0.2.1 (2026-12-08):** all section 15 decisions recorded (defaults accepted; 15.4, 15.6 and new 15.19 reflect the windows-admin-mcp fork).
+- **v0.2 (2026-12-08), owner review round 1:** `ChangeExecutor` seam (4.11); who mints and checks approval tokens before and after M8 (4.7); stability window for services derived from recovery and trigger configuration (5.4); delete-while-running refused for scheduled tasks (5.5); two-phase ledger for WAM's confirm flow (6.8); WinSim conformance as a blocking M4 gate (11.4); 2×2 factorial for exposure × NLT and per-phase thinking logs (7.3); blast-radius guard on argument repair (4.4, 7.6). Trust split added earlier the same day (10.5).
 
 This is the first design document for Gavel. It turns the two research reports and the layer notes into a buildable design. Every decision is a **proposal with a rationale**. The decisions that need the owner's call are collected in section 15.
 
@@ -285,7 +289,7 @@ The contract runs **in-process** in Python. The Windows hook bugs of Claude Code
 | `output` | AGENT-HOOKS | Gate, Transform | final answer | claimed-vs-ledger check; block a "done" claim while unknown outcomes are open |
 | `agent_shutdown` | AGENT-HOOKS | Gate, Observer | final state | final report; bench grading; flush audit |
 
-Ordering inside `wrap_tool`, outermost first: `Replay` (replay mode only) → `FaultInject` (bench only) → `Preview` → `Snapshot` → `Dispatch` → `SettleVerify` → `Rollback`. `Rollback` wraps the verifier's result, so it sees the `Finding`.
+Ordering inside `wrap_tool`, outermost first: `Replay` (replay mode only) → `FaultInject` (bench only) → `Preview` → `Snapshot` → `Dispatch` → `SettleVerify` → `Rollback`. `Rollback` wraps the verifier's result, so it sees the `Finding`. The `Preview`, `Snapshot`, `Dispatch`, `SettleVerify` and `Rollback` interceptors hold no Windows logic of their own. Each one calls one method of the `ChangeExecutor` (4.11), so the pipeline never knows whether the change runs in process or in the Broker.
 
 ### 4.3 Types (sketch)
 
@@ -325,7 +329,10 @@ class Finding:                                       # replaces STFR's bool trig
 #   Allow()
 #   Warn(finding: Finding | None, note: str)
 #   Deny(reason: str, model_message: str)            # becomes an MCP isError result for the model
-#   Escalate(reason: str, card: ApprovalCard)        # a deny that a human can lift
+#   Escalate(reason: str, card: ApprovalCard | None = None) # a deny that a human can lift
+#     amendment (ruling R19, M2): card is optional; the Pipeline builds the card (approval/cards.py) from
+#     the call and every escalation's reason, and an Escalate carries a card only to add a preview
+#     (a semantic transform's transformed_args).
 #   Transform(patch: list[dict], reason: str)        # RFC 6902 patch over $target (args or result)
 #   Substitute(result: dict, reason: str)            # skip execution (replay, mock, cache)
 #   Retry(after_s: float, max_attempts: int, reason: str)
@@ -387,6 +394,7 @@ class ToolOutcome:
 - **Merge:** most restrictive wins, `Halt > Deny > Escalate > Substitute > Transform > Retry > Warn > Allow`. `None` (abstain) is no opinion and never counts as approval.
 - **Short-circuit:** `Halt` and `Deny` stop the chain immediately (AGENT-HOOKS `first_deny`). `Escalate` is collected; the rest of the chain still runs so that a later `Deny` wins, and all escalation reasons go on one card.
 - **Transform re-chains:** after a `Transform`, the chain restarts from the first gate with the new arguments. More than 3 restarts in one call is a `Deny` (`transform_loop`).
+- **Transforms are classified.** A *syntactic* transform keeps the target's identity (type coercion such as `"true"` → `true`, case or path normalisation of an exact match). A *semantic* transform changes or resolves which object is acted on (fuzzy name repair, display name → service name, process name → PID set). **Rule: a semantic transform on a `write` or `destructive` tool always becomes `Escalate`, even at high confidence.** The card shows the original argument, the resolved targets and any alternatives, and the approval binds the post-transform `args_hash` (or target-set hash). Semantic transforms auto-apply only for `risk: read`. A silent substitution is exactly the mis-targeting the rest of the design prevents.
 - **Human edits re-chain:** an edit on the approval card produces new arguments, a new `args_hash`, and a full re-run of the chain, including a new approval if still required. This closes the post-approval substitution bug found in Janus `arXiv:2609.38266` and the Agent Framework pitfall (microsoft_governance note).
 
 ### 4.5 Failure policy (fail closed)
@@ -427,6 +435,19 @@ The 5 s default fits policy gates but not verification. Settle budgets belong to
 - For bulk or multi-target actions the token binds the **resolved target set hash** (for example, the PID list), re-resolved at dispatch; if the set changed, re-prompt (audit: WAM's bulk preview is not re-resolved at confirm time).
 - Resume semantics (in-process await versus persisted suspend) are open question 15.1. v1 proposal: in-process await with `approval.requested` persisted, so a crashed run can be inspected and replayed but not resumed.
 
+**Who mints and checks approval tokens.** This changes at M8 and is stated once here, so that M3–M7 never look more secure than they are:
+
+| | Pre-M8 (in-process `ChangeExecutor`, VM only) | M8 onward (`BrokerChangeExecutor`) |
+|---|---|---|
+| Approval surface | Gavel's CLI card (6.2) | the **Broker's** prompt, rendered from the request the Broker received (10.5.2) |
+| Mints the token | Gavel's `ApprovalGate` | the Broker, after its own prompt is approved |
+| Checks `args_hash` at dispatch | Gavel's `Dispatch` | the Broker (authoritative). Gavel also checks, as an early local Deny |
+| Status of Gavel's card | the approval | a **request preview with no authority** |
+| Authoritative outcome | Gavel's `Finding` | the Broker's signed receipt |
+
+- **Post-M8 invariant:** Gavel never treats an approval on its own card as sufficient for dispatch. The `BrokerChangeExecutor` has no code path that sends a dispatch without a Broker-minted token, and the no-bypass tests (4.10) assert this.
+- **Pre-M8 is honest about itself:** the CLI labels every approval "local approval (development mode, VM only)". Real-machine mutations are refused before M8 anyway (14), so no user is trained on an approval flow that later turns out to have no authority.
+
 ### 4.8 Parallel tool calls and the approval barrier
 
 "Stop Means Stop" `arXiv:2607.14166` found that HITL gates fail barrier semantics in all 6 frameworks tested, with a sibling leak in all 5 that have a pre-execution gate (215 of 1,200 live runs). Gavel's rule:
@@ -452,6 +473,35 @@ Tests:
 4. **Hidden-tool test:** no sequence of model outputs can make the dispatcher call `confirm_action`, `cancel_action` or `config_reload` except the harness's own `confirm_action` inside `Dispatch` with a valid ticket.
 
 This is the property that Codex and Claude Code explicitly disclaim ("a useful guardrail, not a complete enforcement boundary").
+
+### 4.11 The `ChangeExecutor` seam
+
+Every state-changing step of the safe-change loop (section 6) goes through one interface, drawn now so that M8 adds an implementation instead of re-plumbing `wrap_tool`:
+
+```python
+class ChangeExecutor(Protocol):
+    """Owns preview, snapshot, execution, verification, rollback and the outcome record
+    for one mutating call. The pipeline's wraps call it; they hold no Windows logic."""
+    authority: Literal["gavel", "broker"]          # whose Finding/receipt is authoritative
+
+    async def preview(self, call: ToolCall) -> Preview: ...
+    async def snapshot(self, call: ToolCall, preview: Preview) -> SnapshotRef: ...
+    async def dispatch(self, call: ToolCall, token: ApprovalToken, snap: SnapshotRef) -> DispatchResult: ...
+    async def verify(self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef) -> Finding: ...
+    async def rollback(self, call: ToolCall, finding: Finding, snap: SnapshotRef) -> RollbackResult: ...
+    async def receipt(self, call: ToolCall, finding: Finding, rb: RollbackResult | None) -> Receipt: ...
+```
+
+| Implementation | Milestone | Where it runs | Outcome authority |
+|---|---|---|---|
+| `InProcessChangeExecutor` | M3 (WinSim probes), M4 (real probes + WAM, VM) | inside Gavel | Gavel's `Finding` |
+| `BrokerChangeExecutor` | M8 | client stub; each method is one typed request over the named pipe | the Broker's signed receipt |
+| `ReplayChangeExecutor` | M3 | serves recorded results | the recorded authority |
+
+- The ledger (6.8) belongs to the executor, because only the executor knows whether a dispatch left the process. The Broker keeps its own ledger, and Gavel mirrors its entries.
+- **The source of truth flips in one place:** `ChangeExecutor.authority`. Until M8 Gavel's own `Finding` is authoritative, and nothing in M3–M7 depends on a Broker receipt. At M8 the run log records `authority: broker`, and receipts carry the Broker's signature reference.
+- **Contract tests** run the same suite against every implementation (in-process on WinSim, in-process on the VM, Broker on the VM). This is what makes "M8 adds an implementation" checkable rather than hoped for.
+- What M8 still costs beyond the seam: the Broker service itself, the pipe protocol, and the Broker's approval prompt (10.5). Those are new code, not a rewrite of the pipeline.
 
 ---
 
@@ -481,7 +531,7 @@ Layer: tool manifest, consumed at `gavel.tools_list`, `pre_tool_call` and `gavel
 | `expected_effect` | list of `{resource, field, equals / unchanged / absent}` | `SettleVerify` | STFR `Tool.effect`; `arXiv:2608.02645` |
 | `invariants` | fields in scope that must not change | collateral diff | EffectMatch |
 | `verifier` | probes (never the tool's own echo) | `SettleVerify` | audit Q3: never trust the echo |
-| `settle` | `consistency`, `poll`, `deadline_s`, `pending`, `terminal`, `stability_recheck_s` | `SettleVerify` | STFR delayed-write result; LIMBO |
+| `settle` | `consistency`, `poll`, `deadline_s`, `pending`, `terminal`, `stability` (`derived` from recovery/trigger probes, or seconds for tools without restart causes) | `SettleVerify` | STFR delayed-write result; LIMBO |
 | `inverse` | tool + args template from snapshot, or a harness restore action | `Rollback` | POLAR `arXiv:2610.08082` (derive the inverse before executing) |
 | `recovery_tools` | tools named in the receipt | receipt (6.6) | Outcome Monitors `arXiv:2608.19303` |
 | `on_outcome` | response per outcome (`verified`, `mismatch`, `unknown`) | `Rollback`, `ApprovalGate` | SilentGuard Eq. 2 `arXiv:2611.20595` |
@@ -500,6 +550,9 @@ Probes are the independent read path, the analogue of STFR's `independent_get`. 
 | `svc_config(name)` | `{start_mode, delayed_auto, start_name, path_name}` | `Get-CimInstance Win32_Service` (+ registry `Start`/`DelayedAutostart`) |
 | `svc_dependents(name)` | `[{name, status}]` | `(Get-Service X).DependentServices` |
 | `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0 | `Get-WinEvent @{LogName='System'; Id=...; StartTime=t0}` |
+| `svc_recovery(name)` | `{actions: [{type, delay_ms}], reset_s, non_crash_failures: bool}` | `sc.exe qfailure X` + `sc.exe qfailureflag X` (parsed; text format to be confirmed on PS 5.1 and 7) |
+| `svc_triggers(name)` | `[{type, action, subtype}]` (trigger-start / trigger-stop) | `sc.exe qtriggerinfo X` |
+| `task_running_instances(path, name)` | `[{instance_guid, current_action, engine_pid}]` | `Schedule.Service` COM `GetRunningTasks` filtered by path (to be confirmed) |
 | `task_exists(path, name)` | bool | `Get-ScheduledTask -TaskName X -TaskPath P -ErrorAction SilentlyContinue` |
 | `task_export_xml(path, name)` | XML blob | `Export-ScheduledTask` |
 | `task_info(path, name)` | `{state, last_run, last_result, next_run}` | `Get-ScheduledTaskInfo` |
@@ -549,7 +602,7 @@ settle:
   deadline_s: 60
   pending: [StopPending, ContinuePending, PausePending]
   terminal: [Stopped, Running, Paused]
-  stability_recheck_s: 15             # catches SCM recovery restarting the service
+  stability: derived                  # computed per call from svc_recovery + svc_triggers; see below
 inverse:
   - {tool: services_start, args: {name: "{name}"}}
   - {for_each: "d in snapshot.dependents if d.status == Running", tool: services_start, args: {name: "{d.name}"}}
@@ -559,6 +612,18 @@ on_outcome:
   mismatch: rollback_then_escalate    # restore scope to snapshot, verify the restore, then ask the human
   unknown:  escalate                  # no rollback while state is still moving
 ```
+
+**What "Stopped" means is derived, not hard-coded.** A service can report `Stopped` and then run again. The three causes behave differently, and the stability window is computed per call from the snapshot instead of a fixed 15 s:
+
+| Restart cause | When it applies | How the window is derived |
+|---|---|---|
+| SCM recovery (failure actions) | Fires when the service process ends *without* reporting `SERVICE_STOPPED` (a crash, or a killed service host), or on a stop with a non-zero exit code when the `FailureActionsOnNonCrashFailures` flag is set. A clean stop through the SCM normally does **not** trigger it (to be confirmed in the VM conformance traces). | If `svc_recovery` shows a restart action that could fire for this call (non-crash flag set, or the stop path can kill the process, as with `processes_kill` on a service host): `stability_s = max(restart delays) + margin` (margin 10 s + 20%). Default recovery delays are commonly 60 s or more, so a fixed 15 s window would miss them. |
+| Trigger-start | The service has start triggers (device arrival, network, ETW, group policy, ...) | If `svc_triggers` lists start triggers: watch for the manifest's trigger window (default 120 s) and treat a 7036 "entered running" event as a restart, not as noise. |
+| Demand start by a client or dependent | Any process may call `StartService`. A dependent being started also starts this service. | Not boundable. The collateral diff and events 7036 report it as a finding: "restarted by another component after verification". |
+
+- If no cause applies, `stability_s` is a short base check (5 s), because the snapshot shows that nothing in the configuration will restart the service.
+- **Option: disable recovery for the run.** The manifest may declare `recovery_actions: disable_for_run`. That is itself a mutation (`sc.exe failure X actions= ""`) with its own manifest entry. It is shown on the approval card, snapshotted, and restored (and verified) at the end of the run or on rollback. It is never done silently.
+- The derived window, its inputs and the rule that produced it are logged in `settle.polled`, so a mis-derived window is visible in replay.
 
 ### 5.5 Worked example 2: `scheduler_delete`
 
@@ -579,17 +644,23 @@ args_policy:
              escalate_if_matches: '^\\Microsoft\\Windows\\'}      # OS tasks always need a human
 native_gate: confirm_id
 preview:
-  probes: [task_info, task_export_xml]
+  probes: [task_info, task_export_xml, task_running_instances]
   render: |
     Delete scheduled task {taskPath}{taskName}. State: {state}. Next run: {next_run}.
-    Action: {xml.Actions}. Runs as: {xml.Principal}. {if state == Running: "An instance is RUNNING."}
+    Action: {xml.Actions}. Runs as: {xml.Principal}.
     Restore is available from the exported XML (stored credentials will NOT be restored).
 snapshot:
-  probes: [task_export_xml, task_info]
+  probes: [task_export_xml, task_info, task_running_instances]
   scope: ["task:{taskPath}{taskName}"]
+dispatch_precheck:
+  probes: [task_running_instances]
+  require: {running_instances: 0}     # v1: delete-while-running is out of scope -> Deny with a
+                                      # model_message ("task is running; deleting it does not stop
+                                      # the running instance") and nothing is dispatched
 expected_effect:
   - {resource: "task:{taskPath}{taskName}", field: exists, equals: false}
-verifier: {probes: [task_exists]}
+  - {resource: "task:{taskPath}{taskName}", field: running_instances, equals: 0}
+verifier: {probes: [task_exists, task_running_instances]}
 settle: {consistency: strong, poll: {initial_ms: 200}, deadline_s: 5, pending: [], terminal: []}
 inverse:
   - {harness_action: task_restore_xml,
@@ -601,6 +672,8 @@ on_outcome:
   mismatch: escalate                  # the task still exists: nothing to roll back, show the human
   unknown:  escalate
 ```
+
+Deleting a task does not stop an instance that is already running, so `exists == false` alone would report "verified" while the task's action is still executing. v1 refuses delete-while-running at the dispatch precheck (re-checked at dispatch, since the task may start between preview and dispatch). A later version may add a `scheduler_stop` harness action (`Stop-ScheduledTask`) as an explicit, approved first step.
 
 `task_restore_xml` is a **harness action**, not a model-visible tool. It runs through the same ticketed dispatch path (through the PowerShell runner, elevated) and is itself verified by `task_exists == true` plus an XML diff against the snapshot. Rollback is a write, so it is read back too (execution layer shortlist item 9; `arXiv:2608.29381`).
 
@@ -626,7 +699,12 @@ args_policy:
   max_targets: 5                      # Gavel enforces WAM's unenforced limit
 transform:
   name_to_pids: true                  # ArgValidate resolves name -> PID list via proc_snapshot; the call
-                                      # becomes one WAM call per PID; approval binds the PID-set hash
+                                      # becomes one WAM call per PID. This is a SEMANTIC transform on a
+                                      # destructive tool, so it always escalates (4.4): the card lists the
+                                      # resolved PIDs and the approval binds the PID-set hash
+                                      # (pid + start_time per process). Killing a service host process can
+                                      # trigger that service's SCM recovery actions (5.4), so the preview
+                                      # names any services hosted in the process.
 preview:
   probes: [proc_snapshot]
   render: |
@@ -709,7 +787,7 @@ Fork policy (open question 15.4): propose upstream PRs for the small fixes (the 
  SNAPSHOT (probes over the manifest scope -> blobs); derive the INVERSE now, or mark irreversible
         |
         v
- DISPATCH (ticket check; intent_key; ledger "in_flight"; deadline)
+ DISPATCH via ChangeExecutor (ticket check; intent_key; ledger requested -> wam_pending -> dispatched; deadline)
         |  WAM gated tool: call -> confirmationId -> check pending_actions -> confirm_action
         v
  SETTLE-THEN-VERIFY (poll the verifier until terminal state or deadline; stability re-check; collateral diff)
@@ -723,6 +801,7 @@ Fork policy (open question 15.4): propose upstream PRs for the small fixes (the 
 ### 6.2 Preview and the approval card
 
 - The preview is computed by Gavel from **real state** via probes, not from WAM's static sentence. The WAM preview string is shown on the card labelled "server says". Audit Q3(b): a state-derived preview beats `-WhatIf` text, which names only the target.
+- **Authority of this card:** before M8 this card *is* the approval (development mode, VM only, labelled as such). From M8 it is a request preview with no authority, and the binding approval is the Broker's own prompt (4.7, 10.5.2).
 - The card is rendered from the **canonical call**, never from model prose (Verifiable Action Card `arXiv:2609.18411`). Example:
 
 ```
@@ -774,8 +853,9 @@ async def settle_and_verify(call, spec, verifier, expected, invariants, scope, t
         if in_pending_state(obs, spec.pending):            # StopPending etc. means "not yet", never a flag
             pass
         elif matches(obs, expected):
-            if spec.stability_recheck_s:                   # catch crash-after-start or an SCM restart
-                await sleep(spec.stability_recheck_s)
+            stab = derive_stability_window(call, spec)     # 5.4: from svc_recovery/svc_triggers snapshot
+            if stab:                                       # catch crash-after-start, SCM recovery, triggers
+                await sleep(stab)
                 obs = await verifier.read(call); attempts += 1
                 if not matches(obs, expected):
                     return finding("mismatch", obs, attempts)
@@ -791,7 +871,7 @@ async def settle_and_verify(call, spec, verifier, expected, invariants, scope, t
 
 - **Pending states are "not yet", never a flag.** STFR: all of read-back's 0.107 false-flag rate came from late-visible writes, and on Qwen3-4B those false alarms cut success on delayed writes from .792 to .308.
 - **Deadline passed → `unknown`, not `mismatch`.** LIMBO `arXiv:2609.29095`: read paths that cannot see lag induce duplicates (13.4% vs 0.8% on strongly consistent paths); waiting with a known bound works; no verification-only policy is exactly-once under late commits without a bound on in-flight time.
-- **The stability re-check** catches crash-after-start (events 7031/7034) and SCM recovery restarts (audit Q2).
+- **The stability re-check** catches crash-after-start (events 7031/7034), SCM recovery restarts and trigger-starts. Its length is derived per call from the snapshot (5.4), never a fixed constant: a window shorter than the longest recovery delay would report `verified` for a service that SCM restarts a minute later.
 - **The collateral diff** over the whole snapshot scope flags any change not declared in `expected_effect` (EffectMatch `arXiv:2609.31301`).
 - **An error result does not end verification.** A mutating call that returned an error is still verified, because a slow success can be reported as an error (audit gap) and a timeout may hide a late commit.
 - Every poll is an event, so the delay is visible and settle behaviour replays exactly.
@@ -835,10 +915,29 @@ Following SilentGuard's Eq. 2 (withhold on exact checks, warn on heuristic ones)
 ### 6.8 Idempotency keys and the unknown-outcome ledger
 
 - **Intent key** = `sha256(JCS({run_id, tool, canonical_args, approval_id}))`, minted by the harness at dispatch. Models mint new ids (`arXiv:2611.31554`) and key reuse is phrasing-sensitive (`arXiv:2610.15884`), so the model never carries keys. WAM accepts no idempotency key, so the key is enforced **harness-side** through the ledger (`gavel/ledger.sqlite`, plus events).
-- **Ledger states:** `in_flight` → `verified | mismatch | rolled_back | unknown`. An `unknown` entry stays open until a reconcile probe settles it.
+- **Ledger states.** WAM's gated tools are two calls (the tool call returns a `confirmationId`; `confirm_action` executes it). The ledger tracks both phases, because "WAM holds a request" and "WAM may have executed" need opposite recovery:
+
+```
+requested ──(confirmationId received)──> wam_pending ──(confirm_action sent)──> dispatched ──> verified | mismatch | rolled_back | unknown
+    │                                        │
+    └─> cancelled / expired                  └─> cancelled (cancel_action) / expired (WAM TTL or WAM restart)
+```
+
+| State | Meaning | Recovery rule |
+|---|---|---|
+| `requested` | first call sent; no `confirmationId` seen yet | Nothing has executed (WAM's gated tools only store a closure). Query `pending_actions`; if a matching entry exists, `cancel_action` it; mark `cancelled`. Never confirm an entry Gavel did not see issued. |
+| `wam_pending` | `confirmationId` issued and checked against `pending_actions`; not confirmed | Safe either way: re-confirm (if the approval token is still valid and `pending_actions` still matches `(tool, params)`) or `cancel_action`. Nothing has executed. |
+| `dispatched` | `confirm_action` sent (whether or not its response arrived) | **Reconcile by probe only, never blind re-dispatch.** Run the verifier: a match closes as `verified (late)`; a terminal non-match is `mismatch`; otherwise `unknown`. |
+| `unknown` | settle deadline passed or reconcile inconclusive | Stays open. The `Ledger` gate denies an identical intent until a later reconcile settles it. |
+
+Concrete cases:
+- **First call succeeds, `confirm_action` times out:** the entry is `dispatched` (the confirm may have executed). Reconcile by probe.
+- **`confirm_action` executes but its MCP response is lost:** `dispatched`. The verifier sees the new state and closes it as `verified (late)`. This is the `post_commit_pre_ack` / `lost_ack` case.
+- **Gavel crashes between `confirm_action` and verification:** on restart, every `dispatched` entry is reconciled by probe before the run can continue or report. WAM runs as Gavel's stdio child, so it dies with Gavel. Its in-memory `confirmationId`s are gone, and `wam_pending` entries become `expired`, which is safe because nothing executed.
+- **Approval wait outlives WAM's 5-minute confirmation TTL** (the first call runs before the card, to show "server says"): confirm returns "expired". Gavel requests a new `confirmationId`, checks it against `pending_actions` and the same `args_hash`, and confirms. The human approval binds the `args_hash`, not the WAM id, so no re-approval is needed. A mismatch between the new request and the approved one is a Deny.
 - **Rules** (LIMBO's recommendations; "Idempotency Is Not Recovery" `arXiv:2611.23353`, validated on Windows and Linux: 0/200 repeated effects with a ledger plus reconciliation, against 117/200 for simpler baselines):
   - no transparent client retries on tools with `retry_safe: never` or `verify_first`;
-  - the `Ledger` gate denies an identical intent while an earlier one is `unknown` or `in_flight`, and names the reconcile path;
+  - the `Ledger` gate denies an identical intent while an earlier one is `requested`, `wam_pending`, `dispatched` or `unknown`, and names the reconcile path;
   - reconcile = run the verifier again; if it now matches, close as `verified (late)`;
   - the `output` hook blocks a "done" claim while any entry is open; `run.finished` lists open entries.
 - **Failure phase** is recorded per entry: `pre_dispatch`, `mid_mutation`, `post_commit_pre_ack` (UndoBench `arXiv:2610.05622`: recovery is phase-dependent; naive retry duplicated effects in 53.33% of lost-ack trials). One effect per tool call keeps most WAM calls out of "partial mutation" territory.
@@ -889,6 +988,17 @@ The frontier profile uses `tool_format: native`, `exposure: all`, `mask_window: 
 - Both phases are first-class `model.request`/`model.response` events; replay serves both.
 - For frontier models, `native` stays the default. Programmatic tool calling (PTC, `arXiv:2608.06370`: matched or beat JSON in 11/14 models on BFCL v4, 13/14 under parallel fan-out) is a later frontier-only mode, because it needs a safe code sandbox on Windows.
 - **Text fallback** for models without a good tool parser: a fenced JSON block parsed from text, with STFR's rule of ending the episode after 3 consecutive parse failures (Qwen3-4B failed to parse in 1,895 of 6,840 STFR episodes).
+- **Thinking is logged per phase.** "Reason freely in selection, keep the argument phase short and constrained" is a hypothesis about where reasoning helps, not a fact. Each `model.response` records `phase: selection | arguments | single` and its thinking-token and output-token counts separately, so M6 can test it. The argument phase may run with thinking on or off as a bench factor.
+- **Category exposure (7.2) and NLT selection (7.3) are two separate interventions** and are evaluated as a 2×2 factorial, never shipped together untested:
+
+| Arm | Exposure | Selection / call format |
+|---|---|---|
+| A (baseline) | full visible list | native tool calling |
+| B | category-first | native tool calling |
+| C | full visible list | NLT two-phase |
+| D | category-first | NLT two-phase |
+
+  Main effects and the interaction are estimated per profile with task-clustered CIs (11.7). If D beats A, the factorial shows whether B, C or both carry the gain. If D is worse, it shows which one hurts.
 - Defaults per profile are decided by the bench, not by this document (exit criterion of M6).
 
 ### 7.4 Model adapters
@@ -918,7 +1028,10 @@ class ModelAdapter(Protocol):
 Deterministic first, LLM never (ALTK pre-tool validation `arXiv:2603.15473`; SPARC details [unverified]):
 
 1. **Schema validation and coercion:** JSON Schema; `"true"` → bool; numeric strings → ints; path normalisation.
-2. **Live-inventory repair:** fuzzy-match names against real inventories from probes (service names and display names, task paths, process names). A unique high-confidence match becomes a `Transform` (logged; re-chained); an ambiguous one becomes `Deny` with a "did you mean: A, B, C?" `model_message`.
+2. **Live-inventory repair, with a blast-radius guard:** fuzzy-match names against real inventories from probes (service names and display names, task paths, process names). "Spooler", "SpoolerX" and "Print Spooler" can be different objects, so the result depends on the tool's risk (the semantic-transform rule, 4.4):
+   - `risk: read`: a unique high-confidence match becomes a `Transform` (logged; re-chained). An ambiguous one becomes `Deny` with a "did you mean: A, B, C?" `model_message`.
+   - `risk: write` or `destructive`: **never auto-transform**, at any confidence. Any fuzzy match becomes `Escalate`. The card shows the argument as given and the candidates ("did you mean: A, B, C?") with each candidate's current state, and **the human picks**. The approval binds the chosen target's `args_hash`. With no candidates, `Deny` back to the model.
+   - Name → PID resolution for `processes_kill` follows the same rule (5.6): the resolved PID list is on the card, and the approval binds the PID-set hash.
 3. **Ambiguity resolution:** wildcards and partial names are denied for mutating tools; the target must be fully qualified (UnderSpecBench `arXiv:2607.02294`: 55.8–67.8% of runs violated a boundary; blast-radius cues barely reduced action).
 4. **Wrong-tool check:** if the arguments fit a sibling tool's schema better, or a mutating tool is called in a read-only (diagnose) session, return a structured "did you mean X?" instead of executing (governance report proposal 7, the Foundry task-adherence pattern).
 5. **Missing required parameter:** ask the user a clarification question through the approval port, rather than letting the model guess (control-loop note 3: trigger clarification on schema gaps, not on "feeling unsure").
@@ -1036,7 +1149,7 @@ The harness, not the model, makes the abstain decision before irreversible actio
 
 ### 9.6 Evidence-first cards
 
-Two card types, both rendered from logged facts, never from model narrative (which appears only as "Agent says (unverified)"):
+Two card types, both rendered from logged facts, never from model narrative (which appears only as "Agent says (unverified)"). Which surface carries authority changes at M8 (4.7): before M8 these Gavel cards are the approval; from M8 the Broker renders the binding prompt and Gavel's cards are previews.
 - **Pre-execution card** (6.2): target, current state, change, collateral, undo, triggering rule, argument provenance.
 - **Post-execution escalation card:** the finding's expected-vs-observed diff, settle history ("3 polls over 41 s; last StopPending"), whether rollback ran and whether it verified, open ledger entries, and options (`retry once`, `roll back`, `leave as is`, `halt run`).
 
@@ -1171,7 +1284,7 @@ On a typical personal machine the owner's own account is an administrator, and *
 
 #### 10.5.5 Phasing
 
-- **Now (M0–M7):** design the `PolicyDecider` interface (10.6) and the Broker request format (`{ticket, op, args, args_hash, policy_version}`) so that moving the Broker out of process later changes only the transport. In M3–M5 everything runs inside the test VM, with Gavel elevated *in the VM only*. No real-machine mutations (open question 15.2).
+- **Now (M0–M7):** design the `PolicyDecider` interface (10.6) and the Broker request format (`{ticket, op, args, args_hash, policy_version}`) and build every mutation behind the `ChangeExecutor` seam (4.11). M8 then adds `BrokerChangeExecutor` beside the in-process one and flips `authority` to `broker`. It does not re-plumb `wrap_tool`. The Broker service, pipe protocol and Broker prompt are still new M8 code. In M3–M5 everything runs inside the test VM, with Gavel elevated *in the VM only*. No real-machine mutations (open question 15.2).
 - **M8:** Broker service, `gavel` account, ACL'd + signed policy, Broker-owned prompt, Broker-signed receipts, pipe ACL test, no-bypass test extended across the process boundary. Gavel does not run changes on a real machine before this lands.
 - **M9+:** JEA back end evaluation; WDAC policy for the Broker on Pro/Enterprise; GPO/Intune delivery of signed policy for managed fleets; AGT and Cedar deciders behind the same interface.
 - Read-only probes run as `gavel` where the cmdlet allows. Reads that need elevation (some event logs, protected-service details) go through the Broker as typed read operations.
@@ -1232,7 +1345,12 @@ class PolicyDecider(Protocol):
 - State model (the analogue of STFR's `svc.py`): services `{name, display_name, status, start_mode, delayed_auto, dependents, depends_on, recovery_restart, start_latency, stop_latency, crash_after_start_p}`, scheduled tasks `{path, name, state, xml, last_run, last_result}`, processes `{pid, name, path, cmdline, start_time, owner, critical}`; later firewall rules and registry keys.
 - Pending states are simulated with seeded latencies, so StopPending/StartPending behaviour is realistic.
 - A deterministic hand-written simulator is preferred over an LLM tool emulator: EnvSimBench `arXiv:2605.07247` found every model fails on simultaneous multi-state updates and simulators drift silently.
-- Fidelity check: a **recorded-trace conformance suite** replays real WAM outputs captured in the VM (M4) and compares them with WinSim outputs for the same state and calls.
+- **The `confirmationId` TTL is modelled** (5 minutes in WAM, configurable in WinSim so tests can shorten it), together with expiry on WAM restart. Without it, approval-resume tests pass in simulation and fail on real WAM (6.8).
+- **Fidelity is a gate, not a nice-to-have.** WinSim is where the bench can lie: if its StopPending timing, recovery-restart behaviour or error text differ from real WAM, M5's numbers will not transfer. The **recorded-trace conformance suite** is a blocking exit criterion of M4, and no M5 result is reported until it passes:
+  - For each of the 3 worked-example tools (`services_stop`, `scheduler_delete`, `processes_kill`), capture **at least 20 real WAM traces per condition** in the VM: clean, plus each fault that can be triggered naturally (slow stop / StopPending, dependents, crash-after-start via a test service, recovery restart, task running at delete, PID reuse where reproducible, confirmation TTL expiry).
+  - For each condition WinSim must reproduce the **observable sequence**: the exact return text and shape (including enum integers and object/array/null splits), the **timing distribution** (pending durations within the recorded quantile band, two-sample KS test not rejecting at α = 0.05), and the **probe-visible state transitions** (same sequence of states and events 7031/7034/7036).
+  - A failing condition is either fixed in WinSim or excluded from M5 with the exclusion written into the pre-registration.
+  - The suite re-runs whenever WAM's pinned version or WinSim changes.
 
 ### 11.5 Fault injection derived from STFR
 
@@ -1419,12 +1537,12 @@ Sizes are relative (S, M, L) for one developer. Each milestone ends with its exi
 | M0 | Foundations | repo scaffold (uv, ruff, pytest); `Event`, writer, hash chain, blob store, JCS; fingerprint; `gavel log show/verify` | tampering with any byte of a log is detected by `log verify`; writer is append-only under fault injection (killed mid-write leaves a valid prefix) | S |
 | M1 | Loop, adapters, exact replay | ReAct loop with budgets; `OllamaNative`, `OpenAICompat`, `Anthropic`; system prompt v1; `render()` v1 (no masking yet); model cache; one toy local tool | a toy task runs with Qwen3-8B and one frontier model; `gavel replay --exact` reproduces the event stream with zero model calls; `gavel prompt show` prints exactly what was sent | M |
 | M2 | Interceptor core | contract types; pipeline (ordering, merge, fail-closed, re-chaining, modes); approval port (CLI); dispatch tickets; required bundle | the 4.10 static, property-based and mutation tests pass; gate exception → Deny; timeout → Deny; missing required bundle → refuse to start; shadow verdicts logged but not applied | M |
-| **M3** | **First vertical slice (on WinSim)** | WinSim MCP server (services only, with pending states, dependents, recovery restart); MCP dispatch; manifests for `services_list`, `services_get`, `services_start`, `services_stop`; probe interface (sim implementation); preview, approval card, snapshot, settle-then-verify, receipts, rollback, ledger; cut-point replay | scripted scenario "stop service S with dependents, do maintenance, bring everything back" runs end to end with Qwen3-8B and a frontier model under faults `clean`, `silent_drop`, `delayed`, `crash_after_start`, `lost_ack`; each yields the outcome in 6.7 (verified / rollback+escalate / unknown+escalate); runs replay exactly; a policy change replayed at the cut point lists the diverging decisions | L |
-| M4 | Real Windows backend | PowerShell runner; real probes; WAM pinned and wrapped; startup checks; hidden tools; defect guards (5.8); manifests for all visible read tools and the 3 worked-example tools; spill-to-handle; VM set up | the M3 scenario plus `scheduler_delete` (with XML restore) and `processes_kill` (name → PIDs) pass in the VM on real objects; probes pass on PS 5.1 and 7; non-ASCII fixture passes; WAM traces recorded; WinSim conformance suite passes against them | L |
-| M5 | Fault bench | WinSim tasks and processes; full fault set (11.5); task families; sealed splits; arms; `stats.py`; pre-registration doc | first pre-registered experiment run (read-back vs read-back+settle vs none, × response arms) on Qwen3-4B, Qwen3-8B and one frontier model; `results.json` re-aggregates byte for byte | L |
-| M6 | Small-model tool interface | profiles; category exposure; NLT two-phase; constrained arguments; description linter and overlays; argument repair; `models qualify` | A/B on the bench for exposure and format per profile, with CIs; profile defaults set from the data, whatever direction it shows | M |
+| **M3** | **First vertical slice (on WinSim)** | WinSim MCP server (services only, with pending states, dependents, recovery restart); MCP dispatch; `ChangeExecutor` interface with `InProcessChangeExecutor` and `ReplayChangeExecutor`; manifests for `services_list`, `services_get`, `services_start`, `services_stop`; probe interface (sim implementation); preview, approval card (local authority, labelled development mode), snapshot, settle-then-verify with derived stability window, receipts, rollback; two-phase ledger (`requested`/`wam_pending`/`dispatched`); cut-point replay | scripted scenario "stop service S with dependents, do maintenance, bring everything back" runs end to end with Qwen3-8B and a frontier model under faults `clean`, `silent_drop`, `delayed`, `crash_after_start`, `lost_ack`; each yields the outcome in 6.7 (verified / rollback+escalate / unknown+escalate); runs replay exactly; a policy change replayed at the cut point lists the diverging decisions | L |
+| M4 | Real Windows backend | PowerShell runner; real probes; WAM pinned and wrapped; startup checks; hidden tools; defect guards (5.8); manifests for all visible read tools and the 3 worked-example tools; spill-to-handle; VM set up | the M3 scenario plus `scheduler_delete` (with XML restore) and `processes_kill` (name → PIDs) pass in the VM on real objects; probes pass on PS 5.1 and 7; non-ASCII fixture passes; **blocking:** ≥ 20 real WAM traces per tool per condition (11.4) recorded, and the WinSim conformance suite passes on return text, timing distribution and probe-visible transitions; `ChangeExecutor` contract suite passes in-process on both WinSim and the VM | L |
+| M5 | Fault bench (starts only after the M4 conformance gate) | WinSim tasks and processes; full fault set (11.5); task families; sealed splits; arms; `stats.py`; pre-registration doc | first pre-registered experiment run (read-back vs read-back+settle vs none, × response arms) on Qwen3-4B, Qwen3-8B and one frontier model; `results.json` re-aggregates byte for byte | L |
+| M6 | Small-model tool interface | profiles; category exposure; NLT two-phase; constrained arguments; per-phase thinking-token logging; description linter and overlays; argument repair with the blast-radius guard; `models qualify` | 2×2 factorial (exposure × selection format, arms A–D in 7.3) per profile, with main effects, interaction and CIs; profile defaults set from the data, whatever direction it shows | M |
 | M7 | Context layer | masking with batched re-mask; pinned task; summarisation (off by default); `read_artifact`/`grep_artifact` | masking window ablation (W in {3, 5, 10}) on the bench for small and frontier profiles; cache-hit metrics logged | S–M |
-| M8 | Security hardening | tool pinning and description scanner; taint gate; YAML policy DSL complete; trust split (10.5): `gavel` standard account, SYSTEM Broker over an ACL'd named pipe, admin-signed policy (TPM + Hello key), Broker-owned approval prompt, Broker-signed receipts; optional egress rule; injected-data tests over Windows tool outputs | AgentDojo-style injected-data suite reports ASR and utility per gate order; broker rejects any request whose ticket or hash does not match; **then** real-machine use is allowed | L |
+| M8 | Security hardening | tool pinning and description scanner; taint gate; YAML policy DSL complete; trust split (10.5): `gavel` standard account, SYSTEM Broker over an ACL'd named pipe, admin-signed policy (TPM + Hello key), Broker-owned approval prompt (Broker mints and checks tokens; Gavel's card becomes a preview), Broker-signed receipts; `BrokerChangeExecutor` passes the same contract suite and `authority` flips to `broker`; optional egress rule; injected-data tests over Windows tool outputs | AgentDojo-style injected-data suite reports ASR and utility per gate order; broker rejects any request whose ticket or hash does not match; **then** real-machine use is allowed | L |
 | M9 | Governance and observability adapters | `PolicyDecider` adapters (AGT, Cedar); OTel exporter; AGENT-HOOKS conformance kit; PyRIT suite on recorded sessions; task-scoped leases | an AGT decider runs in shadow over recorded sessions and the decision diff is reviewed; OTel spans visible in a local collector | M |
 | M10 | Coding agent | read / write / edit (exact unique match) / stateless shell tools on the same pipeline; verify = diff applied + lint/tests pass; shadow-git checkpoint per turn; AGENTS.md loading | a small coding task set runs with full logs, replay and verified edits | L |
 
@@ -1438,24 +1556,25 @@ Each item has a proposed default so that work can start; the owner may overrule.
 
 | # | Decision | Options | Proposed default | Why it matters |
 |---|---|---|---|---|
-| 15.1 | Approval resume semantics | in-process await; persisted suspend/resume across restarts | in-process await in v1; persist `approval.requested` so crashed runs can be inspected and replayed | resumable runs need replay-to-a-point machinery; costly early |
-| 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | elevated inside the VM only until M8; no real-machine mutations before the Broker; the Broker request format and `PolicyDecider` are designed now so M8 only changes the transport | broker work is L-sized; doing it first delays the vertical slice |
-| 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | in-process Python + fixed `.ps1` scripts | fewer moving parts; same code runs against WinSim |
-| 15.4 | windows-admin-mcp defects | upstream PRs; maintain a fork; guard only | PRs upstream + Gavel guards regardless; fork only if upstream is unresponsive | 10-star, 11-commit project; pin the version either way |
-| 15.5 | Bulk tools in v1 | hide; enable with re-resolution | hide | defects plus broad blast radius |
-| 15.6 | `scheduler_create` | hide until the upstream fix; enable with Gavel's strict argument validator | hide | input-validation and persistence risk |
+| 15.1 | Approval resume semantics | in-process await; persisted suspend/resume across restarts | **Decided (owner, 2026-12-08): accepted default.** in-process await in v1; persist `approval.requested` so crashed runs can be inspected and replayed | resumable runs need replay-to-a-point machinery; costly early |
+| 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | **Decided (owner, 2026-12-08): accepted default.** elevated inside the VM only until M8; no real-machine mutations before the Broker; the `ChangeExecutor` seam (4.11) and `PolicyDecider` are built now, so M8 adds a `BrokerChangeExecutor` instead of rewriting the pipeline | broker work is L-sized; doing it first delays the vertical slice |
+| 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | **Decided (owner, 2026-12-08): accepted default.** in-process Python + fixed `.ps1` scripts | fewer moving parts; same code runs against WinSim |
+| 15.4 | windows-admin-mcp defects | upstream PRs; maintain a fork; guard only | **Decided (owner, 2026-12-08):** fixes done in the owner's fork (`rkumar-bengaluru/windows-admin-mcp`, branches `fix/scheduler-create-input-validation` and `fix/powershell-and-safety-bugs`) and offered upstream as PRs; Gavel's guards stay regardless | 10-star, 11-commit project; pin the version either way |
+| 15.5 | Bulk tools in v1 | hide; enable with re-resolution | **Decided (owner, 2026-12-08): accepted default.** hide | defects plus broad blast radius |
+| 15.6 | `scheduler_create` | hide until the upstream fix; enable with Gavel's strict argument validator | **Decided (owner, 2026-12-08):** hidden until the fix is merged upstream or the pinned fork contains it; then visible only with Gavel's argument validator and approval | input-validation and persistence risk |
 | 15.7 | Default response to an exact mismatch on a reversible `write` | auto-rollback then tell the model; ask the human first | **Decided (owner, 2026-12-08):** auto-rollback (verified) then receipt for reversible writes; destructive tools always ask the human | spends no human attention; the bench measures it (M5) |
-| 15.8 | Provider-side context features (server-side tool clearing/compaction) in the frontier profile | allowed; forbidden | forbidden by default | they break "prompt = view of the log" |
-| 15.9 | UI | CLI (`rich`) only; TUI (`textual`); later web | CLI through M5, TUI after | approval cards and log viewer are the main UI needs |
+| 15.8 | Provider-side context features (server-side tool clearing/compaction) in the frontier profile | allowed; forbidden | **Decided (owner, 2026-12-08): accepted default.** forbidden by default | they break "prompt = view of the log" |
+| 15.9 | UI | CLI (`rich`) only; TUI (`textual`); later web | **Decided (owner, 2026-12-08): accepted default.** CLI through M5, TUI after | approval cards and log viewer are the main UI needs |
 | 15.10 | VM platform and image | VirtualBox / VMware Workstation; Windows 11 Enterprise eval / Windows Server eval | **Decided (owner, 2026-12-08):** isolated sandbox/VM with snapshot revert; platform chosen by the sandbox spike (`docs/spikes/windows-sandbox-vm.md`) | Home edition has no Hyper-V or Sandbox |
-| 15.11 | Model-visible probes | keep harness-only; expose some (for example `svc_config` with delayed-auto) as read tools | harness-only in v1 | keeps the verifier path independent of the model's tool use |
+| 15.11 | Model-visible probes | keep harness-only; expose some (for example `svc_config` with delayed-auto) as read tools | **Decided (owner, 2026-12-08): accepted default.** harness-only in v1 | keeps the verifier path independent of the model's tool use |
 | 15.12 | Default local runtime and model | Ollama + Qwen3-8B Q4_K_M; llama.cpp server | **Decided (owner, 2026-12-08):** start with a local model (Ollama + Qwen3-8B, Qwen3-4B stress case) behind a pluggable model-adapter interface so any local or hosted model can be plugged in | comparability with the paper |
-| 15.13 | AGENT-HOOKS conformance | run the kit in M9 (if it runs on a non-Agent-Framework host); align by vocabulary only | try in M9; vocabulary-aligned regardless | the spec is beta (0.1.0b3) |
-| 15.14 | Hash canonicalisation | JCS (RFC 8785); sorted-keys JSON | JCS | matches AGENT-HOOKS `jcs-sha256` |
-| 15.15 | Receipt detail default | diff-aware; fixed notice | diff-aware in product, both as bench arms | evidence is mixed (Outcome Monitors null vs STFR hypothesis) |
-| 15.16 | Session leases in v1 | two fixed leases (`diagnose`, `change`); full task-scoped leases | two fixed leases; full leases in M9 | cuts prompts early without the lease DSL |
-| 15.17 | Gavel licence | keep Apache-2.0 (current `LICENSE`); switch to MIT (as STFR) | keep Apache-2.0; copied STFR files keep their MIT notice | Apache-2.0 adds a patent grant; either works with the STFR reuse |
+| 15.13 | AGENT-HOOKS conformance | run the kit in M9 (if it runs on a non-Agent-Framework host); align by vocabulary only | **Decided (owner, 2026-12-08): accepted default.** try in M9; vocabulary-aligned regardless | the spec is beta (0.1.0b3) |
+| 15.14 | Hash canonicalisation | JCS (RFC 8785); sorted-keys JSON | **Decided (owner, 2026-12-08): accepted default.** JCS | matches AGENT-HOOKS `jcs-sha256` |
+| 15.15 | Receipt detail default | diff-aware; fixed notice | **Decided (owner, 2026-12-08): accepted default.** diff-aware in product, both as bench arms | evidence is mixed (Outcome Monitors null vs STFR hypothesis) |
+| 15.16 | Session leases in v1 | two fixed leases (`diagnose`, `change`); full task-scoped leases | **Decided (owner, 2026-12-08): accepted default.** two fixed leases; full leases in M9 | cuts prompts early without the lease DSL |
+| 15.17 | Gavel licence | keep Apache-2.0 (current `LICENSE`); switch to MIT (as STFR) | **Decided (owner, 2026-12-08): accepted default.** keep Apache-2.0; copied STFR files keep their MIT notice | Apache-2.0 adds a patent grant; either works with the STFR reuse |
 | 15.18 | Paper output | extend STFR (v2); new paper on Gavel's bench | **Decided (owner, 2026-12-08):** new pre-registered paper on Gavel's bench, reusing STFR's methods | M5 design choices depend on it (splits, pre-registration timing) |
+| 15.19 | windows-admin-mcp version Gavel pins | upstream 1.1.0 plus Gavel guards; the owner's fork with fixes | **Decided (owner, 2026-12-08):** pin the owner's fork (branches with the fixes, by commit) until upstream merges them, then return to an upstream release | decides what WinSim mimics (M3) and what M4 wraps |
 
 ---
 
@@ -1470,8 +1589,11 @@ Each item has a proposed default so that work can start; the owner may overrule.
 | Small models gain nothing (STFR: Qwen3-4B null) | medium | medium | harness-side rollback does not need model repair skill; NLT and exposure measured, not assumed; escalation ladder to a frontier model |
 | Scope creep for a solo project | high | high | vertical slice first (M3); milestones gated by exit criteria; coding agent last |
 | Damage to a real machine | low with gates | very high | no real-machine mutations before M8; VM with snapshot revert; destructive tools always escalate; critical-target deny lists |
-| WinSim fidelity gap | medium | medium | recorded-trace conformance suite from the VM; real-VM validation per milestone |
+| WinSim fidelity gap (timing, recovery restarts, error text, confirmation TTL) | medium | high: M5 results would not transfer | blocking M4 conformance gate: ≥ 20 real traces per tool per condition; return text, timing distribution and state transitions must match before any M5 result is reported (11.4) |
 | PowerShell and encoding quirks (5.1 vs 7, code pages, stderr warnings) | high | medium | fixed scripts, `-EncodedCommand`, UTF-8 forcing, both PowerShell versions tested, non-ASCII fixture, verifier decides outcome even on error |
+| M8 re-plumbing turns into a rewrite | medium | high | `ChangeExecutor` seam from M3; one contract suite run against every implementation (4.11) |
+| Users learn a pre-M8 approval flow that later has no authority | medium | medium | pre-M8 approvals labelled development mode and VM only; real-machine mutations refused before M8 (4.7) |
+| A fuzzy argument repair re-targets a mutation | medium | high | semantic transforms on write/destructive tools always escalate with candidates; the human picks (4.4, 7.6) |
 | Replay nondeterminism makes live forks noisy | medium | low | exact replay serves recorded outputs; forks always paired with a noise-floor run (`arXiv:2606.15621`) |
 | Two-phase calling adds latency on local hardware | medium | low–medium | per-profile switch; measured in M6; constrained second phase is short |
 | In-process interceptors are not a security boundary | certain | medium | stated as a cooperative boundary; the Broker (M8, 10.5) enforces an admin-signed policy out of process and owns the approval prompt |
