@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from gavel.core.events import EventLog
-from gavel.core.render import load_system_prompt, render
+from gavel.core.render import SYSTEM_PROMPT_PATH, load_system_prompt, render
 from gavel.models.base import ToolSpec
 from gavel.models.profiles import load_profile
 
@@ -82,3 +82,8 @@ def test_non_ascii(tmp_path):
     log = _build(tmp_path, tool_text=text)
     r = render(log.events, PROFILE, TOOLS, log.blobs)
     assert r.request.messages[2].text == text
+
+
+def test_system_prompt_has_no_crlf():
+    raw = SYSTEM_PROMPT_PATH.read_bytes()
+    assert b"\r" not in raw
