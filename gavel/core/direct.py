@@ -29,8 +29,8 @@ class DirectToolRunner:
         return [self._run_one(c) for c in calls]
 
     def _run_one(self, c: ToolCallReq) -> ToolResult:
-        def res(text: str, is_error: bool) -> ToolResult:
-            return ToolResult(call_id=c.id, name=c.name, text=text, is_error=is_error)
+        def res(text: str, is_error: bool, actor: str = "harness") -> ToolResult:
+            return ToolResult(call_id=c.id, name=c.name, text=text, is_error=is_error, actor=actor)
 
         if c.parse_error is not None:
             return res(f"error: could not parse arguments: {c.parse_error}", True)
@@ -39,6 +39,6 @@ class DirectToolRunner:
             avail = ", ".join(sorted(self.tools))
             return res(f"error: unknown tool '{c.name}'. Available tools: {avail}", True)
         try:
-            return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False)
+            return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "server:toy")
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
-            return res(f"error: {type(exc).__name__}: {exc}", True)
+            return res(f"error: {type(exc).__name__}: {exc}", True, "server:toy")

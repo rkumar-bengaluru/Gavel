@@ -444,3 +444,47 @@ async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
     assert not res.is_error
     assert order[-2:] == [("sync", "tool.dispatched"), ("transport", "tool.dispatched")]
+
+
+# --- final review I4: a result names who acted ---------------------------------------------------
+
+
+async def test_result_actor_is_server_only_when_dispatched(tmp_path):
+    deny_r2 = G("deny", lambda c: Deny("nope") if c.name == "r2" else None)
+    p, _, _, t = make(tmp_path, [deny_r2])
+    results = await p.tool_batch(
+        [req("A", "r1", x=1), req("B", "r2", x=1), req("C", "ghost", x=1),
+         ToolCallReq(id="D", name="r1", args=None, raw_args="{", parse_error="bad")],
+        step_id="st",
+    )
+    assert [r.actor for r in results] == ["server:s", "harness", "harness", "harness"]
+    assert len(t.calls) == 1
+
+
+async def test_result_actor_server_when_transport_raises(tmp_path):
+    class Boom:
+        async def call(self, server, name, args):
+            raise RuntimeError("tool broke")
+
+    p, _, _, _ = make(tmp_path, transport=Boom())
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.is_error and res.actor == "server:s"
+
+
+async def test_result_actor_harness_for_cancel_refusal_and_wrap_substitute(tmp_path):
+    p, _, _, t = make(tmp_path, [G("approve", escalate_destructive)], [ApprovalDecision("reject", "h")])
+    results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
+    assert [r.actor for r in results] == ["harness", "harness"] and t.calls == []
+
+    class Swap(W):
+        async def around(self, ctx, call_next):
+            return await call_next(dataclasses.replace(ctx, tool=dataclasses.replace(ctx.tool, args={"x": 99})))
+
+    p, _, _, t = make(tmp_path / "b", [Swap("swap", 10)])
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.text == "error: args_mismatch" and res.actor == "harness"
+
+    # A wrap that answers without reaching the server did not make the server act.
+    p, _, _, t = make(tmp_path / "c", [W("sub", 10, substitute={"words": 3})])
+    [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
+    assert res.actor == "harness" and t.calls == []

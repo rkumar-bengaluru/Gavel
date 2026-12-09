@@ -170,7 +170,7 @@ async def run(
                 emit(
                     kinds.TOOL_RESULT,
                     {"call_id": r.call_id, "name": r.name, "text": r.text, "is_error": r.is_error},
-                    actor="server:toy",
+                    actor=r.actor,
                     step_id=step_id,
                     parent_seq=proposals.get(r.call_id),
                 )

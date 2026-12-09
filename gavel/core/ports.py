@@ -20,6 +20,8 @@ class ToolResult(BaseModel):
     name: str
     text: str
     is_error: bool
+    # Who produced the result (design 3.2): "server:<name>" when the call was dispatched, else "harness".
+    actor: str = "harness"
 
 
 class ModelCaller(Protocol):

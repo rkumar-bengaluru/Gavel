@@ -592,3 +592,32 @@ def test_budget_state_start_resets_clock(monkeypatch):
     state.start()
     now[0] = 149.0
     assert state.elapsed_ms() == 250
+
+
+# --- final review I4: tool.result actor ---------------------------------------------------------
+
+
+def test_tool_result_actor_harness_unless_dispatched_and_replays_equal(tmp_path, profile):
+    import asyncio
+
+    script = [
+        make_response(tool_calls=[call(1, name="ghost", args={}), call(2, args={"text": "a b"})]),
+        make_response(tool_calls=[call(3, parse_error="bad json")]),
+        make_response("done"),
+    ]
+    log = EventLog.create(tmp_path / "RUN1", "RUN1")
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    p = make_pipeline(log, FakeAdapter(profile, script), budgets, state, principal="user:t")
+    result = asyncio.run(
+        run(
+            "count", profile=profile, model=p, tools=p, log=log, principal="user:t",
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+        )
+    )
+    log.close()
+    assert result.status == "completed"
+    actors = [(e.payload["name"], e.actor) for e in log.events if e.kind == "tool.result"]
+    assert actors == [("ghost", "harness"), ("word_count", "server:toy"), ("word_count", "harness")]
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal is True, report.first_diff

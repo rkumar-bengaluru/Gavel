@@ -541,8 +541,8 @@ class Pipeline(ModelPathMixin):
     ) -> ToolResult:
         verdict, token, call, _ = decided
 
-        def res(text: str, is_error: bool) -> ToolResult:
-            return ToolResult(call_id=call.id, name=call.name, text=text, is_error=is_error)
+        def res(text: str, is_error: bool, actor: str = ACTOR) -> ToolResult:
+            return ToolResult(call_id=call.id, name=call.name, text=text, is_error=is_error, actor=actor)
 
         if isinstance(verdict, Deny):
             return res(verdict.model_message, True)
@@ -556,18 +556,32 @@ class Pipeline(ModelPathMixin):
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
             return res(f"error: not dispatched ({type(verdict).__name__})", True)
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
+        start = len(self.log.events)
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
         except DispatchRefused as exc:
             return res(f"error: {exc.reason}", True)
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
-            return res(f"error: {type(exc).__name__}: {exc}", True)
+            return res(f"error: {type(exc).__name__}: {exc}", True, self._result_actor(start, call))
+        actor = self._result_actor(start, call)
         if outcome.status in ("error", "not_executed"):
-            return res(f"error: {outcome.error or outcome.status}", True)
+            return res(f"error: {outcome.error or outcome.status}", True, actor)
         try:
-            return res(_dumps(outcome.raw_result), False)
+            return res(_dumps(outcome.raw_result), False, actor)
         except (TypeError, ValueError) as exc:
-            return res(f"error: result not serialisable: {type(exc).__name__}", True)
+            return res(f"error: result not serialisable: {type(exc).__name__}", True, actor)
+
+    def _result_actor(self, start: int, call: ToolCall) -> str:
+        """The server acted iff the log recorded this call's tool.dispatched since `start` (the Dispatcher
+        live, ReplayWrap's re-record in replay); anything else is the harness's own result (design 3.2)."""
+        for e in self.log.events[start:]:
+            if (
+                e.kind == kinds.TOOL_DISPATCHED
+                and e.payload.get("args_hash") == call.args_hash
+                and e.payload.get("tool", call.name) == call.name
+            ):
+                return f"server:{call.manifest.server}"
+        return ACTOR
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
