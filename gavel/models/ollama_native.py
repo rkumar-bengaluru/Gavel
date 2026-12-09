@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 
 import httpx
 
+from gavel.models._util import parse_tool_call
 from gavel.models.base import (
     ModelRequest,
     ModelResponse,
@@ -131,15 +131,4 @@ class OllamaNative:
     def _parse_call(i: int, tc: dict) -> ToolCallReq:
         fn = tc.get("function") or {}
         name, args = fn.get("name", ""), fn.get("arguments", {})
-        cid = f"call_{i}"
-        if isinstance(args, str):
-            try:
-                parsed = json.loads(args)
-            except json.JSONDecodeError as e:
-                return ToolCallReq(id=cid, name=name, args=None, raw_args=args, parse_error=str(e))
-            if not isinstance(parsed, dict):
-                return ToolCallReq(
-                    id=cid, name=name, args=None, raw_args=args, parse_error="arguments not an object"
-                )
-            return ToolCallReq(id=cid, name=name, args=parsed)
-        return ToolCallReq(id=cid, name=name, args=args if isinstance(args, dict) else {})
+        return parse_tool_call(f"call_{i}", name, args)

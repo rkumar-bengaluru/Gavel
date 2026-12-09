@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+
+import httpx
+import openai
+
+from gavel.models._util import parse_tool_call
+from gavel.models.base import (
+    ModelRequest,
+    ModelResponse,
+    ModelUnavailable,
+    Usage,
+)
+from gavel.models.profiles import ModelProfile
+
+STOP_REASONS = {"stop": "end_turn", "length": "max_tokens"}
+
+
+class OpenAICompat:
+    def __init__(self, profile: ModelProfile, *, http_client: httpx.AsyncClient | None = None) -> None:
+        self.profile = profile
+        self.client = openai.AsyncOpenAI(
+            base_url=profile.base_url,
+            api_key=os.environ.get("OPENAI_API_KEY", "not-needed"),
+            http_client=http_client,
+            max_retries=2,
+        )
+
+    def build_payload(self, req: ModelRequest) -> dict:
+        messages: list[dict] = [{"role": "system", "content": req.system}]
+        for m in req.messages:
+            if m.role == "assistant":
+                msg: dict = {"role": "assistant", "content": m.text}
+                if m.tool_calls:
+                    msg["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.args, ensure_ascii=False)
+                                if tc.args is not None
+                                else (tc.raw_args if tc.raw_args is not None else "{}"),
+                            },
+                        }
+                        for tc in m.tool_calls
+                    ]
+                messages.append(msg)
+            elif m.role == "tool":
+                messages.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": m.text})
+            else:
+                messages.append({"role": "user", "content": m.text})
+        payload: dict = {"model": self.profile.model, "messages": messages}
+        payload.update({k: v for k, v in req.sampling.items() if k != "seed"})
+        if req.seed is not None:
+            payload["seed"] = req.seed
+        payload["max_tokens"] = req.max_tokens
+        if req.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {"name": t.name, "description": t.description, "parameters": t.input_schema},
+                }
+                for t in req.tools
+            ]
+        return payload
+
+    async def complete(self, req: ModelRequest) -> ModelResponse:
+        payload = self.build_payload(req)
+        t0 = time.perf_counter()
+        try:
+            resp = await self.client.chat.completions.create(**payload)
+        except (openai.APIConnectionError, openai.NotFoundError, openai.APITimeoutError) as e:
+            raise ModelUnavailable(
+                f"OpenAI-compatible server at {self.profile.base_url} unavailable "
+                f"for model {self.profile.model}: {e!r}"
+            ) from e
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        choice = resp.choices[0]
+        msg = choice.message
+        calls = tuple(
+            parse_tool_call(tc.id, tc.function.name, tc.function.arguments)
+            for tc in (msg.tool_calls or [])
+            if tc.type == "function"
+        )
+        u = resp.usage
+        details = getattr(u, "prompt_tokens_details", None) if u else None
+        usage = Usage(
+            input=u.prompt_tokens if u else 0,
+            output=u.completion_tokens if u else 0,
+            cached_input=(details.cached_tokens or 0) if details else 0,
+        )
+        finish = choice.finish_reason
+        return ModelResponse(
+            text=msg.content or "",
+            tool_calls=calls,
+            usage=usage,
+            latency_ms=latency_ms,
+            provider_request_id=resp.id,
+            stop_reason="tool_use" if calls else STOP_REASONS.get(finish, finish),
+            model=resp.model or self.profile.model,
+            provider_blocks=None,
+            raw=resp.model_dump(),
+        )
