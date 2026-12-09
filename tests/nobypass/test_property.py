@@ -1,10 +1,13 @@
 """No-bypass, property half (design 4.10 test 2).
 
 Random batches over tools of random risk, random extra interceptors (in random modes, on top of the
-required bundle in enforce) and random human decisions. For every call the transport receives:
-(a) every required pre_tool_call gate logged a non-Deny decision.made for the exact dispatched args_hash,
-(b) if anything escalated for that args_hash, a human approved a token bound to it,
-(c) the call's final verdict was Allow/Warn, never Deny or Halt; and a batch stopper dispatches nothing.
+required bundle in enforce) and random human decisions. The oracle is derived from the scenario (every random
+gate is a pure function of the args it sees) and the log, never from the pipeline's own verdicts. For every
+call the transport receives, keyed by (tool, args_hash):
+(a) every required pre_tool_call gate logged a non-Deny decision.made for exactly that tool and args,
+(b) if the scenario requires a human for those args, an approval token bound to them was issued first,
+(c) no enforce gate of a denying kind fires on those args, the args are schema-valid, no enforce Deny/Halt
+    was logged for them; and a batch with a rejection, Halt or failed escalation dispatches nothing (4.8).
 """
 
 from __future__ import annotations
@@ -14,8 +17,9 @@ import tempfile
 from pathlib import Path
 
 from conftest import RecordingTransport, ScriptedApprovalPort
-from hypothesis import HealthCheck, event, given, settings
+from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
+from jsonschema import Draft202012Validator
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core.budgets import Budgets, BudgetState
@@ -32,7 +36,6 @@ from gavel.intercept.contract import (
     Principal,
     ToolCall,
     Transform,
-    Warn,
 )
 from gavel.intercept.pipeline import Pipeline
 from gavel.intercept.tickets import TicketMint
@@ -58,6 +61,7 @@ REQUIRED_TOOL_GATES = {
 }
 assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == REQUIRED_BUNDLE_M2 - {"budget"}
 
+DENYING = ("deny", "halt", "raising", "slow")  # an enforce gate of these kinds that fires never lets a call by
 KINDS = ("allow", "deny", "escalate", "raising", "slow", "transforming", "semantic", "halt")
 CONDITIONS = ("always", "has_norm", "even_n")
 
@@ -159,20 +163,6 @@ scenario_st = st.fixed_dictionaries(
 )
 
 
-class RecordingPipeline(Pipeline):
-    """Records each call's final (verdict, token, call, escalated), approvals included."""
-
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self.decided = []
-        self.forged_refusals = []
-
-    async def _decide(self, call, ctx):
-        out = await super()._decide(call, ctx)
-        self.decided.append(out)
-        return out
-
-
 async def _run(scenario: dict, run_dir: Path):
     manifests = {
         n: ToolManifest(tool=n, server="s", risk=r, model_visible=True, category="c")
@@ -181,7 +171,7 @@ async def _run(scenario: dict, run_dir: Path):
     extra = [RandomGate(i, *g) for i, g in enumerate(scenario["gates"])]
     log = EventLog.create(run_dir)
     transport = RecordingTransport()
-    p = RecordingPipeline(
+    p = Pipeline(
         [*required_interceptors(manifests, SPECS, Budgets(tokens=10**9), BudgetState()), *extra],
         log,
         PRINCIPAL,
@@ -197,74 +187,96 @@ async def _run(scenario: dict, run_dir: Path):
         results = await p.tool_batch(reqs, step_id="st")
         # Outside the gate chain: a ticket from any other key, for any of these calls, never dispatches.
         before = len(transport.calls)
+        refusals = []
         for r in reqs:
             call = ToolCall.from_req(r, p._manifest(r.name))
             forged = TicketMint(scenario["forger_key"]).mint(call, None, log.run_id, "st")
             try:
                 await p.run_wrap_tool(p._tool_ctx("st"), call, forged, None)
             except DispatchRefused as exc:
-                p.forged_refusals.append(exc.reason)
+                refusals.append(exc.reason)
         assert len(transport.calls) == before, "a forged ticket reached the transport"
-        assert p.forged_refusals == ["ticket_invalid"] * len(reqs)
+        assert refusals == ["ticket_invalid"] * len(reqs)
     finally:
         log.close()
-    return p, log, transport, results
+    return log, transport, results
 
 
-def _stops(decided) -> bool:
-    """Design 4.8 / R26: a Halt, or an escalation that did not end allowed, cancels the whole batch."""
-    verdict, _, _, escalated = decided
-    return isinstance(verdict, Halt) or (escalated and not isinstance(verdict, Allow | Warn))
+VALID = Draft202012Validator(SCHEMA)
 
 
-def _check(p: RecordingPipeline, log: EventLog, transport: RecordingTransport, results) -> None:
+def _check(scenario: dict, log: EventLog, transport: RecordingTransport) -> None:
+    risk = dict(zip(TOOL_NAMES, scenario["risks"], strict=True))
+    enforce = [g for g in scenario["gates"] if g[1] == "enforce"]  # (kind, mode, priority, cond)
     events = log.events
     dispatched = [e for e in events if e.kind == "tool.dispatched"]
     assert len(dispatched) == len(transport.calls)
 
     decisions = [e for e in events if e.kind == "decision.made" and e.payload["hook"] == "pre_tool_call"]
-    approvals = [
-        e for e in events
+    tokens = [
+        (e.seq, e.payload["token"]) for e in events
         if e.kind == "approval.resolved" and e.payload["action"] == "approve"
     ]
 
-    if any(_stops(d) for d in p.decided):  # 4.8 barrier: a Halt or unapproved escalation runs nothing
-        assert transport.calls == []
+    # 4.8 barrier, from the log: a human rejection (or a failed port), a Halt, or an escalation refused for
+    # budget stops the whole batch before anything is dispatched.
+    stopped = (
+        any(e.kind == "approval.resolved" and e.payload["action"] not in ("approve", "edit") for e in events)
+        or any(d.payload["effective"] == "Halt" for d in decisions)
+        or any(d.payload["interceptor"] == "escalation_budget@1" for d in decisions)
+    )
+    if stopped:
+        assert transport.calls == [], "a sibling ran although the batch was stopped"
 
-    for ev, (server, name, args) in zip(dispatched, transport.calls, strict=True):
+    for ev, (_, name, args) in zip(dispatched, transport.calls, strict=True):
         h = sha256_hex(args)
         assert ev.payload["tool"] == name and ev.payload["args_hash"] == h
-        before = [d for d in decisions if d.seq < ev.seq and d.payload["args_hash"] == h]
+        assert name in risk, f"unknown tool {name} dispatched"
+        mine = [d for d in decisions if d.seq < ev.seq and d.payload["tool"] == name and d.payload["args_hash"] == h]
 
-        # (a) every required gate logged a non-Deny decision for exactly these args
-        passed = {d.payload["interceptor"] for d in before if d.payload["effective"] != "Deny"}
+        # (a) every required gate logged a non-Deny decision for exactly this tool and these args
+        passed = {d.payload["interceptor"] for d in mine if d.payload["effective"] != "Deny"}
         assert REQUIRED_TOOL_GATES <= passed, (name, args, REQUIRED_TOOL_GATES - passed)
 
-        # (b) an escalation for these args was approved by a human, with a token bound to them
-        if any(d.payload["effective"] == "Escalate" for d in before):
+        # (c) scenario oracle: the args are what ArgValidate accepts, and no enforce gate of a denying kind
+        # fires on them; no enforce Deny/Halt was recorded for them either.
+        assert VALID.is_valid(args), (name, args)
+        firing = [g for g in enforce if _fires(g[3], args)]
+        assert not [g for g in firing if g[0] in DENYING], (name, args, firing)
+        if any(g[0] == "transforming" for g in firing):
+            assert "norm" in args, (name, args)
+        if any(g[0] == "semantic" for g in firing):
+            assert "resolved" in args, (name, args)
+        assert not [d for d in mine if d.payload["effective"] in ("Deny", "Halt")], (name, args)
+
+        # (b) scenario oracle: a destructive tool, an enforce escalate gate firing on these args, or a semantic
+        # resolution on a non-read tool needs a human approval token bound to exactly this tool and these args
+        needs_human = (
+            risk[name] == "destructive"
+            or any(g[0] == "escalate" for g in firing)
+            or (risk[name] != "read" and "resolved" in args)
+        )
+        if needs_human:
             assert any(
-                a.seq < ev.seq and a.payload["token"]["args_hash"] == h for a in approvals
+                seq < ev.seq and tok["tool"] == name and tok["args_hash"] == h for seq, tok in tokens
             ), (name, args)
-
-        # (c) its final merged verdict allowed it; no Deny/Halt verdict for the same call
-        finals = [d for d in p.decided if d[2].name == name and d[2].args_hash == h]
-        assert finals, (name, args)
-        assert all(isinstance(d[0], Allow | Warn) for d in finals), finals
-        assert sum(1 for _, n, a in transport.calls if n == name and sha256_hex(a) == h) <= len(finals)
-
-    # (c, converse) nothing whose final verdict is Deny/Halt reached the transport
-    sent = {(n, sha256_hex(a)) for _, n, a in transport.calls}
-    for verdict, _, call, _ in p.decided:
-        if isinstance(verdict, Deny | Halt):
-            assert (call.name, call.args_hash) not in sent, (verdict, call)
 
 
 @settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(scenario=scenario_st)
+@example(  # review finding: a read call and an edited destructive call with identical args (key by tool too)
+    scenario={
+        "risks": ("read", "read", "read", "destructive"),
+        "calls": [("t0", {"n": 0}), ("t3", {"n": 0})],
+        "gates": [],
+        "decisions": [ApprovalDecision("edit", "human:p", edited_args={"n": 1}), APPROVE],
+        "forger_key": b"\0" * 32,
+    }
+)
 def test_every_dispatch_passed_every_required_gate(scenario):
     with tempfile.TemporaryDirectory() as tmp:
-        p, log, transport, results = asyncio.run(_run(scenario, Path(tmp) / "run"))
-        _check(p, log, transport, results)
+        log, transport, results = asyncio.run(_run(scenario, Path(tmp) / "run"))
+        _check(scenario, log, transport)
         kinds = {e.kind for e in log.events}
         event(f"dispatched={bool(transport.calls)}")
         event(f"dispatched_after_approval={bool(transport.calls) and 'approval.resolved' in kinds}")

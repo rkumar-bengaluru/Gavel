@@ -90,7 +90,7 @@ class Dispatcher:
         if self._emit is not None:
             await self._emit(event)
 
-    async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None) -> None:
+    async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None, tool: str) -> None:
         await self._append(
             kinds.DECISION_MADE,
             {
@@ -102,6 +102,7 @@ class Dispatcher:
                 "mode": "enforce",
                 "effective": "Deny",
                 "args_hash": args_hash,
+                "tool": tool,
             },
             ticket,
         )
@@ -148,7 +149,7 @@ class Dispatcher:
             args_hash = None
         reason = self._check(ticket, call, token, args_hash)
         if reason is not None:
-            await self._refuse(reason, ticket, args_hash)
+            await self._refuse(reason, ticket, args_hash, call.name)
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)

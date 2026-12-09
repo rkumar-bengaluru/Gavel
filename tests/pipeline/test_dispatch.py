@@ -405,3 +405,18 @@ async def test_wrap_swapping_args_refused(tmp_path):
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert e.value.reason == "args_mismatch" and t.calls == []
+
+
+async def test_decision_made_carries_tool_name(tmp_path):
+    """Gate, floor and dispatcher decisions name the tool, so a log reader can key by (tool, args_hash)."""
+    deny_w = G("deny", lambda c: Deny("nope") if c.name == "w" else None)
+    p, log, _, _ = make(tmp_path, [deny_w])
+    await p.tool_batch([req("A", "w", x=1), req("B", "mystery", x=1), req("C", "r1", x=1)], step_id="st")
+    call = make_call(x=2)
+    forged = TicketMint(b"k" * 32).mint(call, None, log.run_id, "st")
+    with pytest.raises(DispatchRefused):
+        await p.run_wrap_tool(make_ctx(), call, forged, None)
+    made = [(e.payload["interceptor"], e.payload["tool"]) for e in log.events if e.kind == "decision.made"]
+    assert ("deny@1", "w") in made and ("deny@1", "r1") in made
+    assert ("pipeline_floor@1", "mystery") in made
+    assert made[-1] == ("dispatch@1", "w")

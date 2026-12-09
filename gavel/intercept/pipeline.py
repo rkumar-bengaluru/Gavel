@@ -246,6 +246,7 @@ class Pipeline(ModelPathMixin):
                     "mode": i.mode,
                     "effective": "Abstain" if applied is None else type(applied).__name__,
                     "args_hash": ctx.tool.args_hash if ctx.tool else None,
+                    "tool": ctx.tool.name if ctx.tool else None,
                 },
                 ctx=ctx,
                 blobs=blobs,
@@ -326,7 +327,7 @@ class Pipeline(ModelPathMixin):
             if not isinstance(sem_args, dict):
                 return Deny("invalid_semantic_transform"), None, call
         if self.escalations_requested >= self.max_escalations:
-            await self._append_deny("escalation_budget@1", "escalation_budget", call.args_hash, ctx)
+            await self._append_deny("escalation_budget@1", "escalation_budget", call.args_hash, ctx, call.name)
             return Deny("escalation_budget"), None, call
         self.escalations_requested += 1
         card = build_card(call, escalations)
@@ -516,7 +517,7 @@ class Pipeline(ModelPathMixin):
         return dec.verdict, None, dec.call, False
 
     async def _append_deny(
-        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext
+        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None
     ) -> None:
         """decision.made for a Deny the harness itself makes (not a configured interceptor)."""
         await self.append(
@@ -530,6 +531,7 @@ class Pipeline(ModelPathMixin):
                 "mode": "enforce",
                 "effective": "Deny",
                 "args_hash": args_hash,
+                "tool": tool,
             },
             ctx=ctx,
         )
@@ -578,7 +580,7 @@ class Pipeline(ModelPathMixin):
         seen: dict[tuple[str, str, str], int] = {}
         for n, req in enumerate(calls):
             if req.parse_error is not None:
-                await self._append_deny("parse@1", "parse_error", None, ctx)
+                await self._append_deny("parse@1", "parse_error", None, ctx, req.name)
                 results[n] = ToolResult(
                     call_id=req.id,
                     name=req.name,
@@ -589,14 +591,14 @@ class Pipeline(ModelPathMixin):
             try:
                 call = ToolCall.from_req(req, self._manifest(req.name))
             except ValueError as exc:  # args that JCS cannot hash cannot be bound to a ticket
-                await self._append_deny("parse@1", "unhashable_args", None, ctx)
+                await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name)
                 results[n] = ToolResult(
                     call_id=req.id, name=req.name, text=f"error: invalid arguments: {exc}", is_error=True
                 )
                 continue
             if not call.manifest.model_visible or call.manifest.server == "unknown":
                 # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
-                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx)
+                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name)
                 results[n] = ToolResult(
                     call_id=req.id, name=req.name, text=f"Tool '{req.name}' is not available.", is_error=True
                 )
