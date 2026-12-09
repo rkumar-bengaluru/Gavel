@@ -6,20 +6,21 @@ import dataclasses
 import pytest
 from conftest import FakeAdapter, make_response
 
+from gavel.core.budgets import Budgets
 from gavel.core.direct import DirectModelCaller, DirectToolRunner
 from gavel.core.events import EventLog
 from gavel.core.loop import run
-from gavel.models.base import ToolCallReq
+from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.replay.exact import FidelityReport, ReplayDivergence, replay_exact
 from gavel.tools import TOOLS
 
 
-def record(run_dir):
+def record(run_dir, final=None, budgets=None, status="completed"):
     profile = load_profile("qwen3-8b")
     log = EventLog.create(run_dir, "RUN1")
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
-    adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), make_response("three words")])
+    adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), final or make_response("three words")])
     result = asyncio.run(
         run(
             "count",
@@ -29,9 +30,10 @@ def record(run_dir):
             log=log,
             principal="user:t",
             extra_fingerprint={"profile_name": "qwen3-8b"},
+            budgets=budgets,
         )
     )
-    assert result.status == "completed"
+    assert result.status == status
     log.close()
     return run_dir
 
@@ -68,3 +70,23 @@ def test_replay_detects_render_change(tmp_path, monkeypatch):
     with pytest.raises(ReplayDivergence) as ei:
         replay_exact(run_dir, tmp_path / "out")
     assert ei.value.step == 1
+
+
+@pytest.mark.parametrize(
+    ("final", "status"),
+    [
+        (ModelUnavailable("ollama down: 503"), "errored"),
+        (ModelRefused("no"), "refused"),
+        (KeyboardInterrupt(), "interrupted"),
+    ],
+)
+def test_replay_run_ending_in_model_call(tmp_path, final, status):
+    run_dir = record(tmp_path / "RUN1", final=final, status=status)
+    report = replay_exact(run_dir, tmp_path / "out")
+    assert report.equal is True, report.first_diff
+
+
+def test_replay_budget_wall_not_replayable(tmp_path):
+    run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
+    with pytest.raises(ReplayDivergence, match="not exactly replayable"):
+        replay_exact(run_dir, tmp_path / "out")

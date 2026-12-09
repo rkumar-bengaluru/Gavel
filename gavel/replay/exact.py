@@ -16,7 +16,7 @@ from gavel.core.events import Event, EventLog, read_events
 from gavel.core.loop import run
 from gavel.core.ports import ToolResult
 from gavel.core.ulid import new_ulid
-from gavel.models.base import ModelRequest, ModelResponse, ToolCallReq, ToolSpec, request_hash
+from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, ToolCallReq, ToolSpec, request_hash
 from gavel.models.profiles import load_profile, profile_hash
 from gavel.tools import TOOLS
 
@@ -42,19 +42,36 @@ class ReplayModelCaller:
         self._responses = [e.blobs["response"] for e in recorded if e.kind == kinds.MODEL_RESPONSE]
         self._blobs = blobs
         self._k = 0
+        self._finished = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), None)
         self.divergence: ReplayDivergence | None = None
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         k = self._k
         self._k += 1
         got = request_hash(req)
-        if k >= len(self._responses):
-            self.divergence = ReplayDivergence(k + 1, "no recorded response", got)
-        elif got != self._hashes[k]:
-            self.divergence = ReplayDivergence(k + 1, self._hashes[k], got)
-        if self.divergence is not None:
+        if k >= len(self._hashes) or got != self._hashes[k]:
+            expected = self._hashes[k] if k < len(self._hashes) else "no recorded request"
+            self.divergence = ReplayDivergence(k + 1, expected, got)
             raise self.divergence
+        if k >= len(self._responses):
+            self._reproduce_outcome(k, got)
         return ModelResponse.model_validate(self._blobs.get_json(self._responses[k]))
+
+
+    def _reproduce_outcome(self, k: int, got: str) -> None:
+        """The recorded run ended inside this model call: raise what the live call raised."""
+        fin = self._finished or {}
+        status = fin.get("status")
+        if fin.get("steps") == k + 1:
+            if status == "interrupted":
+                raise KeyboardInterrupt
+            if status == "refused":
+                raise ModelRefused("recorded refusal")
+            if status == "errored" and isinstance(fin.get("error"), str):
+                name, _, msg = fin["error"].partition(": ")
+                raise type(name, (Exception,), {})(msg)
+        self.divergence = ReplayDivergence(k + 1, "no recorded response", got)
+        raise self.divergence
 
 
 class ReplayToolRunner:
@@ -131,6 +148,9 @@ def replay_exact(run_dir: Path, out_dir: Path) -> FidelityReport:
     started = next(e for e in recorded if e.kind == kinds.RUN_STARTED)
     fp = started.payload["fingerprint"]
     task = next(e for e in recorded if e.kind == kinds.INPUT_RECEIVED).payload["text"]
+    fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
+    if fin.get("reason") == "budget:wall":
+        raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     profile = load_profile(fp["profile_name"])
     if profile_hash(profile) != fp["profile_hash"]:
         raise ReplayDivergence(0, fp["profile_hash"], profile_hash(profile))
