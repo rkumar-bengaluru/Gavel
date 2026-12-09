@@ -17,7 +17,7 @@ from gavel.core.loop import run
 from gavel.core.ulid import new_ulid
 from gavel.intercept.builtin.replay import ReplayDivergence, ReplayWrap
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import ApprovalCard, Principal
+from gavel.intercept.contract import ApprovalCard, Interceptor, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
 from gavel.tools import MANIFESTS, TOOLS
@@ -90,7 +90,8 @@ def compare_events(recorded: Sequence[Event], replayed: Sequence[Event]) -> Fide
     return FidelityReport(True, None, len(recorded))
 
 
-def replay_exact(run_dir: Path, out_dir: Path) -> FidelityReport:
+def replay_exact(run_dir: Path, out_dir: Path, *, extra_interceptors: Sequence[Interceptor] = ()) -> FidelityReport:
+    """Replay through the default `gavel run` pipeline; extra_interceptors adds any the run was recorded with."""
     run_dir = Path(run_dir)
     recorded, warning = read_events(run_dir / "events.jsonl")
     if not recorded:
@@ -115,7 +116,7 @@ def replay_exact(run_dir: Path, out_dir: Path) -> FidelityReport:
     # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
     # innermost layer would raise. The tool functions are registered but never reached (ReplayWrap substitutes).
     pipeline = Pipeline(
-        [*required_interceptors(MANIFESTS, specs, budgets, state), wrap],
+        [*required_interceptors(MANIFESTS, specs, budgets, state), *extra_interceptors, wrap],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
         approvals,

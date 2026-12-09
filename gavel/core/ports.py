@@ -35,9 +35,10 @@ class ToolRunner(Protocol):
 class PipelineHalted(Exception):
     """A gate at a model or lifecycle hook stopped the run; the loop finishes with status "halted"."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, response: ModelResponse | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.response = response  # set when post_model_call halted: the loop still records it
 
 
 @runtime_checkable
@@ -56,3 +57,5 @@ class Lifecycle(Protocol):
     async def output(self, text: str) -> str: ...
 
     async def agent_shutdown(self) -> None: ...
+
+    def interceptors_fingerprint(self) -> list[dict]: ...

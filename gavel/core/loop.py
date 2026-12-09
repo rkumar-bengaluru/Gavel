@@ -52,7 +52,10 @@ async def run(
 
     async def done(status: Status, final: str | None = None, **extra: Any) -> RunResult:
         if life is not None:
-            await life.agent_shutdown()
+            try:
+                await life.agent_shutdown()
+            except Exception as exc:  # noqa: BLE001 - the log is always sealed with run.finished
+                return finish("errored", error=f"{type(exc).__name__}: {exc}")
         return finish(status, final, **extra)
 
     def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:
@@ -70,7 +73,7 @@ async def run(
         "sampling": profile.sampling,
         "profile_hash": profile_hash(profile),
         "tool_def_hashes": tool_hashes,
-        "interceptors": [],
+        "interceptors": life.interceptors_fingerprint() if life is not None else [],
     } | (extra_fingerprint or {})
     emit(kinds.RUN_STARTED, {"fingerprint": collect_fingerprint(fp_extra)})
     emit(kinds.PROMPT_PINNED, {"id": "v1", "sha256": prompt_sha})
@@ -81,6 +84,10 @@ async def run(
             task = await life.input(task)
         except PipelineHalted as exc:
             return await done("halted", reason=exc.reason)
+        except Exception as exc:
+            if log.last is not None and log.last.kind == kinds.RUN_FINISHED:
+                raise  # refused to start (BundleMissing): the pipeline already sealed the log
+            return await done("errored", error=f"{type(exc).__name__}: {exc}")
     emit(kinds.INPUT_RECEIVED, {"text": task})
 
     try:
@@ -124,6 +131,13 @@ async def run(
                 resp = await model(rendered.request, step_id=step_id)
             except ModelRefused:
                 return await done("refused")
+            except PipelineHalted as exc:
+                if exc.response is None:
+                    raise
+                # post_model_call halted: the response was produced, so it is recorded before finishing.
+                _record_response(emit, log, profile, exc.response, model_actor, step_id)
+                state.tokens_used += exc.response.usage.input + exc.response.usage.output
+                return await done("halted", reason=exc.reason)
             _record_response(emit, log, profile, resp, model_actor, step_id)
             state.tokens_used += resp.usage.input + resp.usage.output
             if resp.stop_reason == "refusal":
@@ -176,11 +190,7 @@ async def run(
         except OSError:
             return RunResult("interrupted", None, state.steps)
     except Exception as exc:  # noqa: BLE001 - any failure ends the run without an answer (§4.5)
-        error = f"{type(exc).__name__}: {exc}"
-        try:
-            return await done("errored", error=error)
-        except Exception:  # noqa: BLE001 - a failing shutdown must not hide the original error
-            return finish("errored", error=error)
+        return await done("errored", error=f"{type(exc).__name__}: {exc}")
 
 
 def _put(log: EventLog, obj: ModelRequest | ModelResponse) -> str:

@@ -78,6 +78,18 @@ class ModelPathMixin:
         await self._gate_or_halt(Hook.OUTPUT, attrs={"text": text})
         return text
 
+    def interceptors_fingerprint(self) -> list[dict]:
+        """The active interceptors for run.started (design 3.5); policy-neutral wraps are left out so a
+        replay's fingerprint equals the live one."""
+        from gavel.intercept.pipeline import POLICY_NEUTRAL
+
+        rows = [
+            {"id": i.id, "version": i.version, "mode": i.mode, "kind": str(i.kind), "priority": i.priority}
+            for i in self.interceptors
+            if i.id not in POLICY_NEUTRAL
+        ]
+        return sorted(rows, key=lambda r: (r["id"], r["version"]))
+
     async def agent_shutdown(self) -> None:
         await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
 
@@ -93,7 +105,7 @@ class ModelPathMixin:
         post = dataclasses.replace(ctx, model_response=resp.model_dump(mode="json"))
         stop = _stop_verdict(await self.run_gates(Hook.POST_MODEL_CALL, post))
         if stop is not None:
-            raise PipelineHalted(stop.reason)
+            raise PipelineHalted(stop.reason, response=resp)  # the loop records the response, then halts
         return resp
 
     async def run_wrap_model(self, ctx: InterceptContext, req: ModelRequest) -> ModelResponse:

@@ -460,3 +460,105 @@ def test_cli_cache_uses_model_cache_wrap(tmp_path, monkeypatch, capsys):
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", "runs", "--cache", "t"]) == 0
     assert capsys.readouterr().out.rstrip().endswith("from model")
     assert len(first.requests) == 1 and second.requests == []
+
+
+# --- fix round 1 (R29) -----------------------------------------------------------------------
+
+
+def test_post_model_halt_records_response_and_replays(tmp_path, profile):
+    import asyncio
+
+    def gate():
+        return Gate("post_stop", Hook.POST_MODEL_CALL, Deny("bad_output"))
+
+    log = EventLog.create(tmp_path / "rec", "RUN1")
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    adapter = FakeAdapter(profile, [make_response("leaked")])
+    p = make_pipeline(log, adapter, budgets, state, extra=[gate()], principal="user:t")
+    result = asyncio.run(
+        run(
+            "count", profile=profile, model=p, tools=p, log=log, principal="user:t",
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+        )
+    )
+    log.close()
+    assert result.status == "halted"
+    ks = kinds(log)
+    assert ks[-2:] == ["model.response", "run.finished"]
+    assert log.events[-1].payload["reason"] == "bad_output"
+    assert "response" in log.events[-2].blobs
+    report = replay_exact(tmp_path / "rec", tmp_path / "out", extra_interceptors=[gate()])
+    assert report.equal is True, report.first_diff
+
+
+async def test_startup_exception_seals_log(tmp_path, profile, monkeypatch):
+    async def boom(self):
+        raise RuntimeError("startup broke")
+
+    monkeypatch.setattr(Pipeline, "agent_startup", boom)
+    result, log, adapter = await go(tmp_path, profile, [make_response("x")], "pipeline")
+    assert result.status == "errored"
+    assert log.events[-1].kind == "run.finished"
+    assert log.events[-1].payload["error"] == "RuntimeError: startup broke"
+    assert adapter.requests == []
+    check_log(log)
+
+
+async def test_input_exception_seals_log(tmp_path, profile, monkeypatch):
+    async def boom(self, task):
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(Pipeline, "input", boom)
+    result, log, _ = await go(tmp_path, profile, [make_response("x")], "pipeline")
+    assert result.status == "errored"
+    assert log.events[-1].payload["error"] == "ValueError: bad input"
+    check_log(log)
+
+
+async def test_shutdown_exception_after_halt_seals_log(tmp_path, profile, monkeypatch):
+    async def boom(self):
+        raise RuntimeError("shutdown broke")
+
+    monkeypatch.setattr(Pipeline, "agent_shutdown", boom)
+    g = Gate("stuck", Hook.LOOP_TICK, Halt("stuck"))
+    result, log, _ = await go(tmp_path, profile, [make_response("x")], "pipeline", extra=[g])
+    assert result.status == "errored"
+    assert log.events[-1].kind == "run.finished"
+    assert log.events[-1].payload["error"] == "RuntimeError: shutdown broke"
+    check_log(log)
+
+
+async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
+    w = ReplayWrap([], None)
+    _, log, _ = await go(tmp_path / "p", profile, [make_response("x")], "pipeline", extra=[w])
+    fp = log.events[0].payload["fingerprint"]
+    expected = sorted(
+        (
+            {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
+            for i, k, pr in [
+                ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
+                ("approval_gate", "gate", 90), ("budget", "gate", 10),
+            ]
+        ),
+        key=lambda d: (d["id"], d["version"]),
+    )
+    assert fp["interceptors"] == expected  # ReplayWrap is policy-neutral, so live and replay match
+    _, dlog, _ = await go(tmp_path / "d", profile, [make_response("x")], "direct")
+    assert dlog.events[0].payload["fingerprint"]["interceptors"] == []
+
+
+async def test_replay_wrap_keeps_first_divergence():
+    from gavel.intercept.builtin.replay import ReplayDivergence
+    from gavel.intercept.contract import InterceptContext
+
+    w = ReplayWrap([], None)
+    ctx = InterceptContext(
+        hook=Hook.WRAP_MODEL, run_id="r", step_id="step-1", seq=0, mode="replay",
+        principal=Principal("u", "h", "standard", "s"), actor="harness", on_behalf_of="u",
+        model_request={"a": 1}, attrs={"run_mode": "replay"},
+    )
+    for _ in range(2):
+        with pytest.raises(ReplayDivergence):
+            await w.around(ctx, None)
+    assert w.divergence is not None and w.divergence.step == 1

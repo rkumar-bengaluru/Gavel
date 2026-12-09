@@ -78,9 +78,11 @@ class ReplayWrap:
         self.divergence: ReplayDivergence | None = None
 
     def _diverge(self, step: int, expected: Any, got: Any) -> ReplayDivergence:
-        # The loop turns exceptions into status "errored"; replay_exact re-raises the stored divergence.
-        self.divergence = ReplayDivergence(step, expected, got)
-        return self.divergence
+        # The loop turns exceptions into status "errored"; replay_exact re-raises the FIRST divergence.
+        div = ReplayDivergence(step, expected, got)
+        if self.divergence is None:
+            self.divergence = div
+        return div
 
     async def around(
         self, ctx: InterceptContext, call_next: Callable[[InterceptContext], Awaitable[Any]]
