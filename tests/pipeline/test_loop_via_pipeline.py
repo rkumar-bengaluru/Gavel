@@ -562,3 +562,33 @@ async def test_replay_wrap_keeps_first_divergence():
         with pytest.raises(ReplayDivergence):
             await w.around(ctx, None)
     assert w.divergence is not None and w.divergence.step == 1
+
+
+# --- final review I2: the wall-clock budget starts at run start -------------------------------
+
+
+async def test_wall_clock_starts_at_run_started_not_state_construction(tmp_path, profile):
+    import time
+
+    # A BudgetState built 1000 s before the run (a slow adapter import, a pipeline build) charges nothing.
+    state = BudgetState(started=time.monotonic() - 1000)
+    budgets = Budgets(tokens=profile.token_budget, wall_s=500)
+    log = EventLog.create(tmp_path / "run")
+    p = make_pipeline(log, FakeAdapter(profile, [make_response("ok")]), budgets, state)
+    result = await run(
+        "t", profile=profile, model=p, tools=p, log=log, principal="tester", budgets=budgets, budget_state=state
+    )
+    log.close()
+    assert result.status == "completed"
+    (tick,) = [e for e in log.events if e.kind == "budget.tick"]
+    assert tick.payload["elapsed_ms"] < 60_000
+
+
+def test_budget_state_start_resets_clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("gavel.core.budgets.time.monotonic", lambda: now[0])
+    state = BudgetState()
+    now[0] = 148.75  # the 48.75 s the reviewer measured before run.started
+    state.start()
+    now[0] = 149.0
+    assert state.elapsed_ms() == 250

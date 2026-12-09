@@ -75,7 +75,9 @@ async def run(
         "tool_def_hashes": tool_hashes,
         "interceptors": life.interceptors_fingerprint() if life is not None else [],
     } | (extra_fingerprint or {})
-    emit(kinds.RUN_STARTED, {"fingerprint": collect_fingerprint(fp_extra)})
+    fingerprint = collect_fingerprint(fp_extra)
+    state.start()  # the wall budget measures the run, not harness setup (adapter import, pipeline build)
+    emit(kinds.RUN_STARTED, {"fingerprint": fingerprint})
     emit(kinds.PROMPT_PINNED, {"id": "v1", "sha256": prompt_sha})
     emit(kinds.TOOLS_LISTED, {"tool_def_hashes": tool_hashes})
     if life is not None:

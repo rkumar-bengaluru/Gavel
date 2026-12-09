@@ -21,6 +21,10 @@ class BudgetState:
     tokens_used: int = 0
     parse_streak: int = 0
 
+    def start(self) -> None:
+        """Start the wall clock. The loop calls this just before run.started, so setup is not charged."""
+        self.started = time.monotonic()
+
     def elapsed_ms(self) -> int:
         return int((time.monotonic() - self.started) * 1000)
 
