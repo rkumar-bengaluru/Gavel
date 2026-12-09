@@ -329,7 +329,10 @@ class Finding:                                       # replaces STFR's bool trig
 #   Allow()
 #   Warn(finding: Finding | None, note: str)
 #   Deny(reason: str, model_message: str)            # becomes an MCP isError result for the model
-#   Escalate(reason: str, card: ApprovalCard)        # a deny that a human can lift
+#   Escalate(reason: str, card: ApprovalCard | None = None) # a deny that a human can lift
+#     amendment (ruling R19, M2): card is optional; the Pipeline builds the card (approval/cards.py) from
+#     the call and every escalation's reason, and an Escalate carries a card only to add a preview
+#     (a semantic transform's transformed_args).
 #   Transform(patch: list[dict], reason: str)        # RFC 6902 patch over $target (args or result)
 #   Substitute(result: dict, reason: str)            # skip execution (replay, mock, cache)
 #   Retry(after_s: float, max_attempts: int, reason: str)
