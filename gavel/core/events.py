@@ -107,6 +107,8 @@ def _scan(path: Path) -> tuple[list[Event], VerifyReport]:
         raw = Path(path).read_bytes()
     except OSError as exc:
         return events, VerifyReport("broken", 0, 0, f"cannot read log: {exc}")
+    if not raw:
+        return events, VerifyReport("truncated", 0, None, "empty log")
     lines = raw.split(b"\n")
     tail = lines.pop()  # bytes after the last newline (b"" when the file ends cleanly)
 
