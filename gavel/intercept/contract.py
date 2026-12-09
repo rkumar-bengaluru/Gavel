@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from gavel.core.canon import sha256_hex
 
@@ -13,6 +14,10 @@ if TYPE_CHECKING:
     from gavel.core.events import Event, EventLog
     from gavel.models.base import ToolCallReq
     from gavel.tools.manifest import ToolManifest
+
+
+# Interceptors without a timeout_s attribute use this (pipeline: getattr(i, "timeout_s", DEFAULT_TIMEOUT_S)).
+DEFAULT_TIMEOUT_S = 5.0
 
 
 class Hook(StrEnum):
@@ -32,6 +37,7 @@ class Hook(StrEnum):
 
 class Kind(StrEnum):
     GATE = "gate"
+    TRANSFORM = "transform"
     WRAP = "wrap"
     OBSERVER = "observer"
 
@@ -80,7 +86,7 @@ class ApprovalToken:
 
 @dataclass(frozen=True, slots=True)
 class Allow:
-    reason: str = ""
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +107,7 @@ class Deny:
 
 @dataclass(frozen=True, slots=True)
 class Escalate:
+    # card is optional: gates return Escalate(reason) and the pipeline builds the card in resolve_escalation.
     reason: str
     card: ApprovalCard | None = None
 
@@ -115,15 +122,15 @@ class Transform:
 
 @dataclass(frozen=True, slots=True)
 class Substitute:
-    value: Any
+    result: dict
     reason: str
 
 
 @dataclass(frozen=True, slots=True)
 class Retry:
-    reason: str
     after_s: float = 0.0
     max_attempts: int = 1
+    reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +158,8 @@ def merge(verdicts: Iterable[Verdict | None]) -> Verdict:
     for v in verdicts:
         if v is None:
             continue
+        if type(v) not in SEVERITY:
+            raise TypeError(f"invalid verdict: {v!r}")
         if best is None or SEVERITY[type(v)] > SEVERITY[type(best)]:
             best = v
     return best if best is not None else Allow()
@@ -167,6 +176,7 @@ class Principal:
 @dataclass(frozen=True, slots=True)
 class ToolCall:
     id: str
+    server: str
     name: str
     args: dict
     args_hash: str
@@ -175,9 +185,10 @@ class ToolCall:
 
     @classmethod
     def from_req(cls, req: ToolCallReq, manifest: ToolManifest) -> ToolCall:
-        args = dict(req.args or {})
+        args = copy.deepcopy(dict(req.args or {}))
         return cls(
             id=req.id,
+            server=manifest.server,
             name=req.name,
             args=args,
             args_hash=sha256_hex(args),
@@ -217,7 +228,7 @@ class ToolOutcome:
 
 class Interceptor(Protocol):
     id: str
-    version: int
+    version: str
     kind: Kind
     hooks: frozenset[Hook]
     priority: int
@@ -226,18 +237,20 @@ class Interceptor(Protocol):
     timeout_s: float  # default 5.0 for gates
 
 
+@runtime_checkable
 class Gate(Interceptor, Protocol):
-    async def evaluate(self, hook: Hook, ctx: InterceptContext) -> Verdict | None: ...
+    async def evaluate(self, ctx: InterceptContext) -> Verdict | None: ...
 
 
+@runtime_checkable
 class Wrap(Interceptor, Protocol):
     async def around(
         self,
-        hook: Hook,
         ctx: InterceptContext,
         call_next: Callable[[InterceptContext], Awaitable[ToolOutcome]],
     ) -> ToolOutcome: ...
 
 
+@runtime_checkable
 class Observer(Interceptor, Protocol):
-    async def notify(self, event: Event) -> None: ...
+    async def on_event(self, event: Event) -> None: ...

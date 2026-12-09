@@ -5,19 +5,24 @@ import pytest
 
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import (
+    DEFAULT_TIMEOUT_S,
     SEVERITY,
     Allow,
     Deny,
     Escalate,
+    Gate,
     Halt,
     Hook,
     InterceptContext,
+    Kind,
+    Observer,
     Principal,
     Retry,
     Substitute,
     ToolCall,
     Transform,
     Warn,
+    Wrap,
     merge,
 )
 from gavel.models.base import ToolCallReq
@@ -31,7 +36,7 @@ def _make(cls):
         Deny: lambda: Deny(reason="r"),
         Escalate: lambda: Escalate(reason="r"),
         Transform: lambda: Transform(patch=[], reason="r"),
-        Substitute: lambda: Substitute(value={}, reason="r"),
+        Substitute: lambda: Substitute(result={}, reason="r"),
         Retry: lambda: Retry(reason="r"),
         Halt: lambda: Halt(reason="r"),
     }[cls]()
@@ -84,3 +89,31 @@ def test_frozen():
         ctx.seq = 1
     with pytest.raises(dataclasses.FrozenInstanceError):
         Allow().x = 1
+
+
+def test_tool_call_server_and_deepcopy():
+    m = ToolManifest(tool="t", server="srv", risk="read", model_visible=True, category="c")
+    args = {"a": {"b": [1]}}
+    tc = ToolCall.from_req(ToolCallReq(id="c", name="t", args=args), m)
+    assert tc.server == "srv"
+    args["a"]["b"].append(2)
+    assert tc.args == {"a": {"b": [1]}}
+
+
+def test_merge_invalid_verdict_raises():
+    with pytest.raises(TypeError, match="invalid verdict"):
+        merge([Allow(), "deny"])
+
+
+def test_values_and_defaults():
+    assert Hook.TOOLS_LIST == "gavel.tools_list" and Hook.PRE_TOOL_CALL == "pre_tool_call"
+    assert Kind.TRANSFORM == "transform"
+    r = Retry(reason="x")
+    assert (r.after_s, r.max_attempts) == (0.0, 1)
+    t = Transform(patch=[], reason="x")
+    assert t.semantic is False and t.target == "args"
+    assert DEFAULT_TIMEOUT_S == 5.0
+    assert Allow.__dataclass_fields__ == {}
+    assert Escalate(reason="x").card is None
+    for proto in (Gate, Wrap, Observer):
+        assert getattr(proto, "_is_runtime_protocol", False)
