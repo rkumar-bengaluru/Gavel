@@ -5,6 +5,6 @@ base_url: null
 sampling: {}
 max_tokens: 16000
 num_ctx: null
-token_budget: 2000000
+token_budget: 100000
 tool_format: native
 fallbacks: default
