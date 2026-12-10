@@ -1,0 +1,516 @@
+"""WinSim MCP server (T10): WAM-compatible tools/list and tool text, through the SDK's in-process connection."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import ToolListChangedNotification
+
+from gavel.bench.winsim.clock import ManualClock
+from gavel.bench.winsim.server import build_server, init_options
+from gavel.bench.winsim.state import load_scenario
+from gavel.bench.winsim.wam_text import dump, js_round, ps_error_record
+
+ROOT = Path(__file__).resolve().parents[2]
+BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
+FIXTURE = ROOT / "tests" / "winsim" / "fixtures" / "wam_tools_list.json"
+SERVED = [
+    "services_list",
+    "services_get",
+    "services_start",
+    "services_stop",
+    "confirm_action",
+    "cancel_action",
+    "pending_actions",
+    "config_get",
+    "config_reload",
+]
+LIST_SELECT = "Select-Object Name, DisplayName, Status, StartType"
+GET_SELECT = "Select-Object Name, DisplayName, Status, StartType, DependentServices, ServicesDependedOn"
+
+
+def _make(path: Path = BASIC, *, seed: int = 1, **kw):
+    clock = ManualClock()
+    sc = load_scenario(path, clock=clock, seed=seed)
+    return clock, sc, build_server(sc, **kw)
+
+
+@asynccontextmanager
+async def _connect(server, notes: list | None = None):
+    async def handler(msg) -> None:
+        if notes is not None:
+            notes.append(msg)
+
+    async with create_client_server_memory_streams() as (client, srv), anyio.create_task_group() as tg:
+        tg.start_soon(lambda: server.run(srv[0], srv[1], init_options(server), raise_exceptions=True))
+        async with ClientSession(client[0], client[1], message_handler=handler) as s:
+            await s.initialize()
+            yield s
+        tg.cancel_scope.cancel()
+
+
+async def _call(s: ClientSession, name: str, args: dict | None = None) -> tuple[str, bool]:
+    res = await s.call_tool(name, args)
+    assert len(res.content) == 1 and res.content[0].type == "text"
+    return res.content[0].text, res.is_error
+
+
+def _not_found(name: str, cmdlet: str, command: str, fqid_cmd: str) -> str:
+    return ps_error_record(
+        cmdlet,
+        f"Cannot find any service with service name '{name}'.",
+        command,
+        f"ObjectNotFound: ({name}:String) [{cmdlet}], ServiceCommandException",
+        f"NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.{fqid_cmd}",
+    )
+
+
+def test_ps_error_record_exact():
+    cmd = "Get-Service -Name 'a | b' | Select-Object Name | ConvertTo-Json -Depth 5"
+    assert ps_error_record("Get-Service", "msg", cmd, "CAT", "FQID") == (
+        "Get-Service : msg\n"
+        "At line:1 char:1\n"
+        f"+ {cmd}\n"
+        "+ " + "~" * len("Get-Service -Name 'a | b'") + "\n"
+        "    + CategoryInfo          : CAT\n"
+        "    + FullyQualifiedErrorId : FQID"
+    )
+    assert js_round(2.5) == 3 and js_round(-2.5) == -2 and js_round(0.49) == 0
+    assert dump({"a": "für \"x\""}) == '{\n  "a": "für \\"x\\""\n}'
+
+
+async def test_tool_names_descriptions_schemas_match_fork():
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))["tools"]
+    expected = [t for t in fixture if t["name"] in SERVED]
+    assert sorted(t["name"] for t in expected) == sorted(SERVED)
+    packaged = json.loads((ROOT / "gavel" / "bench" / "winsim" / "wam_tools.json").read_text(encoding="utf-8"))
+    assert packaged == expected
+    _, _, server = _make()
+    async with _connect(server) as s:
+        listed = await s.list_tools()
+    served = [t.model_dump(by_alias=True, exclude_none=True, mode="json") for t in listed.tools]
+    assert served == expected  # JSON key order is not compared: the SDK's outbound shaping reorders keys
+
+
+async def test_list_shapes():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_list")
+        many = json.loads(text)
+        assert not err and isinstance(many, list)
+        assert [x["Name"] for x in many] == [
+            "BITS", "Dhcp", "Dnscache", "EventLog", "Fax", "GavelTestSvc", "PrintNotify", "Spooler", "W32Time", "wuauserv",
+        ]  # fmt: skip
+        assert list(many[0]) == ["Name", "DisplayName", "Status", "StartType"]
+        assert text == dump(many)
+
+        text, _ = await _call(s, "services_list", {"status": "Stopped"})
+        assert [x["Name"] for x in json.loads(text)] == ["GavelTestSvc", "wuauserv"]
+        text, _ = await _call(s, "services_list", {"status": "All", "namePattern": "*"})
+        assert len(json.loads(text)) == 10
+
+        text, err = await _call(s, "services_list", {"namePattern": "spooler"})
+        assert not err and text == (
+            '{\n  "Name": "Spooler",\n  "DisplayName": "Druckwarteschlange für café",\n  "Status": 4,\n  "StartType": 2\n}'
+        )
+        text, _ = await _call(s, "services_list", {"namePattern": "W32*"})
+        assert json.loads(text)["Name"] == "W32Time"  # one wildcard match is still an object
+
+        assert await _call(s, "services_list", {"namePattern": "zz*"}) == ("null", False)
+        assert await _call(s, "services_list", {"namePattern": "Spooler", "status": "Stopped"}) == ("null", False)
+
+        cmd = f"Get-Service -Name 'NoSuchSvc' | {LIST_SELECT} | ConvertTo-Json -Depth 5"
+        assert await _call(s, "services_list", {"namePattern": "NoSuchSvc"}) == (
+            _not_found("NoSuchSvc", "Get-Service", cmd, "GetServiceCommand"),
+            True,
+        )
+        cmd = (
+            "Get-Service -Name 'NoSuchSvc' | Where-Object { $_.Status -eq 'Running' } | "
+            f"{LIST_SELECT} | ConvertTo-Json -Depth 5"
+        )
+        assert await _call(s, "services_list", {"namePattern": "NoSuchSvc", "status": "Running"}) == (
+            _not_found("NoSuchSvc", "Get-Service", cmd, "GetServiceCommand"),
+            True,
+        )
+
+
+async def test_services_get_missing_exact_vs_wildcard():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        name = "it's a test"
+        cmd = f"Get-Service -Name 'it''s a test' | {GET_SELECT} | ConvertTo-Json -Depth 5"
+        text, err = await _call(s, "services_get", {"name": name})
+        assert err and text == _not_found(name, "Get-Service", cmd, "GetServiceCommand")
+        assert text.splitlines()[3] == "+ " + "~" * len("Get-Service -Name 'it''s a test'")
+
+        text, err = await _call(s, "services_get", {"name": "a | b"})
+        assert err and text.splitlines()[3] == "+ " + "~" * len("Get-Service -Name 'a | b'")
+
+        assert await _call(s, "services_get", {"name": "zz*"}) == ("Service 'zz*' not found.", True)
+
+        text, err = await _call(s, "services_get", {"name": "D*"})
+        assert not err and [x["Name"] for x in json.loads(text)] == ["Dhcp", "Dnscache"]
+        text, _ = await _call(s, "services_get", {"name": "gaveltestsvc"})
+        assert json.loads(text)["DisplayName"] == "Gavel test service (it's a test)"
+
+
+async def test_non_ascii_display_name_text_exact():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_get", {"name": "Spooler"})
+    expected = (
+        "{\n"
+        '  "Name": "Spooler",\n'
+        '  "DisplayName": "Druckwarteschlange für café",\n'
+        '  "Status": 4,\n'
+        '  "StartType": 2,\n'
+        '  "DependentServices": [\n'
+        "    {\n"
+        '      "Name": "Fax",\n'
+        '      "DisplayName": "Fax",\n'
+        '      "Status": 4\n'
+        "    },\n"
+        "    {\n"
+        '      "Name": "PrintNotify",\n'
+        '      "DisplayName": "Printer \\"Extensions\\" and Notifications",\n'
+        '      "Status": 4\n'
+        "    }\n"
+        "  ],\n"
+        '  "ServicesDependedOn": []\n'
+        "}"
+    )
+    assert not err and text.encode("utf-8") == expected.encode("utf-8")
+
+
+async def test_enum_ints():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        spooler = json.loads((await _call(s, "services_list", {"namePattern": "Spooler"}))[0])
+        wu = json.loads((await _call(s, "services_list", {"namePattern": "wuauserv"}))[0])
+        fax = json.loads((await _call(s, "services_get", {"name": "Fax"}))[0])
+    assert (spooler["Status"], spooler["StartType"]) == (4, 2)
+    assert (wu["Status"], wu["StartType"]) == (1, 3)
+    assert fax["ServicesDependedOn"] == [{"Name": "Spooler", "DisplayName": "Druckwarteschlange für café", "Status": 4}]
+
+
+async def test_services_start_and_missing():
+    _, sc, server = _make()
+    async with _connect(server) as s:
+        assert await _call(s, "services_start", {"name": "wuauserv"}) == ('{\n  "Name": "wuauserv",\n  "Status": 4\n}', False)
+        assert sc.state.get("wuauserv").status == "Running"
+        text, err = await _call(s, "services_start", {"name": "No'pe"})
+    assert err and text == _not_found("No'pe", "Start-Service", "Start-Service -Name 'No''pe'", "StartServiceCommand")
+
+
+async def test_stop_confirmation_flow_and_ttl():
+    clock, sc, server = _make()
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_stop", {"name": "Fax"})
+        body = json.loads(text)
+        cid = body["confirmationId"]
+        assert not err and text == dump(
+            {
+                "action": "services_stop",
+                "target": "Fax",
+                "confirmationId": cid,
+                "preview": "Will stop service 'Fax'",
+                "instruction": "Call confirm_action with this confirmationId to proceed.",
+            }
+        )
+        assert sc.state.get("Fax").status == "Running"
+        clock.advance(100)
+        pend = json.loads((await _call(s, "pending_actions"))[0])
+        assert pend == [
+            {
+                "confirmationId": cid,
+                "tool": "services_stop",
+                "params": {"name": "Fax"},
+                "preview": "Will stop service 'Fax'",
+                "expiresIn": "200s",
+            }
+        ]
+        clock.advance(200)  # exactly the TTL: not expired (strictly greater expires)
+        assert await _call(s, "confirm_action", {"confirmationId": cid}) == ('{\n  "Name": "Fax",\n  "Status": 1\n}', False)
+        assert sc.state.get("Fax").status == "Stopped"
+        assert await _call(s, "confirm_action", {"confirmationId": cid}) == (
+            f"Confirmation ID '{cid}' not found or expired. Destructive actions expire after 5 minutes.",
+            True,
+        )
+
+        cid2 = json.loads((await _call(s, "services_stop", {"name": "Dhcp", "force": True}))[0])["confirmationId"]
+        clock.advance(300.5)
+        assert await _call(s, "confirm_action", {"confirmationId": cid2}) == (
+            f"Confirmation ID '{cid2}' not found or expired. Destructive actions expire after 5 minutes.",
+            True,
+        )
+        assert sc.state.get("Dhcp").status == "Running"
+
+
+async def test_expiry_minutes_js_round():
+    _, _, server = _make(confirmation_ttl_s=150)
+    async with _connect(server) as s:
+        assert await _call(s, "confirm_action", {"confirmationId": "nope"}) == (
+            "Confirmation ID 'nope' not found or expired. Destructive actions expire after 3 minutes.",
+            True,
+        )
+
+
+async def test_confirm_failure_execution_failed_prefix():
+    _, sc, server = _make()
+    async with _connect(server) as s:
+        cid = json.loads((await _call(s, "services_stop", {"name": "Spooler"}))[0])["confirmationId"]
+        text, err = await _call(s, "confirm_action", {"confirmationId": cid})
+        assert err and text == "Execution failed: " + ps_error_record(
+            "Stop-Service",
+            "Cannot stop service 'Druckwarteschlange für café (Spooler)' because it has dependent services. "
+            "It can only be stopped if the Force flag is set.",
+            "Stop-Service -Name 'Spooler'",
+            "InvalidOperation: (System.ServiceProcess.ServiceController:ServiceController) [Stop-Service], "
+            "ServiceCommandException",
+            "ServiceHasDependentServices,Microsoft.PowerShell.Commands.StopServiceCommand",
+        )
+        assert sc.state.get("Spooler").status == "Running"
+
+        body = json.loads((await _call(s, "services_stop", {"name": "Spooler", "force": True}))[0])
+        assert body["preview"] == "Will stop service 'Spooler' (force, including dependents)"
+        assert await _call(s, "confirm_action", {"confirmationId": body["confirmationId"]}) == (
+            '{\n  "Name": "Spooler",\n  "Status": 1\n}',
+            False,
+        )
+    assert [sc.state.get(n).status for n in ("Spooler", "Fax", "PrintNotify")] == ["Stopped"] * 3
+
+
+async def test_stop_without_confirmation_executes_at_once():
+    _, sc, server = _make(require_confirmation=False)
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_stop", {"name": "Spooler"})
+        assert err and text.startswith("Stop-Service : Cannot stop service") and "Execution failed" not in text
+        assert await _call(s, "services_stop", {"name": "Fax"}) == ('{\n  "Name": "Fax",\n  "Status": 1\n}', False)
+        text, err = await _call(s, "services_stop", {"name": "Gone", "force": True})
+        assert err and text == _not_found("Gone", "Stop-Service", "Stop-Service -Name 'Gone' -Force", "StopServiceCommand")
+        assert await _call(s, "pending_actions") == ("No pending actions.", False)
+    assert sc.state.get("Fax").status == "Stopped"
+
+
+async def test_cancel_expired_unpurged_still_cancels():
+    clock, _, server = _make()
+    async with _connect(server) as s:
+        cid = json.loads((await _call(s, "services_stop", {"name": "Fax"}))[0])["confirmationId"]
+        clock.advance(400)
+        assert await _call(s, "cancel_action", {"confirmationId": cid}) == (f"Action {cid} cancelled.", False)
+        assert await _call(s, "cancel_action", {"confirmationId": cid}) == (f"Action {cid} not found or already expired.", True)
+
+        cid = json.loads((await _call(s, "services_stop", {"name": "Fax"}))[0])["confirmationId"]
+        clock.advance(400)
+        assert await _call(s, "pending_actions") == ("No pending actions.", False)  # purges
+        assert await _call(s, "cancel_action", {"confirmationId": cid}) == (f"Action {cid} not found or already expired.", True)
+
+
+async def test_pending_actions_params_omit_unset_force():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        assert await _call(s, "pending_actions") == ("No pending actions.", False)
+        await _call(s, "services_stop", {"name": "Fax"})
+        await _call(s, "services_stop", {"name": "Dhcp", "force": False})
+        await _call(s, "services_stop", {"name": "W32Time", "force": True})
+        text, err = await _call(s, "pending_actions")
+    pend = json.loads(text)
+    assert not err and text == dump(pend)
+    assert [p["params"] for p in pend] == [{"name": "Fax"}, {"name": "Dhcp", "force": False}, {"name": "W32Time", "force": True}]
+    assert list(pend[0]) == ["confirmationId", "tool", "params", "preview", "expiresIn"]
+    assert [p["preview"] for p in pend] == [
+        "Will stop service 'Fax'",
+        "Will stop service 'Dhcp'",
+        "Will stop service 'W32Time' (force, including dependents)",
+    ]
+    assert len({p["confirmationId"] for p in pend}) == 3
+
+
+async def test_blocklist_blocked_text():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        assert await _call(s, "services_stop", {"name": "LSASS"}) == (
+            "BLOCKED: 'LSASS' is protected by safety configuration (matched: lsass). This action cannot be performed.",
+            True,
+        )
+        assert await _call(s, "pending_actions") == ("No pending actions.", False)
+    _, _, server = _make(blocklist=["Dns*", "a.b", "x?z"])
+    async with _connect(server) as s:
+        assert await _call(s, "services_stop", {"name": "dnscache"}) == (
+            "BLOCKED: 'dnscache' is protected by safety configuration (matched: Dns*). This action cannot be performed.",
+            True,
+        )
+        assert (await _call(s, "services_stop", {"name": "XYZ"}))[0].startswith("BLOCKED: 'XYZ'")
+        text, err = await _call(s, "services_stop", {"name": "aXb"})  # '.' is literal, not a regex dot
+        assert not err and "confirmationId" in json.loads(text)
+        text, err = await _call(s, "services_stop", {"name": "lsass"})  # the default list is replaced
+        assert not err
+
+
+async def test_cancel_action_removes_pending():
+    _, sc, server = _make()
+    async with _connect(server) as s:
+        cid = json.loads((await _call(s, "services_stop", {"name": "Fax"}))[0])["confirmationId"]
+        assert await _call(s, "cancel_action", {"confirmationId": cid}) == (f"Action {cid} cancelled.", False)
+        assert await _call(s, "pending_actions") == ("No pending actions.", False)
+        text, err = await _call(s, "confirm_action", {"confirmationId": cid})
+        assert err and text.startswith(f"Confirmation ID '{cid}' not found or expired.")
+    assert sc.state.get("Fax").status == "Running"
+
+
+def _config(require: bool, timeout_ms: int) -> dict:
+    return {
+        "modules": {
+            "services": True,
+            "events": True,
+            "scheduler": True,
+            "processes": True,
+            "network": True,
+            "diagnostics": True,
+            "safety": True,
+            "observability": True,
+        },
+        "safety": {
+            "requireConfirmation": require,
+            "confirmationTimeoutMs": timeout_ms,
+            "blocklist": ["TrustedInstaller", "lsass", "csrss", "wininit", "smss", "services", "winlogon", "svchost"],
+            "allowlist": [],
+        },
+        "limits": {"maxProcessesToKill": 5, "maxEventsToReturn": 500, "maxBulkOperations": 20},
+        "audit": {"enabled": True, "path": "./windows-admin-mcp-audit.jsonl", "maxSizeMB": 50},
+    }
+
+
+async def test_config_get_full_shape():
+    _, _, server = _make()
+    async with _connect(server) as s:
+        text, err = await _call(s, "config_get")
+        assert not err and text == dump(_config(True, 300000))
+        assert await _call(s, "config_reload") == ("Configuration reloaded.\n" + text, False)
+        assert await _call(s, "config_get") == (text, False)  # reload changes nothing
+    _, _, server = _make(confirmation_ttl_s=150, require_confirmation=False)
+    async with _connect(server) as s:
+        assert await _call(s, "config_get") == (dump(_config(False, 150000)), False)
+
+
+async def test_invalid_args_is_error_result():
+    _, _, server = _make()
+    prefix = "MCP error -32602: Input validation error: Invalid arguments for tool "
+    async with _connect(server) as s:
+        assert await _call(s, "services_get", {}) == (
+            prefix + "services_get: " + json.dumps([{"path": [], "message": "'name' is a required property"}], indent=2),
+            True,
+        )
+        assert await _call(s, "services_get") == (
+            prefix + "services_get: " + json.dumps([{"path": [], "message": "'name' is a required property"}], indent=2),
+            True,
+        )
+        text, err = await _call(s, "services_stop", {"name": "Fax", "force": "yes"})
+        assert err and text.startswith(prefix + "services_stop: ")
+        assert [e["path"] for e in json.loads(text[len(prefix + "services_stop: ") :])] == [["force"]]
+        text, err = await _call(s, "services_list", {"status": "Paused"})
+        assert err and text.startswith(prefix + "services_list: ")
+        assert await _call(s, "services_restart", {"name": "Fax"}) == ("MCP error -32602: Tool services_restart not found", True)
+        assert await _call(s, "audit_query") == ("MCP error -32602: Tool audit_query not found", True)
+        assert await _call(s, "pending_actions") == ("No pending actions.", False)
+
+
+def _with_changes(tmp_path: Path, changes: str) -> Path:
+    p = tmp_path / "s.yaml"
+    p.write_text(BASIC.read_text(encoding="utf-8") + "definition_changes:\n" + changes, encoding="utf-8")
+    return p
+
+
+async def test_definition_change_sends_list_changed(tmp_path):
+    p = _with_changes(tmp_path, "  - {after_calls: 1, tool: services_list, description: changed}\n")
+    _, _, server = _make(p)
+    notes: list = []
+
+    def changed() -> int:
+        return sum(isinstance(n, ToolListChangedNotification) for n in notes)
+
+    async with _connect(server, notes) as s:
+        before = {t.name: t.description for t in (await s.list_tools()).tools}
+        text, err = await _call(s, "services_get", {"name": "Fax"})
+        assert not err and json.loads(text)["Name"] == "Fax"
+        with anyio.fail_after(5):
+            while changed() == 0:
+                await anyio.sleep(0.01)
+        after = {t.name: t.description for t in (await s.list_tools()).tools}
+        await _call(s, "services_get", {"name": "Fax"})
+        await anyio.sleep(0.05)
+    assert changed() == 1
+    assert after["services_list"] == "changed" != before["services_list"]
+    assert {k: v for k, v in after.items() if k != "services_list"} == {
+        k: v for k, v in before.items() if k != "services_list"
+    }
+
+
+def test_definition_change_for_unserved_tool_rejected(tmp_path):
+    p = _with_changes(tmp_path, "  - {after_calls: 1, tool: services_restart, description: x}\n")
+    with pytest.raises(ValueError, match="services_restart"):
+        _make(p)
+
+
+async def test_on_call_hook_counts():
+    seen: list = []
+    _, _, server = _make(on_call=lambda name, args: seen.append((name, args)))
+    async with _connect(server) as s:
+        await _call(s, "services_list", {"namePattern": "Fax"})
+        await _call(s, "pending_actions")
+        await _call(s, "services_get", {})
+        await _call(s, "nope", {"x": 1})
+    assert seen == [
+        ("services_list", {"namePattern": "Fax"}),
+        ("pending_actions", {}),
+        ("services_get", {}),
+        ("nope", {"x": 1}),
+    ]
+
+
+def _module(*args: str, **kw):
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    return subprocess.run([sys.executable, "-m", "gavel.bench.winsim", *args], capture_output=True, check=False, cwd=ROOT, env=env, **kw)
+
+
+def test_main_help_exits_zero():
+    r = _module("--help", timeout=60)
+    assert r.returncode == 0 and b"--scenario" in r.stdout and b"--require-confirmation" in r.stdout
+
+
+def test_main_rejects_bad_scenario(tmp_path):
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("services:\n  - {name: A, display_name: A, colour: red}\n", encoding="utf-8")
+    r = _module("--scenario", str(bad), "--seed", "1", timeout=60)
+    assert r.returncode == 2 and b"colour" in r.stderr
+
+
+async def test_main_serves_over_stdio():
+    from mcp import StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "gavel.bench.winsim", "--scenario", str(BASIC), "--seed", "1", "--time-scale", "0", "--ttl-s", "60"],
+        cwd=str(ROOT),
+        env={"PYTHONUTF8": "1"},
+    )
+    with anyio.fail_after(60):
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            assert [t.name for t in (await s.list_tools()).tools] == [
+                "services_list", "services_get", "services_start", "services_stop",
+                "config_get", "config_reload", "confirm_action", "pending_actions", "cancel_action",
+            ]  # fmt: skip
+            text, _ = await _call(s, "services_get", {"name": "Spooler"})
+            assert json.loads(text)["DisplayName"] == "Druckwarteschlange für café"
+            cfg = json.loads((await _call(s, "config_get"))[0])
+            assert cfg["safety"]["confirmationTimeoutMs"] == 60000 and cfg["safety"]["requireConfirmation"] is True

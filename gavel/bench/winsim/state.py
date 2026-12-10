@@ -9,7 +9,7 @@ import hashlib
 import random
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +37,15 @@ class UnknownService(SimError):
             cmdlet=cmdlet,
             message=f"Cannot find any service with service name '{name}'.",  # fidelity: unconfirmed (M4 traces)
             category=f"ObjectNotFound: ({name}:String) [{cmdlet}], ServiceCommandException",  # fidelity: unconfirmed (M4 traces)
-            fqid="NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.GetServiceCommand",  # fidelity: unconfirmed (M4 traces)
+            # e.g. Start-Service -> StartServiceCommand. fidelity: unconfirmed (M4 traces)
+            fqid=f"NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.{cmdlet.replace('-', '')}Command",
         )
         self.name = name
+
+
+# A scenario starts every service settled; pending states only arise from start and stop.
+STATUSES = ("Running", "Stopped")
+START_MODES = ("Boot", "System", "Automatic", "Manual", "Disabled")
 
 
 @dataclass
@@ -112,6 +118,10 @@ class WinSimState:
 
         for key in self._services:
             visit(key, [])
+
+    @property
+    def clock(self) -> SimClock:
+        return self._clock
 
     def get(self, name: str) -> Service | None:
         return self._services.get(name.lower())
@@ -221,9 +231,82 @@ class Scenario:
     sha256: str
 
 
+class ScenarioError(ValueError):
+    """A scenario file that does not match the schema load_scenario accepts."""
+
+
+def _number(where: str, key: str, v: Any, *, lo: float = 0.0, hi: float | None = None) -> None:
+    if isinstance(v, bool) or not isinstance(v, int | float) or v < lo or (hi is not None and v > hi):
+        bound = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        raise ScenarioError(f"{where}: {key} must be a number {bound}, got {v!r}")
+
+
+def _check_keys(where: str, d: Any, allowed: set[str], required: set[str]) -> None:
+    if not isinstance(d, dict):
+        raise ScenarioError(f"{where}: expected a mapping, got {type(d).__name__}")
+    unknown = sorted(set(d) - allowed)
+    if unknown:
+        raise ScenarioError(f"{where}: unknown keys {unknown}")
+    missing = sorted(required - set(d))
+    if missing:
+        raise ScenarioError(f"{where}: missing keys {missing}")
+
+
+_SERVICE_KEYS = {f.name for f in fields(Service)} - {"dependents"}  # dependents are derived, never written
+
+
+def _check_service(where: str, d: Any) -> None:
+    _check_keys(where, d, _SERVICE_KEYS, {"name", "display_name"})
+    for key in ("name", "display_name"):
+        if not isinstance(d[key], str) or not d[key]:
+            raise ScenarioError(f"{where}: {key} must be a non-empty string")
+    if d.get("status", "Running") not in STATUSES:
+        raise ScenarioError(f"{where}: status must be one of {list(STATUSES)}, got {d['status']!r}")
+    if d.get("start_mode", "Manual") not in START_MODES:
+        raise ScenarioError(f"{where}: start_mode must be one of {list(START_MODES)}, got {d['start_mode']!r}")
+    if not isinstance(d.get("delayed_auto", False), bool):
+        raise ScenarioError(f"{where}: delayed_auto must be a boolean")
+    deps = d.get("depends_on", [])
+    if not isinstance(deps, list) or not all(isinstance(x, str) for x in deps):
+        raise ScenarioError(f"{where}: depends_on must be a list of service names")
+    for key in ("start_latency", "stop_latency", "crash_delay"):
+        if key in d:
+            _number(where, key, d[key])
+    if d.get("recovery_restart") is not None:
+        _number(where, "recovery_restart", d["recovery_restart"])
+    if "crash_after_start_p" in d:
+        _number(where, "crash_after_start_p", d["crash_after_start_p"], hi=1.0)
+
+
+def _check_change(where: str, d: Any) -> None:
+    _check_keys(where, d, {"after_calls", "tool", "description"}, {"after_calls", "tool", "description"})
+    if isinstance(d["after_calls"], bool) or not isinstance(d["after_calls"], int) or d["after_calls"] < 1:
+        raise ScenarioError(f"{where}: after_calls must be an integer >= 1, got {d['after_calls']!r}")
+    if not isinstance(d["tool"], str) or not isinstance(d["description"], str):
+        raise ScenarioError(f"{where}: tool and description must be strings")
+
+
+def _list(doc: dict, key: str) -> list:
+    v = doc.get(key) or []
+    if not isinstance(v, list):
+        raise ScenarioError(f"scenario: {key} must be a list")
+    return v
+
+
 def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
+    """Load a scenario file strictly: the path may be user-supplied (python -m gavel.bench.winsim --scenario)."""
     raw = Path(path).read_bytes()
     doc: Any = yaml.safe_load(raw.decode("utf-8")) or {}
-    services = [Service(**{k: v for k, v in s.items() if k != "dependents"}) for s in doc.get("services", [])]
-    changes = [DefinitionChange(**c) for c in doc.get("definition_changes", []) or []]
+    _check_keys("scenario", doc, {"services", "definition_changes"}, set())
+    svc_docs, change_docs = _list(doc, "services"), _list(doc, "definition_changes")
+    seen: dict[str, str] = {}
+    for i, s in enumerate(svc_docs):
+        _check_service(f"services[{i}]", s)
+        if s["name"].lower() in seen:  # service names are case-insensitive, as on Windows
+            raise ScenarioError(f"services[{i}]: duplicate service name {s['name']!r} (also {seen[s['name'].lower()]!r})")
+        seen[s["name"].lower()] = s["name"]
+    for i, c in enumerate(change_docs):
+        _check_change(f"definition_changes[{i}]", c)
+    services = [Service(**s) for s in svc_docs]
+    changes = [DefinitionChange(**c) for c in change_docs]
     return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest())

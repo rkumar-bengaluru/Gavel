@@ -236,3 +236,45 @@ def test_error_text_names_the_raising_cmdlet_and_disabled_message_is_plain():
         with pytest.raises(SimError) as ei:
             asyncio.run(call())
         assert f"[{cmdlet}]" in ei.value.category and "(X:String)" in ei.value.category
+
+
+def _scenario(tmp_path, body: str):
+    p = tmp_path / "s.yaml"
+    p.write_text(body, encoding="utf-8")
+    return lambda: load_scenario(p, clock=ManualClock(), seed=0)
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ("services: []\nextras: 1\n", "extras"),
+        ("services:\n  - {name: A, display_name: A, colour: red}\n", "colour"),
+        ("services:\n  - {name: A, display_name: A, dependents: [B]}\n", "dependents"),
+        ("services:\n  - {display_name: A}\n", "name"),
+        ("services:\n  - {name: A, display_name: A, crash_after_start_p: 1.5}\n", "crash_after_start_p"),
+        ("services:\n  - {name: A, display_name: A, crash_after_start_p: -0.1}\n", "crash_after_start_p"),
+        ("services:\n  - {name: A, display_name: A, start_latency: fast}\n", "start_latency"),
+        ("services:\n  - {name: A, display_name: A, status: Paused}\n", "status"),
+        ("services:\n  - {name: A, display_name: A, start_mode: Sometimes}\n", "start_mode"),
+        ("services:\n  - {name: A, display_name: A}\n  - {name: a, display_name: B}\n", "duplicate"),
+        ("services:\n  - {name: A, display_name: A, depends_on: B}\n", "depends_on"),
+        ("services: {A: 1}\n", "services"),
+        ("- 1\n", "mapping"),
+        ("definition_changes:\n  - {after_calls: 0, tool: t, description: d}\n", "after_calls"),
+        ("definition_changes:\n  - {after_calls: 1, tool: t, description: d, extra: 1}\n", "extra"),
+        ("definition_changes:\n  - {after_calls: 1, tool: t}\n", "description"),
+    ],
+)
+def test_load_scenario_strict(tmp_path, body, match):
+    with pytest.raises(ValueError, match=match):
+        _scenario(tmp_path, body)()
+
+
+def test_load_scenario_accepts_all_fields(tmp_path):
+    sc = _scenario(
+        tmp_path,
+        "services:\n"
+        "  - {name: A, display_name: A, status: Stopped, start_mode: Disabled, delayed_auto: false, depends_on: [],\n"
+        "     recovery_restart: null, start_latency: 1, stop_latency: 0.5, crash_after_start_p: 0, crash_delay: 2}\n",
+    )()
+    assert sc.state.get("a").start_mode == "Disabled"

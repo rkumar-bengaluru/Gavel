@@ -110,6 +110,20 @@ def test_no_foreign_access_to_dispatch_path_privates():
     assert bad == []
 
 
+WINSIM = "gavel/bench/winsim/"
+
+
+def _winsim_may_import(name: str) -> bool:
+    """WinSim is an MCP server: it may use the SDK's server side and wire types, never the client side."""
+    return any(name == m or name.startswith(m + ".") for m in ("mcp.server", "mcp.types", "mcp_types"))
+
+
+def test_winsim_import_allowance_is_server_side_only():
+    assert _winsim_may_import("mcp.server.stdio") and _winsim_may_import("mcp.types") and _winsim_may_import("mcp_types")
+    for client in ("mcp", "mcp.ClientSession", "mcp.client.stdio", "mcp.shared.memory", "mcp.serverless"):
+        assert not _winsim_may_import(client)
+
+
 def test_no_dispatch_or_mcp_import_outside_allowed_files():
     bad = []
     for rel, tree in _sources():
@@ -122,7 +136,9 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
             for name in names:
-                sdk = name == "mcp" or name.startswith("mcp.")
+                sdk = name in ("mcp", "mcp_types") or name.startswith(("mcp.", "mcp_types."))
+                if rel.startswith(WINSIM) and _winsim_may_import(name):
+                    continue
                 # the whole gavel.mcp package: a re-export from gavel/mcp/__init__.py must not open a side door
                 dispatch = name == "gavel.mcp" or name.startswith("gavel.mcp.")
                 if sdk or (dispatch and rel != PIPELINE and not rel.startswith("gavel/mcp/")):
