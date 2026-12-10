@@ -8,27 +8,46 @@ from pathlib import Path
 
 from gavel.core.events import Event, read_events, verify_log
 
+_BIDI = frozenset(
+    [*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF]
+)
 
-def _scalar(v: object) -> str:
+
+def _escape(text: str, *, c0: bool) -> str:
+    """Escape what could drive a terminal. c0=False leaves C0 to json.dumps."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if o in _BIDI:
+            out.append(f"\\u{o:04x}")
+        elif o == 0x7F or 0x80 <= o <= 0x9F or (c0 and o < 0x20):
+            out.append(f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def format_value(v: object) -> str:
+    """The one formatter for payload values: full, single-line, never raw controls."""
     if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=False) if any(c in v for c in "\r\n\t") else v
+        return _escape(v.replace("\\", "\\\\"), c0=True)
+    if isinstance(v, dict | list):
+        return _escape(json.dumps(v, separators=(",", ":"), ensure_ascii=False), c0=False)
     return json.dumps(v, ensure_ascii=False)
 
 
 def summary(e: Event) -> str:
     p = e.payload
     if e.kind == "decision.made":
-        return f"{p.get('interceptor', '?')}: {p.get('verdict', '?')} - {p.get('reason', '')}"
-    parts = [
-        f"{k}={_scalar(v)}"
-        for k, v in p.items()
-        if isinstance(v, str | int | float | bool) or v is None
-    ]
-    return " ".join(parts)
+        return (
+            f"{format_value(p.get('interceptor', '?'))}: {format_value(p.get('verdict', '?'))}"
+            f" - {format_value(p.get('reason', ''))}"
+        )
+    return " ".join(f"{format_value(k)}={format_value(v)}" for k, v in p.items())
 
 
 def format_event(e: Event) -> str:
-    return f"{e.seq:>5} {e.ts[11:23]} {e.kind:<22} {e.actor:<28} {summary(e)}"
+    return f"{e.seq:>5} {e.ts[11:23]} {e.kind:<22} {_escape(e.actor, c0=True):<28} {summary(e)}"
 
 
 def _log_path(run_dir: str) -> Path | None:
