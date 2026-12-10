@@ -109,26 +109,25 @@ async def test_event_order_unchanged(tmp_path, profile):
     from gavel.intercept.bundle import required_interceptors
     from gavel.intercept.contract import Hook, Principal
     from gavel.intercept.pipeline import Pipeline
-    from gavel.tools import MANIFESTS, TOOLS
+    from gavel.tools import TOOLS, local_registry
 
-    specs = [s for s, _ in TOOLS.values()]
+    registry = local_registry()
     budgets, state = Budgets(tokens=10**9), BudgetState()
     log = EventLog.create(tmp_path / "run")
     pipeline = Pipeline(
-        [*required_interceptors(MANIFESTS, specs, budgets, state), _StartupGate()],
+        [*required_interceptors(registry, budgets, state), _StartupGate()],
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={n: f for n, (_, f) in TOOLS.items()},
-        manifests=MANIFESTS,
-        specs=specs,
+        registry=registry,
         adapter=FakeAdapter(profile, [make_response("ok")]),
     )
     await run("t", profile=profile, port=pipeline, log=log, principal="tester", budgets=budgets, budget_state=state)
     log.close()
     kinds = [e.kind for e in log.events]
-    assert kinds[:3] == ["run.started", "prompt.pinned", "tools.listed"]
-    between = log.events[3 : kinds.index("input.received")]
+    assert kinds[:4] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed"]
+    between = log.events[4 : kinds.index("input.received")]
     assert between, "the agent_startup gate must have recorded a decision"
     assert all(e.kind == "decision.made" and e.payload["hook"] == Hook.AGENT_STARTUP.value for e in between)
 

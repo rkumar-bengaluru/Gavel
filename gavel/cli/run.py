@@ -25,7 +25,8 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.cache import ModelCache
 from gavel.models.factory import make_adapter
 from gavel.models.profiles import load_profile
-from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools import TOOLS, local_registry
+from gavel.tools.registry import DuplicateVisibleTool
 
 EXIT_CODES = {
     "completed": 0,
@@ -45,8 +46,8 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
     principal = "user:" + getpass.getuser()
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-    specs = [spec for spec, _ in TOOLS.values()]
-    interceptors: list[Interceptor] = required_interceptors(MANIFESTS, specs, budgets, state)
+    registry = local_registry()
+    interceptors: list[Interceptor] = required_interceptors(registry, budgets, state)
     if cache:
         interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
     pipeline = Pipeline(
@@ -55,8 +56,7 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
         Principal(user=principal, host=socket.gethostname(), elevation="standard", session_id=run_id),
         CLIApprovalPort(Console()),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
-        manifests=MANIFESTS,
-        specs=specs,
+        registry=registry,
         adapter=make_adapter(profile),
     )
     try:
@@ -74,6 +74,9 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
         )
     except BundleMissing as exc:
         print(f"refused to start: missing {', '.join(exc.missing)}")
+        return 1
+    except DuplicateVisibleTool as exc:
+        print(f"refused to start: duplicate tool names {', '.join(exc.names)}")
         return 1
     except KeyboardInterrupt:
         print(f"interrupted: {run_dir}")

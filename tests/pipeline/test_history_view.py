@@ -8,7 +8,7 @@ from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.contract import Hook, Kind, Principal, ToolCall
 from gavel.intercept.history import HistoryView
 from gavel.intercept.pipeline import Pipeline
-from gavel.tools import MANIFESTS
+from gavel.tools import local_registry
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 
@@ -87,7 +87,7 @@ async def test_history_reflects_new_events(tmp_path):
 
 async def test_replay_rerecord_goes_through_pipeline_append(tmp_path):
     rec_log = EventLog.create(tmp_path / "rec")
-    manifest = MANIFESTS["word_count"]
+    manifest = local_registry().manifest(("toy", "word_count"))
     args = {"text": "a"}
     from gavel.core.canon import sha256_hex
 

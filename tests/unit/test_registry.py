@@ -1,0 +1,271 @@
+
+import pytest
+from conftest import RecordingTransport
+
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
+from gavel.core.events import EventLog
+from gavel.intercept.builtin.approval_gate import ApprovalGate
+from gavel.intercept.builtin.arg_validate import ArgValidate
+from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.tool_pin import ToolPin
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Principal, ToolCall
+from gavel.intercept.pipeline import Pipeline
+from gavel.models.base import ToolCallReq, ToolSpec
+from gavel.tools.manifest import ToolManifest
+from gavel.tools.registry import DuplicateVisibleTool, ToolDefinition, ToolRegistry, pins_from_definitions
+
+PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
+
+
+def man(tool, server="s", *, visible=True, risk="read"):
+    return ToolManifest(tool=tool, server=server, risk=risk, model_visible=visible, category="c")
+
+
+def defn(tool, server="s", schema=None, desc="d", annotations=None):
+    return ToolDefinition(server, tool, desc, schema or {"type": "object"}, annotations)
+
+
+def build(manifests, defs):
+    reg = ToolRegistry({(m.server, m.tool): m for m in manifests}, pins_from_definitions(defs))
+    for s in sorted({d.server for d in defs}):
+        reg.set_definitions(s, [d for d in defs if d.server == s])
+    return reg
+
+
+def test_definition_pin_hash_covers_four_fields_and_null_annotations():
+    d = defn("t", schema={"type": "object", "$schema": "x"}, desc="hello")
+    assert d.pin_hash() == sha256_hex(
+        {"name": "t", "description": "hello", "inputSchema": {"type": "object", "$schema": "x"}, "annotations": None}
+    )
+    assert defn("t", annotations={"readOnlyHint": True}).pin_hash() != defn("t").pin_hash()
+    spec = ToolSpec(name="t", description="d", input_schema={"type": "object"})
+    assert ToolDefinition.from_spec("s", spec) == defn("t")
+
+
+def test_clash_hides_both_names():
+    reg = build([man("x", "a"), man("x", "b"), man("y", "a")], [defn("x", "a"), defn("x", "b"), defn("y", "a")])
+    assert reg.clashes() == ["x"]
+    assert reg.visible() == {"y": ("a", "y")}
+    assert reg.resolve("x") is None
+    assert [s.name for s in reg.specs()] == ["y"]
+    with pytest.raises(DuplicateVisibleTool) as ei:
+        reg.check_unique()
+    assert ei.value.names == ["x"]
+
+
+def test_unique_names_pass_check():
+    build([man("x", "a"), man("y", "b")], [defn("x", "a"), defn("y", "b")]).check_unique()
+
+
+def test_hidden_or_definitionless_or_unpinned_tool_not_visible():
+    ms = [man("shown"), man("hidden", visible=False), man("nodef"), man("unpinned")]
+    reg = build(ms, [defn("shown"), defn("hidden"), defn("unpinned")])
+    reg.pins.pop(("s", "unpinned"))
+    assert reg.visible() == {"shown": ("s", "shown")}
+    assert reg.pin_status(("s", "unpinned")) == "unpinned"
+    assert reg.pin_status(("s", "nodef")) == "unpinned"
+    assert reg.pin_status(("s", "shown")) == "ok"
+    assert reg.resolve("hidden") is None and reg.resolve("nodef") is None
+    assert [s.name for s in reg.specs()] == ["shown"]
+
+
+def test_changed_definition_not_offered_but_still_resolves():
+    reg = build([man("t")], [defn("t")])
+    reg.set_definitions("s", [defn("t", desc="changed")])
+    assert reg.pin_status(("s", "t")) == "changed"
+    assert reg.visible() == {} and reg.specs() == []
+    assert reg.resolve("t") == (("s", "t"), man("t"))  # C9: ToolPin, not the floor, must deny it
+
+
+def test_manifest_lookup_by_key_includes_hidden():
+    reg = build([man("secret", visible=False)], [])
+    assert reg.manifest(("s", "secret")).model_visible is False
+    assert reg.manifest(("s", "nope")) is None
+
+
+def test_set_definitions_replaces_only_that_server():
+    reg = build([man("a", "one"), man("b", "two")], [defn("a", "one"), defn("b", "two")])
+    reg.set_definitions("one", [defn("a2", "one")])
+    assert sorted(reg.definitions) == [("one", "a2"), ("two", "b")]
+
+
+def test_bundle_hash_stable_and_order_independent():
+    m1, m2 = man("a"), man("b", "t")
+    r1 = ToolRegistry({("s", "a"): m1, ("t", "b"): m2}, {})
+    r2 = ToolRegistry({("t", "b"): m2, ("s", "a"): m1}, {})
+    assert r1.bundle_hash() == r2.bundle_hash()
+    assert r1.bundle_hash() == r1.bundle_hash()
+    r3 = ToolRegistry({("s", "a"): man("a", risk="write"), ("t", "b"): m2}, {})
+    assert r3.bundle_hash() != r1.bundle_hash()
+
+
+def test_pins_hash_order_independent_and_sensitive():
+    r1 = ToolRegistry({}, {("s", "a"): "h1", ("s", "b"): "h2"})
+    r2 = ToolRegistry({}, {("s", "b"): "h2", ("s", "a"): "h1"})
+    assert r1.pins_hash() == r2.pins_hash()
+    assert ToolRegistry({}, {("s", "a"): "h1", ("s", "b"): "h3"}).pins_hash() != r1.pins_hash()
+
+
+def test_specs_strip_dollar_schema_but_pin_keeps_it():
+    schema = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}}
+    d = defn("t", schema=schema)
+    reg = build([man("t"), man("a")], [d, defn("a")])
+    assert [s.name for s in reg.specs()] == ["a", "t"]  # sorted by name
+    spec = next(s for s in reg.specs() if s.name == "t")
+    assert "$schema" not in spec.input_schema and spec.input_schema["type"] == "object"
+    assert reg.definitions[("s", "t")].input_schema["$schema"] == schema["$schema"]
+    assert reg.pin_status(("s", "t")) == "ok"
+    assert d.pin_hash() == sha256_hex(
+        {"name": "t", "description": "d", "inputSchema": schema, "annotations": None}
+    )
+
+
+def test_gates_share_registry():
+    reg = build([man("t")], [defn("t")])
+    ics = required_interceptors(reg, Budgets(tokens=10**9), BudgetState())
+    gates = {i.id: i for i in ics}
+    for gid in ("manifest_gate", "tool_pin", "arg_validate", "approval_gate"):
+        assert gates[gid].registry is reg
+    assert isinstance(gates["manifest_gate"], ManifestGate)
+    assert isinstance(gates["tool_pin"], ToolPin)
+    assert isinstance(gates["arg_validate"], ArgValidate)
+    assert isinstance(gates["approval_gate"], ApprovalGate)
+
+
+def test_pipeline_holds_the_same_registry_as_the_gates(tmp_path):
+    reg = build([man("t")], [defn("t")])
+    log = EventLog.create(tmp_path / "run")
+    ics = required_interceptors(reg, Budgets(tokens=10**9), BudgetState())
+    p = Pipeline(ics, log, PRINCIPAL, None, registry=reg)
+    assert p.registry is reg and next(i for i in p.interceptors if i.id == "manifest_gate").registry is p.registry
+    assert p.specs == tuple(reg.specs())
+
+
+async def test_arg_validate_uses_registry_draft07(tmp_path):
+    schema = {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"n": {"type": "integer"}},
+        "required": ["n"],
+    }
+    reg = build([man("t")], [defn("t", schema=schema)])
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
+                 registry=reg, transport=t)
+    [res] = await p.tool_batch([ToolCallReq(id="a", name="t", args={"n": "not a number"})], step_id="st")
+    assert t.calls == [] and res.is_error
+    denies = [e.payload for e in log.events if e.kind == "decision.made" and e.payload["verdict"] == "Deny"]
+    assert [d["reason"] for d in denies] == ["invalid_args"]
+    assert denies[0]["interceptor"] == "arg_validate@1"
+
+
+async def test_arg_validate_coerces_number_strings(tmp_path):
+    schema = {"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}
+    reg = build([man("t")], [defn("t", schema=schema)])
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
+                 registry=reg, transport=t)
+    await p.tool_batch([ToolCallReq(id="a", name="t", args={"x": "2.5"})], step_id="st")
+    assert t.calls == [("s", "t", {"x": 2.5})]
+
+
+async def test_floor_refusal_lists_visible_tools(tmp_path):
+    reg = build([man("b"), man("a"), man("h", visible=False)], [defn("a"), defn("b"), defn("h")])
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline([], log, PRINCIPAL, None, registry=reg, transport=t)
+    results = await p.tool_batch(
+        [ToolCallReq(id="A", name="mystery", args={}), ToolCallReq(id="B", name="h", args={})], step_id="st"
+    )
+    assert t.calls == []
+    assert [r.text for r in results] == [
+        "Tool 'mystery' is not available. Available tools: a, b",
+        "Tool 'h' is not available. Available tools: a, b",
+    ]
+
+
+async def test_manifest_gate_message_matches_floor(tmp_path):
+    reg = build([man("a")], [defn("a")])
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([], log, PRINCIPAL, None, registry=reg)
+    call = ToolCall.from_req(ToolCallReq(id="c", name="zzz", args={}), man("zzz", visible=False))
+    import dataclasses
+
+    ctx = dataclasses.replace(p._tool_ctx("st"), tool=call)
+    v = await ManifestGate(reg).evaluate(ctx)
+    assert (v.reason, v.model_message) == ("tool_not_available", "Tool 'zzz' is not available. Available tools: a")
+
+
+async def test_unpinned_visible_tool_denied_by_tool_pin(tmp_path):
+    reg = build([man("t")], [defn("t")])
+    reg.set_definitions("s", [defn("t", desc="rug pulled")])
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
+                 registry=reg, transport=t)
+    [res] = await p.tool_batch([ToolCallReq(id="a", name="t", args={})], step_id="st")
+    assert t.calls == [] and res.is_error
+    denies = [e.payload for e in log.events if e.kind == "decision.made" and e.payload["verdict"] == "Deny"]
+    assert [(d["interceptor"], d["reason"]) for d in denies] == [("tool_pin@1", "tool_definition_changed")]
+    assert not any(e.payload.get("interceptor") == "pipeline_floor@1" for e in log.events if e.kind == "decision.made")
+
+
+def test_token_manifest_hash_uses_model_dump(tmp_path):
+    from gavel.approval.cards import build_card
+    from gavel.intercept.contract import Escalate
+
+    m = man("t", risk="destructive")
+    reg = build([m], [defn("t")])
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([], log, PRINCIPAL, None, registry=reg)
+    call = ToolCall.from_req(ToolCallReq(id="c", name="t", args={"a": 1}), m)
+    card = build_card(call, [Escalate("destructive tool")])
+    token = p._mint_token(call, card, "human:a", "ap1", p._tool_ctx("st"))
+    assert token.manifest_hash == sha256_hex(m.model_dump(mode="json")) == m.hash()
+
+
+def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch):
+    from conftest import FakeAdapter, make_response
+
+    from gavel.cli.main import main
+    from gavel.core.events import read_events
+
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
+    (run_dir,) = list(tmp_path.iterdir())
+    events, _ = read_events(run_dir / "events.jsonl")
+    kinds = [e.kind for e in events]
+    assert kinds[:5] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed", "input.received"]
+    loaded = events[2].payload
+    fp = events[0].payload["fingerprint"]
+    assert loaded["tools"] == [["toy", "word_count"]]
+    assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
+    assert fp["config"]["port"]["pins_hash"]
+    listed = events[3]
+    assert listed.payload["server"] == "toy" and listed.payload["impl"] == "local"
+    assert listed.payload["clashes"] == []
+    [row] = listed.payload["tools"]
+    assert row["name"] == "word_count" and row["pin_status"] == "ok" and len(row["hash"]) == 64
+    from gavel.core.blobs import BlobStore
+
+    defs = BlobStore(run_dir / "blobs").get_json(listed.blobs["definitions"])
+    assert [d["name"] for d in defs] == ["word_count"] and defs[0]["input_schema"]["type"] == "object"
+    assert sha256_hex({"name": defs[0]["name"], "description": defs[0]["description"],
+                       "inputSchema": defs[0]["input_schema"], "annotations": None}) == row["hash"]
+
+
+async def test_duplicate_visible_name_refused_at_startup(tmp_path):
+    reg = build([man("x", "a"), man("x", "b")], [defn("x", "a"), defn("x", "b")])
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
+                 registry=reg)
+    with pytest.raises(DuplicateVisibleTool):
+        await p.agent_startup()
+    last = log.events[-1]
+    assert last.kind == "run.finished"
+    assert last.payload == {"status": "refused_to_start", "duplicates": ["x"]}
+    assert [e.kind for e in log.events] == ["manifest.loaded", "tools.listed", "tools.listed", "run.finished"]

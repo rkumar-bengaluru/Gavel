@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from jsonschema import Draft202012Validator
+from jsonschema.validators import validator_for
 
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
@@ -16,9 +16,10 @@ from gavel.intercept.contract import (
     Transform,
     Verdict,
 )
-from gavel.models.base import ToolSpec
+from gavel.tools.registry import ToolRegistry
 
 _INT = re.compile(r"^-?[0-9]+$")
+_NUM = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 
 
 def _escape(key: str) -> str:
@@ -34,16 +35,16 @@ class ArgValidate:
     on_error = "deny"
     timeout_s = DEFAULT_TIMEOUT_S
 
-    def __init__(self, specs: dict[str, ToolSpec], *, mode: Mode = "enforce") -> None:
-        self.specs = specs
+    def __init__(self, registry: ToolRegistry, *, mode: Mode = "enforce") -> None:
+        self.registry = registry
         self.mode: Mode = mode
 
     async def evaluate(self, ctx: InterceptContext) -> Verdict | None:
         assert ctx.tool is not None
-        spec = self.specs.get(ctx.tool.name)
-        if spec is None:
+        resolved = self.registry.resolve(ctx.tool.name)
+        if resolved is None:
             return None  # ManifestGate's job
-        schema = spec.input_schema
+        schema = self.registry.definitions[resolved[0]].input_schema
         args = ctx.tool.args
         props = schema.get("properties", {}) if isinstance(schema, dict) else {}
         patch: list[dict] = []
@@ -53,9 +54,12 @@ class ArgValidate:
                 patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": value == "true"})
             elif want == "integer" and isinstance(value, str) and _INT.match(value):
                 patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": int(value)})
+            elif want == "number" and isinstance(value, str) and _NUM.match(value):
+                number = int(value) if _INT.match(value) else float(value)
+                patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": number})
         if patch:
             return Transform(patch=patch, reason="syntactic_coercion", semantic=False)
-        error = next(iter(Draft202012Validator(schema).iter_errors(args)), None)
+        error = next(iter(validator_for(schema)(schema).iter_errors(args)), None)
         if error is None:
             return None
         return Deny(

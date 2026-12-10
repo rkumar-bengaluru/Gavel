@@ -10,18 +10,19 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
-from gavel.core.canon import sha256_hex
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
+from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
     from gavel.intercept.contract import Interceptor
     from gavel.intercept.pipeline import GateResult
     from gavel.models.base import ModelAdapter, ToolCallReq
+    from gavel.tools.registry import ToolRegistry
 
 
 def _stop_verdict(res: GateResult) -> Deny | Halt | None:
@@ -57,6 +58,7 @@ class ModelPathMixin:
     log: Any
     principal: Any
     specs: Any
+    registry: ToolRegistry
     _event_mode: str
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
@@ -72,14 +74,19 @@ class ModelPathMixin:
     async def agent_startup(self) -> None:
         """Write tools.listed, refuse to start unless the required bundle is present (design 4.5), then run
         the agent_startup gates. tools.listed goes straight to the log, as the loop's own events do."""
-        hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}
-        self.log.append(
-            kinds.TOOLS_LISTED,
-            {"tool_def_hashes": hashes},
-            actor="harness",
-            on_behalf_of=self.principal.user,
-            mode=self._event_mode,
-        )
+        events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
+        for payload, defs in self.registry.listed():
+            events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
+        for kind, payload, blobs in events:
+            self.log.append(
+                kind, payload, actor="harness", on_behalf_of=self.principal.user, mode=self._event_mode, blobs=blobs
+            )
+        try:
+            self.registry.check_unique()
+        except DuplicateVisibleTool as exc:
+            await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "duplicates": exc.names})
+            self.log.sync()
+            raise
         try:
             check_bundle(self.interceptors, self.run_mode)  # type: ignore[arg-type]
         except BundleMissing as exc:
@@ -105,14 +112,18 @@ class ModelPathMixin:
         return text
 
     def fingerprint(self) -> dict:
-        """config.port for run.started (design 3.5): the active interceptors; policy-neutral wraps are left
-        out so a replay's fingerprint equals the live one."""
+        """config.port for run.started (design 3.5): the active interceptors (policy-neutral wraps are left
+        out so a replay's fingerprint equals the live one) and the manifest bundle and pin hashes."""
         rows = [
             {"id": i.id, "version": i.version, "mode": i.mode, "kind": str(i.kind), "priority": i.priority}
             for i in self.interceptors
             if i.id not in POLICY_NEUTRAL
         ]
-        return {"interceptors": sorted(rows, key=lambda r: (r["id"], r["version"]))}
+        return {
+            "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
+            "manifest_bundle_hash": self.registry.bundle_hash(),
+            "pins_hash": self.registry.pins_hash(),
+        }
 
     async def agent_shutdown(self) -> None:
         await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged

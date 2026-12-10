@@ -1,0 +1,137 @@
+"""ToolRegistry: manifests and live definitions keyed by (server, name), plus the bundle hash (design 5, 10.3)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
+from typing import Literal
+
+from gavel.core.canon import sha256_hex
+from gavel.models.base import ToolSpec
+from gavel.tools.manifest import ToolKey, ToolManifest
+
+
+class DuplicateVisibleTool(Exception):
+    def __init__(self, names: Iterable[str]) -> None:
+        self.names = sorted(names)
+        super().__init__(f"model-visible tool names are not unique: {', '.join(self.names)}")
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    server: str
+    name: str
+    description: str
+    input_schema: dict
+    annotations: dict | None = None
+
+    def pin_hash(self) -> str:
+        """sha256(JCS({name, description, inputSchema, annotations})), design 10.3; absent annotations are null."""
+        return sha256_hex(
+            {
+                "name": self.name,
+                "description": self.description,
+                "inputSchema": self.input_schema,
+                "annotations": self.annotations,
+            }
+        )
+
+    @classmethod
+    def from_spec(cls, server: str, spec: ToolSpec) -> ToolDefinition:
+        return cls(server, spec.name, spec.description, spec.input_schema, None)
+
+
+def pins_from_definitions(defs: Iterable[ToolDefinition]) -> dict[ToolKey, str]:
+    """Pins for local tools; servers with pin files get theirs from those instead."""
+    return {(d.server, d.name): d.pin_hash() for d in defs}
+
+
+class ToolRegistry:
+    def __init__(self, manifests: dict[ToolKey, ToolManifest], pins: Mapping[ToolKey, str]) -> None:
+        self.manifests = manifests  # by reference: the gates and the pipeline see the same object
+        self.pins = pins
+        self.definitions: dict[ToolKey, ToolDefinition] = {}
+        self.impls: dict[str, str] = {}
+
+    def set_definitions(self, server: str, defs: list[ToolDefinition], impl: str = "local") -> None:
+        """Replace that server's definitions (a re-list)."""
+        self.definitions = {k: d for k, d in self.definitions.items() if k[0] != server}
+        self.definitions.update({(server, d.name): d for d in defs})
+        self.impls[server] = impl
+
+    def pin_status(self, key: ToolKey) -> Literal["ok", "changed", "unpinned"]:
+        pin, d = self.pins.get(key), self.definitions.get(key)
+        if pin is None or d is None:
+            return "unpinned"
+        return "ok" if d.pin_hash() == pin else "changed"
+
+    def manifest(self, key: ToolKey) -> ToolManifest | None:
+        """Any manifest, hidden ones included."""
+        return self.manifests.get(key)
+
+    def _by_name(self) -> dict[str, list[ToolKey]]:
+        """Model-visible tools that have a manifest and a definition, grouped by the name the model uses."""
+        names: dict[str, list[ToolKey]] = defaultdict(list)
+        for key in sorted(self.manifests):
+            if self.manifests[key].model_visible and key in self.definitions:
+                names[key[1]].append(key)
+        return names
+
+    def clashes(self) -> list[str]:
+        return sorted(n for n, keys in self._by_name().items() if len(keys) > 1)
+
+    def check_unique(self) -> None:
+        if clashing := self.clashes():
+            raise DuplicateVisibleTool(clashing)
+
+    def resolve(self, name: str) -> tuple[ToolKey, ToolManifest] | None:
+        """A model-visible, non-clashing tool with a manifest and a definition, whatever its pin status:
+        a changed definition must reach ToolPin, which denies it (rulings C9)."""
+        keys = self._by_name().get(name, [])
+        return (keys[0], self.manifests[keys[0]]) if len(keys) == 1 else None
+
+    def visible(self) -> dict[str, ToolKey]:
+        """What the model is offered: resolvable and pin_status ok."""
+        out = {}
+        for name in self._by_name():
+            if (r := self.resolve(name)) is not None and self.pin_status(r[0]) == "ok":
+                out[name] = r[0]
+        return out
+
+    def specs(self) -> list[ToolSpec]:
+        out = []
+        for name, key in sorted(self.visible().items()):
+            d = self.definitions[key]
+            schema = {k: v for k, v in d.input_schema.items() if k != "$schema"}
+            out.append(ToolSpec(name=name, description=d.description, input_schema=schema))
+        return out
+
+    def bundle_hash(self) -> str:
+        return sha256_hex([self.manifests[k].model_dump(mode="json") for k in sorted(self.manifests)])
+
+    def pins_hash(self) -> str:
+        return sha256_hex(sorted([s, t, h] for (s, t), h in self.pins.items()))
+
+    # --- startup events (written by the Pipeline) ------------------------------------
+
+    def loaded_payload(self) -> dict:
+        return {"bundle_hash": self.bundle_hash(), "tools": [list(k) for k in sorted(self.manifests)]}
+
+    def listed(self) -> list[tuple[dict, list[dict]]]:
+        """One (tools.listed payload, full definitions) per server with definitions."""
+        clashing = set(self.clashes())
+        out = []
+        for server in sorted({k[0] for k in self.definitions}):
+            defs = sorted((d for k, d in self.definitions.items() if k[0] == server), key=lambda d: d.name)
+            payload = {
+                "server": server,
+                "impl": self.impls.get(server, "local"),
+                "tools": [
+                    {"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))}
+                    for d in defs
+                ],
+                "clashes": sorted(clashing & {d.name for d in defs}),
+            }
+            out.append((payload, [asdict(d) for d in defs]))
+        return out

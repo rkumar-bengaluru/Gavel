@@ -11,7 +11,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response
+from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response, registry_of
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -24,7 +24,7 @@ from gavel.intercept.contract import Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq, ToolSpec
 from gavel.models.profiles import load_profile
-from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools import TOOLS, local_registry
 from gavel.tools.manifest import ToolManifest
 
 HIDDEN = ("confirm_action", "cancel_action", "config_reload")
@@ -56,7 +56,9 @@ turns_st = st.lists(st.lists(call_st, min_size=1, max_size=3), min_size=1, max_s
 
 
 async def _run(turns, run_dir: Path):
-    manifests = {**MANIFESTS, **HIDDEN_MANIFESTS}
+    registry = registry_of(
+        [*local_registry().manifests.values(), *HIDDEN_MANIFESTS.values()], [WORD_COUNT_SPEC, *HIDDEN_SPECS]
+    )
     budgets = Budgets(tokens=10**9)
     state = BudgetState()
     log = EventLog.create(run_dir)
@@ -67,13 +69,12 @@ async def _run(turns, run_dir: Path):
     ] + [make_response(text="done")]
     adapter = FakeAdapter(PROFILE, script)
     pipeline = Pipeline(
-        required_interceptors(manifests, [WORD_COUNT_SPEC, *HIDDEN_SPECS], budgets, state),
+        required_interceptors(registry, budgets, state),
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 50),
         transport=transport,
-        manifests=manifests,
-        specs=[WORD_COUNT_SPEC],
+        registry=registry,
         adapter=adapter,
     )
     try:

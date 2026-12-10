@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response, registry_of
 
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
@@ -60,7 +60,7 @@ def make(tmp_path, interceptors, adapter=None):
     t = RecordingTransport()
     p = Pipeline(
         list(interceptors), log, PRINCIPAL, ScriptedApprovalPort([]),
-        transport=t, manifests=MANIFESTS, adapter=adapter,
+        transport=t, registry=registry_of(MANIFESTS), adapter=adapter,
     )
     return p, log, t
 
@@ -393,9 +393,10 @@ async def run_loop(path, profile, script, extra, adapter=None):
     log = EventLog.create(path)
     adapter = adapter or FakeAdapter(profile, script)
     budgets, state = Budgets(tokens=10**9), BudgetState()
+    registry = registry_of(MANIFESTS)
     p = Pipeline(
-        [*required_interceptors(MANIFESTS, (), budgets, state), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),
-        manifests=MANIFESTS, adapter=adapter,
+        [*required_interceptors(registry, budgets, state), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),
+        registry=registry, adapter=adapter,
     )
     result = await run(
         "count", profile=profile, port=p, log=log, principal="u",

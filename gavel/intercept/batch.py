@@ -7,11 +7,12 @@ through self.run_wrap_tool and self._ticket_mint.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
 from gavel.core.ports import ToolResult
+from gavel.intercept.builtin.manifest_gate import unavailable_text
 from gavel.intercept.contract import (
     Allow,
     ApprovalToken,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from gavel.intercept.pipeline import CallDecision
     from gavel.intercept.tickets import DispatchTicket, TicketMint
     from gavel.models.base import ToolCallReq
+    from gavel.tools.registry import ToolRegistry
 
 ACTOR = "harness"  # the actor of every event the harness itself writes (pipeline.py imports it)
 
@@ -94,7 +96,7 @@ class BatchMixin:
     principal: Any
     run_mode: str
     halted: str | None
-    manifests: Mapping[str, ToolManifest]
+    registry: ToolRegistry
     _history: HistoryView
     _ticket_mint: TicketMint
     _produced: dict[tuple[str | None, str], tuple[int, TransportResult]]
@@ -108,7 +110,8 @@ class BatchMixin:
     # --- tool batches (design 4.8) ------------------------------------------------------
 
     def _manifest(self, name: str) -> ToolManifest:
-        return self.manifests.get(name) or _unknown_manifest(name)
+        resolved = self.registry.resolve(name)
+        return resolved[1] if resolved is not None else _unknown_manifest(name)
 
     def _ctx(self, hook: Hook, step_id: str | None, *, attrs: dict | None = None, **kw: Any) -> InterceptContext:
         return InterceptContext(
@@ -204,7 +207,7 @@ class BatchMixin:
             if not call.manifest.model_visible or call.manifest.server == "unknown":
                 # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
                 await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name)
-                results[n] = _harness(req.id, req.name, f"Tool '{req.name}' is not available.")
+                results[n] = _harness(req.id, req.name, unavailable_text(self.registry, req.name))
                 continue
             key = (call.name, call.intent_key, call.args_hash)
             if key in seen:

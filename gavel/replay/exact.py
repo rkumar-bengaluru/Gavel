@@ -21,7 +21,7 @@ from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
-from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools import TOOLS, local_registry
 
 __all__ = [
     "FidelityReport",
@@ -178,22 +178,21 @@ def replay_exact(
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
-    specs = [spec for spec, _ in TOOLS.values()]
+    registry = local_registry()
     wrap = ReplayWrap(recorded, BlobStore(run_dir / "blobs"))
     approvals = ReplayApprovalPort(recorded)
     principal = recorded[0].on_behalf_of
     # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
     # innermost layer would raise. The tool functions are registered but never reached (ReplayWrap substitutes).
     pipeline = Pipeline(
-        [*required_interceptors(MANIFESTS, specs, budgets, state), *extra_interceptors, wrap],
+        [*required_interceptors(registry, budgets, state), *extra_interceptors, wrap],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
         approvals,
         "replay",
         clock=lambda: 0.0,  # approval tokens never expire in replay
         tools={name: fn for name, (_, fn) in TOOLS.items()},
-        manifests=MANIFESTS,
-        specs=specs,
+        registry=registry,
         adapter=None,
         id_source=approvals.next_id,
     )

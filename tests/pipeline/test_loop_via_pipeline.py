@@ -22,7 +22,8 @@ from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
 from gavel.models.cache import ModelCache
 from gavel.models.profiles import load_profile
 from gavel.replay.exact import replay_exact
-from gavel.tools import MANIFESTS, TOOLS, toy
+from gavel.tools import TOOLS, local_registry, toy
+from gavel.tools.manifest import ToolManifest
 
 SPECS = [spec for spec, _ in TOOLS.values()]
 FNS = {name: fn for name, (_, fn) in TOOLS.items()}
@@ -43,15 +44,15 @@ def call(i, name="word_count", args=None, parse_error=None):
     )
 
 
-def make_pipeline(log, adapter, budgets, state, *, extra=(), port=None, principal="tester", manifests=MANIFESTS):
+def make_pipeline(log, adapter, budgets, state, *, extra=(), port=None, principal="tester", registry=None):
+    registry = registry or local_registry()
     return Pipeline(
-        [*required_interceptors(manifests, SPECS, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state), *extra],
         log,
         Principal(user=principal, host="h", elevation="standard", session_id="s"),
         port or ScriptedApprovalPort([]),
         tools=FNS,
-        manifests=manifests,
-        specs=SPECS,
+        registry=registry,
         adapter=adapter,
     )
 
@@ -116,7 +117,9 @@ async def _completes_on_no_tool_call(tmp_path, profile, variant):
     assert res.parent_seq == parent.seq
     assert res.actor == "server:toy"
     assert all(e.on_behalf_of == "tester" for e in log.events)
-    assert kinds(log)[:4] == ["run.started", "prompt.pinned", "tools.listed", "input.received"]
+    # Only the Pipeline lists manifests; manifest.loaded comes first, then one tools.listed per server.
+    head = ["run.started", "prompt.pinned"] + (["manifest.loaded"] if variant == "pipeline" else [])
+    assert kinds(log)[: len(head) + 2] == [*head, "tools.listed", "input.received"]
     check_log(log)
 
 
@@ -327,7 +330,7 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     )
 
 
-def test_cli_default_pipeline_shares_manifests(monkeypatch, tmp_path, profile):
+def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     import gavel.cli.run as cli_run
 
     seen = {}
@@ -343,8 +346,8 @@ def test_cli_default_pipeline_shares_manifests(monkeypatch, tmp_path, profile):
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
     p = seen["p"]
     gate = next(i for i in p.interceptors if i.id == "manifest_gate")
-    assert gate.manifests is p.manifests is MANIFESTS
-    assert MANIFESTS["word_count"].risk == "read"
+    assert gate.registry is p.registry
+    assert p.registry.manifest(("toy", "word_count")).risk == "read"
     assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2)
     assert type(p.approval_port).__name__ == "CLIApprovalPort"
 
@@ -379,16 +382,19 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     assert all(e.mode == "replay" for e in replayed)
 
 
+def _destructive_registry():
+    registry = local_registry()
+    registry.manifests[("toy", "word_count")] = ToolManifest(
+        tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
+    )
+    return registry
+
+
 def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     """A destructive tool: approve; then edit, whose re-run chain escalates again and is approved. Replay
     serves all three decisions and the same approval ids."""
-    from gavel.tools.manifest import ToolManifest
-
-    monkeypatch.setitem(
-        MANIFESTS,
-        "word_count",
-        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
-    )
+    registry = _destructive_registry()
+    monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
     script = [
         make_response(tool_calls=[call(1, args={"text": "a b"})]),
         make_response(tool_calls=[call(2, args={"text": "x"})]),
@@ -404,7 +410,9 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     log = EventLog.create(tmp_path / "RUN1", "RUN1")
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
-    p = make_pipeline(log, FakeAdapter(profile, script), budgets, state, port=port, principal="user:t")
+    p = make_pipeline(
+        log, FakeAdapter(profile, script), budgets, state, port=port, principal="user:t", registry=registry
+    )
     import asyncio
 
     result = asyncio.run(

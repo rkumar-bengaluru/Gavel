@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from gavel.intercept.contract import DEFAULT_TIMEOUT_S, Deny, Hook, InterceptContext, Kind, Mode, Verdict
-from gavel.tools.manifest import ToolManifest
+from gavel.tools.registry import ToolRegistry
+
+
+def unavailable_text(registry: ToolRegistry, name: str) -> str:
+    return f"Tool '{name}' is not available. Available tools: {', '.join(sorted(registry.visible()))}"
 
 
 class ManifestGate:
@@ -15,18 +19,13 @@ class ManifestGate:
     on_error = "deny"
     timeout_s = DEFAULT_TIMEOUT_S
 
-    def __init__(self, manifests: dict[str, ToolManifest], *, mode: Mode = "enforce") -> None:
-        self.manifests = manifests
+    def __init__(self, registry: ToolRegistry, *, mode: Mode = "enforce") -> None:
+        self.registry = registry
         self.mode: Mode = mode
 
     async def evaluate(self, ctx: InterceptContext) -> Verdict | None:
         assert ctx.tool is not None
         name = ctx.tool.name
-        m = self.manifests.get(name)
-        if m is not None and m.model_visible:
+        if self.registry.resolve(name) is not None:
             return None
-        visible = sorted(n for n, x in self.manifests.items() if x.model_visible)
-        return Deny(
-            reason="tool_not_available",
-            model_message=f"Tool '{name}' is not available. Available tools: {', '.join(visible)}",
-        )
+        return Deny(reason="tool_not_available", model_message=unavailable_text(self.registry, name))

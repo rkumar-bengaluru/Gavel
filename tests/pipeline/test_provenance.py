@@ -25,12 +25,26 @@ from gavel.mcp.dispatch import LocalToolTransport
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.replay.exact import replay_exact
-from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools import TOOLS, local_registry
 from gavel.tools.manifest import ToolManifest
 
-SPECS = [spec for spec, _ in TOOLS.values()]
 FNS = {name: fn for name, (_, fn) in TOOLS.items()}
 PRINCIPAL = Principal(user="user:t", host="h", elevation="standard", session_id="s")
+REGISTRY = {"make": local_registry}  # tests swap the factory to change the toy tool's manifest
+
+
+def destructive_toy(monkeypatch):
+    """Make word_count destructive for the live run and for replay_exact (which builds its own registry)."""
+
+    def factory():
+        registry = local_registry()
+        registry.manifests[("toy", "word_count")] = ToolManifest(
+            tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
+        )
+        return registry
+
+    monkeypatch.setitem(REGISTRY, "make", factory)
+    monkeypatch.setattr("gavel.replay.exact.local_registry", factory)
 
 
 @pytest.fixture
@@ -69,15 +83,15 @@ def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=Non
     log = EventLog.create(tmp_path / run_id, run_id)
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
+    registry = REGISTRY["make"]()
     p = Pipeline(
-        [*required_interceptors(MANIFESTS, SPECS, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state), *extra],
         log,
         PRINCIPAL,
         ScriptedApprovalPort(list(approvals)),
         tools=FNS,
         transport=transport,
-        manifests=MANIFESTS,
-        specs=SPECS,
+        registry=registry,
         adapter=FakeAdapter(profile, script),
         **({"clock": clock} if clock is not None else {}),
     )
@@ -112,10 +126,7 @@ def test_dispatched_result_parent_is_tool_dispatched(tmp_path, profile):
 
 
 def test_approved_result_carries_approval_id(tmp_path, profile, monkeypatch):
-    monkeypatch.setitem(
-        MANIFESTS, "word_count",
-        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
-    )
+    destructive_toy(monkeypatch)
     script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
     result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")])
     assert result.status == "completed"
@@ -187,7 +198,7 @@ def test_duplicate_call_shares_first_dispatched_seq(tmp_path, profile):
 
     # The same at the ToolResult level: both carry the first call's dispatched_seq.
     log2 = EventLog.create(tmp_path / "b")
-    p = Pipeline([], log2, PRINCIPAL, None, tools=FNS, manifests=MANIFESTS)
+    p = Pipeline([], log2, PRINCIPAL, None, tools=FNS, registry=local_registry())
     out = asyncio.run(p.tool_batch([wc(1, "x"), wc(2, "x")], step_id="st"))
     [d2] = of(log2, kinds.TOOL_DISPATCHED)
     assert [r.dispatched_seq for r in out] == [d2.seq, d2.seq]
@@ -210,7 +221,7 @@ def test_replay_text_exact_without_redump(tmp_path):
             actor="server:toy", on_behalf_of="u", step_id=step,
         )
     log = EventLog.create(tmp_path / "out")
-    p = Pipeline([ReplayWrap(rec.events, rec.blobs)], log, PRINCIPAL, None, "replay", manifests=MANIFESTS)
+    p = Pipeline([ReplayWrap(rec.events, rec.blobs)], log, PRINCIPAL, None, "replay", registry=local_registry())
     for step, call_id, text, result, is_error in cases:
         [res] = asyncio.run(p.tool_batch([wc(call_id[1:], text)], step_id=step))
         assert (res.text, res.is_error) == (result, is_error)
@@ -223,10 +234,7 @@ def test_replay_text_exact_without_redump(tmp_path):
 def test_replay_dispatch_refusal_equal(tmp_path, profile, monkeypatch):
     """The Dispatcher refuses an approved call whose token expired before dispatch; replay re-records the
     refusal and raises DispatchRefused, so the tool.result (origin harness, parent tool.proposed) is equal."""
-    monkeypatch.setitem(
-        MANIFESTS, "word_count",
-        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
-    )
+    destructive_toy(monkeypatch)
     ticks = iter([0.0])
 
     def clock():  # the token is minted at 0 and checked long after its 300 s expiry
@@ -281,7 +289,7 @@ def test_transport_answering_without_a_transport_result_is_an_error(tmp_path):
             return {"words": 1}
 
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline([], log, PRINCIPAL, None, transport=DictTransport(), manifests=MANIFESTS)
+    p = Pipeline([], log, PRINCIPAL, None, transport=DictTransport(), registry=local_registry())
     [res] = asyncio.run(p.tool_batch([wc(1, "a")], step_id="st"))
     assert (res.text, res.is_error) == ("error: invalid transport result: dict", True)
     assert (res.origin, res.transport_outcome) == ("dispatched", "protocol_error")
@@ -348,17 +356,14 @@ def test_wrap_forging_dispatched_seq_is_substituted(tmp_path):
         return ToolOutcome(status="unknown", transport=TransportResult("fake", False, {}), dispatched_seq=0)
 
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline([PostWrap("forge", forge, call=False)], log, PRINCIPAL, None, tools=FNS, manifests=MANIFESTS)
+    p = Pipeline([PostWrap("forge", forge, call=False)], log, PRINCIPAL, None, tools=FNS, registry=local_registry())
     [res] = asyncio.run(p.tool_batch([wc(1, "a")], step_id="st"))
     assert of(log, kinds.TOOL_DISPATCHED) == []
     assert (res.origin, res.dispatched_seq, res.server, res.actor) == ("substituted", None, None, "harness")
 
 
 def test_refused_result_has_no_approval_id(tmp_path, profile, monkeypatch):
-    monkeypatch.setitem(
-        MANIFESTS, "word_count",
-        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
-    )
+    destructive_toy(monkeypatch)
     ticks = iter([0.0])
     script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
     _, log = run_loop(

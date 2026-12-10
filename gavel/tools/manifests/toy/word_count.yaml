@@ -1,0 +1,5 @@
+tool: word_count
+server: toy
+category: text
+model_visible: true
+risk: read

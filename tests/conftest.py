@@ -163,3 +163,24 @@ class DirectPort:
             return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "toy")
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
             return res(f"error: {type(exc).__name__}: {exc}", True, "toy")
+
+
+def registry_of(manifests, specs=(), server=None):
+    """A ToolRegistry over `manifests` (a name -> manifest dict or an iterable) for pipeline tests.
+
+    A manifest whose name has a spec in `specs` gets that definition; any other gets a permissive
+    `{"type": "object"}` one. Every definition is pinned, so every model-visible tool is offered."""
+    from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
+
+    ms = list(manifests.values() if isinstance(manifests, Mapping) else manifests)
+    by_name = {s.name: s for s in specs}
+    defs = [
+        ToolDefinition.from_spec(m.server, by_name[m.tool])
+        if m.tool in by_name
+        else ToolDefinition(m.server, m.tool, "", {"type": "object"}, None)
+        for m in ms
+    ]
+    reg = ToolRegistry({(m.server, m.tool): m for m in ms}, pins_from_definitions(defs))
+    for s in sorted({d.server for d in defs}):
+        reg.set_definitions(s, [d for d in defs if d.server == s])
+    return reg

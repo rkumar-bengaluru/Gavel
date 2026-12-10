@@ -16,7 +16,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from conftest import RecordingTransport, ScriptedApprovalPort
+from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
 from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
@@ -171,15 +171,15 @@ async def _run(scenario: dict, run_dir: Path):
     extra = [RandomGate(i, *g) for i, g in enumerate(scenario["gates"])]
     log = EventLog.create(run_dir)
     transport = RecordingTransport()
+    registry = registry_of(manifests, SPECS)
     p = Pipeline(
-        [*required_interceptors(manifests, SPECS, Budgets(tokens=10**9), BudgetState()), *extra],
+        [*required_interceptors(registry, Budgets(tokens=10**9), BudgetState()), *extra],
         log,
         PRINCIPAL,
         ScriptedApprovalPort(scenario["decisions"]),
         clock=lambda: 1000.0,
         transport=transport,
-        manifests=manifests,
-        specs=SPECS,
+        registry=registry,
     )
     reqs = [ToolCallReq(id=f"c{i}", name=n, args=a) for i, (n, a) in enumerate(scenario["calls"])]
     try:

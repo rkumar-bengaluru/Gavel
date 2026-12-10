@@ -15,7 +15,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.replay.exact import FidelityReport, ReplayDivergence, replay_exact
-from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools import TOOLS, local_registry
 
 
 def record(run_dir, final=None, budgets=None, status="completed"):
@@ -26,15 +26,14 @@ def record(run_dir, final=None, budgets=None, status="completed"):
     adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), final or make_response("three words")])
     budgets = budgets or Budgets(tokens=profile.token_budget)
     state = BudgetState()
-    specs = [spec for spec, _ in TOOLS.values()]
+    registry = local_registry()
     pipeline = Pipeline(
-        required_interceptors(MANIFESTS, specs, budgets, state),
+        required_interceptors(registry, budgets, state),
         log,
         Principal(user="user:t", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
-        manifests=MANIFESTS,
-        specs=specs,
+        registry=registry,
         adapter=adapter,
     )
     result = asyncio.run(

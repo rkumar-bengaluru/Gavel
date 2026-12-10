@@ -49,7 +49,7 @@ from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.wraps import POLICY_NEUTRAL, run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, ToolTransport
-from gavel.tools.manifest import ToolManifest
+from gavel.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
@@ -120,8 +120,7 @@ class Pipeline(BatchMixin, ModelPathMixin):
         max_escalations: int = 5,
         tools: Mapping[str, Callable[[dict], Any]] | None = None,
         transport: ToolTransport | None = None,
-        manifests: Mapping[str, ToolManifest] | None = None,
-        specs: Sequence[ToolSpec] = (),
+        registry: ToolRegistry | None = None,
         adapter: ModelAdapter | None = None,
         id_source: Callable[[], str] = new_ulid,
     ) -> None:
@@ -135,9 +134,8 @@ class Pipeline(BatchMixin, ModelPathMixin):
         self.clock = clock
         self.max_escalations = max_escalations
         self.escalations_requested = 0
-        # Kept by reference: ManifestGate and the manifests attached to calls must be the same object.
-        self.manifests: Mapping[str, ToolManifest] = manifests if manifests is not None else {}
-        self._specs = tuple(specs)
+        # Kept by reference: every gate and the calls this pipeline resolves must share one registry.
+        self.registry = registry if registry is not None else ToolRegistry({}, {})
         self.adapter = adapter
         self._new_approval_id = id_source  # replay serves the recorded approval ids
         self._history = HistoryView(log, log.blobs)
@@ -163,7 +161,8 @@ class Pipeline(BatchMixin, ModelPathMixin):
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
-        return self._specs
+        """What the model is offered now: visible tools with an ok pin, re-read on every render."""
+        return tuple(self.registry.specs())
 
     # --- event append and observer notification -------------------------------------
 
@@ -399,7 +398,7 @@ class Pipeline(BatchMixin, ModelPathMixin):
             step_id=ctx.step_id,
             tool=call.name,
             args_hash=call.args_hash,
-            manifest_hash=sha256_hex(dataclasses.asdict(call.manifest)),
+            manifest_hash=call.manifest.hash(),
             policy_hash=sha256_hex(
                 sorted(f"{i.id}@{i.version}" for i in self.interceptors if i.id not in POLICY_NEUTRAL)
             ),
