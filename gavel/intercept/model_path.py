@@ -14,6 +14,7 @@ from gavel.core.canon import sha256_hex
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.wraps import WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 
 if TYPE_CHECKING:
@@ -32,6 +33,14 @@ def _stop_verdict(res: GateResult) -> Deny | Halt | None:
     if isinstance(v, Escalate):
         return Deny(f"unsupported_escalation:{v.reason}")
     return None
+
+
+def _model_response(out: Any) -> ModelResponse:
+    if isinstance(out, Substitute):
+        return ModelResponse.model_validate(out.result)
+    if not isinstance(out, ModelResponse):
+        raise TypeError(f"wrap returned {type(out).__name__}")
+    return out
 
 
 class ModelPathMixin:
@@ -126,31 +135,22 @@ class ModelPathMixin:
         return resp
 
     async def run_wrap_model(self, ctx: InterceptContext, req: ModelRequest) -> ModelResponse:
-        """Nest the model wraps (lower priority is outermost); the innermost call_next is the adapter.
+        """Nest the model wraps (wraps.py); the innermost call_next is the adapter. A wrap may return a
+        ModelResponse or a Substitute holding a ModelResponse dump (ReplayWrap, ModelCacheWrap). A raising
+        enforce wrap halts the run with host_error:<Type>."""
 
-        A wrap may return a ModelResponse or a Substitute holding a ModelResponse dump (ReplayWrap,
-        ModelCacheWrap); the pipeline validates the dump back into a ModelResponse.
-        """
-        wraps = self._wraps(Hook.WRAP_MODEL)
+        async def complete(_c: InterceptContext) -> ModelResponse:
+            if self.adapter is None:
+                raise RuntimeError("no model adapter configured")
+            return await self.adapter.complete(req)
 
-        def layer(idx: int) -> Callable[[InterceptContext], Awaitable[ModelResponse]]:
-            async def call_next(c: InterceptContext) -> ModelResponse:
-                if idx == len(wraps):
-                    if self.adapter is None:
-                        raise RuntimeError("no model adapter configured")
-                    return await self.adapter.complete(req)
-                out = await wraps[idx].around(  # type: ignore[attr-defined]
-                    dataclasses.replace(c, hook=Hook.WRAP_MODEL), layer(idx + 1)
-                )
-                if isinstance(out, Substitute):
-                    return ModelResponse.model_validate(out.result)
-                if not isinstance(out, ModelResponse):
-                    raise TypeError(f"wrap {wraps[idx].id} returned {type(out).__name__}")
-                return out
-
-            return call_next
-
-        return await layer(0)(dataclasses.replace(ctx, hook=Hook.WRAP_MODEL))
+        try:
+            return await run_wraps(
+                self._wraps(Hook.WRAP_MODEL), dataclasses.replace(ctx, hook=Hook.WRAP_MODEL), complete,
+                append=self.append, blobs=self.log.blobs, accept=_model_response,
+            )
+        except WrapFailed as exc:
+            raise PipelineHalted(exc.reason) from exc
 
     async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]:
         """GovernedPort: the loop's name for tool_batch."""

@@ -1,6 +1,8 @@
 """ModelCacheWrap: serve model responses from the content-addressed cache (Task 12 keys).
 
 Replaces CachingAdapter on the `gavel run --cache` path; CachingAdapter stays for direct use (R3).
+In shadow it still returns Substitute on a hit (the pipeline logs it as a shadow decision and serves the
+model's response), and on a miss it never writes the cache: a shadow wrap changes no state (wraps.py).
 """
 
 from __future__ import annotations
@@ -37,5 +39,6 @@ class ModelCacheWrap:
         if hit is not None:
             return Substitute(result=hit.model_dump(mode="json"), reason="cache_hit")
         resp = await call_next(ctx)
-        self.cache.put(key, resp)
+        if ctx.attrs.get("interceptor_mode") != "shadow":
+            self.cache.put(key, resp)
         return resp

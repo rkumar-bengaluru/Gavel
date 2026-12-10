@@ -9,7 +9,7 @@ import json
 import secrets
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -46,6 +46,7 @@ from gavel.intercept.contract import (
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
+from gavel.intercept.wraps import WrapFailed, run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, DispatchRefused, LocalToolTransport, ToolTransport
 from gavel.tools.manifest import ToolManifest
 
@@ -98,6 +99,18 @@ _SERIALISE_ERRORS = (TypeError, ValueError, RecursionError)
 
 def _dumps(result: Any) -> str:
     return json.dumps(result, ensure_ascii=False)
+
+
+def _tool_outcome(out: Any) -> ToolOutcome:
+    if isinstance(out, Substitute):
+        return ToolOutcome(status="unknown", raw_result=out.result)
+    if not isinstance(out, ToolOutcome):
+        raise TypeError(f"wrap returned {type(out).__name__}")
+    return out
+
+
+def _outcome_error(out: ToolOutcome) -> str | None:
+    return (out.error or out.status) if out.status in ("error", "not_executed") else None
 
 
 def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
@@ -454,41 +467,25 @@ class Pipeline(ModelPathMixin):
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 
     def _wraps(self, hook: Hook = Hook.WRAP_TOOL) -> list[Interceptor]:
-        picked = [
-            (i.priority, n, i)
-            for n, i in enumerate(self.interceptors)
-            if i.kind == Kind.WRAP and hook in i.hooks and i.mode != "off"
-        ]
-        picked.sort(key=lambda t: (t[0], t[1]))
-        return [i for _, _, i in picked]
+        return select_wraps(self.interceptors, hook)
 
     async def run_wrap_tool(
         self, ctx: InterceptContext, call: ToolCall, ticket: DispatchTicket, token: ApprovalToken | None
     ) -> ToolOutcome:
-        """Nest the wraps (lower priority is outermost); the innermost call_next is the Dispatcher.
+        """Nest the wraps (wraps.py); the innermost call_next is the Dispatcher. A raising enforce wrap gives
+        the error outcome host_error:<Type>. Raises DispatchRefused if the Dispatcher refuses the ticket."""
 
-        Raises DispatchRefused if the Dispatcher refuses the ticket.
-        """
-        wraps = self._wraps()
+        async def dispatch(c: InterceptContext) -> ToolOutcome:
+            # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
+            return ToolOutcome(status="unknown", raw_result=await self._dispatcher.call(ticket, c.tool or call, token))
 
-        def layer(idx: int) -> Callable[[InterceptContext], Awaitable[ToolOutcome]]:
-            async def call_next(c: InterceptContext) -> ToolOutcome:
-                if idx == len(wraps):
-                    # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
-                    raw = await self._dispatcher.call(ticket, c.tool or call, token)
-                    return ToolOutcome(status="unknown", raw_result=raw)
-                out = await wraps[idx].around(  # type: ignore[attr-defined]
-                    dataclasses.replace(c, hook=Hook.WRAP_TOOL), layer(idx + 1)
-                )
-                if isinstance(out, Substitute):
-                    return ToolOutcome(status="unknown", raw_result=out.result)
-                if not isinstance(out, ToolOutcome):
-                    raise TypeError(f"wrap {wraps[idx].id} returned {type(out).__name__}")
-                return out
-
-            return call_next
-
-        return await layer(0)(dataclasses.replace(ctx, hook=Hook.WRAP_TOOL, tool=call))
+        try:
+            return await run_wraps(
+                self._wraps(), dataclasses.replace(ctx, hook=Hook.WRAP_TOOL, tool=call), dispatch,
+                append=self.append, blobs=self.log.blobs, accept=_tool_outcome, error_of=_outcome_error,
+            )
+        except WrapFailed as exc:
+            return ToolOutcome(status="error", error=exc.reason)
 
     # --- tool batches (design 4.8) ------------------------------------------------------
 
