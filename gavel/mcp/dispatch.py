@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
-from gavel.intercept.contract import DispatchRefused, Hook
+from gavel.intercept.contract import DispatchRefused, Hook, TransportResult, result_text
 from gavel.intercept.tickets import verify_ticket
 
 if TYPE_CHECKING:
@@ -27,7 +27,7 @@ ACTOR = "harness"
 
 
 class ToolTransport(Protocol):
-    async def call(self, server: str, name: str, args: dict) -> dict: ...
+    async def call(self, server: str, name: str, args: dict) -> TransportResult: ...
 
 
 class LocalToolTransport:
@@ -36,14 +36,17 @@ class LocalToolTransport:
     def __init__(self, tools: Mapping[str, Callable[[dict], Any]]) -> None:
         self._tools = dict(tools)
 
-    async def call(self, server: str, name: str, args: dict) -> dict:
-        fn = self._tools.get(name)
-        if fn is None:
-            raise LookupError(f"unknown tool '{name}'")
-        out = fn(args)
-        if inspect.isawaitable(out):
-            out = await out
-        return out
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        try:
+            fn = self._tools.get(name)
+            if fn is None:
+                raise LookupError(f"unknown tool '{name}'")
+            out = fn(args)
+            if inspect.isawaitable(out):
+                out = await out
+        except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, as the model sees it
+            return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {})
+        return result_text(out)
 
 
 class Dispatcher:
@@ -71,7 +74,7 @@ class Dispatcher:
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
 
-    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> None:
+    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> Event:
         event = self._log.append(
             kind,
             payload,
@@ -83,6 +86,7 @@ class Dispatcher:
         )
         if self._emit is not None:
             await self._emit(event)
+        return event
 
     async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None, tool: str) -> None:
         await self._append(
@@ -134,7 +138,10 @@ class Dispatcher:
                 return "approval_reused"
         return None
 
-    async def call(self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None) -> dict:
+    async def call(
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None
+    ) -> tuple[TransportResult, int]:
+        """Run the call; returns the transport's result and the seq of the tool.dispatched written for it."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
         args = copy.deepcopy(call.args)
         try:
@@ -147,11 +154,18 @@ class Dispatcher:
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
-        await self._append(
+        dispatched = await self._append(
             kinds.TOOL_DISPATCHED,
-            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "tool": call.name},
+            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "tool": call.name, "purpose": "model_call"},
             ticket,
         )
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
         self._log.sync()
-        return await self._transport.call(call.server, call.name, args)
+        try:
+            result = await self._transport.call(call.server, call.name, args)
+        except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering
+            result = TransportResult(f"error: {type(exc).__name__}: {exc}", True, {}, "protocol_error")
+        if not isinstance(result, TransportResult):
+            result = TransportResult(f"error: invalid transport result: {type(result).__name__}", True, {},
+                                     "protocol_error")
+        return result, dispatched.seq

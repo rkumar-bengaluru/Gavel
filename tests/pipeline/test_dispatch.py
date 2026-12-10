@@ -17,6 +17,7 @@ from gavel.intercept.contract import (
     Principal,
     Substitute,
     ToolCall,
+    result_text,
 )
 from gavel.intercept.pipeline import Pipeline
 from gavel.intercept.tickets import TicketMint
@@ -48,7 +49,7 @@ class RecordingTransport:
         self.calls.append((server, name, args))
         if self.delay:
             await asyncio.sleep(self.delay)
-        return {"ok": name}
+        return result_text({"ok": name})
 
 
 class G:
@@ -157,7 +158,8 @@ async def test_ticket_single_use(tmp_path):
     call = make_call(x=1)
     ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
     out = await p.run_wrap_tool(make_ctx(), call, ticket, None)
-    assert out.status == "unknown" and out.raw_result == {"ok": "w"}
+    assert out.status == "unknown" and out.transport.text == '{"ok": "w"}' and not out.transport.is_error
+    assert out.dispatched_seq == next(e.seq for e in log.events if e.kind == "tool.dispatched")
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert e.value.reason == "ticket_reused"
@@ -431,7 +433,7 @@ async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
     class OrderTransport:
         async def call(self, server, name, args):
             order.append(("transport", log.last.kind))
-            return {"ok": name}
+            return result_text({"ok": name})
 
     p, log, _, _ = make(tmp_path, transport=OrderTransport())
     real_sync = log.sync
@@ -468,7 +470,8 @@ async def test_result_actor_server_when_transport_raises(tmp_path):
 
     p, _, _, _ = make(tmp_path, transport=Boom())
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
-    assert res.is_error and res.actor == "server:s"
+    assert res.is_error and res.actor == "server:s" and res.text == "error: RuntimeError: tool broke"
+    assert (res.origin, res.transport_outcome) == ("dispatched", "protocol_error")
 
 
 async def test_result_actor_harness_for_cancel_refusal_and_wrap_substitute(tmp_path):
@@ -487,7 +490,7 @@ async def test_result_actor_harness_for_cancel_refusal_and_wrap_substitute(tmp_p
     # A wrap that answers without reaching the server did not make the server act.
     p, _, _, t = make(tmp_path / "c", [W("sub", 10, substitute={"words": 3})])
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
-    assert res.actor == "harness" and t.calls == []
+    assert res.actor == "harness" and res.origin == "substituted" and t.calls == []
 
 
 # --- final review cheap items: cancel keeps earlier errors; deep results are an error, not a crash ---

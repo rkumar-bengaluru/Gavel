@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -221,6 +222,30 @@ class InterceptContext:
 
 
 @dataclass(frozen=True, slots=True)
+class TransportResult:
+    """What a transport returned for one tool call. timeout and server_exited mean the call may have left
+    the process with no ack (M3b's ledger maps them to outcome unknown, design 6.8)."""
+
+    text: str
+    is_error: bool
+    raw: dict
+    outcome: Literal["returned", "timeout", "server_exited", "protocol_error"] = "returned"
+
+
+# A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.
+_SERIALISE_ERRORS = (TypeError, ValueError, RecursionError)
+
+
+def result_text(x: Any) -> TransportResult:
+    """The one serialisation of an in-process result (a local tool's return value, a Substitute)."""
+    try:
+        text = json.dumps(x, ensure_ascii=False)
+    except _SERIALISE_ERRORS as exc:
+        return TransportResult(f"error: result not serialisable: {type(exc).__name__}", True, {})
+    return TransportResult(text, False, x if isinstance(x, dict) else {})
+
+
+@dataclass(frozen=True, slots=True)
 class ToolOutcome:
     status: Literal["verified", "mismatch", "unknown", "not_executed", "error"]
     raw_result: dict | None = None
@@ -228,6 +253,9 @@ class ToolOutcome:
     finding: Finding | None = None
     rolled_back: bool = False
     rollback_verified: bool | None = None
+    # The innermost layer sets both; a wrap that substitutes sets its own transport and no dispatched_seq.
+    transport: TransportResult | None = None
+    dispatched_seq: int | None = None
 
 
 class Interceptor(Protocol):

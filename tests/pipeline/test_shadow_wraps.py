@@ -14,7 +14,7 @@ from gavel.core.loop import run
 from gavel.core.ports import PipelineHalted
 from gavel.intercept.builtin.model_cache import ModelCacheWrap
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import Hook, Kind, Principal, Substitute, ToolOutcome
+from gavel.intercept.contract import Hook, Kind, Principal, Substitute, ToolOutcome, result_text
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import Message, ModelRefused, ModelRequest, ModelUnavailable, ToolCallReq
 from gavel.models.cache import ModelCache
@@ -31,7 +31,7 @@ class RecordingTransport:
 
     async def call(self, server, name, args):
         self.calls.append((server, name, args))
-        return {"ok": name, "args": args}
+        return result_text({"ok": name, "args": args})
 
 
 class W:
@@ -90,7 +90,7 @@ TRANSPORT_TEXT = json.dumps({"ok": "r1", "args": {"x": 1}})
 async def test_shadow_wrap_substitute_not_applied(tmp_path):
     async def body(ctx, call_next):
         out = await call_next(ctx)
-        assert out.raw_result == {"ok": "r1", "args": {"x": 1}}
+        assert out.transport.raw == {"ok": "r1", "args": {"x": 1}} and out.dispatched_seq is not None
         return Substitute({"fake": True}, "would_replace")
 
     p, log, t = make(tmp_path, [W("sub", body, mode="shadow")])

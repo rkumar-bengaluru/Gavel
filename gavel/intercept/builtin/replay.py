@@ -7,7 +7,6 @@ adapter and the Dispatcher are never reached.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -15,11 +14,13 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
+    DispatchRefused,
     Hook,
     InterceptContext,
     Kind,
     Substitute,
     ToolOutcome,
+    TransportResult,
 )
 from gavel.models.base import ModelRefused
 
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
     from gavel.core.events import Event
 
 DISPATCH_REFUSAL = "dispatch@1"
-_ERROR_PREFIX = "error: "
 
 
 class ReplayDivergence(Exception):
@@ -128,7 +128,7 @@ class ReplayWrap:
 
     # --- tool -----------------------------------------------------------------------------
 
-    async def _tool(self, ctx: InterceptContext) -> Substitute | ToolOutcome:
+    async def _tool(self, ctx: InterceptContext) -> ToolOutcome:
         call = ctx.tool
         assert call is not None
         step = _step(ctx.step_id)
@@ -142,10 +142,11 @@ class ReplayWrap:
         pending = self._results.get((ctx.step_id, call.id))
         if got != expected or not pending:
             raise self._diverge(step, expected, got)
-        result = pending.pop(0)
+        result = pending.pop(0).payload
+        rerecorded: Event | None = None
         # Re-record what the Dispatcher recorded (tool.dispatched, or its refusal), so the streams match.
         if self._rerecord is not None:
-            await self._rerecord(
+            rerecorded = await self._rerecord(
                 b.kind,
                 b.payload,
                 actor=b.actor,
@@ -155,18 +156,13 @@ class ReplayWrap:
                 mode="replay",
                 blobs=b.blobs,
             )
-        return self._outcome(step, result.payload["text"], result.payload["is_error"])
-
-    def _outcome(self, step: int, text: str, is_error: bool) -> Substitute | ToolOutcome:
-        """A wrap result the pipeline turns back into exactly the recorded ToolResult text and is_error."""
-        if is_error:
-            if not text.startswith(_ERROR_PREFIX) or len(text) == len(_ERROR_PREFIX):
-                raise self._diverge(step, "a reproducible tool error", text)
-            return ToolOutcome(status="error", error=text[len(_ERROR_PREFIX):])
-        try:
-            result = json.loads(text)
-        except ValueError:
-            raise self._diverge(step, "a JSON tool result", text) from None
-        if json.dumps(result, ensure_ascii=False) != text:
-            raise self._diverge(step, text, json.dumps(result, ensure_ascii=False))
-        return Substitute(result=result, reason="replay")
+        if b.kind == kinds.DECISION_MADE:
+            # A recorded refusal: raise what the Dispatcher raised, so the pipeline builds the live result (C8).
+            raise DispatchRefused(str(b.payload.get("reason", "")))
+        # The recorded text, byte for byte. It counts as dispatched (parent: the re-recorded tool.dispatched)
+        # unless a wrap had answered in the recorded run.
+        served = TransportResult(
+            result["text"], result["is_error"], {}, result.get("transport_outcome") or "returned"
+        )
+        dispatched = rerecorded is not None and result.get("origin", "dispatched") == "dispatched"
+        return ToolOutcome(status="unknown", transport=served, dispatched_seq=rerecorded.seq if dispatched else None)

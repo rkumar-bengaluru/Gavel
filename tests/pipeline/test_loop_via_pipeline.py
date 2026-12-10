@@ -108,8 +108,12 @@ async def _completes_on_no_tool_call(tmp_path, profile, variant):
     tool_msgs = [m for m in adapter.requests[1].messages if m.role == "tool"]
     assert json.loads(tool_msgs[0].text) == {"words": 3}
     res = next(e for e in log.events if e.kind == "tool.result")
-    prop = next(e for e in log.events if e.kind == "tool.proposed")
-    assert res.parent_seq == prop.seq
+    # The parent is the call's own tool.dispatched when one was written (the pipeline), else its proposal.
+    parent = next((e for e in log.events if e.kind == "tool.dispatched"), None) or next(
+        e for e in log.events if e.kind == "tool.proposed"
+    )
+    assert (variant == "pipeline") == (parent.kind == "tool.dispatched")
+    assert res.parent_seq == parent.seq
     assert res.actor == "server:toy"
     assert all(e.on_behalf_of == "tester" for e in log.events)
     assert kinds(log)[:4] == ["run.started", "prompt.pinned", "tools.listed", "input.received"]

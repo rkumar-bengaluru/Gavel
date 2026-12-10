@@ -1,0 +1,284 @@
+"""M3a Task 7: transport results carry an outcome; every tool result says where it came from (3.2, 6.8)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+
+from gavel.approval.port import ApprovalDecision
+from gavel.core import kinds
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
+from gavel.core.events import EventLog
+from gavel.core.loop import run
+from gavel.intercept.builtin.replay import ReplayWrap
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Deny, Hook, Kind, Principal, TransportResult, result_text
+from gavel.intercept.pipeline import Pipeline
+from gavel.mcp.dispatch import LocalToolTransport
+from gavel.models.base import ToolCallReq
+from gavel.models.profiles import load_profile
+from gavel.replay.exact import replay_exact
+from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools.manifest import ToolManifest
+
+SPECS = [spec for spec, _ in TOOLS.values()]
+FNS = {name: fn for name, (_, fn) in TOOLS.items()}
+PRINCIPAL = Principal(user="user:t", host="h", elevation="standard", session_id="s")
+
+
+@pytest.fixture
+def profile():
+    return load_profile("qwen3-8b")
+
+
+def wc(i, text):
+    return ToolCallReq(id=f"c{i}", name="word_count", args={"text": text}, raw_args=None, parse_error=None)
+
+
+class DenyAll:
+    id = "deny_all"
+    version = "1"
+    kind = Kind.GATE
+    hooks = frozenset({Hook.PRE_TOOL_CALL})
+    priority = 50
+    mode = "enforce"
+    on_error = "deny"
+    timeout_s = 5.0
+
+    async def evaluate(self, ctx):
+        return Deny("nope")
+
+
+class EscalateAll(DenyAll):
+    id = "escalate_all"
+
+    async def evaluate(self, ctx):
+        from gavel.intercept.contract import Escalate
+
+        return Escalate("check")
+
+
+def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=None, run_id="RUN1", clock=None):
+    log = EventLog.create(tmp_path / run_id, run_id)
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    p = Pipeline(
+        [*required_interceptors(MANIFESTS, SPECS, budgets, state), *extra],
+        log,
+        PRINCIPAL,
+        ScriptedApprovalPort(list(approvals)),
+        tools=FNS,
+        transport=transport,
+        manifests=MANIFESTS,
+        specs=SPECS,
+        adapter=FakeAdapter(profile, script),
+        **({"clock": clock} if clock is not None else {}),
+    )
+    result = asyncio.run(
+        run(
+            "count", profile=profile, port=p, log=log, principal="user:t",
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+        )
+    )
+    log.close()
+    return result, log
+
+
+def of(log, kind):
+    return [e for e in log.events if e.kind == kind]
+
+
+def test_dispatched_result_parent_is_tool_dispatched(tmp_path, profile):
+    script = [make_response(tool_calls=[wc(1, "a b c")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script)
+    assert result.status == "completed"
+    [d] = of(log, kinds.TOOL_DISPATCHED)
+    [r] = of(log, kinds.TOOL_RESULT)
+    assert d.payload["purpose"] == "model_call"
+    assert r.parent_seq == d.seq
+    assert r.actor == "server:toy"
+    assert r.payload["origin"] == "dispatched"
+    assert r.payload["purpose"] == "model_call"
+    assert r.payload["transport_outcome"] == "returned"
+    assert r.payload["text"] == '{"words": 3}'
+    assert r.approval_id is None
+
+
+def test_approved_result_carries_approval_id(tmp_path, profile, monkeypatch):
+    monkeypatch.setitem(
+        MANIFESTS, "word_count",
+        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
+    )
+    script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")])
+    assert result.status == "completed"
+    [resolved] = of(log, kinds.APPROVAL_RESOLVED)
+    [d] = of(log, kinds.TOOL_DISPATCHED)
+    [r] = of(log, kinds.TOOL_RESULT)
+    approval_id = resolved.payload["approval_id"]
+    assert d.approval_id == approval_id
+    assert r.approval_id == approval_id
+    assert r.parent_seq == d.seq and r.payload["origin"] == "dispatched"
+
+
+def test_denied_result_origin_harness(tmp_path, profile):
+    script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script, extra=[DenyAll()])
+    assert result.status == "completed"
+    assert of(log, kinds.TOOL_DISPATCHED) == []
+    [prop] = of(log, kinds.TOOL_PROPOSED)
+    [r] = of(log, kinds.TOOL_RESULT)
+    assert r.payload["origin"] == "harness"
+    assert r.payload["purpose"] == "model_call"
+    assert r.payload["transport_outcome"] is None
+    assert r.actor == "harness"
+    assert r.parent_seq == prop.seq
+    assert r.approval_id is None
+
+
+def test_concurrent_distinct_reads_attributed_by_ticket(tmp_path, profile):
+    finished: list[str] = []
+
+    class ReverseTransport:
+        """The first call waits for the second, so they complete in reverse order."""
+
+        def __init__(self):
+            self.second_done = asyncio.Event()
+            self.started = 0
+
+        async def call(self, server, name, args):
+            self.started += 1
+            if self.started == 1:
+                await self.second_done.wait()
+            finished.append(args["text"])
+            if self.started == 2 and not self.second_done.is_set():
+                self.second_done.set()
+            return TransportResult(json.dumps({"echo": args["text"]}), False, {})
+
+    script = [make_response(tool_calls=[wc(1, "first"), wc(2, "second")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script, transport=ReverseTransport())
+    assert result.status == "completed"
+    assert finished == ["second", "first"]
+    dispatched = {e.payload["args_hash"]: e.seq for e in of(log, kinds.TOOL_DISPATCHED)}
+    assert len(dispatched) == 2
+    by_call = {e.payload["call_id"]: e for e in of(log, kinds.TOOL_RESULT)}
+    for call_id, text in (("c1", "first"), ("c2", "second")):
+        r = by_call[call_id]
+        assert r.parent_seq == dispatched[sha256_hex({"text": text})]
+        assert json.loads(r.payload["text"]) == {"echo": text}
+        assert r.payload["origin"] == "dispatched"
+
+
+def test_duplicate_call_shares_first_dispatched_seq(tmp_path, profile):
+    script = [make_response(tool_calls=[wc(1, "a b"), wc(2, "a b")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script)
+    assert result.status == "completed"
+    [d] = of(log, kinds.TOOL_DISPATCHED)
+    results = of(log, kinds.TOOL_RESULT)
+    assert [r.payload["call_id"] for r in results] == ["c1", "c2"]
+    assert all(r.parent_seq == d.seq and r.payload["origin"] == "dispatched" for r in results)
+
+    # The same at the ToolResult level: both carry the first call's dispatched_seq.
+    log2 = EventLog.create(tmp_path / "b")
+    p = Pipeline([], log2, PRINCIPAL, None, tools=FNS, manifests=MANIFESTS)
+    out = asyncio.run(p.tool_batch([wc(1, "x"), wc(2, "x")], step_id="st"))
+    [d2] = of(log2, kinds.TOOL_DISPATCHED)
+    assert [r.dispatched_seq for r in out] == [d2.seq, d2.seq]
+    assert [r.call_id for r in out] == ["c1", "c2"]
+
+
+def test_replay_text_exact_without_redump(tmp_path):
+    rec = EventLog.create(tmp_path / "rec")
+    cases = [("step-1", "c1", "a", '{"a":   1}', False), ("step-2", "c2", "b", "tool exploded", True)]
+    for step, call_id, text, result, is_error in cases:
+        rec.append(
+            kinds.TOOL_DISPATCHED,
+            {"tool": "word_count", "args_hash": sha256_hex({"text": text}), "ticket_id": "t", "purpose": "model_call"},
+            actor="harness", on_behalf_of="u", step_id=step,
+        )
+        rec.append(
+            kinds.TOOL_RESULT,
+            {"call_id": call_id, "name": "word_count", "text": result, "is_error": is_error,
+             "origin": "dispatched", "purpose": "model_call", "transport_outcome": "returned"},
+            actor="server:toy", on_behalf_of="u", step_id=step,
+        )
+    log = EventLog.create(tmp_path / "out")
+    p = Pipeline([ReplayWrap(rec.events, rec.blobs)], log, PRINCIPAL, None, "replay", manifests=MANIFESTS)
+    for step, call_id, text, result, is_error in cases:
+        [res] = asyncio.run(p.tool_batch([wc(call_id[1:], text)], step_id=step))
+        assert (res.text, res.is_error) == (result, is_error)
+        assert res.origin == "dispatched" and res.transport_outcome == "returned"
+        assert res.actor == "server:toy"
+        assert res.dispatched_seq == log.events[-1].seq
+        assert log.events[-1].kind == kinds.TOOL_DISPATCHED
+
+
+def test_replay_dispatch_refusal_equal(tmp_path, profile, monkeypatch):
+    """The Dispatcher refuses an approved call whose token expired before dispatch; replay re-records the
+    refusal and raises DispatchRefused, so the tool.result (origin harness, parent tool.proposed) is equal."""
+    monkeypatch.setitem(
+        MANIFESTS, "word_count",
+        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
+    )
+    ticks = iter([0.0])
+
+    def clock():  # the token is minted at 0 and checked long after its 300 s expiry
+        return next(ticks, 10_000.0)
+
+    script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
+    result, log = run_loop(
+        tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")], clock=clock
+    )
+    assert result.status == "completed"
+    assert of(log, kinds.TOOL_DISPATCHED) == []
+    [prop] = of(log, kinds.TOOL_PROPOSED)
+    [r] = of(log, kinds.TOOL_RESULT)
+    assert r.payload["text"] == "error: approval_expired"
+    assert r.payload["origin"] == "harness" and r.actor == "harness" and r.parent_seq == prop.seq
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal is True, report.first_diff
+
+
+def _deep(n):
+    d: dict = {}
+    for _ in range(n):
+        d = {"a": d}
+    return d
+
+
+def test_local_transport_deep_result_is_error():
+    t = LocalToolTransport({"deep": lambda a: _deep(10_000)})
+    tr = asyncio.run(t.call("toy", "deep", {}))
+    assert tr == TransportResult("error: result not serialisable: RecursionError", True, {})
+    assert tr.outcome == "returned"
+
+
+def test_local_transport_raising_tool_keeps_text():
+    def boom(args):
+        raise RuntimeError("tool broke")
+
+    t = LocalToolTransport({"boom": boom})
+    tr = asyncio.run(t.call("toy", "boom", {}))
+    assert (tr.text, tr.is_error, tr.raw, tr.outcome) == ("error: RuntimeError: tool broke", True, {}, "returned")
+
+
+def test_result_text_rules():
+    assert result_text({"é": 1}) == TransportResult('{"é": 1}', False, {"é": 1})
+    assert result_text({1, 2}).text == "error: result not serialisable: TypeError"
+    assert result_text({"x": object()}) == TransportResult("error: result not serialisable: TypeError", True, {})
+
+
+def test_transport_answering_without_a_transport_result_is_an_error(tmp_path):
+    class DictTransport:
+        async def call(self, server, name, args):
+            return {"words": 1}
+
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([], log, PRINCIPAL, None, transport=DictTransport(), manifests=MANIFESTS)
+    [res] = asyncio.run(p.tool_batch([wc(1, "a")], step_id="st"))
+    assert (res.text, res.is_error) == ("error: invalid transport result: dict", True)
+    assert (res.origin, res.transport_outcome) == ("dispatched", "protocol_error")

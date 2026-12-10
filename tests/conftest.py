@@ -84,7 +84,9 @@ class RecordingTransport:
 
     async def call(self, server, name, args):
         self.calls.append((server, name, args))
-        return {"ok": name, "n": len(self.calls)}
+        from gavel.intercept.contract import result_text
+
+        return result_text({"ok": name, "n": len(self.calls)})
 
 
 # --- The M1 direct port (no interceptors), test-only since the final review (I5): a production port that
@@ -147,8 +149,9 @@ class DirectPort:
         return [self._run_one(c) for c in calls]
 
     def _run_one(self, c: ToolCallReq) -> ToolResult:
-        def res(text: str, is_error: bool, actor: str = "harness") -> ToolResult:
-            return ToolResult(call_id=c.id, name=c.name, text=text, is_error=is_error, actor=actor)
+        def res(text: str, is_error: bool, server: str | None = None) -> ToolResult:
+            origin = "dispatched" if server else "harness"
+            return ToolResult(call_id=c.id, name=c.name, text=text, is_error=is_error, origin=origin, server=server)
 
         if c.parse_error is not None:
             return res(f"error: could not parse arguments: {c.parse_error}", True)
@@ -157,6 +160,6 @@ class DirectPort:
             avail = ", ".join(sorted(self.tools))
             return res(f"error: unknown tool '{c.name}'. Available tools: {avail}", True)
         try:
-            return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "server:toy")
+            return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "toy")
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
-            return res(f"error: {type(exc).__name__}: {exc}", True, "server:toy")
+            return res(f"error: {type(exc).__name__}: {exc}", True, "toy")

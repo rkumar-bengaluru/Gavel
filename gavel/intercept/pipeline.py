@@ -18,7 +18,7 @@ from gavel.approval.cards import build_card
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ulid import new_ulid
-from gavel.intercept.batch import BatchMixin
+from gavel.intercept.batch import ACTOR, BatchMixin
 from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
@@ -41,11 +41,12 @@ from gavel.intercept.contract import (
     Verdict,
     Warn,
     merge,
+    result_text,
 )
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
-from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps, select_wraps
+from gavel.intercept.wraps import POLICY_NEUTRAL, run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, ToolTransport
 from gavel.tools.manifest import ToolManifest
 
@@ -54,8 +55,6 @@ if TYPE_CHECKING:
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import Principal
     from gavel.models.base import ModelAdapter, ToolSpec
-
-ACTOR = "harness"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +77,7 @@ MAX_TRANSFORM_RESTARTS = 3
 
 def _tool_outcome(out: Any) -> ToolOutcome:
     if isinstance(out, Substitute):
-        return ToolOutcome(status="unknown", raw_result=out.result)
+        return ToolOutcome(status="unknown", transport=result_text(out.result))
     if not isinstance(out, ToolOutcome):
         raise TypeError(f"wrap returned {type(out).__name__}")
     return out
@@ -447,29 +446,16 @@ class Pipeline(BatchMixin, ModelPathMixin):
     async def run_wrap_tool(
         self, ctx: InterceptContext, call: ToolCall, ticket: DispatchTicket, token: ApprovalToken | None
     ) -> ToolOutcome:
-        """Nest the wraps (wraps.py); the innermost call_next is the Dispatcher. A raising enforce wrap gives
-        the error outcome host_error:<Type>. Raises DispatchRefused if the Dispatcher refuses the ticket."""
+        """Nest the wraps (wraps.py); the innermost call_next is the Dispatcher, whose outcome carries the
+        transport result and the seq of its tool.dispatched. Raises WrapFailed if an enforce wrap raised
+        (host_error:<Type>), and DispatchRefused if the Dispatcher refuses the ticket."""
 
         async def dispatch(c: InterceptContext) -> ToolOutcome:
             # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
-            return ToolOutcome(status="unknown", raw_result=await self._dispatcher.call(ticket, c.tool or call, token))
+            tr, seq = await self._dispatcher.call(ticket, c.tool or call, token)
+            return ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq)
 
-        try:
-            return await run_wraps(
-                self._wraps(), dataclasses.replace(ctx, hook=Hook.WRAP_TOOL, tool=call), dispatch,
-                append=self.append, blobs=self.log.blobs, accept=_tool_outcome, error_of=_outcome_error,
-            )
-        except WrapFailed as exc:
-            return ToolOutcome(status="error", error=exc.reason)
-
-    def _result_actor(self, start: int, call: ToolCall) -> str:
-        """The server acted iff the log recorded this call's tool.dispatched since `start` (the Dispatcher
-        live, ReplayWrap's re-record in replay); anything else is the harness's own result (design 3.2)."""
-        for e in self.log.events[start:]:
-            if (
-                e.kind == kinds.TOOL_DISPATCHED
-                and e.payload.get("args_hash") == call.args_hash
-                and e.payload.get("tool", call.name) == call.name
-            ):
-                return f"server:{call.manifest.server}"
-        return ACTOR
+        return await run_wraps(
+            self._wraps(), dataclasses.replace(ctx, hook=Hook.WRAP_TOOL, tool=call), dispatch,
+            append=self.append, blobs=self.log.blobs, accept=_tool_outcome, error_of=_outcome_error,
+        )

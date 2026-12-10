@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from gavel.models.base import ModelRequest, ModelResponse, ToolCallReq, ToolSpec
 
@@ -15,14 +15,33 @@ if TYPE_CHECKING:
 
 
 class ToolResult(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    """One tool result for the model, with where it came from (design 3.2).
+
+    origin: "dispatched" (the server answered a dispatched call), "substituted" (a wrap answered instead) or
+    "harness" (the harness made it for the model call, e.g. a Deny). actor is derived from it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     call_id: str
     name: str
     text: str
     is_error: bool
-    # Who produced the result (design 3.2): "server:<name>" when the call was dispatched, else "harness".
-    actor: str = "harness"
+    origin: Literal["dispatched", "substituted", "harness"]
+    server: str | None = None
+    dispatched_seq: int | None = None
+    approval_id: str | None = None
+    transport_outcome: str | None = None
+
+    @model_validator(mode="after")
+    def _dispatched_names_server(self) -> ToolResult:
+        if self.origin == "dispatched" and not self.server:
+            raise ValueError("a dispatched result names its server")
+        return self
+
+    @property
+    def actor(self) -> str:
+        return f"server:{self.server}" if self.origin == "dispatched" else "harness"
 
 
 class PipelineHalted(Exception):

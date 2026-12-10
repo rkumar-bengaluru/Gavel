@@ -190,10 +190,20 @@ async def _run(
             for r in results:
                 emit(
                     kinds.TOOL_RESULT,
-                    {"call_id": r.call_id, "name": r.name, "text": r.text, "is_error": r.is_error},
+                    {
+                        "call_id": r.call_id,
+                        "name": r.name,
+                        "text": r.text,
+                        "is_error": r.is_error,
+                        "origin": r.origin,
+                        "purpose": "model_call",
+                        "transport_outcome": r.transport_outcome,
+                    },
                     actor=r.actor,
                     step_id=step_id,
-                    parent_seq=proposals.get(r.call_id),
+                    # A dispatched result hangs off its own tool.dispatched; any other off its proposal (3.2).
+                    parent_seq=r.dispatched_seq if r.dispatched_seq is not None else proposals.get(r.call_id),
+                    approval_id=r.approval_id,
                 )
             emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
             log.sync()

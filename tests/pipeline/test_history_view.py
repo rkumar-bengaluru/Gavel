@@ -112,7 +112,7 @@ async def test_replay_rerecord_goes_through_pipeline_append(tmp_path):
     )
     ctx = p._ctx(Hook.WRAP_TOOL, "step-1", tool=call)
     out = await wrap.around(ctx, None)
-    assert out.result == {"words": 1}
+    assert out.transport.text == '{"words": 1}' and out.dispatched_seq == log.events[0].seq
     assert kinds.TOOL_DISPATCHED in obs.seen
     assert [e.kind for e in log.events] == [kinds.TOOL_DISPATCHED]
     assert log.events[0].mode == "replay"

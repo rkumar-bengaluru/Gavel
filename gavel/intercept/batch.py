@@ -7,7 +7,6 @@ through self.run_wrap_tool and self._ticket_mint.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +26,9 @@ from gavel.intercept.contract import (
     ToolOutcome,
     Verdict,
     Warn,
+    result_text,
 )
+from gavel.intercept.wraps import WrapFailed
 from gavel.tools.manifest import ToolManifest
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from gavel.intercept.tickets import DispatchTicket, TicketMint
     from gavel.models.base import ToolCallReq
 
-ACTOR = "harness"
+ACTOR = "harness"  # the actor of every event the harness itself writes (pipeline.py imports it)
 
 CANCELLED_TEXT = "cancelled: sibling rejected"
 HALTED_TEXT = "cancelled: run halted"
@@ -53,12 +54,32 @@ def _stops_batch(decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool]) 
     return isinstance(verdict, Halt) or (escalated and not isinstance(verdict, Allow | Warn))
 
 
-# A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.
-_SERIALISE_ERRORS = (TypeError, ValueError, RecursionError)
+def _harness(call_id: str, name: str, text: str, approval_id: str | None = None) -> ToolResult:
+    """An error result the harness made for the model call (no server answered it)."""
+    return ToolResult(call_id=call_id, name=name, text=text, is_error=True, origin="harness", approval_id=approval_id)
 
 
-def _dumps(result: Any) -> str:
-    return json.dumps(result, ensure_ascii=False)
+def _from_outcome(call: ToolCall, outcome: ToolOutcome, approval_id: str | None) -> ToolResult:
+    """origin is "dispatched" iff the outcome carries the seq of its tool.dispatched; any other wrap outcome
+    is "substituted" (rulings C8)."""
+    dispatched = outcome.dispatched_seq is not None
+    tr = outcome.transport
+    if outcome.status in ("error", "not_executed"):
+        text, is_error = f"error: {outcome.error or outcome.status}", True
+    else:  # a wrap may still answer with a bare raw_result
+        shown = tr if tr is not None else result_text(outcome.raw_result)
+        text, is_error = shown.text, shown.is_error
+    return ToolResult(
+        call_id=call.id,
+        name=call.name,
+        text=text,
+        is_error=is_error,
+        origin="dispatched" if dispatched else "substituted",
+        server=call.server if dispatched else None,
+        dispatched_seq=outcome.dispatched_seq,
+        approval_id=approval_id,
+        transport_outcome=tr.outcome if tr is not None else None,
+    )
 
 
 class BatchMixin:
@@ -76,7 +97,6 @@ class BatchMixin:
     run_wrap_tool: Callable[
         [InterceptContext, ToolCall, DispatchTicket, ApprovalToken | None], Awaitable[ToolOutcome]
     ]
-    _result_actor: Callable[[int, ToolCall], str]
 
     # --- tool batches (design 4.8) ------------------------------------------------------
 
@@ -134,41 +154,29 @@ class BatchMixin:
         self, decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool], ctx: InterceptContext
     ) -> ToolResult:
         verdict, token, call, _ = decided
-
-        def res(text: str, is_error: bool, actor: str = ACTOR) -> ToolResult:
-            return ToolResult(call_id=call.id, name=call.name, text=text, is_error=is_error, actor=actor)
-
         if isinstance(verdict, Deny):
-            return res(verdict.model_message, True)
+            return _harness(call.id, call.name, verdict.model_message)
         if isinstance(verdict, Halt):
-            return res(f"halted: {verdict.reason}", True)
-        if isinstance(verdict, Substitute):
-            try:
-                return res(_dumps(verdict.result), False)
-            except _SERIALISE_ERRORS as exc:
-                return res(f"error: result not serialisable: {type(exc).__name__}", True)
+            return _harness(call.id, call.name, f"halted: {verdict.reason}")
+        if isinstance(verdict, Substitute):  # a gate's answer: the harness made it
+            tr = result_text(verdict.result)
+            return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness")
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
-            return res(f"error: not dispatched ({type(verdict).__name__})", True)
+            return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
-        start = len(self.log.events)
+        approval_id = token.approval_id if token is not None else None
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
-        except DispatchRefused as exc:
-            return res(f"error: {exc.reason}", True)
-        except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
-            return res(f"error: {type(exc).__name__}: {exc}", True, self._result_actor(start, call))
-        actor = self._result_actor(start, call)
-        if outcome.status in ("error", "not_executed"):
-            return res(f"error: {outcome.error or outcome.status}", True, actor)
-        try:
-            return res(_dumps(outcome.raw_result), False, actor)
-        except _SERIALISE_ERRORS as exc:
-            return res(f"error: result not serialisable: {type(exc).__name__}", True, actor)
+        except (DispatchRefused, WrapFailed) as exc:
+            return _harness(call.id, call.name, f"error: {exc.reason}", approval_id)
+        except Exception as exc:  # noqa: BLE001 - any other failure goes back to the model
+            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}", approval_id)
+        return _from_outcome(call, outcome, approval_id)
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
         if self.halted is not None:  # nothing dispatches once the run is halted
-            return [ToolResult(call_id=r.id, name=r.name, text=HALTED_TEXT, is_error=True) for r in calls]
+            return [_harness(r.id, r.name, HALTED_TEXT) for r in calls]
         ctx = self._tool_ctx(step_id)
         results: list[ToolResult | None] = [None] * len(calls)
         work: list[tuple[int, ToolCall]] = []
@@ -177,27 +185,18 @@ class BatchMixin:
         for n, req in enumerate(calls):
             if req.parse_error is not None:
                 await self._append_deny("parse@1", "parse_error", None, ctx, req.name)
-                results[n] = ToolResult(
-                    call_id=req.id,
-                    name=req.name,
-                    text=f"error: could not parse arguments: {req.parse_error}",
-                    is_error=True,
-                )
+                results[n] = _harness(req.id, req.name, f"error: could not parse arguments: {req.parse_error}")
                 continue
             try:
                 call = ToolCall.from_req(req, self._manifest(req.name))
             except ValueError as exc:  # args that JCS cannot hash cannot be bound to a ticket
                 await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name)
-                results[n] = ToolResult(
-                    call_id=req.id, name=req.name, text=f"error: invalid arguments: {exc}", is_error=True
-                )
+                results[n] = _harness(req.id, req.name, f"error: invalid arguments: {exc}")
                 continue
             if not call.manifest.model_visible or call.manifest.server == "unknown":
                 # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
                 await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name)
-                results[n] = ToolResult(
-                    call_id=req.id, name=req.name, text=f"Tool '{req.name}' is not available.", is_error=True
-                )
+                results[n] = _harness(req.id, req.name, f"Tool '{req.name}' is not available.")
                 continue
             key = (call.name, call.intent_key, call.args_hash)
             if key in seen:
@@ -228,7 +227,7 @@ class BatchMixin:
             for n, req in enumerate(calls):
                 if n in stopped or dup_of.get(n) in stopped or results[n] is not None:
                     continue  # stoppers, their duplicates and parse/floor errors keep their own result
-                results[n] = ToolResult(call_id=req.id, name=req.name, text=CANCELLED_TEXT, is_error=True)
+                results[n] = _harness(req.id, req.name, CANCELLED_TEXT)
         elif all_read:
             done = await asyncio.gather(*(self._execute(d, ctx) for d in decided))
             for (n, _), r in zip(work, done, strict=True):
