@@ -11,9 +11,8 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.fingerprint import collect_fingerprint
-from gavel.core.ports import Lifecycle, ModelCaller, PipelineHalted, ToolRunner
+from gavel.core.ports import GovernedPort, PipelineHalted
 from gavel.core.render import load_system_prompt, render
-from gavel.intercept.contract import Deny, Halt
 from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, request_hash
 from gavel.models.profiles import ModelProfile, profile_hash
 
@@ -31,8 +30,7 @@ async def run(
     task: str,
     *,
     profile: ModelProfile,
-    model: ModelCaller,
-    tools: ToolRunner,
+    port: GovernedPort,
     log: EventLog,
     principal: str,
     budgets: Budgets | None = None,
@@ -40,15 +38,31 @@ async def run(
     mode: str = "live",
     budget_state: BudgetState | None = None,
 ) -> RunResult:
-    # A governed run is one object: a Pipeline must be both ports, or the gates on one side are skipped
-    # (a direct tool runner beside a Pipeline model bypasses every tool gate; the reverse skips startup).
-    if (isinstance(model, Lifecycle) or isinstance(tools, Lifecycle)) and model is not tools:
-        raise TypeError("a Pipeline run must pass the same Pipeline as both model and tools")
+    # One governed object carries the gates for lifecycle, model and tools alike: no mixed wiring to refuse.
+    if not isinstance(port, GovernedPort):
+        raise TypeError(f"run() needs a GovernedPort, got {type(port).__name__}")
+    try:
+        return await _run(task, profile, port, log, principal, budgets, extra_fingerprint, mode, budget_state)
+    finally:
+        try:
+            await port.aclose()  # after run.finished, on every exit path; a release failure keeps the result
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
+async def _run(
+    task: str,
+    profile: ModelProfile,
+    port: GovernedPort,
+    log: EventLog,
+    principal: str,
+    budgets: Budgets | None,
+    extra_fingerprint: dict | None,
+    mode: str,
+    budget_state: BudgetState | None,
+) -> RunResult:
     budgets = budgets or Budgets(tokens=profile.token_budget)
     state = budget_state if budget_state is not None else BudgetState()
-    # With a lifecycle-capable model port (the Pipeline), the hooks of design 9.1 run and the
-    # loop_tick gates (BudgetGate) own the budget check; otherwise the M1 behaviour is unchanged.
-    life = model if isinstance(model, Lifecycle) else None
     model_actor = f"model:{profile.model}"
 
     def emit(kind: str, payload: dict[str, Any], actor: str = "harness", **kw: Any):
@@ -57,9 +71,9 @@ async def run(
     sealed: list[RunResult] = []  # exactly one run.finished, even if a sync after it fails
 
     async def done(status: Status, final: str | None = None, **extra: Any) -> RunResult:
-        if life is not None and not sealed:
+        if not sealed:
             try:
-                await life.agent_shutdown()
+                await port.agent_shutdown()
             except Exception as exc:  # noqa: BLE001 - the log is always sealed with run.finished
                 return finish("errored", error=f"{type(exc).__name__}: {exc}")
         return finish(status, final, **extra)
@@ -73,7 +87,7 @@ async def run(
         return sealed[0]
 
     _, prompt_sha = load_system_prompt()
-    tool_hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in tools.specs}
+    tool_hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in port.specs}
     fp_extra = {
         "system_prompt_hash": prompt_sha,
         "render_policy": "v1",
@@ -82,37 +96,28 @@ async def run(
         "sampling": profile.sampling,
         "profile_hash": profile_hash(profile),
         "tool_def_hashes": tool_hashes,
-        "interceptors": life.interceptors_fingerprint() if life is not None else [],
+        "interceptors": port.interceptors_fingerprint(),
     } | (extra_fingerprint or {})
     fingerprint = collect_fingerprint(fp_extra)
     state.start()  # the wall budget measures the run, not harness setup (adapter import, pipeline build)
     emit(kinds.RUN_STARTED, {"fingerprint": fingerprint})
     emit(kinds.PROMPT_PINNED, {"id": "v1", "sha256": prompt_sha})
-    emit(kinds.TOOLS_LISTED, {"tool_def_hashes": tool_hashes})
-    if life is not None:
-        try:
-            await life.agent_startup()  # BundleMissing propagates: the pipeline already logged run.finished
-            task = await life.input(task)
-        except PipelineHalted as exc:
-            return await done("halted", reason=exc.reason)
-        except Exception as exc:
-            if log.last is not None and log.last.kind == kinds.RUN_FINISHED:
-                raise  # refused to start (BundleMissing): the pipeline already sealed the log
-            return await done("errored", error=f"{type(exc).__name__}: {exc}")
+    try:
+        await port.agent_startup()  # writes tools.listed; BundleMissing propagates: the pipeline already sealed
+        task = await port.input(task)
+    except PipelineHalted as exc:
+        return await done("halted", reason=exc.reason)
+    except Exception as exc:
+        if log.last is not None and log.last.kind == kinds.RUN_FINISHED:
+            raise  # refused to start (BundleMissing): the pipeline already sealed the log
+        return await done("errored", error=f"{type(exc).__name__}: {exc}")
     emit(kinds.INPUT_RECEIVED, {"text": task})
 
     try:
         while True:
-            if life is None:
-                reason = state.exceeded(budgets)
-                if reason:
-                    return finish("budget_exhausted", reason=reason)
-            else:
-                verdict = await life.loop_tick(state)
-                if isinstance(verdict, Halt | Deny):
-                    if verdict.reason.startswith("budget:"):
-                        return await done("budget_exhausted", reason=verdict.reason)
-                    return await done("halted", reason=verdict.reason)
+            stop = await port.loop_tick(state)
+            if stop is not None:
+                return await done("budget_exhausted" if stop.reason.startswith("budget:") else "halted", reason=stop.reason)
             state.steps += 1
             step_id = f"step-{state.steps}"
             emit(
@@ -120,7 +125,7 @@ async def run(
                 {"step": state.steps, "tokens_used": state.tokens_used, "elapsed_ms": state.elapsed_ms()},
                 step_id=step_id,
             )
-            rendered = render(log.events, profile, tools.specs, log.blobs)
+            rendered = render(log.events, profile, port.specs, log.blobs)
             req_hash = request_hash(rendered.request)
             emit(
                 kinds.CONTEXT_RENDERED,
@@ -139,7 +144,7 @@ async def run(
                 blobs={"request": _put(log, rendered.request)},
             )
             try:
-                resp = await model(rendered.request, step_id=step_id)
+                resp = await port(rendered.request, step_id=step_id)
             except ModelRefused:
                 return await done("refused")
             except PipelineHalted as exc:
@@ -154,7 +159,7 @@ async def run(
             if resp.stop_reason == "refusal":
                 return await done("refused", resp.text or None)
             if not resp.tool_calls:
-                final = resp.text if life is None else await life.output(resp.text)
+                final = await port.output(resp.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
                 log.sync()
                 return await done("completed", final)
@@ -174,7 +179,7 @@ async def run(
                     step_id=step_id,
                 )
                 proposals[c.id] = ev.seq
-            results = await tools.run_batch(resp.tool_calls, step_id=step_id)
+            results = await port.run_batch(resp.tool_calls, step_id=step_id)
             for r in results:
                 emit(
                     kinds.TOOL_RESULT,
@@ -189,8 +194,8 @@ async def run(
                 state.parse_streak += 1
             else:
                 state.parse_streak = 0
-            if life is not None and life.halted:
-                return await done("halted", reason=life.halted)
+            if port.halted:
+                return await done("halted", reason=port.halted)
             if state.parse_streak >= budgets.parse_failures:
                 return await done("halted", reason="parse_failures")
     except PipelineHalted as exc:

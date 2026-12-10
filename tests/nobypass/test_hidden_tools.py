@@ -78,7 +78,7 @@ async def _run(turns, run_dir: Path):
     )
     try:
         result = await run(
-            "do it", profile=PROFILE, model=pipeline, tools=pipeline, log=log, principal="tester",
+            "do it", profile=PROFILE, port=pipeline, log=log, principal="tester",
             budgets=budgets, budget_state=state,
         )
     finally:

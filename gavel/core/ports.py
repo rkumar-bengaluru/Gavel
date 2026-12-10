@@ -1,9 +1,10 @@
-"""Ports the loop depends on. M2's interceptor Pipeline implements the same ports."""
+"""The port the loop depends on: one governed object (the interceptor Pipeline in production)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
@@ -24,16 +25,6 @@ class ToolResult(BaseModel):
     actor: str = "harness"
 
 
-class ModelCaller(Protocol):
-    async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse: ...
-
-
-class ToolRunner(Protocol):
-    specs: tuple[ToolSpec, ...]
-
-    async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]: ...
-
-
 class PipelineHalted(Exception):
     """A gate at a model or lifecycle hook stopped the run; the loop finishes with status "halted"."""
 
@@ -43,21 +34,46 @@ class PipelineHalted(Exception):
         self.response = response  # set when post_model_call halted: the loop still records it
 
 
+@dataclass(frozen=True)
+class Stop:
+    """The loop_tick verdict that ends the run: a merged Halt or Deny. `budget:<name>` marks a budget."""
+
+    reason: str
+
+
 @runtime_checkable
-class Lifecycle(Protocol):
-    """The lifecycle hooks of design 9.1. The loop calls them when its model port implements them."""
+class GovernedPort(Protocol):
+    """The one object the loop runs on: lifecycle hooks (design 9.1), the model call and the tool batch.
+
+    A run cannot be wired from a gated model beside an ungated tool runner, because there is only one port.
+    """
 
     @property
     def halted(self) -> str | None: ...
 
-    async def agent_startup(self) -> None: ...
+    @property
+    def specs(self) -> tuple[ToolSpec, ...]:
+        """The tools the model is offered now; re-read on every render."""
+        ...
+
+    async def agent_startup(self) -> None:
+        """Write tools.listed, then run the agent_startup gates."""
+        ...
 
     async def input(self, task: str) -> str: ...
 
-    async def loop_tick(self, state: BudgetState) -> Any: ...  # the merged loop_tick Verdict
+    async def loop_tick(self, state: BudgetState) -> Stop | None: ...
 
     async def output(self, text: str) -> str: ...
 
     async def agent_shutdown(self) -> None: ...
 
+    async def aclose(self) -> None:
+        """Release resources (idempotent). The loop awaits it after run.finished on every exit path."""
+        ...
+
     def interceptors_fingerprint(self) -> list[dict]: ...
+
+    async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse: ...
+
+    async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]: ...

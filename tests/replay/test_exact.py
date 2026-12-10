@@ -41,8 +41,7 @@ def record(run_dir, final=None, budgets=None, status="completed"):
         run(
             "count",
             profile=profile,
-            model=pipeline,
-            tools=pipeline,
+            port=pipeline,
             log=log,
             principal="user:t",
             extra_fingerprint={"profile_name": "qwen3-8b"},

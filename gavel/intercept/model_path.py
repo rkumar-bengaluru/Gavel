@@ -1,4 +1,4 @@
-"""The Pipeline's model path and lifecycle hooks (design 9.1): the loop's ModelCaller and Lifecycle.
+"""The Pipeline's model path and lifecycle hooks (design 9.1): the model and lifecycle half of GovernedPort.
 
 Mixed into Pipeline, which owns the gate chain (run_gates), the event log and the dispatcher.
 """
@@ -10,9 +10,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
-from gavel.core.ports import PipelineHalted, ToolResult
+from gavel.core.canon import sha256_hex
+from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.bundle import BundleMissing, check_bundle
-from gavel.intercept.contract import Allow, Deny, Escalate, Halt, Hook, InterceptContext, Substitute, Verdict
+from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.models.base import ModelRequest, ModelResponse
 
 if TYPE_CHECKING:
@@ -45,6 +46,9 @@ class ModelPathMixin:
     _ctx: Callable[..., InterceptContext]
     _wraps: Callable[[Hook], list[Interceptor]]
     log: Any
+    principal: Any
+    specs: Any
+    _event_mode: str
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -57,7 +61,16 @@ class ModelPathMixin:
     # --- lifecycle ----------------------------------------------------------------------
 
     async def agent_startup(self) -> None:
-        """Refuse to start unless the required bundle is present (design 4.5), then agent_startup gates."""
+        """Write tools.listed, refuse to start unless the required bundle is present (design 4.5), then run
+        the agent_startup gates. tools.listed goes straight to the log, as the loop's own events do."""
+        hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}
+        self.log.append(
+            kinds.TOOLS_LISTED,
+            {"tool_def_hashes": hashes},
+            actor="harness",
+            on_behalf_of=self.principal.user,
+            mode=self._event_mode,
+        )
         try:
             check_bundle(self.interceptors, self.run_mode)  # type: ignore[arg-type]
         except BundleMissing as exc:
@@ -66,13 +79,17 @@ class ModelPathMixin:
             raise
         await self._gate_or_halt(Hook.AGENT_STARTUP)
 
+    async def aclose(self) -> None:
+        """Release resources. Idempotent; nothing to release before MCP servers (M3a Task 11)."""
+
     async def input(self, task: str) -> str:
         await self._gate_or_halt(Hook.INPUT, attrs={"task": task})
         return task
 
-    async def loop_tick(self, state: BudgetState) -> Verdict:
-        """The merged loop_tick verdict (BudgetGate halts with "budget:<name>")."""
-        return await self._gate(Hook.LOOP_TICK, attrs={"budget_state": state}) or Allow()
+    async def loop_tick(self, state: BudgetState) -> Stop | None:
+        """Stop(reason) for a merged Halt or Deny (BudgetGate halts with "budget:<name>"), else None."""
+        stop = await self._gate(Hook.LOOP_TICK, attrs={"budget_state": state})
+        return Stop(stop.reason) if stop is not None else None
 
     async def output(self, text: str) -> str:
         await self._gate_or_halt(Hook.OUTPUT, attrs={"text": text})
@@ -93,7 +110,7 @@ class ModelPathMixin:
     async def agent_shutdown(self) -> None:
         await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
 
-    # --- ModelCaller / ToolRunner -------------------------------------------------------
+    # --- model call and tool batch -------------------------------------------------------
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         """pre_model_call gates -> gavel.wrap_model wraps -> adapter -> post_model_call gates."""
@@ -136,6 +153,6 @@ class ModelPathMixin:
         return await layer(0)(dataclasses.replace(ctx, hook=Hook.WRAP_MODEL))
 
     async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]:
-        """ToolRunner port: the loop's name for tool_batch."""
+        """GovernedPort: the loop's name for tool_batch."""
         return await self.tool_batch(calls, step_id=step_id)
 

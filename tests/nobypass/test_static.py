@@ -165,7 +165,8 @@ def test_lint_imports_passes():
 
 def test_no_tool_runner_outside_the_pipeline():
     """Final review I5: the only ToolRunner (run_batch) in the package is the Pipeline's, so no runner can
-    call tool functions around the gates; the M1 direct runner lives under tests/."""
+    call tool functions around the gates; the ungated DirectPort lives under tests/. The loop takes one
+    GovernedPort, so only these two implementations of run_batch exist."""
     bad = []
     for rel, tree in _sources():
         for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
@@ -173,7 +174,13 @@ def test_no_tool_runner_outside_the_pipeline():
                 continue  # the ToolRunner port declaration itself (core/ports.py)
             for fn in cls.body:
                 is_runner = isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and fn.name == "run_batch"
-                if is_runner and rel != "gavel/intercept/model_path.py":
+                if is_runner and rel != "gavel/intercept/model_path.py":  # tests/ is outside _sources()
                     bad.append(f"{rel}:{fn.lineno}: {cls.name}.run_batch")
     assert bad == []
     assert not (PKG / "core" / "direct.py").exists()
+    tests = [
+        p.relative_to(ROOT).as_posix()
+        for p in sorted((ROOT / "tests").rglob("*.py"))
+        if "def " "run_batch" in p.read_text(encoding="utf-8")
+    ]
+    assert tests == ["tests/conftest.py"]  # DirectPort only; test files define no other runner

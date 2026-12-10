@@ -2,8 +2,10 @@ import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
-from gavel.core.ports import ToolResult
+from gavel.core.ports import Stop, ToolResult
 from gavel.models.base import ModelAdapter, ModelRequest, ModelResponse, ToolCallReq, ToolSpec
 
 os.environ["PYTHONUTF8"] = "1"
@@ -85,28 +87,61 @@ class RecordingTransport:
         return {"ok": name, "n": len(self.calls)}
 
 
-# --- M1 direct ports (no interceptors), test-only since the final review (I5): a production runner that
-# called tool functions directly could be wired beside a Pipeline and bypass every gate. ---------------
+# --- The M1 direct port (no interceptors), test-only since the final review (I5): a production port that
+# called tool functions directly could bypass every gate. It implements GovernedPort without gating. ------
 
 
-class DirectModelCaller:
-    """M1 ModelCaller: the adapter, no gates. Appends no events."""
+class DirectPort:
+    """Ungated, test-only GovernedPort: the adapter for the model, tool functions called directly.
 
-    def __init__(self, adapter: ModelAdapter, log: EventLog) -> None:
+    Lifecycle hooks do nothing except agent_startup (writes tools.listed, like the Pipeline) and loop_tick
+    (the M1 budget check)."""
+
+    def __init__(
+        self,
+        adapter: ModelAdapter,
+        tools: Mapping[str, tuple[ToolSpec, Callable[[dict], dict]]],
+        log: EventLog,
+        *,
+        budgets: Budgets | None = None,
+        principal: str = "tester",
+    ) -> None:
         self.adapter = adapter
+        self.tools = dict(tools)
         self.log = log
+        self.budgets = budgets or Budgets(tokens=10**9)
+        self.principal = principal
+        self.halted: str | None = None
+        self.closed = 0
+        self.specs = tuple(spec for spec, _ in self.tools.values())
+
+    async def agent_startup(self) -> None:
+        hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}
+        self.log.append(
+            "tools.listed", {"tool_def_hashes": hashes}, actor="harness", on_behalf_of=self.principal, mode="live"
+        )
+
+    async def input(self, task: str) -> str:
+        return task
+
+    async def loop_tick(self, state: BudgetState) -> Stop | None:
+        reason = state.exceeded(self.budgets)
+        return Stop(reason) if reason else None
+
+    async def output(self, text: str) -> str:
+        return text
+
+    async def agent_shutdown(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+    def interceptors_fingerprint(self) -> list[dict]:
+        return []
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         return await self.adapter.complete(req)
-
-
-class DirectToolRunner:
-    """M1 ToolRunner: calls tool functions directly. Never wire it beside a Pipeline."""
-
-    def __init__(self, tools: Mapping[str, tuple[ToolSpec, Callable[[dict], dict]]], log: EventLog) -> None:
-        self.tools = dict(tools)
-        self.log = log
-        self.specs = tuple(spec for spec, _ in self.tools.values())
 
     async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]:
         return [self._run_one(c) for c in calls]

@@ -190,8 +190,7 @@ def replay_exact(
             run(
                 task,
                 profile=profile,
-                model=pipeline,
-                tools=pipeline,
+                port=pipeline,
                 log=log,
                 principal=principal,
                 budgets=budgets,

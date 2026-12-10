@@ -64,8 +64,7 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
             run(
                 task,
                 profile=profile,
-                model=pipeline,
-                tools=pipeline,
+                port=pipeline,
                 log=log,
                 principal=principal,
                 budgets=budgets,
