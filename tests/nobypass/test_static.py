@@ -150,10 +150,16 @@ def test_import_contract_covers_every_subpackage():
     subpackages = {f"gavel.{p.name}" for p in PKG.iterdir() if (p / "__init__.py").is_file()}
     subpackages |= {f"gavel.{p.stem}" for p in PKG.glob("*.py") if p.stem != "__init__"}
     expected = subpackages - {"gavel.mcp"}
-    for contract in config["contracts"]:
-        assert set(contract["source_modules"]) == expected, contract["name"]
-    forbidden = {m for c in config["contracts"] for m in c["forbidden_modules"]}
-    assert forbidden == {"gavel.mcp", "mcp"}
+    # gavel.bench is the simulated target: it has its own contract (standalone) and may import the MCP SDK.
+    by_name = {c["name"]: c for c in config["contracts"]}
+    dispatcher = next(c for n, c in by_name.items() if n.startswith("Only the pipeline imports"))
+    sdk = next(c for n, c in by_name.items() if n.startswith("Nothing imports the MCP SDK"))
+    bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench is standalone"))
+    assert set(dispatcher["source_modules"]) == expected
+    assert set(sdk["source_modules"]) == expected - {"gavel.bench"}
+    assert set(bench["source_modules"]) == {"gavel.bench"}
+    assert set(bench["forbidden_modules"]) == {"gavel.core", "gavel.intercept", "gavel.mcp"}
+    assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"} and set(sdk["forbidden_modules"]) == {"mcp"}
 
 
 def test_lint_imports_passes():

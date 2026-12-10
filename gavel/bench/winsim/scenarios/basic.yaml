@@ -1,0 +1,68 @@
+services:
+  - name: Spooler
+    display_name: "Druckwarteschlange für café"
+    status: Running
+    start_mode: Automatic
+    start_latency: 2
+    stop_latency: 1
+  - name: Fax
+    display_name: Fax
+    status: Running
+    start_mode: Manual
+    depends_on: [Spooler]
+    start_latency: 1
+    stop_latency: 1
+  - name: PrintNotify
+    display_name: 'Printer "Extensions" and Notifications'
+    status: Running
+    start_mode: Manual
+    depends_on: [Spooler]
+    start_latency: 1
+    stop_latency: 1
+  - name: wuauserv
+    display_name: Windows Update
+    status: Stopped
+    start_mode: Manual
+    start_latency: 2
+    stop_latency: 1
+  - name: W32Time
+    display_name: Windows Time
+    status: Running
+    start_mode: Manual
+    recovery_restart: 60
+    start_latency: 1
+    stop_latency: 1
+  - name: Dhcp
+    display_name: DHCP Client
+    status: Running
+    start_mode: Automatic
+    start_latency: 1
+    stop_latency: 1
+  - name: Dnscache
+    display_name: DNS Client
+    status: Running
+    start_mode: Automatic
+    start_latency: 1
+    stop_latency: 1
+  - name: BITS
+    display_name: Background Intelligent Transfer Service
+    status: Running
+    start_mode: Automatic
+    delayed_auto: true
+    start_latency: 1
+    stop_latency: 1
+  - name: EventLog
+    display_name: Windows Event Log
+    status: Running
+    start_mode: Automatic
+    start_latency: 1
+    stop_latency: 1
+  - name: GavelTestSvc
+    display_name: "Gavel test service (it's a test)"
+    status: Stopped
+    start_mode: Manual
+    start_latency: 1
+    stop_latency: 1
+    crash_after_start_p: 1.0
+    crash_delay: 5
+    recovery_restart: 30
