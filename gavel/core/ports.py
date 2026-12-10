@@ -14,6 +14,10 @@ if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
 
 
+# How a transport call ended (contract.TransportResult.outcome); only "returned" means the server answered.
+TransportOutcome = Literal["returned", "timeout", "server_exited", "protocol_error"]
+
+
 class ToolResult(BaseModel):
     """One tool result for the model, with where it came from (design 3.2).
 
@@ -31,7 +35,7 @@ class ToolResult(BaseModel):
     server: str | None = None
     dispatched_seq: int | None = None
     approval_id: str | None = None
-    transport_outcome: str | None = None
+    transport_outcome: TransportOutcome | None = None
 
     @model_validator(mode="after")
     def _dispatched_names_server(self) -> ToolResult:

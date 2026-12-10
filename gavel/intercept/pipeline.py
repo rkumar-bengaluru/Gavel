@@ -38,6 +38,7 @@ from gavel.intercept.contract import (
     ToolCall,
     ToolOutcome,
     Transform,
+    TransportResult,
     Verdict,
     Warn,
     merge,
@@ -154,9 +155,11 @@ class Pipeline(BatchMixin, ModelPathMixin):
             mode=self._event_mode,
             emit=self.emit,
         )
+        # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
+        self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
         for i in self.interceptors:
             if isinstance(i, ReplayWrap):
-                i.bind_rerecord(self.append)
+                i.bind_rerecord(self.append, self._note_dispatch)
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
@@ -440,6 +443,10 @@ class Pipeline(BatchMixin, ModelPathMixin):
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 
+    def _note_dispatch(self, step_id: str | None, call_id: str, seq: int, tr: TransportResult) -> None:
+        """Record the (tool.dispatched seq, TransportResult) the innermost layer produced (ReplayWrap too)."""
+        self._produced[(step_id, call_id)] = (seq, tr)
+
     def _wraps(self, hook: Hook = Hook.WRAP_TOOL) -> list[Interceptor]:
         return select_wraps(self.interceptors, hook)
 
@@ -453,6 +460,7 @@ class Pipeline(BatchMixin, ModelPathMixin):
         async def dispatch(c: InterceptContext) -> ToolOutcome:
             # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
             tr, seq = await self._dispatcher.call(ticket, c.tool or call, token)
+            self._note_dispatch(ctx.step_id, call.id, seq, tr)
             return ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq)
 
         return await run_wraps(

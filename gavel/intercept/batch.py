@@ -24,6 +24,7 @@ from gavel.intercept.contract import (
     Substitute,
     ToolCall,
     ToolOutcome,
+    TransportResult,
     Verdict,
     Warn,
     result_text,
@@ -54,17 +55,22 @@ def _stops_batch(decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool]) 
     return isinstance(verdict, Halt) or (escalated and not isinstance(verdict, Allow | Warn))
 
 
-def _harness(call_id: str, name: str, text: str, approval_id: str | None = None) -> ToolResult:
+def _harness(call_id: str, name: str, text: str) -> ToolResult:
     """An error result the harness made for the model call (no server answered it)."""
-    return ToolResult(call_id=call_id, name=name, text=text, is_error=True, origin="harness", approval_id=approval_id)
+    return ToolResult(call_id=call_id, name=name, text=text, is_error=True, origin="harness")
 
 
-def _from_outcome(call: ToolCall, outcome: ToolOutcome, approval_id: str | None) -> ToolResult:
-    """origin is "dispatched" iff the outcome carries the seq of its tool.dispatched; any other wrap outcome
-    is "substituted" (rulings C8)."""
-    dispatched = outcome.dispatched_seq is not None
+def _from_outcome(
+    call: ToolCall, outcome: ToolOutcome, produced: tuple[int, TransportResult] | None, approval_id: str | None
+) -> ToolResult:
+    """origin is "dispatched" only for the very outcome the innermost layer produced: its dispatched_seq and
+    the same TransportResult object, unaltered. Any other wrap outcome is "substituted" (rulings C8, R11).
+    dispatched_seq is kept only when it is the seq the innermost layer wrote, so a wrap cannot forge one."""
+    seq_ok = produced is not None and outcome.dispatched_seq == produced[0]
     tr = outcome.transport
-    if outcome.status in ("error", "not_executed"):
+    failed = outcome.status in ("error", "not_executed")
+    dispatched = seq_ok and produced is not None and tr is produced[1] and not failed
+    if failed:
         text, is_error = f"error: {outcome.error or outcome.status}", True
     else:  # a wrap may still answer with a bare raw_result
         shown = tr if tr is not None else result_text(outcome.raw_result)
@@ -76,8 +82,8 @@ def _from_outcome(call: ToolCall, outcome: ToolOutcome, approval_id: str | None)
         is_error=is_error,
         origin="dispatched" if dispatched else "substituted",
         server=call.server if dispatched else None,
-        dispatched_seq=outcome.dispatched_seq,
-        approval_id=approval_id,
+        dispatched_seq=outcome.dispatched_seq if seq_ok else None,
+        approval_id=approval_id,  # the call ran under the token (dispatched or substituted)
         transport_outcome=tr.outcome if tr is not None else None,
     )
 
@@ -91,6 +97,7 @@ class BatchMixin:
     manifests: Mapping[str, ToolManifest]
     _history: HistoryView
     _ticket_mint: TicketMint
+    _produced: dict[tuple[str | None, str], tuple[int, TransportResult]]
     append: Callable[..., Awaitable[Any]]
     evaluate_tool_call: Callable[[ToolCall, InterceptContext], Awaitable[CallDecision]]
     resolve_escalation: Callable[..., Awaitable[tuple[Verdict, ApprovalToken | None, ToolCall]]]
@@ -164,14 +171,15 @@ class BatchMixin:
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
             return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
-        approval_id = token.approval_id if token is not None else None
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
         except (DispatchRefused, WrapFailed) as exc:
-            return _harness(call.id, call.name, f"error: {exc.reason}", approval_id)
+            return _harness(call.id, call.name, f"error: {exc.reason}")
         except Exception as exc:  # noqa: BLE001 - any other failure goes back to the model
-            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}", approval_id)
-        return _from_outcome(call, outcome, approval_id)
+            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}")
+        finally:
+            produced = self._produced.pop((ctx.step_id, call.id), None)
+        return _from_outcome(call, outcome, produced, token.approval_id if token is not None else None)
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""

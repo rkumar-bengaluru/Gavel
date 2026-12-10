@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from pydantic import ValidationError
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core import kinds
@@ -14,9 +16,10 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.loop import run
+from gavel.core.ports import ToolResult
 from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import Deny, Hook, Kind, Principal, TransportResult, result_text
+from gavel.intercept.contract import Deny, Hook, Kind, Principal, ToolOutcome, TransportResult, result_text
 from gavel.intercept.pipeline import Pipeline
 from gavel.mcp.dispatch import LocalToolTransport
 from gavel.models.base import ToolCallReq
@@ -282,3 +285,91 @@ def test_transport_answering_without_a_transport_result_is_an_error(tmp_path):
     [res] = asyncio.run(p.tool_batch([wc(1, "a")], step_id="st"))
     assert (res.text, res.is_error) == ("error: invalid transport result: dict", True)
     assert (res.origin, res.transport_outcome) == ("dispatched", "protocol_error")
+
+
+# --- fix round 1 (R11) ---------------------------------------------------------------------------
+
+
+class PostWrap:
+    """An enforce wrap that runs the call, then answers with body(out)."""
+
+    kind = Kind.WRAP
+    version = "1"
+    hooks = frozenset({Hook.WRAP_TOOL})
+    priority = 50
+    mode = "enforce"
+    on_error = "deny"
+    timeout_s = 5.0
+
+    def __init__(self, id, body, *, call=True):
+        self.id = id
+        self.body = body
+        self.call = call
+
+    async def around(self, ctx, call_next):
+        out = await call_next(ctx) if self.call else None
+        return self.body(out)
+
+
+def _redact_error(out):
+    return ToolOutcome(status="error", error="redacted")
+
+
+def _replace_transport(out):
+    return dataclasses.replace(out, transport=TransportResult("REDACTED", False, {}))
+
+
+def test_post_dispatch_error_outcome_replays_equal(tmp_path, profile):
+    script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script, extra=[PostWrap("redact", _redact_error)])
+    assert result.status == "completed"
+    [r] = of(log, kinds.TOOL_RESULT)
+    assert (r.payload["origin"], r.payload["transport_outcome"], r.payload["text"]) == (
+        "substituted", None, "error: redacted"
+    )
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[PostWrap("redact", _redact_error)])
+    assert report.equal is True, report.first_diff
+
+
+def test_wrap_replacing_transport_is_substituted_and_replays_equal(tmp_path, profile):
+    script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
+    result, log = run_loop(tmp_path, profile, script, extra=[PostWrap("swap", _replace_transport)])
+    assert result.status == "completed"
+    [d] = of(log, kinds.TOOL_DISPATCHED)
+    [r] = of(log, kinds.TOOL_RESULT)
+    assert (r.payload["origin"], r.actor, r.payload["text"]) == ("substituted", "harness", "REDACTED")
+    assert r.parent_seq == d.seq  # the real dispatched_seq is kept: it matches what the Dispatcher wrote
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[PostWrap("swap", _replace_transport)])
+    assert report.equal is True, report.first_diff
+
+
+def test_wrap_forging_dispatched_seq_is_substituted(tmp_path):
+    def forge(out):
+        return ToolOutcome(status="unknown", transport=TransportResult("fake", False, {}), dispatched_seq=0)
+
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline([PostWrap("forge", forge, call=False)], log, PRINCIPAL, None, tools=FNS, manifests=MANIFESTS)
+    [res] = asyncio.run(p.tool_batch([wc(1, "a")], step_id="st"))
+    assert of(log, kinds.TOOL_DISPATCHED) == []
+    assert (res.origin, res.dispatched_seq, res.server, res.actor) == ("substituted", None, None, "harness")
+
+
+def test_refused_result_has_no_approval_id(tmp_path, profile, monkeypatch):
+    monkeypatch.setitem(
+        MANIFESTS, "word_count",
+        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
+    )
+    ticks = iter([0.0])
+    script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
+    _, log = run_loop(
+        tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")],
+        clock=lambda: next(ticks, 10_000.0),
+    )
+    [r] = of(log, kinds.TOOL_RESULT)
+    assert r.payload["text"] == "error: approval_expired"
+    assert r.approval_id is None
+
+
+def test_tool_result_transport_outcome_is_typed():
+    with pytest.raises(ValidationError):
+        ToolResult(call_id="c", name="n", text="t", is_error=False, origin="harness", transport_outcome="bogus")

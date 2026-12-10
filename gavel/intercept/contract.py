@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from gavel.core.canon import sha256_hex
+from gavel.core.ports import TransportOutcome
 
 if TYPE_CHECKING:
     from gavel.core.events import Event
@@ -223,13 +224,13 @@ class InterceptContext:
 
 @dataclass(frozen=True, slots=True)
 class TransportResult:
-    """What a transport returned for one tool call. timeout and server_exited mean the call may have left
-    the process with no ack (M3b's ledger maps them to outcome unknown, design 6.8)."""
+    """What a transport returned for one tool call. timeout, server_exited and protocol_error all mean the
+    call may have left the process with no ack: M3b's ledger maps each to outcome unknown (design 6.8, R8)."""
 
     text: str
     is_error: bool
     raw: dict
-    outcome: Literal["returned", "timeout", "server_exited", "protocol_error"] = "returned"
+    outcome: TransportOutcome = "returned"
 
 
 # A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.

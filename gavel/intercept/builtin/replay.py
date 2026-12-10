@@ -7,6 +7,8 @@ adapter and the Dispatcher are never reached.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -74,13 +76,20 @@ class ReplayWrap:
             if e.kind == kinds.TOOL_RESULT:
                 self._results.setdefault((e.step_id, e.payload["call_id"]), []).append(e)
         self._rerecord: Callable[..., Awaitable[Event]] | None = None
+        self._note_dispatch: Callable[[str | None, str, int, TransportResult], None] | None = None
         self._mk = 0
         self._tk = 0
         self.divergence: ReplayDivergence | None = None
 
-    def bind_rerecord(self, append: Callable[..., Awaitable[Event]]) -> None:
-        """The pipeline's append: re-recorded events go through it so observers see them."""
+    def bind_rerecord(
+        self,
+        append: Callable[..., Awaitable[Event]],
+        note_dispatch: Callable[[str | None, str, int, TransportResult], None] | None = None,
+    ) -> None:
+        """The pipeline's append (re-recorded events go through it so observers see them), and its record of
+        what the innermost layer produced: ReplayWrap stands in for the Dispatcher."""
         self._rerecord = append
+        self._note_dispatch = note_dispatch
 
     def _diverge(self, step: int, expected: Any, got: Any) -> ReplayDivergence:
         # The loop turns exceptions into status "errored"; replay_exact re-raises the FIRST divergence.
@@ -142,7 +151,8 @@ class ReplayWrap:
         pending = self._results.get((ctx.step_id, call.id))
         if got != expected or not pending:
             raise self._diverge(step, expected, got)
-        result = pending.pop(0).payload
+        result_event = pending.pop(0)
+        result = result_event.payload
         rerecorded: Event | None = None
         # Re-record what the Dispatcher recorded (tool.dispatched, or its refusal), so the streams match.
         if self._rerecord is not None:
@@ -159,10 +169,34 @@ class ReplayWrap:
         if b.kind == kinds.DECISION_MADE:
             # A recorded refusal: raise what the Dispatcher raised, so the pipeline builds the live result (C8).
             raise DispatchRefused(str(b.payload.get("reason", "")))
-        # The recorded text, byte for byte. It counts as dispatched (parent: the re-recorded tool.dispatched)
-        # unless a wrap had answered in the recorded run.
-        served = TransportResult(
-            result["text"], result["is_error"], {}, result.get("transport_outcome") or "returned"
-        )
-        dispatched = rerecorded is not None and result.get("origin", "dispatched") == "dispatched"
-        return ToolOutcome(status="unknown", transport=served, dispatched_seq=rerecorded.seq if dispatched else None)
+        origin = result.get("origin", "dispatched")  # recorded before origin existed: the server answered
+        seq = rerecorded.seq if rerecorded is not None else None
+        # Live kept the dispatched_seq iff the result hangs off this tool.dispatched (always when dispatched).
+        keep = seq is not None and (origin == "dispatched" or result_event.parent_seq == b.seq)
+        if "transport_outcome" in result and result["transport_outcome"] is None:
+            # A wrap answered with no transport result: rebuild that outcome so the text and null match.
+            outcome = self._bare(step, result["text"], result["is_error"])
+        else:  # the recorded text, byte for byte
+            served = TransportResult(
+                result["text"], result["is_error"], {}, result.get("transport_outcome", "returned")
+            )
+            if seq is not None and self._note_dispatch is not None:
+                self._note_dispatch(ctx.step_id, call.id, seq, served)
+            # A substituted result: an equal but distinct object, as a wrap's own result was live.
+            outcome = ToolOutcome(
+                status="unknown", transport=served if origin == "dispatched" else dataclasses.replace(served)
+            )
+        return dataclasses.replace(outcome, dispatched_seq=seq if keep else None)
+
+    def _bare(self, step: int, text: str, is_error: bool) -> ToolOutcome:
+        """A wrap outcome without a transport result that the pipeline turns back into exactly `text`."""
+        if is_error and text.startswith("error: ") and len(text) > len("error: "):
+            return ToolOutcome(status="error", error=text[len("error: "):])
+        if not is_error:
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                raw = None
+            if raw is not None and json.dumps(raw, ensure_ascii=False) == text:
+                return ToolOutcome(status="unknown", raw_result=raw)
+        raise self._diverge(step, "a reproducible wrap result", text)
