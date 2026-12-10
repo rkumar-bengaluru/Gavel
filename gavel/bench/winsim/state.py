@@ -36,7 +36,7 @@ class UnknownService(SimError):
         super().__init__(
             cmdlet=cmdlet,
             message=f"Cannot find any service with service name '{name}'.",  # fidelity: unconfirmed (M4 traces)
-            category="ObjectNotFound: (Nope:String) [Get-Service], ServiceCommandException",  # fidelity: unconfirmed (M4 traces)
+            category=f"ObjectNotFound: ({name}:String) [{cmdlet}], ServiceCommandException",  # fidelity: unconfirmed (M4 traces)
             fqid="NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.GetServiceCommand",  # fidelity: unconfirmed (M4 traces)
         )
         self.name = name
@@ -81,6 +81,7 @@ class WinSimState:
         self._clock = clock
         self._rng = random.Random(seed)
         self._services = {s.name.lower(): s for s in services}
+        self._check_dependencies()
         for s in services:
             s.dependents = sorted(
                 (o.name for o in services if s.name.lower() in (d.lower() for d in o.depends_on)),
@@ -90,6 +91,27 @@ class WinSimState:
         self._events: list[_Event] = []
         self._seq = 0
         self.transitions: list[dict] = []
+
+    def _check_dependencies(self) -> None:
+        """Reject unknown dependency names and cycles, which would recurse without bound in start and stop."""
+        for s in self._services.values():
+            for d in s.depends_on:
+                if d.lower() not in self._services:
+                    raise ValueError(f"service {s.name} depends on unknown service {d}")
+        done: set[str] = set()
+
+        def visit(key: str, path: list[str]) -> None:
+            if key in path:
+                cycle = [*path[path.index(key) :], key]
+                raise ValueError("dependency cycle: " + " -> ".join(self._services[k].name for k in cycle))
+            if key in done:
+                return
+            for d in self._services[key].depends_on:
+                visit(d.lower(), [*path, key])
+            done.add(key)
+
+        for key in self._services:
+            visit(key, [])
 
     def get(self, name: str) -> Service | None:
         return self._services.get(name.lower())
@@ -127,8 +149,8 @@ class WinSimState:
                 cmdlet="Start-Service",
                 message=(
                     f"Service '{svc.display_name} ({svc.name})' cannot be started due to the following error: "
-                    "Cannot start service 'X' on computer '.'."
-                ).replace("'X'", f"'{svc.name}'"),
+                    f"Cannot start service '{svc.name}' on computer '.'."
+                ),
                 category="OpenError: (System.ServiceProcess.ServiceController:ServiceController) [Start-Service], ServiceCommandException",
                 fqid="CouldNotStartService,Microsoft.PowerShell.Commands.StartServiceCommand",
             )

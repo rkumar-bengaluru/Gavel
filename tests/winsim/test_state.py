@@ -210,3 +210,29 @@ def test_unknown_service_raises_sim_error_with_name():
         with pytest.raises(SimError) as ei:
             asyncio.run(call())
         assert ei.value.name == "Nope"
+
+
+def test_dependency_cycles_and_unknown_dependencies_rejected_at_construction():
+    def mk(*pairs):
+        return [Service(name=n, display_name=n, depends_on=d) for n, d in pairs]
+
+    with pytest.raises(ValueError, match="A -> B -> A"):
+        WinSimState(mk(("A", ["B"]), ("B", ["A"])), clock=ManualClock(), seed=0)
+    with pytest.raises(ValueError, match="A -> A"):
+        WinSimState(mk(("A", ["a"])), clock=ManualClock(), seed=0)
+    with pytest.raises(ValueError, match="Ghost"):
+        WinSimState(mk(("A", ["Ghost"])), clock=ManualClock(), seed=0)
+    WinSimState(mk(("A", []), ("B", ["A"]), ("C", ["A", "B"])), clock=ManualClock(), seed=0)  # a DAG loads
+
+
+def test_error_text_names_the_raising_cmdlet_and_disabled_message_is_plain():
+    st = WinSimState([Service(name="D", display_name="Dis", status="Stopped", start_mode="Disabled")], clock=ManualClock(), seed=0)
+    with pytest.raises(SimError) as ei:
+        asyncio.run(st.start("D"))
+    assert ei.value.message == (
+        "Service 'Dis (D)' cannot be started due to the following error: Cannot start service 'D' on computer '.'."
+    )
+    for cmdlet, call in (("Start-Service", lambda: st.start("X")), ("Stop-Service", lambda: st.stop("X", force=False))):
+        with pytest.raises(SimError) as ei:
+            asyncio.run(call())
+        assert f"[{cmdlet}]" in ei.value.category and "(X:String)" in ei.value.category
