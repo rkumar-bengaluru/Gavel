@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "gavel"
 DISPATCH = "gavel/mcp/dispatch.py"
 PIPELINE = "gavel/intercept/pipeline.py"
-ALLOWED = {DISPATCH, PIPELINE}
+BATCH = "gavel/intercept/batch.py"
+ALLOWED = {DISPATCH, PIPELINE, BATCH}  # batch.py uses only _execute and _ticket_mint (see its own test)
 PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute"}
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
@@ -24,6 +25,7 @@ SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
 GUARDED = {
     "Pipeline": PIPELINE,
     "ModelPathMixin": "gavel/intercept/model_path.py",
+    "BatchMixin": BATCH,
     "Dispatcher": DISPATCH,
     "TicketMint": "gavel/intercept/tickets.py",
 }
@@ -184,3 +186,21 @@ def test_no_tool_runner_outside_the_pipeline():
         if "def " "run_batch" in p.read_text(encoding="utf-8")
     ]
     assert tests == ["tests/conftest.py"]  # DirectPort only; test files define no other runner
+
+
+def test_batch_has_no_dispatcher_or_key():
+    """The batch barrier reaches the dispatch path only through self.run_wrap_tool and self._ticket_mint."""
+    assert (ROOT / BATCH).is_file()
+    tree = dict(_sources())[BATCH]
+    names = {name for _, name, _ in _accesses(tree)}
+    assert not names & {"_dispatcher", "_key", "_transport", "call_tool"}
+    assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
+    assert not any(isinstance(n, ast.Name) and n.id == "Dispatcher" for n in ast.walk(tree))
+    assert not any(isinstance(n, ast.ImportFrom) and (n.module or "").startswith("gavel.mcp") for n in ast.walk(tree))
+
+
+def test_dispatch_refused_lives_in_contract():
+    from gavel.intercept import contract
+    from gavel.mcp import dispatch
+
+    assert dispatch.DispatchRefused is contract.DispatchRefused

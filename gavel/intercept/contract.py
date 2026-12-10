@@ -258,3 +258,11 @@ class Wrap(Interceptor, Protocol):
 @runtime_checkable
 class Observer(Interceptor, Protocol):
     async def on_event(self, event: Event) -> None: ...
+
+
+class DispatchRefused(Exception):
+    """The Dispatcher refused a ticket (defined here so batch.py can catch it without importing gavel.mcp)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason

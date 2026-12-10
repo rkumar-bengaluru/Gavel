@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
-from gavel.intercept.contract import Hook
+from gavel.intercept.contract import DispatchRefused, Hook
 from gavel.intercept.tickets import verify_ticket
 
 if TYPE_CHECKING:
@@ -24,12 +24,6 @@ if TYPE_CHECKING:
 
 INTERCEPTOR_ID = "dispatch@1"
 ACTOR = "harness"
-
-
-class DispatchRefused(Exception):
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 class ToolTransport(Protocol):
