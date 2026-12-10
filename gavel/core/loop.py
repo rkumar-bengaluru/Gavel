@@ -94,18 +94,16 @@ async def _run(
             return RunResult("interrupted", None, state.steps)
 
     _, prompt_sha = load_system_prompt()
-    tool_hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in port.specs}
-    fp_extra = {
+    config = {
         "system_prompt_hash": prompt_sha,
         "render_policy": "v1",
         "model_id": profile.model,
         "provider": profile.provider,
         "sampling": profile.sampling,
         "profile_hash": profile_hash(profile),
-        "tool_def_hashes": tool_hashes,
-        "interceptors": port.interceptors_fingerprint(),
+        "port": port.fingerprint(),
     } | (extra_fingerprint or {})
-    fingerprint = collect_fingerprint(fp_extra)
+    fingerprint = collect_fingerprint(config)
     state.start()  # the wall budget measures the run, not harness setup (adapter import, pipeline build)
     emit(kinds.RUN_STARTED, {"fingerprint": fingerprint})
     emit(kinds.PROMPT_PINNED, {"id": "v1", "sha256": prompt_sha})

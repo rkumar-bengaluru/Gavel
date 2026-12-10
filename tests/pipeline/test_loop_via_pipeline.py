@@ -529,7 +529,7 @@ async def test_shutdown_exception_after_halt_seals_log(tmp_path, profile, monkey
 async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
     w = ReplayWrap([], None)
     _, log, _ = await go(tmp_path / "p", profile, [make_response("x")], "pipeline", extra=[w])
-    fp = log.events[0].payload["fingerprint"]
+    fp = log.events[0].payload["fingerprint"]["config"]["port"]
     expected = sorted(
         (
             {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
@@ -542,7 +542,7 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
     )
     assert fp["interceptors"] == expected  # ReplayWrap is policy-neutral, so live and replay match
     _, dlog, _ = await go(tmp_path / "d", profile, [make_response("x")], "direct")
-    assert dlog.events[0].payload["fingerprint"]["interceptors"] == []
+    assert dlog.events[0].payload["fingerprint"]["config"]["port"]["interceptors"] == []
 
 
 async def test_replay_wrap_keeps_first_divergence():

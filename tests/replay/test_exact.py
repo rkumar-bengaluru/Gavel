@@ -172,23 +172,31 @@ def _fake_log(run_dir, events):
     return run_dir
 
 
+def _fp(**config):
+    return {"fingerprint": {"v": 2, "config": config, "environment": {}}}
+
+
 @pytest.mark.parametrize(
     ("events", "match"),
     [
         ([("input.received", {"text": "x"})], "no run.started"),
-        ([("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}})], "no input.received"),
+        ([("run.started", _fp(profile_name="qwen3-8b"))], "no input.received"),
         ([("run.started", {}), ("input.received", {"text": "x"})], "fingerprint"),
-        ([("run.started", {"fingerprint": {}}), ("input.received", {"text": "x"})], "profile_name"),
+        ([("run.started", _fp()), ("input.received", {"text": "x"})], "profile_name"),
         (
-            [("run.started", {"fingerprint": {"profile_name": "no-such-profile", "profile_hash": "x"}}),
+            [("run.started", _fp(profile_name="no-such-profile", profile_hash="x")),
              ("input.received", {"text": "x"})],
             "profile",
         ),
         (
-            [("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}}), ("input.received", {"text": "x"})],
+            [("run.started", _fp(profile_name="qwen3-8b")), ("input.received", {"text": "x"})],
             "profile_hash",
         ),
-        ([("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}}), ("input.received", {})], "text"),
+        ([("run.started", _fp(profile_name="qwen3-8b")), ("input.received", {})], "text"),
+        (
+            [("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}}), ("input.received", {"text": "x"})],
+            "fingerprint v1",
+        ),
     ],
 )
 def test_replay_malformed_run_is_refused_cleanly(tmp_path, events, match):
@@ -233,3 +241,67 @@ def test_cli_replay_dir_name_is_replay_run_id(tmp_path, capsys):
     (out_dir,) = [p for p in tmp_path.iterdir() if ".replay-" in p.name]
     replayed, _ = read_events(out_dir / "events.jsonl")
     assert replayed[0].run_id == out_dir.name.split(".replay-", 1)[1]
+
+
+# --- T3: replay compares config, notes environment ----------------------------------------------
+
+
+def _edit_run_started(run_dir, fn):
+    """Edit the recorded run.started payload and re-chain the whole log (pre-flight C2)."""
+    import json
+
+    from gavel.core.canon import canonical, sha256_hex
+    from gavel.core.events import GENESIS
+
+    path = run_dir / "events.jsonl"
+    prev = GENESIS
+    out = []
+    for i, line in enumerate(path.read_bytes().split(b"\n")):
+        if not line:
+            continue
+        d = json.loads(line)
+        if i == 0:
+            assert d["kind"] == "run.started"
+            fn(d["payload"]["fingerprint"])
+        d["prev_hash"] = prev
+        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
+        prev = d["hash"]
+        out.append(canonical(d))
+    path.write_bytes(b"\n".join(out) + b"\n")
+
+
+def test_replay_ignores_environment_but_notes_it(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1")
+
+    def patch(fp):
+        fp["environment"]["python_version"] = "0.0.1"
+        fp["environment"]["python_executable"] = "/elsewhere/python"
+
+    _edit_run_started(run_dir, patch)
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    notes = [ln for ln in out.splitlines() if ln.startswith("note: environment differs: ")]
+    assert len(notes) == 2
+    assert any(ln.startswith("note: environment differs: python_version 0.0.1 -> ") for ln in notes)
+    assert any(" python_executable /elsewhere/python -> " in ln for ln in notes)
+    assert "fidelity: equal" in out
+
+
+def test_replay_compares_config(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v0"))
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert "fidelity: DIFFERENT" in capsys.readouterr().out
+
+
+def test_replay_refuses_v1_fingerprint(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp.pop("v"))
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert capsys.readouterr().out.startswith("refused: recorded with fingerprint v1; re-record the run")

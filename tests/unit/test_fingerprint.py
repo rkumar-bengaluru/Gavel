@@ -2,49 +2,51 @@ from pathlib import Path
 
 from gavel.core.fingerprint import collect_fingerprint
 
-EXTRA = {
-    "system_prompt_hash": "a" * 64,
-    "render_policy": "v1",
+CONFIG = {
+    "profile_name": "qwen3-8b",
+    "profile_hash": "b" * 64,
     "model_id": "claude-opus-5-5",
     "provider": "anthropic",
     "sampling": {},
-    "profile_hash": "b" * 64,
-    "tool_def_hashes": [],
-    "interceptors": [],
+    "system_prompt_hash": "a" * 64,
+    "render_policy": "v1",
+    "port": {"interceptors": []},
 }
 
-REQUIRED_KEYS = {
+ENVIRONMENT_KEYS = {
     "gavel_version",
     "git_sha",
     "git_dirty",
     "python_version",
+    "python_executable",
     "os_build",
     "powershell_version",
-    "system_prompt_hash",
-    "render_policy",
-    "model_id",
-    "provider",
-    "sampling",
-    "profile_hash",
-    "tool_def_hashes",
-    "interceptors",
-    "fingerprint_hash",
 }
 
 
-def test_fields_present():
-    fp = collect_fingerprint(dict(EXTRA))
-    assert REQUIRED_KEYS <= set(fp)
-    assert fp["powershell_version"] is None
+def test_fingerprint_splits_config_and_environment():
+    fp = collect_fingerprint(dict(CONFIG))
+    assert set(fp) == {"v", "config", "environment", "fingerprint_hash"}
+    assert fp["v"] == 2
+    assert set(fp["environment"]) == ENVIRONMENT_KEYS
+    assert set(fp["config"]) == set(CONFIG)
+    assert fp["config"] == CONFIG
+    assert fp["environment"]["powershell_version"] is None
+    # machine-specific values stay out of the config
+    assert "python_executable" not in fp["config"]
 
 
-def test_hash_changes_with_extra():
-    a = collect_fingerprint({**EXTRA, "model_id": "model-a"})
-    b = collect_fingerprint({**EXTRA, "model_id": "model-b"})
+def test_hash_covers_config_only():
+    a = collect_fingerprint({**CONFIG, "model_id": "model-a"})
+    b = collect_fingerprint({**CONFIG, "model_id": "model-b"})
     assert a["fingerprint_hash"] != b["fingerprint_hash"]
+    c = collect_fingerprint(dict(CONFIG))
+    c2 = collect_fingerprint(dict(CONFIG))
+    c2["environment"]["python_version"] = "0.0.0"
+    assert c["fingerprint_hash"] == c2["fingerprint_hash"]
 
 
 def test_outside_git(tmp_path: Path):
-    fp = collect_fingerprint(dict(EXTRA), repo_root=tmp_path)
-    assert fp["git_sha"] == "unknown"
-    assert fp["git_dirty"] is None
+    fp = collect_fingerprint(dict(CONFIG), repo_root=tmp_path)
+    assert fp["environment"]["git_sha"] == "unknown"
+    assert fp["environment"]["git_dirty"] is None

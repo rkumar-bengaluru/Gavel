@@ -137,8 +137,8 @@ class DirectPort:
     async def aclose(self) -> None:
         self.closed += 1
 
-    def interceptors_fingerprint(self) -> list[dict]:
-        return []
+    def fingerprint(self) -> dict:
+        return {"interceptors": []}
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         return await self.adapter.complete(req)

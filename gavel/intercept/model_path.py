@@ -95,9 +95,9 @@ class ModelPathMixin:
         await self._gate_or_halt(Hook.OUTPUT, attrs={"text": text})
         return text
 
-    def interceptors_fingerprint(self) -> list[dict]:
-        """The active interceptors for run.started (design 3.5); policy-neutral wraps are left out so a
-        replay's fingerprint equals the live one."""
+    def fingerprint(self) -> dict:
+        """config.port for run.started (design 3.5): the active interceptors; policy-neutral wraps are left
+        out so a replay's fingerprint equals the live one."""
         from gavel.intercept.pipeline import POLICY_NEUTRAL
 
         rows = [
@@ -105,7 +105,7 @@ class ModelPathMixin:
             for i in self.interceptors
             if i.id not in POLICY_NEUTRAL
         ]
-        return sorted(rows, key=lambda r: (r["id"], r["version"]))
+        return {"interceptors": sorted(rows, key=lambda r: (r["id"], r["version"]))}
 
     async def agent_shutdown(self) -> None:
         await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged

@@ -43,6 +43,7 @@ class FidelityReport:
     first_diff: dict | None
     events: int
     warning: str | None = None  # set when the source log was truncated and only its valid prefix replayed
+    notes: tuple[str, ...] = ()  # environment differences between the recording and this replay
 
 
 class ReplayApprovalPort:
@@ -68,15 +69,15 @@ class ReplayApprovalPort:
 
 
 _ENVELOPE_IGNORED = {"ts", "run_id", "hash", "prev_hash", "mode"}
-_FINGERPRINT_IGNORED = {"git_sha", "git_dirty", "fingerprint_hash"}
 
 
 def _comparable(e: Event) -> dict[str, Any]:
     d = {k: v for k, v in e.to_dict().items() if k not in _ENVELOPE_IGNORED}
     payload = dict(d["payload"])
     if e.kind == kinds.RUN_STARTED and isinstance(payload.get("fingerprint"), dict):
+        # Config only: where the run happened (environment) is noted, never compared.
         payload["fingerprint"] = {
-            k: v for k, v in payload["fingerprint"].items() if k not in _FINGERPRINT_IGNORED
+            k: v for k, v in payload["fingerprint"].items() if k not in ("environment", "fingerprint_hash")
         }
     if e.kind == kinds.BUDGET_TICK:
         payload.pop("elapsed_ms", None)
@@ -101,6 +102,14 @@ def compare_events(recorded: Sequence[Event], replayed: Sequence[Event]) -> Fide
                 "recorded": len(recorded), "replayed": len(replayed)}
         return FidelityReport(False, diff, len(recorded))
     return FidelityReport(True, None, len(recorded))
+
+
+def _environment_notes(recorded: Any, now: dict[str, Any]) -> tuple[str, ...]:
+    if not isinstance(recorded, dict):
+        return ()
+    return tuple(
+        f"environment differs: {k} {recorded[k]} -> {now.get(k)}" for k in recorded if recorded[k] != now.get(k)
+    )
 
 
 def _source(run_dir: Path) -> tuple[list[Event], str | None]:
@@ -154,12 +163,15 @@ def replay_exact(
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
-    profile_name = _field(fp, "profile_name", "the fingerprint")
+    if fp.get("v") != 2:
+        raise ReplayRefused("recorded with fingerprint v1; re-record the run")
+    config = _field(fp, "config", "the fingerprint", dict)
+    profile_name = _field(config, "profile_name", "the fingerprint")
     try:
         profile = load_profile(profile_name)
     except Exception as exc:  # any unreadable profile refuses the replay
         raise ReplayRefused(f"cannot load profile {profile_name!r}: {type(exc).__name__}: {exc}") from exc
-    recorded_hash = _field(fp, "profile_hash", "the fingerprint")
+    recorded_hash = _field(config, "profile_hash", "the fingerprint")
     if profile_hash(profile) != recorded_hash:
         raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
 
@@ -203,4 +215,5 @@ def replay_exact(
         log.close()
     if wrap.divergence:
         raise wrap.divergence
-    return dataclasses.replace(compare_events(recorded, log.events), warning=warning)
+    notes = _environment_notes(fp.get("environment"), _first(log.events, kinds.RUN_STARTED).payload["fingerprint"]["environment"])
+    return dataclasses.replace(compare_events(recorded, log.events), warning=warning, notes=notes)

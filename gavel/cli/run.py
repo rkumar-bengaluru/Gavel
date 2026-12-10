@@ -117,6 +117,8 @@ def cmd_replay_exact(run_dir: str) -> int:
         return 1
     if report.warning:
         print(f"warning: {report.warning}")
+    for note in report.notes:
+        print(f"note: {note}")
     if report.equal:
         print(f"fidelity: equal ({report.events} events)")
         return 0
