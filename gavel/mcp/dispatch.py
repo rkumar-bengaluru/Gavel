@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -25,12 +27,14 @@ from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.contract import DispatchRefused, Hook, TransportResult, result_text
 from gavel.intercept.tickets import verify_ticket
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
+    from gavel.core.blobs import BlobStore
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
@@ -130,6 +134,16 @@ class McpTransport:
         # One future per in-flight call: a line the SDK cannot parse carries no request id, so a transport
         # fault fails every call then in flight on that server (any of them may be the one it answered).
         self._faults: dict[str, set[asyncio.Future[Exception]]] = {}
+
+    @classmethod
+    def for_run(
+        cls, run_mode: str, on_list_changed: Callable[[str], None], recorded: Sequence[Event] | None, blobs: Any
+    ) -> McpTransport | RecordedTransport:
+        """The Pipeline's MCP side: live and bench runs talk to the servers; a replay talks to none, and gets the
+        RecordedTransport, which serves the recording's harness reads."""
+        if run_mode == "replay":
+            return RecordedTransport(recorded or (), blobs)
+        return cls(on_list_changed=on_list_changed)
 
     async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
         """Start and initialise every server, then list each one's tools."""
@@ -274,6 +288,43 @@ class McpTransport:
             task.exception()  # retrieved: a server that died is reported by its calls, not here
 
 
+class RecordedTransport:
+    """Replay's MCP side (design 11.1): it launches no server and lists nothing. It serves the recorded harness
+    reads (tool.result{purpose: harness_read}) in recorded order, each only to a read of the same (server, tool)
+    with no args; anything else raises ReplayDivergence, which the Dispatcher lets through (never a server's
+    answer). It never serves a model's call: ReplayWrap does, so none reaches a transport in replay."""
+
+    def __init__(self, recorded: Sequence[Event], blobs: BlobStore | None = None) -> None:
+        self._blobs = blobs  # a harness read's text is in its payload; kept for reads that will carry blobs
+        self._reads = [
+            e for e in recorded if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "harness_read"
+        ]
+
+    @staticmethod
+    def _diverge(expected: Any, got: Any) -> ReplayDivergence:
+        return ReplayDivergence(0, expected, got)  # step 0: harness reads happen at agent_startup
+
+    async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
+        raise ServerError("replay launches no server")
+
+    async def list(self, server: str) -> list[ToolDefinition]:
+        raise ServerError(f"server '{server}': replay lists nothing (the recorded tools.listed are applied)")
+
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        got = (server, name, args)
+        if not self._reads:
+            raise self._diverge("no recorded harness read", got)
+        p = self._reads.pop(0).payload
+        expected = (p.get("server"), p.get("tool"), {})
+        outcome = p.get("transport_outcome", "returned")
+        if got != expected or not isinstance(p.get("text"), str) or not isinstance(p.get("is_error"), bool):
+            raise self._diverge(expected, got)
+        return TransportResult(p["text"], p["is_error"], {}, outcome)
+
+    async def close(self) -> None:
+        return None
+
+
 def _protocol_error(text: str) -> TransportResult:
     return TransportResult(text, True, {}, "protocol_error")
 
@@ -297,8 +348,21 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
             tg.cancel_scope.cancel()
         return
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
-    async with stdio_client(params) as streams:
+    async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams
+
+
+def _errlog() -> Any:
+    """Where a server's stderr goes, chosen at launch (the SDK's default is sys.stderr as it was at import): this
+    process's stderr if it is a real file, else the original one, else nowhere. A stand-in without a file
+    descriptor (pytest's capsys) cannot be handed to a child process."""
+    for stream in (sys.stderr, sys.__stderr__):
+        try:
+            if stream is not None and stream.fileno() >= 0:
+                return stream
+        except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both OSError and ValueError
+            continue
+    return subprocess.DEVNULL
 
 
 class Dispatcher:
@@ -472,6 +536,8 @@ class Dispatcher:
     async def _send(self, server: str, name: str, args: dict) -> TransportResult:
         try:
             result = await self._transport.call(server, name, args)
+        except ReplayDivergence:
+            raise  # replay could not follow the recording: never turn that into a server's answer
         except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering
             return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {}, "protocol_error")
         if not isinstance(result, TransportResult):

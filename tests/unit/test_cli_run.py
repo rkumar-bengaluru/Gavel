@@ -5,9 +5,6 @@ import json
 import pytest
 from conftest import FakeAdapter, make_response
 
-# Imported at collection, outside capsys: mcp's stdio_client binds its errlog default (sys.stderr) at import,
-# and capsys's stand-in has no fileno, so a server launched later would fail to start.
-import gavel.cli.run  # noqa: F401
 from gavel.cli.main import main
 from gavel.core.events import read_events, verify_log
 from gavel.models.base import ToolCallReq

@@ -1,0 +1,181 @@
+"""Exact replay of MCP runs (Task 15): no server is launched, and the harness reads are served from the log."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+
+from gavel.core import kinds
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import canonical, sha256_hex
+from gavel.core.events import GENESIS, EventLog, read_events, verify_log
+from gavel.core.loop import run
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Principal
+from gavel.intercept.pipeline import Pipeline
+from gavel.models.base import ToolCallReq
+from gavel.models.profiles import load_profile
+from gavel.replay.exact import ReplayDivergence, ReplayRefused, replay_exact
+from gavel.tools import TOOLS, local_registry
+from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
+
+SERVER = "windows-admin-mcp"
+PROFILE = "qwen3-8b"
+PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
+RUN_ID = "01JREC0000000000000000000M"
+
+
+def _script() -> list:
+    return [
+        make_response(tool_calls=[ToolCallReq(id="c1", name="services_list", args={"status": "Running"})]),
+        make_response(tool_calls=[ToolCallReq(id="c2", name="services_get", args={"name": "Spooler"})]),
+        make_response("Spooler is running"),
+    ]
+
+
+def _record(root: Path) -> Path:
+    """A scripted read-only run against a real (stdio) WinSim, recorded the way `gavel run` records it."""
+    profile = load_profile(PROFILE)
+    spec = winsim_spec(WINSIM_SCENARIO, 7, time_scale=0)
+    reg = local_registry([spec])
+    state = BudgetState()
+    run_dir = root / RUN_ID
+    log = EventLog.create(run_dir, RUN_ID)
+    p = Pipeline(
+        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log, PRINCIPAL,
+        ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
+        adapter=FakeAdapter(profile, _script()),
+    )
+    try:
+        result = asyncio.run(
+            run("services", profile=profile, port=p, log=log, principal="u", budget_state=state,
+                extra_fingerprint={"profile_name": PROFILE})
+        )
+    finally:
+        log.close()
+    assert result.status == "completed", log.events[-1].payload
+    return run_dir
+
+
+@pytest.fixture(scope="module")
+def recorded(tmp_path_factory) -> Path:
+    return _record(tmp_path_factory.mktemp("rec"))
+
+
+def _copy(run_dir: Path, root: Path) -> Path:
+    out = root / run_dir.name
+    shutil.copytree(run_dir, out)
+    return out
+
+
+def _rewrite(run_dir: Path, edit) -> None:
+    """Edit recorded events in place (edit(d) per event dict) and re-chain the log, so it is not refused."""
+    path = run_dir / "events.jsonl"
+    prev = GENESIS
+    out = []
+    for line in path.read_bytes().split(b"\n"):
+        if not line:
+            continue
+        d = json.loads(line)
+        edit(d)
+        d["prev_hash"] = prev
+        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
+        prev = d["hash"]
+        out.append(canonical(d))
+    path.write_bytes(b"\n".join(out) + b"\n")
+    assert verify_log(path).status == "intact"
+
+
+def _is_harness_read(d: dict) -> bool:
+    return d["kind"] in (kinds.TOOL_DISPATCHED, kinds.TOOL_RESULT) and d["payload"].get("purpose") == "harness_read"
+
+
+def _no_server(monkeypatch) -> None:
+    from gavel.mcp.dispatch import McpTransport
+
+    async def refuse(*args, **kwargs):
+        raise AssertionError("replay must not reach an MCP server")
+
+    monkeypatch.setattr(McpTransport, "open", refuse)
+    monkeypatch.setattr(McpTransport, "call", refuse)
+    monkeypatch.setattr(McpTransport, "list", refuse)
+
+
+def test_replay_equal_over_mcp(recorded, tmp_path):
+    report = replay_exact(recorded, tmp_path / "replay")
+    assert report.equal, report.first_diff
+    events, _ = read_events(tmp_path / "replay" / "events.jsonl")
+    assert [(e.payload["purpose"], e.payload["tool"]) for e in events if e.kind == kinds.TOOL_DISPATCHED] == [
+        ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+    ]
+    assert events[-1].payload["status"] == "completed"
+
+
+def test_replay_launches_no_server(recorded, tmp_path, monkeypatch):
+    _no_server(monkeypatch)
+    report = replay_exact(recorded, tmp_path / "replay")
+    assert report.equal, report.first_diff
+
+
+def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
+    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it."""
+    run_dir = _copy(recorded, tmp_path / "copy")
+
+    def edit(d):
+        if _is_harness_read(d):
+            d["payload"]["tool"] = "pending_actions"
+
+    _rewrite(run_dir, edit)
+    with pytest.raises(ReplayDivergence) as div:
+        replay_exact(run_dir, tmp_path / "replay")
+    assert div.value.step == 0  # at agent_startup's harness read, before any model call
+    assert div.value.expected == (SERVER, "pending_actions", {}) and div.value.got == (SERVER, "config_get", {})
+
+
+def test_replay_edited_harness_text_differs(recorded, tmp_path):
+    """The served text is the recorded one: flipping requireConfirmation halts the replay at startup."""
+    run_dir = _copy(recorded, tmp_path / "copy")
+
+    def edit(d):
+        if _is_harness_read(d) and d["kind"] == kinds.TOOL_RESULT:
+            doc = json.loads(d["payload"]["text"])
+            doc["safety"]["requireConfirmation"] = False
+            d["payload"]["text"] = json.dumps(doc, indent=2)
+
+    _rewrite(run_dir, edit)
+    report = replay_exact(run_dir, tmp_path / "replay")
+    assert not report.equal
+    events, _ = read_events(tmp_path / "replay" / "events.jsonl")
+    assert events[-1].payload == {"status": "halted", "steps": 0, "reason": "wam_confirmation_off"}
+
+
+def test_replay_refuses_unknown_server_impl(recorded, tmp_path):
+    run_dir = _copy(recorded, tmp_path / "copy")
+
+    def edit(d):
+        if d["kind"] == kinds.RUN_STARTED:
+            d["payload"]["fingerprint"]["config"]["port"]["servers"][0]["impl"] = "bogus"
+
+    _rewrite(run_dir, edit)
+    with pytest.raises(ReplayRefused, match="unknown server impl 'bogus'"):
+        replay_exact(run_dir, tmp_path / "replay")
+
+
+def test_cli_winsim_run_replays_equal(tmp_path, monkeypatch, capsys):
+    """Carry 2: a plain `gavel run --impl winsim` read-only run replays equal, and replay starts no server."""
+    from gavel.cli.main import main
+
+    adapter = FakeAdapter(load_profile(PROFILE), _script())
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", PROFILE, "--runs-dir", str(runs), "--impl", "winsim", "services"]) == 0
+    (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
+    capsys.readouterr()
+    _no_server(monkeypatch)
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    assert capsys.readouterr().out.startswith("fidelity: equal (")

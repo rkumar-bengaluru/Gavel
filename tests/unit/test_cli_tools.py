@@ -7,9 +7,6 @@ from pathlib import Path
 
 import pytest
 
-# Loads the MCP stdio client at collection: its errlog default binds sys.stderr at import, and inside a capsys
-# test sys.stderr has no fileno for the child process.
-import gavel.intercept.pipeline  # noqa: F401
 from gavel.cli.main import main
 from gavel.tools import pins
 from gavel.tools.pins import PinError, load_pins, write_pins

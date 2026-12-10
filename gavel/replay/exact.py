@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from gavel.intercept.contract import ApprovalCard, Interceptor, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
 from gavel.tools import TOOLS, local_registry
+from gavel.tools.servers import IMPLS, ServerSpec
 
 __all__ = [
     "FidelityReport",
@@ -140,6 +142,33 @@ def _field(payload: Any, key: str, where: str, typ: type = str) -> Any:
     return val
 
 
+def _servers(config: dict) -> list[ServerSpec]:
+    """The recorded servers, rebuilt from the fingerprint's config.port.servers for the fingerprint comparison
+    only (rulings C18): nothing is launched in replay. The scenario itself is not recorded (only its hash), so
+    no factory is called; the spec's fingerprint() equals the recorded entry by construction."""
+    port = config.get("port")
+    rows = port.get("servers", []) if isinstance(port, dict) else []
+    if not isinstance(rows, list):
+        raise ReplayRefused("malformed run: config.port.servers is not a list")
+    out = []
+    for row in rows:
+        impl = _field(row, "impl", "a recorded server")
+        name = _field(row, "name", "a recorded server")
+        if impl not in IMPLS:
+            raise ReplayRefused(f"unknown server impl {impl!r}")
+        if IMPLS[impl][0] != name:
+            raise ReplayRefused(f"server {name!r} is not served by impl {impl!r}")
+        launch = _field(row, "launch", "a recorded server", dict)
+        commit = row.get("commit")
+        if commit is not None and not isinstance(commit, str):
+            raise ReplayRefused("malformed run: a recorded server has no commit")
+        out.append(ServerSpec(
+            name=name, impl=impl, executable=sys.executable, argv=(), package=_field(row, "package", "a recorded server"),
+            commit=commit, launch=tuple(sorted(launch.items())),
+        ))
+    return out
+
+
 def replay_exact(
     run_dir: Path,
     out_dir: Path,
@@ -175,16 +204,18 @@ def replay_exact(
     if profile_hash(profile) != recorded_hash:
         raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
 
+    servers = _servers(config)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
-    registry = local_registry()
+    registry = local_registry(servers) if servers else local_registry()
     recorded_blobs = BlobStore(run_dir / "blobs")
     wrap = ReplayWrap(recorded, recorded_blobs)
     approvals = ReplayApprovalPort(recorded)
     principal = recorded[0].on_behalf_of
     # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
     # innermost layer would raise. The tool functions are registered but never reached (ReplayWrap substitutes).
+    # The servers are the recorded ones; replay launches none (their definitions and harness reads are recorded).
     pipeline = Pipeline(
         [*required_interceptors(registry, budgets, state), *extra_interceptors, wrap],
         log,
@@ -194,6 +225,7 @@ def replay_exact(
         clock=lambda: 0.0,  # approval tokens never expire in replay
         tools={name: fn for name, (_, fn) in TOOLS.items()},
         registry=registry,
+        servers=servers,
         adapter=None,
         id_source=approvals.next_id,
         recorded=recorded,  # mid-run tools.listed are applied from the recording, never re-listed
@@ -215,6 +247,8 @@ def replay_exact(
         )
     finally:
         log.close()
+    if pipeline.replay_divergence is not None:  # a harness read, at startup: before any model call
+        raise pipeline.replay_divergence
     if wrap.divergence:
         raise wrap.divergence
     notes = _environment_notes(fp.get("environment"), _first(log.events, kinds.RUN_STARTED).payload["fingerprint"]["environment"])

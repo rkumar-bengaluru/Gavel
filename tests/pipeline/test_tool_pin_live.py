@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-import pytest
 import yaml
 from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response
 
@@ -215,7 +214,6 @@ def _startup_defs(log: EventLog) -> list[dict]:
     return log.blobs.get_json(ev.blobs["definitions"])
 
 
-@pytest.mark.xfail(strict=True, reason="Task 15")
 async def test_list_changed_run_replays_equal(tmp_path):
     from gavel.replay.exact import replay_exact
 
@@ -313,12 +311,13 @@ async def test_replay_reproduces_tool_list_refusal(tmp_path):
     log.close()
 
 
-@pytest.mark.xfail(strict=True, reason="Task 15")
-async def test_mid_batch_refusal_run_replays_equal(tmp_path):
+async def test_mid_batch_refusal_run_replays_equal(tmp_path, monkeypatch):
     from gavel.replay.exact import replay_exact
 
     result, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000B", _changing_scenario(tmp_path))
     assert result.status == "completed"
+    # Recorded with services_list as risk write (an in-memory bundle): the replay loads that same bundle.
+    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
     report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
     assert report.equal, report.first_diff
 
@@ -332,9 +331,33 @@ def test_replay_never_invents_a_refusal():
 
     tl = ToolLists(never, recorded=[])
     tl.mark(SERVER)
-    assert tl.refuses(SERVER, "step-1", "services_get", "h", replay=True) is False
-    assert tl.refuses(SERVER, "step-1", "services_get", "h", replay=False) is True
-    assert tl.refuses("toy", "step-1", "word_count", "h", replay=False) is False
+    assert tl.refuses(SERVER, "step-1", "c1", replay=True) is False
+    assert tl.refuses(SERVER, "step-1", "c1", replay=False) is True
+    assert tl.refuses("toy", "step-1", "c1", replay=False) is False
+
+
+def test_replay_refusal_matches_the_call_id(tmp_path):
+    """Carry 4: two calls with the same tool and args (a human edit can make them so) are told apart by
+    call_id, so replay refuses exactly the call the recording refused, never its twin."""
+    from gavel.intercept.tool_lists import ToolLists
+
+    async def never(server):
+        raise AssertionError("no listing")
+
+    log = EventLog.create(tmp_path / "rec")
+    deny = {"interceptor": "tool_list@1", "hook": "pre_tool_call", "verdict": "Deny", "reason": "tool_list_changed",
+            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": "h", "tool": "services_get"}
+    log.append(kinds.DECISION_MADE, deny, actor="harness", on_behalf_of="u", step_id="step-1")
+    for cid, text in (("c1", "{}"), ("c2", "error: tool_list_changed")):
+        log.append(kinds.TOOL_RESULT, {"call_id": cid, "name": "services_get", "text": text, "is_error": cid == "c2",
+                                       "origin": "dispatched" if cid == "c1" else "harness", "purpose": "model_call",
+                                       "transport_outcome": None}, actor="harness", on_behalf_of="u", step_id="step-1")
+    log.close()
+    tl = ToolLists(never, recorded=log.events)
+    assert tl.refuses(SERVER, "step-1", "c1", replay=True) is False  # same tool and args, but not the refused call
+    assert tl.refuses(SERVER, "step-2", "c2", replay=True) is False  # another step
+    assert tl.refuses(SERVER, "step-1", "c2", replay=True) is True
+    assert tl.refuses(SERVER, "step-1", "c2", replay=True) is False  # each recorded refusal once
 
 
 def test_missing_pin_file_is_logged():

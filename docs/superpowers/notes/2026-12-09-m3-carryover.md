@@ -2,56 +2,73 @@
 
 Items the M0–M2 reviews found and deliberately deferred. Each says when it must land.
 
-Marks (added by the M3a plan, `docs/superpowers/plans/2026-12-10-gavel-m3a.md`): **[M3a Tn]** means task n of that plan closes the item, and **[M3b]**, **[M3c]**, **[M5]** or **[M8]** means it moves to that milestone. M3a's last task strikes the items it closed.
+Marks (added by the M3a plan, `docs/superpowers/plans/2026-12-10-gavel-m3a.md`): **[M3a Tn]** means task n of that plan closes the item, and **[M3b]**, **[M3c]**, **[M5]** or **[M8]** means it moves to that milestone. M3a's last task strikes the items it closed (~~struck~~ = closed in M3a; Task 15 struck them).
 
 ## Must land before a named point
 
 | Item | Must land before |
 |---|---|
-| **History is writable (I6).** Interceptors get the writable `EventLog` as `ctx.history` (`intercept/pipeline.py`), but spec §4.3 says it is a read-only view. Pass a `Sequence[Event]` plus `blobs.get`. Give `ReplayWrap` a narrow re-record callback through `Pipeline.append`, so observers see it. | Any non-built-in interceptor is loaded (M3). **[M3a T1]** |
+| ~~**History is writable (I6).** Interceptors get the writable `EventLog` as `ctx.history` (`intercept/pipeline.py`), but spec §4.3 says it is a read-only view. Pass a `Sequence[Event]` plus `blobs.get`. Give `ReplayWrap` a narrow re-record callback through `Pipeline.append`, so observers see it.~~ | Any non-built-in interceptor is loaded (M3). **[M3a T1]** |
 | **Cached runs look live (I7).** A `--cache` run is indistinguishable from a live run. Record the cache in the fingerprint and have replay read it back. Mark hits on `model.response`. Decide whether hits count toward the token budget. | The M5 bench. **[M5]** |
-| **`log show` hides and passes through too much.** It drops nested payloads (args and targets are invisible), and it does not escape control characters or ANSI codes. | M3, when real targets and untrusted tool output appear (spec §3.7). **[M3a T4]** |
-| **`_dumps` and deep results.** `_dumps` now catches `RecursionError`. Keep it hardened for attacker-shaped MCP JSON. | M3 MCP transport. **[M3a T7, T11]** |
-| **Shadow-mode wraps run fully.** They can Substitute and skip the tool. Decide their semantics. | The M3 required wraps (Snapshot, SettleVerify, Rollback). **[M3a T5]** |
-| **Fingerprint semantics.** Decide which fields are environment, ignored by replay (`os_build`, `python_version`), and which are config, compared. Until then, cross-machine replay always reports DIFFERENT. | M3 cut-point replay. **[M3a T3]** |
+| ~~**`log show` hides and passes through too much.** It drops nested payloads (args and targets are invisible), and it does not escape control characters or ANSI codes.~~ | M3, when real targets and untrusted tool output appear (spec §3.7). **[M3a T4]** |
+| ~~**`_dumps` and deep results.** `_dumps` now catches `RecursionError`. Keep it hardened for attacker-shaped MCP JSON.~~ | M3 MCP transport. **[M3a T7, T11]** |
+| ~~**Shadow-mode wraps run fully.** They can Substitute and skip the tool. Decide their semantics.~~ | The M3 required wraps (Snapshot, SettleVerify, Rollback). **[M3a T5]** |
+| ~~**Fingerprint semantics.** Decide which fields are environment, ignored by replay (`os_build`, `python_version`), and which are config, compared. Until then, cross-machine replay always reports DIFFERENT.~~ | M3 cut-point replay. **[M3a T3]** |
 | **Budgets unenforced in bench mode.** With a lifecycle port and a shadow BudgetGate, bench runs have no budget enforcement. Keep a loop-side hard ceiling. | M5. **[M5]** |
 
 ## M3 design items
 
 - **Double prompt on a destructive semantic transform.** Approving it prompts twice, and the first token is logged unused. Reuse the token when the re-chain escalates only for reasons already on the approved card. **[M3b]**
 - **Re-prompt after approval.** A non-semantic transform after approval gives a Deny `approval_mismatch` rather than a new prompt. Consider re-prompting. **[M3b]**
-- **Floor refusal text.** "Tool 'x' is not available." omits the list of available tools that ManifestGate gives. Use the same message, visible tools only. **[M3a T8]**
+- ~~**Floor refusal text.** "Tool 'x' is not available." omits the list of available tools that ManifestGate gives. Use the same message, visible tools only. **[M3a T8]**~~
 - **Ctrl+C at an approval prompt** may hang up to 300 s on the non-daemon `to_thread(input)`. Unverified; check in a real console. **[M3b]**
 - **Gate timeouts are timing-dependent.** Record them as boundaries or declare them non-replayable, as was done for `budget:wall`. **[M3c]**
-- **A raising wrap** gives only error text: no `decision.made` Deny and no traceback blob. In `wrap_model` it errors the run. **[M3a T5]**
+- ~~**A raising wrap** gives only error text: no `decision.made` Deny and no traceback blob. In `wrap_model` it errors the run. **[M3a T5]**~~
 - **Envelope gaps:**
   - `tool.dispatched` lacks `intent_key`; **[M3b]**
-  - `tool.result.parent_seq` points at `tool.proposed`, not `tool.dispatched`; **[M3a T7]**
-  - `tool.result` lacks `approval_id`. **[M3a T7]**
-- **Result-actor matching.** `Pipeline._result_actor` matches on (tool, args_hash). Switch to ticket_id once `intent_key` lets identical calls run in parallel. **[M3a T7]**
+  - ~~`tool.result.parent_seq` points at `tool.proposed`, not `tool.dispatched`; **[M3a T7]**~~
+  - ~~`tool.result` lacks `approval_id`. **[M3a T7]**~~
+- ~~**Result-actor matching.** `Pipeline._result_actor` matches on (tool, args_hash). Switch to ticket_id once `intent_key` lets identical calls run in parallel. **[M3a T7]**~~
 - **Bytes after the seal.** A sealed log with bytes after `run.finished` and no trailing newline replays equal with a warning. Refuse it. **[M3c]**
-- **Manifests in the fingerprint.** The fingerprint lacks the manifest bundle hash (§3.5). **[M3a T8]**
-- **Layering.** `core/loop.py` imports `intercept.contract` (Deny, Halt), a core→intercept inversion. **[M3a T2]**
+- ~~**Manifests in the fingerprint.** The fingerprint lacks the manifest bundle hash (§3.5). **[M3a T8]**~~
+- ~~**Layering.** `core/loop.py` imports `intercept.contract` (Deny, Halt), a core→intercept inversion. **[M3a T2]**~~
 - **Bundle and pins.**
   - `check_bundle` matches by id only. **[M3b]**
-  - ToolPin compares against a static dict; it must share the live `tools/list` view. **[M3a T8, T13]**
-  - Keys are tool names; use (server, name). **[M3a T8]**
+  - ~~ToolPin compares against a static dict; it must share the live `tools/list` view. **[M3a T8, T13]**~~
+  - ~~Keys are tool names; use (server, name). **[M3a T8]**~~
 - **Dispatch phase.**
   - A dispatch-phase failure does not cancel later calls, for example a token expiring during a long barrier wait. **[M3b]**
   - Dedupe runs on pre-transform args. **[M3b]**
   - Refusal envelopes carry the forged ticket's step_id and approval_id. **[M3b]**
-  - The `transport=` kwarg must not be used for the MCP session (§4.10). **[M3a T11]**
+  - ~~The `transport=` kwarg must not be used for the MCP session (§4.10). **[M3a T11]**~~
 - **Replay.**
   - Positional tool matching is fragile under async transports. **[M3c]** (see the M3a plan's "Open decisions for M3b")
-  - `ModelCacheWrap` ignores `mode`. **[M3a T5]**
+  - ~~`ModelCacheWrap` ignores `mode`. **[M3a T5]**~~
   - `loop_tick` decisions have `step_id=None`. **[M3c]**
   - Derive the required `extra_interceptors` from the recorded fingerprint. **[M3c]**
-- **Startup and shutdown.** `KeyboardInterrupt` or `CancelledError` during startup/input leaves the log unsealed. A shutdown failure overwrites the halt reason. **[M3a T2]** for `aclose` on every exit path; the rest **[M3b]**
+- **Startup and shutdown.** ~~`aclose` on every exit path **[M3a T2]**. `KeyboardInterrupt` or `CancelledError` during startup/input leaves the log unsealed **[M3a T2, ruling R4]**.~~ A shutdown failure overwrites the halt reason. **[M3b]**
 - **No-bypass checks are cooperative.** The AST check cannot see dynamic access (`vars()`, computed getattr); the runtime MAC layer covers it. The `run_batch` and ToolTransport-shape checks go by name. **[M8]**
-- **Size.** `intercept/pipeline.py` is about 650 lines. Split out `batch.py` when M3 touches it. **[M3a T6]**
+- ~~**Size.** `intercept/pipeline.py` is about 650 lines. Split out `batch.py` when M3 touches it. **[M3a T6]**~~
 
 ## Recommendations from the final review
 
-- **One governed-run object.** Make "governed run" a single object, such as `run(task, pipeline=...)`, so a wiring error is impossible by construction. **[M3a T2]**
-- **`ToolResult` provenance.** Give it dispatched, substituted or harness-made, plus server, ticket seq and approval id. **[M3a T7]**
+- ~~**One governed-run object.** Make "governed run" a single object, such as `run(task, pipeline=...)`, so a wiring error is impossible by construction. **[M3a T2]**~~
+- ~~**`ToolResult` provenance.** Give it dispatched, substituted or harness-made, plus server, ticket seq and approval id. **[M3a T7]**~~
 - **Hash chain without a key.** A log rewritten with valid hashes passes `log verify`; replay catches it. Consider signing the chain. **[M8]**
+
+## Added by M3a for M3b (2026-12-10)
+
+From the M3a reviews and the ledger (`.superpowers/sdd/2026-12-10-gavel-m3a/progress.md`). Each lands in M3b unless it says otherwise; "Open decisions for M3b" in the M3a plan lists the design questions.
+
+- **Wildcard targets of destructive service tools (safety).** WAM's blocklist checks only the literal name, so `services_stop {"name": "*"}` or `"ls*"` passes it and stops every match, lsass included (WinSim acts on all matches too, ruling R17). Gavel's gates must expand-or-deny wildcard targets for destructive service tools before `services_stop`/`services_start` become model-visible.
+- **Unknown transport outcomes (R8, R19).** The M3b ledger must treat `protocol_error` like `timeout` and `server_exited`: the call may have run, so its outcome is unknown (§6.8, fail closed). A parse fault fails every in-flight call on that server as `protocol_error`.
+- **One MCP supervisor for all servers (R19).** Acceptable with one server; revisit when there are several.
+- **Server liveness (T11).** A server whose stdout closed but whose process lives on is never marked exited. `ServerSpec.inproc` is not checked as keyword-only.
+- **Post-dispatch wrap failures (T5, T7, R10).** An enforce wrap raising after dispatch logs an effective Deny and gives origin `harness` with parent `tool.proposed`; the ledger must record that the call ran. A wrap that drops the transport result but forwards `dispatched_seq` replays `parent_seq` differently (the replay `_bare` path skips `_note_dispatch`). An enforce-wrap Substitute is not logged as a decision.
+- **Replay details (T5, T7).** ReplayWrap is exempted from policy hashing by id; shadow `model_cache` versus replay equality; a harness-origin result that has a recorded boundary replays as substituted; `result_text` keeps a reference to the live raw result.
+- **`decision.made` lacks `call_id` (T14).** Decisions carry tool and args_hash only. Task 15 matches recorded `tool_list@1` refusals by call_id through the refused call's `tool.result`; a `call_id` on `decision.made` would make that direct.
+- **Observer/wrap await gap (T13).** Between `ToolLists.refuses` and the send, an observer or wrap await can let a `list_changed` arrive that this call does not see.
+- **Re-list clashes (T13).** A clash found on a mid-run re-list does not rewrite the other server's `tools.listed`.
+- **Pin files store hashes only (R23).** A changed pin cannot show what changed; decide whether to store definitions (plan, open decision 4).
+- **Pipeline internals (T1, T2).** `Pipeline.append` accepts `actor`/`on_behalf_of`/`mode` overrides (internal-only: restrict or document). ReplayWrap silently skips re-recording if unbound. `pipeline.py` imports ReplayWrap (layering). `tools.listed` takes `on_behalf_of` from the pipeline principal, not `run()`'s. `DirectPort`'s default token budget is `10**9`, not the profile's.
+- **Small items.** The WAM capture script hard-codes `wam_commit` without checking the fork's HEAD (T0). `exact.py` checks v1 after `budget:wall`, and its v != 2 message says v1 (T3). The draft-07 ArgValidate test is not draft-specific (T8). The test fixture actor is `"dispatcher"`, not `"harness"` (T1). The toy server stays on under `--impl winsim` (T14).

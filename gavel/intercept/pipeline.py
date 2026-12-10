@@ -154,7 +154,7 @@ class Pipeline(BatchMixin, ModelPathMixin):
         if len(set(names)) != len(names) or "toy" in names:
             raise ValueError(f"server names must be unique and not 'toy': {names}")
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
-        self._mcp = McpTransport(on_list_changed=self.tool_lists.mark)  # marks only: applied at the next batch
+        self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs)  # replay: no server
         local = transport if transport is not None else LocalToolTransport(tools or {})
         self._dispatcher = Dispatcher(
             RoutingTransport(  # the local route serves only servers the registry records as impl "local"

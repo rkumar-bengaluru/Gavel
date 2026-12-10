@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
+from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
     from gavel.intercept.contract import Interceptor
     from gavel.intercept.pipeline import GateResult
+    from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ModelAdapter, ToolCallReq
     from gavel.tools.registry import ToolRegistry
 
@@ -62,6 +64,9 @@ class ModelPathMixin:
     servers: tuple[Any, ...]
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
+    tool_lists: ToolLists
+    # Replay: the first harness read the recording could not serve (it ends the run; replay_exact raises it).
+    replay_divergence: ReplayDivergence | None = None
     _run_harness_reads: Callable[[], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
 
@@ -79,8 +84,12 @@ class ModelPathMixin:
         """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
         bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
         gates with their results as attrs["harness_reads"]. tools.listed goes straight to the log, as the
-        loop's own events do."""
-        await self._open_servers()
+        loop's own events do. A replay opens no server: the recording's definitions fill the registry, and the
+        harness reads are served from the recording (RecordedTransport)."""
+        if self.run_mode == "replay":
+            self._load_recorded_servers()
+        else:
+            await self._open_servers()
         events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
         for payload, defs in self.registry.listed():
             events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
@@ -100,8 +109,17 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
-        reads = await self._run_harness_reads()
+        try:
+            reads = await self._run_harness_reads()
+        except ReplayDivergence as exc:
+            self.replay_divergence = exc
+            raise
         await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
+
+    def _load_recorded_servers(self) -> None:
+        """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""
+        for change in self.tool_lists.startup({s.name for s in self.servers}):
+            self.registry.set_definitions(change.server, change.definitions, impl=change.impl or "local")
 
     async def input(self, task: str) -> str:
         await self._gate_or_halt(Hook.INPUT, attrs={"task": task})

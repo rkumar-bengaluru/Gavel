@@ -190,7 +190,7 @@ class BatchMixin:
             return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness")
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
             return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
-        if self.tool_lists.refuses(call.server, ctx.step_id, call.name, call.args_hash, replay=self.run_mode == "replay"):
+        if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
             # list_changed heard after this batch was gated: never send it a call gated on the old list (fail closed)
             await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name)
             return _harness(call.id, call.name, f"error: {REFUSAL_REASON}")

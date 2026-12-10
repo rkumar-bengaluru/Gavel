@@ -492,3 +492,19 @@ def test_server_spec_name_cannot_shadow_the_local_route(tmp_path):
     for servers in ([spec("toy")], [spec("a"), spec("a")]):
         with pytest.raises(ValueError):
             Pipeline([], EventLog.create(tmp_path / f"run-{len(servers)}"), PRINCIPAL, None, servers=servers)
+
+
+def test_server_errlog_is_chosen_at_launch(monkeypatch):
+    """Carry 5: a server's stderr is picked when it is launched, never the SDK's import-time sys.stderr, and never a
+    stand-in without a file descriptor (pytest's capsys)."""
+    import io
+    import subprocess
+    import sys
+
+    from gavel.mcp import dispatch
+
+    real = sys.__stderr__
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    assert dispatch._errlog() is real
+    monkeypatch.setattr(sys, "__stderr__", None)
+    assert dispatch._errlog() is subprocess.DEVNULL

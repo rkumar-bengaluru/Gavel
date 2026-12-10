@@ -9,8 +9,9 @@ A change heard while a batch is dispatching cannot wait for the next batch: a la
 same server is refused (`refuses`, decision tool_list@1 "tool_list_changed"), and the next batch re-lists and
 ToolPin decides. Calls already in flight (a concurrent read batch) cannot be stopped; their server answers.
 
-In replay nothing is listed and no notification arrives: the recorded tools.listed events of the same step are
-applied, and exactly the recorded tool_list@1 refusals are reproduced (never a new one).
+In replay nothing is listed and no notification arrives: the recorded startup tools.listed fill the registry
+(`startup`), the recorded tools.listed events of the same step are applied, and exactly the recorded tool_list@1
+refusals are reproduced, each at the call it refused (never a new one).
 """
 
 from __future__ import annotations
@@ -51,23 +52,41 @@ class ToolLists:
         self.recorded = tuple(recorded or ())
         self.recorded_blobs = recorded_blobs
         self.dirty: set[str] = set()
-        self._refusals = [
-            e for e in self.recorded if e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == REFUSAL_ID
-        ]
+        self._refusals = self._recorded_refusals()
+
+    def _recorded_refusals(self) -> set[tuple[str | None, str]]:
+        """(step_id, call_id) of each call the recording refused. The refusal's decision.made carries no call_id,
+        so the call is the one whose model_call tool.result, in that step, is the refusal's harness-made answer to
+        the same tool. Matching by call_id, never by (tool, args_hash), tells apart two calls a human edit made
+        identical."""
+        denied = {
+            (e.step_id, e.payload.get("tool"))
+            for e in self.recorded
+            if e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == REFUSAL_ID
+        }
+        return {
+            (e.step_id, e.payload["call_id"])
+            for e in self.recorded
+            if e.kind == kinds.TOOL_RESULT
+            and isinstance(e.payload.get("call_id"), str)
+            and e.payload.get("purpose") == "model_call"
+            and e.payload.get("origin") == "harness"
+            and e.payload.get("text") == f"error: {REFUSAL_REASON}"
+            and (e.step_id, e.payload.get("name")) in denied
+        }
 
     def mark(self, server: str) -> None:
         """on_list_changed: note the server; nothing is listed here."""
         self.dirty.add(server)
 
-    def refuses(self, server: str | None, step_id: str | None, tool: str, args_hash: str, *, replay: bool) -> bool:
+    def refuses(self, server: str | None, step_id: str | None, call_id: str, *, replay: bool) -> bool:
         """Refuse a call about to dispatch to a server whose tool list changed since this batch was gated.
-        Replay refuses only where the recording did (each recorded refusal once, matched by step, tool, args)."""
+        Replay refuses only where the recording did: each recorded refusal once, matched by step and call_id."""
         if not replay:
             return server is not None and server in self.dirty
-        for n, e in enumerate(self._refusals):
-            if (e.step_id, e.payload.get("tool"), e.payload.get("args_hash")) == (step_id, tool, args_hash):
-                del self._refusals[n]
-                return True
+        if (step_id, call_id) in self._refusals:
+            self._refusals.discard((step_id, call_id))
+            return True
         return False
 
     async def due(self, step_id: str | None, *, replay: bool) -> list[ListChange]:
@@ -83,16 +102,23 @@ class ToolLists:
                 out.append(ListChange(server, None, [], {"error": f"{type(exc).__name__}: {exc}"}))
         return out
 
+    def startup(self, servers: set[str]) -> list[ListChange]:
+        """Replay's agent_startup: the recording's startup tools.listed (no step_id) of these servers, in order."""
+        return self._listed(None, servers)
+
     def _recorded(self, step_id: str | None) -> list[ListChange]:
         """The recording's mid-run tools.listed of this step (startup ones have no step_id)."""
-        if step_id is None:
-            return []
+        return [] if step_id is None else self._listed(step_id)
+
+    def _listed(self, step_id: str | None, servers: set[str] | None = None) -> list[ListChange]:
         out = []
         for e in self.recorded:
             if e.kind != kinds.TOOLS_LISTED or e.step_id != step_id:
                 continue
+            if servers is not None and e.payload.get("server") not in servers:
+                continue
             if self.recorded_blobs is None:
-                raise RuntimeError("replay of a mid-run tools.listed needs the recording's blob store")
+                raise RuntimeError("replay of a recorded tools.listed needs the recording's blob store")
             defs = [ToolDefinition(**d) for d in self.recorded_blobs.get_json(e.blobs["definitions"])]
             extra = {"error": e.payload["error"]} if "error" in e.payload else {}
             out.append(ListChange(e.payload["server"], e.payload["impl"], defs, extra))
