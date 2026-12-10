@@ -42,6 +42,7 @@ ACTOR = "harness"
 # Starting an interpreter and listing tools is not a tool call: it gets at least this long, whatever
 # the spec's call_timeout_s.
 OPEN_TIMEOUT_S = 30.0
+MAX_LIST_PAGES = 100  # a tools/list that keeps paginating is an error (a fail-closed re-list), never a hang
 # What the harness itself may read from a server, with no ticket and no args (design 5.7): only these.
 # pending_actions is not one (M3b checks it inside the ticketed dispatch of a confirm_id call), and
 # confirm_action, cancel_action and config_reload never are.
@@ -197,7 +198,7 @@ class McpTransport:
         out: list[ToolDefinition] = []
         cursor: str | None = None
         try:
-            while True:
+            for _ in range(MAX_LIST_PAGES):
                 params = PaginatedRequestParams(cursor=cursor) if cursor else None
                 res = await asyncio.wait_for(session.list_tools(params=params), self._open_timeout(server))
                 for t in res.tools:
@@ -206,6 +207,7 @@ class McpTransport:
                 cursor = res.next_cursor
                 if not cursor:
                     return out
+            raise ServerError(f"server '{server}': tools/list exceeded {MAX_LIST_PAGES} pages")
         except MCPError as exc:
             if exc.code == CONNECTION_CLOSED:
                 self._exited.add(server)

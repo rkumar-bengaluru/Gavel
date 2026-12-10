@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from gavel.tools import toy
 from gavel.tools.manifest import load_manifests
-from gavel.tools.pins import load_pins
+from gavel.tools.pins import has_pins, load_pins
 from gavel.tools.registry import ToolDefinition, ToolRegistry
 
 if TYPE_CHECKING:
@@ -27,5 +27,6 @@ def local_registry(servers: Sequence[ServerSpec] = ()) -> ToolRegistry:
     for spec in servers:
         pins |= load_pins(spec.name, spec.impl)
     registry = ToolRegistry(load_manifests(MANIFEST_ROOT), pins)
+    registry.missing_pin_files = {s.name for s in servers if not has_pins(s.name, s.impl)}  # logged in tools.listed
     registry.set_definitions("toy", [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()], impl="local")
     return registry

@@ -21,6 +21,20 @@ class PinError(Exception):
     """A pin file is unreadable or malformed, or the pins do not belong to its server."""
 
 
+def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
+    """json object hook: a repeated key is an error, never last-one-wins."""
+    out: dict = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def has_pins(server: str, impl: str, root: Path | None = None) -> bool:
+    return pin_path(server, impl, root).exists()
+
+
 def pin_path(server: str, impl: str, root: Path | None = None) -> Path:
     return (root or PIN_ROOT) / f"{server}.{impl}.json"
 
@@ -30,7 +44,7 @@ def load_pins(server: str, impl: str, root: Path | None = None) -> dict[ToolKey,
     if not path.exists():
         return {}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
     except (OSError, ValueError) as exc:
         raise PinError(f"{path}: {exc}") from exc
     if not isinstance(doc, dict) or set(doc) != {"server", "impl", "tools"}:
@@ -38,8 +52,10 @@ def load_pins(server: str, impl: str, root: Path | None = None) -> dict[ToolKey,
     if (doc["server"], doc["impl"]) != (server, impl):
         raise PinError(f"{path}: pins for ({doc['server']!r}, {doc['impl']!r}), not ({server!r}, {impl!r})")
     tools = doc["tools"]
-    if not isinstance(tools, dict) or not all(isinstance(h, str) and _HASH.fullmatch(h) for h in tools.values()):
-        raise PinError(f"{path}: tools must map each name to a lowercase sha256 hex digest")
+    if not isinstance(tools, dict) or not all(
+        name and isinstance(h, str) and _HASH.fullmatch(h) for name, h in tools.items()
+    ):
+        raise PinError(f"{path}: tools must map each non-empty name to a lowercase sha256 hex digest")
     return {(server, name): h for name, h in tools.items()}
 
 

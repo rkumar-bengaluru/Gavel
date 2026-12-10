@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+# Loads the MCP stdio client at collection: its errlog default binds sys.stderr at import, and inside a capsys
+# test sys.stderr has no fileno for the child process.
+import gavel.intercept.pipeline  # noqa: F401
 from gavel.cli.main import main
 from gavel.tools import pins
 from gavel.tools.pins import PinError, load_pins, write_pins
@@ -60,6 +63,7 @@ def test_write_pins_refuses_another_servers_keys(pin_root):
         {"server": SERVER, "impl": "winsim", "tools": {"a": 5}},
         {"server": SERVER, "impl": "winsim", "tools": {"a": "short"}},
         {"server": SERVER, "impl": "winsim", "tools": {}, "extra": 1},
+        {"server": SERVER, "impl": "winsim", "tools": {"": "1" * 64}},
         [1, 2],
     ],
 )
@@ -67,6 +71,20 @@ def test_load_pins_rejects_malformed(pin_root, doc):
     pin_root.mkdir()
     (pin_root / f"{SERVER}.winsim.json").write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(PinError):
+        load_pins(SERVER, "winsim")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'{{"server": "{SERVER}", "impl": "winsim", "tools": {{"a": "{"1" * 64}", "a": "{"2" * 64}"}}}}',
+        f'{{"server": "{SERVER}", "server": "{SERVER}", "impl": "winsim", "tools": {{}}}}',
+    ],
+)
+def test_load_pins_rejects_duplicate_keys(pin_root, text):
+    pin_root.mkdir()
+    (pin_root / f"{SERVER}.winsim.json").write_text(text, encoding="utf-8")
+    with pytest.raises(PinError, match="duplicate"):
         load_pins(SERVER, "winsim")
 
 

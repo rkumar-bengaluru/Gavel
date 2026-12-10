@@ -20,7 +20,7 @@ from gavel.core.events import EventLog
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Principal, TransportResult
 from gavel.intercept.pipeline import Pipeline
-from gavel.mcp.dispatch import LocalToolTransport, McpTransport, RoutingTransport
+from gavel.mcp.dispatch import MAX_LIST_PAGES, LocalToolTransport, McpTransport, RoutingTransport, ServerError
 from gavel.models.base import ToolCallReq
 from gavel.tools import TOOLS, local_registry
 from gavel.tools.manifest import ToolManifest
@@ -243,6 +243,35 @@ async def test_protocol_error_mapped():
         assert [d.name for d in defs["broken"]] == ["boom"]
         r = await asyncio.wait_for(t.call("broken", "boom", {}), NO_HANG_S)
         assert r == TransportResult("error: mcp -32602: bad things", True, {}, "protocol_error")
+    finally:
+        await t.close()
+
+
+async def test_list_pagination_capped():
+    """A server that never stops paginating tools/list is an error (a fail-closed re-list), never a hang."""
+    from mcp.server import Server
+    from mcp.types import ListToolsResult, Tool
+
+    lists = []
+
+    async def on_list_tools(ctx, params):
+        lists.append(params)
+        cursor = None if len(lists) == 1 else "more"  # the first listing (open) ends; later ones never do
+        return ListToolsResult(tools=[Tool(name="t", description="d", input_schema={"type": "object"})],
+                               next_cursor=cursor)
+
+    async def on_call_tool(ctx, params):
+        raise AssertionError("not called")
+
+    server = Server("pager", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    spec = ServerSpec(name="pager", impl="test", executable="", argv=(), package="t", commit=None, launch=(),
+                      inproc=server)
+    t = McpTransport()
+    try:
+        await asyncio.wait_for(t.open([spec]), NO_HANG_S)
+        with pytest.raises(ServerError, match="pages"):
+            await asyncio.wait_for(t.list("pager"), NO_HANG_S)
+        assert len(lists) == 1 + MAX_LIST_PAGES
     finally:
         await t.close()
 

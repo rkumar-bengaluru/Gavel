@@ -244,3 +244,139 @@ async def test_relist_failure_hides_the_server_tools(tmp_path):
     await p.tool_batch([], step_id="step-2")
     assert len(log.events) == len([e for e in log.events if e.step_id == "step-1"])  # the dirty set was cleared
     log.close()
+
+
+# --- fix round 1: a change heard mid-batch, missing pin files, an extra tool on re-list -------------------
+
+
+def _write_first_registry(spec: ServerSpec) -> ToolRegistry:
+    """services_list as risk write (in memory), so the batch is sequential and its order deterministic."""
+    reg = local_registry([spec])
+    k = (SERVER, "services_list")
+    reg.manifests[k] = reg.manifests[k].model_copy(update={"risk": "write"})
+    return reg
+
+
+BATCH_SCRIPT = [
+    make_response(tool_calls=[
+        ToolCallReq(id="c1", name="services_list", args={"status": "Running"}),
+        ToolCallReq(id="c2", name="services_get", args={"name": "Spooler"}),
+    ]),
+    make_response("done"),
+]
+
+
+async def _mid_batch_run(run_dir: Path, scenario: Path):
+    spec = _spec(scenario)
+    return await _loop(run_dir, spec, list(BATCH_SCRIPT), registry=_write_first_registry(spec))
+
+
+async def test_change_heard_mid_batch_refuses_later_call(tmp_path):
+    """Call 1 makes WinSim announce list_changed; call 2 of the same (sequential) batch never reaches it."""
+    result, log, _ = await _mid_batch_run(tmp_path / "r1", _changing_scenario(tmp_path))
+    assert result.status == "completed"
+    assert _model_calls(log) == ["services_list"]
+    refusal = [e for e in log.events if e.kind == kinds.DECISION_MADE and e.payload["interceptor"] == "tool_list@1"]
+    assert len(refusal) == 1 and refusal[0].step_id == "step-1"
+    assert refusal[0].payload["tool"] == "services_get" and refusal[0].payload["reason"] == "tool_list_changed"
+    assert refusal[0].payload["effective"] == "Deny"
+    res = {e.payload["call_id"]: e for e in log.events if e.kind == kinds.TOOL_RESULT and "call_id" in e.payload}
+    assert res["c2"].payload["text"] == "error: tool_list_changed" and res["c2"].payload["is_error"] is True
+    assert res["c2"].payload["origin"] == "harness" and res["c1"].payload["origin"] == "dispatched"
+
+
+async def test_replay_reproduces_tool_list_refusal(tmp_path):
+    """Replay has no notifications: the recorded refusal is served again, at the same call, from the log."""
+    from gavel.intercept.builtin.replay import ReplayWrap
+
+    scenario = _changing_scenario(tmp_path)
+    _, rec, _ = await _mid_batch_run(tmp_path / "r1", scenario)
+    spec = _spec(scenario)
+    reg = _write_first_registry(spec)
+    reg.set_definitions(SERVER, [ToolDefinition(**d) for d in _startup_defs(rec)], impl="winsim")
+    log = EventLog.create(tmp_path / "replay")
+    wrap = ReplayWrap(rec.events, rec.blobs)
+    p = Pipeline(
+        [*required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), wrap], log, PRINCIPAL,
+        ScriptedApprovalPort([]), "replay", registry=reg, servers=[spec], recorded=rec.events, recorded_blobs=rec.blobs,
+    )
+    calls = list(BATCH_SCRIPT[0].tool_calls)
+    out = await p.tool_batch(calls, step_id="step-1")
+    assert [r.text for r in out][1] == "error: tool_list_changed" and out[0].origin == "dispatched"
+    assert wrap.divergence is None
+    want = [e for e in rec.events if e.step_id == "step-1" and e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
+    got = [e for e in log.events if e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
+    strip = ("latency_ms",)
+    assert [(e.kind, {k: v for k, v in e.payload.items() if k not in strip}) for e in got] == [
+        (e.kind, {k: v for k, v in e.payload.items() if k not in strip}) for e in want
+    ]
+    log.close()
+
+
+@pytest.mark.xfail(strict=True, reason="Task 15")
+async def test_mid_batch_refusal_run_replays_equal(tmp_path):
+    from gavel.replay.exact import replay_exact
+
+    result, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000B", _changing_scenario(tmp_path))
+    assert result.status == "completed"
+    report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
+    assert report.equal, report.first_diff
+
+
+def test_replay_never_invents_a_refusal():
+    """Without a recorded refusal, replay refuses nothing, whatever was marked; live refuses a dirty server."""
+    from gavel.intercept.tool_lists import ToolLists
+
+    async def never(server):
+        raise AssertionError("no listing")
+
+    tl = ToolLists(never, recorded=[])
+    tl.mark(SERVER)
+    assert tl.refuses(SERVER, "step-1", "services_get", "h", replay=True) is False
+    assert tl.refuses(SERVER, "step-1", "services_get", "h", replay=False) is True
+    assert tl.refuses("toy", "step-1", "word_count", "h", replay=False) is False
+
+
+def test_missing_pin_file_is_logged():
+    """A configured server with no pin file: its tools.listed says why everything of it is hidden."""
+    absent = ServerSpec(name=SERVER, impl="absent", executable="", argv=(), package="p", commit=None, launch=())
+    reg = local_registry([absent])
+    reg.set_definitions(SERVER, [ToolDefinition(SERVER, "services_list", "d", {"type": "object"})], impl="absent")
+    payload, _ = reg.listed_server(SERVER)
+    assert payload["pins"] == "missing" and payload["tools"][0]["pin_status"] == "unpinned"
+    reg = local_registry([_spec()])
+    reg.set_definitions(SERVER, [ToolDefinition(SERVER, "services_list", "d", {"type": "object"})], impl="winsim")
+    assert "pins" not in reg.listed_server(SERVER)[0]
+    assert "pins" not in reg.listed_server("toy")[0]
+
+
+async def test_relist_with_extra_unpinned_tool(tmp_path):
+    """A re-list that adds a tool (even one with a visible manifest) neither offers nor dispatches it."""
+    from gavel.intercept.tool_lists import ToolLists
+    from gavel.tools.manifest import ToolManifest
+
+    reg = local_registry([_spec()])
+    base = [ToolDefinition(SERVER, "services_list", "d", {"type": "object"})]
+    extra = ToolDefinition(SERVER, "services_extra", "new", {"type": "object"})
+    reg.manifests[(SERVER, "services_extra")] = ToolManifest(
+        tool="services_extra", server=SERVER, category="services", model_visible=True, risk="read"
+    )
+    reg.set_definitions(SERVER, base, impl="winsim")
+
+    async def lister(server):
+        return [*base, extra]
+
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), log, PRINCIPAL,
+                 ScriptedApprovalPort([]), transport=t, registry=reg)
+    p.tool_lists = ToolLists(lister)
+    p.tool_lists.mark(SERVER)
+    (r,) = await p.tool_batch([ToolCallReq(id="c1", name="services_extra", args={})], step_id="step-1")
+    listed = next(e for e in log.events if e.kind == kinds.TOOLS_LISTED)
+    assert {x["name"]: x["pin_status"] for x in listed.payload["tools"]}["services_extra"] == "unpinned"
+    assert "services_extra" not in reg.visible() and "services_extra" not in [s.name for s in p.specs]
+    assert r.is_error and t.calls == []
+    d = _decisions(log, "services_extra")
+    assert d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    log.close()

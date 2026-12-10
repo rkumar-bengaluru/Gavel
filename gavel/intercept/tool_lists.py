@@ -5,7 +5,12 @@ gate runs, the Pipeline asks `due(step_id)` for the definitions to apply and log
 The notification may reach the client after the call's response (the SDK runs the handler in its own task),
 so a change is applied at the next batch after it arrives, never in the middle of one.
 
-In replay nothing is listed: the recorded tools.listed events of the same step are applied instead.
+A change heard while a batch is dispatching cannot wait for the next batch: a later call of that batch to the
+same server is refused (`refuses`, decision tool_list@1 "tool_list_changed"), and the next batch re-lists and
+ToolPin decides. Calls already in flight (a concurrent read batch) cannot be stopped; their server answers.
+
+In replay nothing is listed and no notification arrives: the recorded tools.listed events of the same step are
+applied, and exactly the recorded tool_list@1 refusals are reproduced (never a new one).
 """
 
 from __future__ import annotations
@@ -16,6 +21,9 @@ from typing import TYPE_CHECKING
 
 from gavel.core import kinds
 from gavel.tools.registry import ToolDefinition
+
+REFUSAL_ID = "tool_list@1"
+REFUSAL_REASON = "tool_list_changed"
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
@@ -43,10 +51,24 @@ class ToolLists:
         self.recorded = tuple(recorded or ())
         self.recorded_blobs = recorded_blobs
         self.dirty: set[str] = set()
+        self._refusals = [
+            e for e in self.recorded if e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == REFUSAL_ID
+        ]
 
     def mark(self, server: str) -> None:
         """on_list_changed: note the server; nothing is listed here."""
         self.dirty.add(server)
+
+    def refuses(self, server: str | None, step_id: str | None, tool: str, args_hash: str, *, replay: bool) -> bool:
+        """Refuse a call about to dispatch to a server whose tool list changed since this batch was gated.
+        Replay refuses only where the recording did (each recorded refusal once, matched by step, tool, args)."""
+        if not replay:
+            return server is not None and server in self.dirty
+        for n, e in enumerate(self._refusals):
+            if (e.step_id, e.payload.get("tool"), e.payload.get("args_hash")) == (step_id, tool, args_hash):
+                del self._refusals[n]
+                return True
+        return False
 
     async def due(self, step_id: str | None, *, replay: bool) -> list[ListChange]:
         if replay:

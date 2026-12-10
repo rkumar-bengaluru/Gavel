@@ -57,6 +57,7 @@ class ToolRegistry:
         self.pins = pins
         self.definitions: dict[ToolKey, ToolDefinition] = {}
         self.impls: dict[str, str] = {}
+        self.missing_pin_files: set[str] = set()  # configured servers with no pin file: all their tools unpinned
 
     def set_definitions(self, server: str, defs: list[ToolDefinition], impl: str = "local") -> None:
         """Replace that server's definitions (a re-list)."""
@@ -137,4 +138,6 @@ class ToolRegistry:
             "tools": [{"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))} for d in defs],
             "clashes": sorted(set(self.clashes()) & {d.name for d in defs}),
         }
+        if server in self.missing_pin_files:
+            payload["pins"] = "missing"  # why every tool of this server is hidden
         return payload, [asdict(d) for d in defs]
