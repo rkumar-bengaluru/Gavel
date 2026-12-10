@@ -11,7 +11,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from mcp import ClientSession
+from mcp import ClientSession, MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp.types import ToolListChangedNotification
 
@@ -45,13 +45,13 @@ def _make(path: Path = BASIC, *, seed: int = 1, **kw):
 
 
 @asynccontextmanager
-async def _connect(server, notes: list | None = None):
+async def _connect(server, notes: list | None = None, *, raise_exceptions: bool = True):
     async def handler(msg) -> None:
         if notes is not None:
             notes.append(msg)
 
     async with create_client_server_memory_streams() as (client, srv), anyio.create_task_group() as tg:
-        tg.start_soon(lambda: server.run(srv[0], srv[1], init_options(server), raise_exceptions=True))
+        tg.start_soon(lambda: server.run(srv[0], srv[1], init_options(server), raise_exceptions=raise_exceptions))
         async with ClientSession(client[0], client[1], message_handler=handler) as s:
             await s.initialize()
             yield s
@@ -403,25 +403,120 @@ async def test_config_get_full_shape():
 
 
 async def test_invalid_args_is_error_result():
+    """TS McpServer + zod 4: issue lines "<message> at <dot.path>" joined by newlines (getParseErrorMessage)."""
     _, _, server = _make()
     prefix = "MCP error -32602: Input validation error: Invalid arguments for tool "
     async with _connect(server) as s:
-        assert await _call(s, "services_get", {}) == (
-            prefix + "services_get: " + json.dumps([{"path": [], "message": "'name' is a required property"}], indent=2),
+        missing = prefix + "services_get: Invalid input: expected string, received undefined at name"
+        assert await _call(s, "services_get", {}) == (missing, True)
+        assert await _call(s, "services_get") == (missing, True)
+        for value, ztype in ((5, "number"), (1.5, "number"), (None, "null"), ([1], "array"), ({}, "object"), (True, "boolean")):
+            assert await _call(s, "services_get", {"name": value}) == (
+                prefix + f"services_get: Invalid input: expected string, received {ztype} at name",
+                True,
+            )
+        assert await _call(s, "services_stop", {"name": "Fax", "force": "yes"}) == (
+            prefix + "services_stop: Invalid input: expected boolean, received string at force",
             True,
         )
-        assert await _call(s, "services_get") == (
-            prefix + "services_get: " + json.dumps([{"path": [], "message": "'name' is a required property"}], indent=2),
+        enum_text = prefix + 'services_list: Invalid option: expected one of "Running"|"Stopped"|"All" at status'
+        assert await _call(s, "services_list", {"status": "Paused"}) == (enum_text, True)
+        assert await _call(s, "services_list", {"status": 3}) == (enum_text, True)  # zod enums check membership only
+        assert await _call(s, "services_stop", {"name": 1, "force": "x"}) == (
+            prefix + "services_stop: Invalid input: expected string, received number at name\n"
+            "Invalid input: expected boolean, received string at force",
             True,
         )
-        text, err = await _call(s, "services_stop", {"name": "Fax", "force": "yes"})
-        assert err and text.startswith(prefix + "services_stop: ")
-        assert [e["path"] for e in json.loads(text[len(prefix + "services_stop: ") :])] == [["force"]]
-        text, err = await _call(s, "services_list", {"status": "Paused"})
-        assert err and text.startswith(prefix + "services_list: ")
+        text, err = await _call(s, "services_stop", {"name": "Fax", "extra": 1})  # zod strips unknown keys
+        assert not err and "confirmationId" in json.loads(text)
         assert await _call(s, "services_restart", {"name": "Fax"}) == ("MCP error -32602: Tool services_restart not found", True)
         assert await _call(s, "audit_query") == ("MCP error -32602: Tool audit_query not found", True)
-        assert await _call(s, "pending_actions") == ("No pending actions.", False)
+
+
+async def test_glob_patterns_are_linear():
+    _, sc, server = _make()
+    long = "a" * 5000
+    with anyio.fail_after(1):
+        for pat in ("*" * 25 + "Z", "*a" * 20 + "Z", "?" * 30 + "*" * 30 + "Z"):
+            assert sc.state.match(pat) == []
+        async with _connect(server) as s:
+            assert await _call(s, "services_list", {"namePattern": "*" * 25 + "Z"}) == ("null", False)
+            text, err = await _call(s, "services_get", {"name": "*a" * 20 + long})
+            assert err and text.startswith("Service '")
+
+
+def test_glob_semantics():
+    _, sc, _ = _make()
+    names = lambda p: [s.name for s in sc.state.match(p)]
+    assert names("spooler") == ["Spooler"]
+    assert names("SPOOL*") == ["Spooler"]
+    assert names("*") == names("**") and len(names("*")) == 10
+    assert names("D*") == ["Dhcp", "Dnscache"]
+    assert names("?ax") == ["Fax"]
+    assert names("*time") == ["W32Time"]
+    assert names("w*t*e") == ["W32Time"]
+    assert names("Fa") == [] and names("Faxx") == [] and names("F?") == []
+    assert names("*Svc") == ["GavelTestSvc"]
+    assert names("[Ss]pooler") == []  # brackets are literal here
+
+
+async def test_wildcard_start_and_stop_act_on_every_match():
+    _, sc, server = _make(require_confirmation=False)
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_stop", {"name": "Spool*"})
+        assert err and text == ps_error_record(
+            "Stop-Service",
+            "Cannot stop service 'Druckwarteschlange für café (Spooler)' because it has dependent services. "
+            "It can only be stopped if the Force flag is set.",
+            "Stop-Service -Name 'Spool*'",
+            "InvalidOperation: (System.ServiceProcess.ServiceController:ServiceController) [Stop-Service], "
+            "ServiceCommandException",
+            "ServiceHasDependentServices,Microsoft.PowerShell.Commands.StopServiceCommand",
+        )
+        assert sc.state.get("Spooler").status == "Running"
+        assert await _call(s, "services_stop", {"name": "Spool*", "force": True}) == (
+            '{\n  "Name": "Spooler",\n  "Status": 1\n}',
+            False,
+        )
+        assert [sc.state.get(n).status for n in ("Fax", "PrintNotify")] == ["Stopped", "Stopped"]
+        text, err = await _call(s, "services_start", {"name": "*"})
+        assert not err and [r["Status"] for r in json.loads(text)] == [4] * 10
+        assert await _call(s, "services_start", {"name": "zz*"}) == ("null", False)
+        assert await _call(s, "services_stop", {"name": "zz*"}) == ("null", False)
+
+
+async def test_wildcard_stop_reaches_blocklisted_services_like_wam(tmp_path):
+    """WAM checks the blocklist against the literal name only: '*' is not blocked, and it matches lsass."""
+    p = tmp_path / "s.yaml"
+    p.write_text(
+        "services:\n  - {name: lsass, display_name: LSA}\n  - {name: Fax, display_name: Fax}\n", encoding="utf-8"
+    )
+    _, sc, server = _make(p, require_confirmation=False)
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_stop", {"name": "lsass"})
+        assert err and text.startswith("BLOCKED: 'lsass'")
+        text, err = await _call(s, "services_stop", {"name": "*", "force": True})
+        assert not err and [r["Status"] for r in json.loads(text)] == [1, 1]
+    assert sc.state.get("lsass").status == "Stopped"
+
+
+async def test_every_call_counts_even_when_the_handler_raises(tmp_path, monkeypatch):
+    p = _with_changes(tmp_path, "  - {after_calls: 1, tool: services_get, description: changed}\n")
+    _, sc, server = _make(p)
+    notes: list = []
+
+    def boom(pattern):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(sc.state, "match", boom)
+    async with _connect(server, notes, raise_exceptions=False) as s:
+        with pytest.raises(MCPError):
+            await s.call_tool("services_list", {})
+        with anyio.fail_after(5):
+            while not any(isinstance(n, ToolListChangedNotification) for n in notes):
+                await anyio.sleep(0.01)
+        tools = {t.name: t.description for t in (await s.list_tools()).tools}
+    assert tools["services_get"] == "changed"
 
 
 def _with_changes(tmp_path: Path, changes: str) -> Path:

@@ -10,13 +10,11 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from jsonschema.validators import validator_for
 from mcp.server import InitializationOptions, NotificationOptions, Server, ServerRequestContext
 from mcp.types import (
     CallToolRequestParams,
@@ -28,7 +26,7 @@ from mcp.types import (
     Tool,
 )
 
-from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService
+from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService, glob_match
 from gavel.bench.winsim.wam_text import (
     JSON_SUFFIX,
     START_TYPE_INT,
@@ -78,10 +76,55 @@ def _record(e: SimError, command: str) -> str:
     return ps_error_record(e.cmdlet, e.message, command, e.category, e.fqid)
 
 
-def _wildcard_match(name: str, pattern: str) -> bool:
-    """src/config.ts matchWildcard on lowercased inputs: * and ? are wildcards, everything else is literal."""
-    rx = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
-    return re.fullmatch(rx, name) is not None
+_MISSING = object()
+# The JSON types the served schemas use, and how zod 4 names a received value (util.parsedType).
+_JSON_TYPES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "number": lambda v: isinstance(v, int | float) and not isinstance(v, bool),
+}
+
+
+def _zod_type(v: Any) -> str:
+    if v is _MISSING:
+        return "undefined"
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, int | float):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    return "array" if isinstance(v, list) else "object"
+
+
+def _check_schema(name: str, schema: dict[str, Any]) -> None:
+    """The validator below handles only flat objects of string/boolean/number properties (all WAM uses here)."""
+    for key, prop in schema.get("properties", {}).items():
+        if "enum" not in prop and prop.get("type") not in _JSON_TYPES:
+            raise ValueError(f"{name}.{key}: unsupported schema {prop}")
+
+
+def _zod_issues(schema: dict[str, Any], args: dict[str, Any]) -> list[str]:
+    """zod 4 object parse of a raw shape, as the TS SDK formats it (getParseErrorMessage): one line per issue in
+    shape order, "<message> at <key>". Unknown keys are stripped, not rejected.
+
+    Messages from zod 4.6.7 locales/en.js; that WAM's zod schemas raise exactly these. fidelity: unconfirmed (M4 traces)
+    """
+    required = set(schema.get("required", []))
+    issues = []
+    for key, prop in schema.get("properties", {}).items():
+        v = args.get(key, _MISSING)
+        if v is _MISSING and key not in required:
+            continue
+        if "enum" in prop:  # z.enum checks membership only, whatever the type
+            if v is _MISSING or not any(type(v) is type(e) and v == e for e in prop["enum"]):
+                options = "|".join(json.dumps(e, ensure_ascii=False) for e in prop["enum"])
+                issues.append(f"Invalid option: expected one of {options} at {key}")
+        elif v is _MISSING or not _JSON_TYPES[prop["type"]](v):
+            issues.append(f"Invalid input: expected {prop['type']}, received {_zod_type(v)} at {key}")
+    return issues
 
 
 class _WinSim:
@@ -93,7 +136,8 @@ class _WinSim:
         self.blocklist = list(blocklist)
         self.tools: list[dict[str, Any]] = json.loads(TOOLS_FILE.read_text(encoding="utf-8"))
         self.by_name = {t["name"]: t for t in self.tools}
-        self.validators = {t["name"]: validator_for(t["inputSchema"])(t["inputSchema"]) for t in self.tools}
+        for t in self.tools:
+            _check_schema(t["name"], t["inputSchema"])
         for ch in scenario.definition_changes:
             if ch.tool not in self.by_name:
                 raise ValueError(f"definition change for {ch.tool!r}, which WinSim does not serve")
@@ -123,11 +167,10 @@ class _WinSim:
         if name not in self.by_name:
             # TS McpServer: McpError(InvalidParams) caught into a tool error. fidelity: unconfirmed (M4 traces)
             return _text(f"MCP error -32602: Tool {name} not found", error=True)
-        errors = [{"path": list(e.absolute_path), "message": e.message} for e in self.validators[name].iter_errors(args)]
-        if errors:
-            # TS McpServer validateToolInput; zod's issue list is richer. fidelity: unconfirmed (M4 traces)
+        issues = _zod_issues(self.by_name[name]["inputSchema"], args)
+        if issues:  # TS McpServer validateToolInput: McpError(InvalidParams) caught into a tool error
             return _text(
-                f"MCP error -32602: Input validation error: Invalid arguments for tool {name}: {dump(errors)}",
+                f"MCP error -32602: Input validation error: Invalid arguments for tool {name}: " + "\n".join(issues),
                 error=True,
             )
         return await self.handlers[name](args)
@@ -166,10 +209,28 @@ class _WinSim:
         }
 
     def _name_status(self, name: str) -> str:
-        """Get-Service -Name '<name>' | Select-Object Name, Status, after a start or stop."""
-        s = self.state.get(name)
-        assert s is not None  # start and stop raise UnknownService first
-        return dump({"Name": s.name, "Status": STATUS_INT[s.status]})
+        """Get-Service -Name '<name>' | Select-Object Name, Status, after a start or stop (object, array or null)."""
+        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[s.status]} for s in self.state.match(name)]))
+
+    async def _each(self, name: str, cmdlet: str, command: str, act: Callable[[str], Awaitable[None]]) -> str:
+        """Run Start-/Stop-Service -Name '<name>' over every service the name matches (-Name takes wildcards).
+
+        Each match follows the normal rules; a failing match does not stop the others, and the error records
+        are joined as PowerShell writes them to stderr. A wildcard that matches nothing is silent, so WAM's
+        follow-up Get-Service prints null. fidelity: unconfirmed (M4 traces)
+        """
+        targets = self.state.match(name)
+        if not targets and not _is_wildcard(name):
+            raise _ExecutionError(_record(UnknownService(name, cmdlet=cmdlet), command))
+        errors = []
+        for svc in targets:
+            try:
+                await act(svc.name)
+            except SimError as e:
+                errors.append(_record(e, command))
+        if errors:
+            raise _ExecutionError("\n".join(errors))
+        return self._name_status(name)
 
     # ---- services module -------------------------------------------------------------------------------------
 
@@ -190,7 +251,7 @@ class _WinSim:
         return _text(dump(_ps_json([self._row(s) for s in found])))
 
     async def services_get(self, args: dict[str, Any]) -> CallToolResult:
-        name = args["name"]
+        name = args["name"]  # an empty name likely fails PS parameter validation. fidelity: unconfirmed (M4 traces)
         cmd = (
             f"Get-Service -Name '{escape_ps(name)}' | "
             "Select-Object Name, DisplayName, Status, StartType, DependentServices, ServicesDependedOn"
@@ -206,10 +267,9 @@ class _WinSim:
     async def services_start(self, args: dict[str, Any]) -> CallToolResult:
         name = args["name"]
         try:
-            await self.state.start(name)
-        except SimError as e:  # runPowerShellChecked throws stderr; the TS SDK returns its message
-            return _text(_record(e, f"Start-Service -Name '{escape_ps(name)}'"), error=True)
-        return _text(self._name_status(name))
+            return _text(await self._each(name, "Start-Service", f"Start-Service -Name '{escape_ps(name)}'", self.state.start))
+        except _ExecutionError as e:  # runPowerShellChecked throws stderr; the TS SDK returns its message
+            return _text(e.text, error=True)
 
     async def services_stop(self, args: dict[str, Any]) -> CallToolResult:
         name, force = args["name"], args.get("force")
@@ -222,12 +282,11 @@ class _WinSim:
             )
         cmd = f"Stop-Service -Name '{escape_ps(name)}'" + (" -Force" if force else "")
 
+        async def stop_one(svc: str) -> None:
+            await self.state.stop(svc, force=bool(force))
+
         async def execute() -> str:
-            try:
-                await self.state.stop(name, force=bool(force))
-            except SimError as e:
-                raise _ExecutionError(_record(e, cmd)) from e
-            return self._name_status(name)
+            return await self._each(name, "Stop-Service", cmd, stop_one)
 
         if not self.require_confirmation:
             try:
@@ -253,10 +312,14 @@ class _WinSim:
     # ---- safety module ---------------------------------------------------------------------------------------
 
     def _blocked(self, name: str) -> str | None:
-        """src/config.ts isBlocked with an empty allowlist: case-insensitive exact or wildcard match."""
+        """src/config.ts isBlocked with an empty allowlist: case-insensitive exact or wildcard match.
+
+        Like WAM, this tests the literal name: a wildcard name such as '*' is not blocked, yet Stop-Service
+        expands it to every match, blocklisted services included.
+        """
         lower = name.lower()
         for entry in self.blocklist:
-            if lower == entry.lower() or _wildcard_match(lower, entry.lower()):
+            if lower == entry.lower() or glob_match(lower, entry.lower()):
                 return entry
         return None
 
@@ -369,12 +432,13 @@ def build_server(
 
     async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
         args = dict(params.arguments or {})
-        if on_call is not None:
-            on_call(params.name, copy.deepcopy(args))
-        result = await sim.call(params.name, args)
-        if sim.after_call():
-            await ctx.session.send_tool_list_changed()  # before the result, so the client hears it first
-        return result
+        try:
+            if on_call is not None:
+                on_call(params.name, copy.deepcopy(args))
+            return await sim.call(params.name, args)
+        finally:  # every tools/call counts, even one that raised
+            if sim.after_call():
+                await ctx.session.send_tool_list_changed()  # before the result, so the client hears it first
 
     return Server(SERVER_NAME, version=SERVER_VERSION, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 

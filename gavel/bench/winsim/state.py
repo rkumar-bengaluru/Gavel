@@ -6,8 +6,8 @@ Standalone: imports nothing from the rest of gavel.
 from __future__ import annotations
 
 import hashlib
+import math
 import random
-import re
 import uuid
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -16,6 +16,31 @@ from typing import Any
 import yaml
 
 from gavel.bench.winsim.clock import SimClock
+
+
+def glob_match(name: str, pattern: str) -> bool:
+    """Whole-string match where * is any run and ? any one character; everything else is literal.
+
+    Greedy two-pointer with backtracking to the last star: O(len(name) * len(pattern)) at worst, never
+    exponential, because the pattern comes from the client. Case is the caller's business.
+    """
+    n = p = 0
+    star, mark = -1, 0
+    while n < len(name):
+        if p < len(pattern) and pattern[p] == "*":
+            star, mark = p, n
+            p += 1
+        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == name[n]):
+            n += 1
+            p += 1
+        elif star >= 0:
+            p, mark = star + 1, mark + 1
+            n = mark
+        else:
+            return False
+    while p < len(pattern) and pattern[p] == "*":
+        p += 1
+    return p == len(pattern)
 
 
 class SimError(Exception):
@@ -127,8 +152,8 @@ class WinSimState:
         return self._services.get(name.lower())
 
     def match(self, pattern: str) -> list[Service]:
-        rx = re.compile("".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern), re.IGNORECASE | re.DOTALL)
-        return sorted((s for s in self._services.values() if rx.fullmatch(s.name)), key=lambda s: s.name.lower())
+        p = pattern.lower()
+        return sorted((s for s in self._services.values() if glob_match(s.name.lower(), p)), key=lambda s: s.name.lower())
 
     def new_confirmation_id(self) -> str:
         return str(uuid.UUID(int=self._rng.getrandbits(128), version=4))
@@ -236,7 +261,8 @@ class ScenarioError(ValueError):
 
 
 def _number(where: str, key: str, v: Any, *, lo: float = 0.0, hi: float | None = None) -> None:
-    if isinstance(v, bool) or not isinstance(v, int | float) or v < lo or (hi is not None and v > hi):
+    bad_type = isinstance(v, bool) or not isinstance(v, int | float)
+    if bad_type or not math.isfinite(v) or v < lo or (hi is not None and v > hi):
         bound = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
         raise ScenarioError(f"{where}: {key} must be a number {bound}, got {v!r}")
 
