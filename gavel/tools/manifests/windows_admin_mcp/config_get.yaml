@@ -1,0 +1,6 @@
+tool: config_get
+server: windows-admin-mcp
+category: services
+model_visible: false  # harness-only
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}

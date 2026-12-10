@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from gavel.core.events import Event
 
 DISPATCH_REFUSAL = "dispatch@1"
+HARNESS_READ = "harness_read"
 
 
 class ReplayDivergence(Exception):
@@ -49,7 +50,10 @@ def _step(step_id: str | None) -> int:
 
 
 def _is_boundary(e: Event) -> bool:
-    """What the Dispatcher recorded for a call that reached it: dispatched, or refused."""
+    """What the Dispatcher recorded for a model's call that reached it: dispatched, or refused. A harness
+    read is not one: it never passes through the wraps."""
+    if e.payload.get("purpose") == HARNESS_READ:
+        return False
     return e.kind == kinds.TOOL_DISPATCHED or (
         e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == DISPATCH_REFUSAL
     )
@@ -73,7 +77,7 @@ class ReplayWrap:
         self._boundary = [e for e in recorded if _is_boundary(e)]
         self._results: dict[tuple[str | None, str], list[Event]] = {}
         for e in recorded:
-            if e.kind == kinds.TOOL_RESULT:
+            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") != HARNESS_READ:  # no call_id (C14)
                 self._results.setdefault((e.step_id, e.payload["call_id"]), []).append(e)
         self._rerecord: Callable[..., Awaitable[Event]] | None = None
         self._note_dispatch: Callable[[str | None, str, int, TransportResult], None] | None = None

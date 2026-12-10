@@ -62,6 +62,7 @@ class ModelPathMixin:
     servers: tuple[Any, ...]
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
+    _run_harness_reads: Callable[[], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
@@ -76,8 +77,9 @@ class ModelPathMixin:
 
     async def agent_startup(self) -> None:
         """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
-        bundle is present (design 4.5), then run the agent_startup gates. tools.listed goes straight to the
-        log, as the loop's own events do."""
+        bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
+        gates with their results as attrs["harness_reads"]. tools.listed goes straight to the log, as the
+        loop's own events do."""
         await self._open_servers()
         events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
         for payload, defs in self.registry.listed():
@@ -93,12 +95,13 @@ class ModelPathMixin:
             self.log.sync()
             raise
         try:
-            check_bundle(self.interceptors, self.run_mode)  # type: ignore[arg-type]
+            check_bundle(self.interceptors, self.run_mode, self.servers)  # type: ignore[arg-type]
         except BundleMissing as exc:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
-        await self._gate_or_halt(Hook.AGENT_STARTUP)
+        reads = await self._run_harness_reads()
+        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
 
     async def input(self, task: str) -> str:
         await self._gate_or_halt(Hook.INPUT, attrs={"task": task})

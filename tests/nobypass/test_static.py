@@ -16,7 +16,10 @@ DISPATCH = "gavel/mcp/dispatch.py"
 PIPELINE = "gavel/intercept/pipeline.py"
 BATCH = "gavel/intercept/batch.py"
 ALLOWED = {DISPATCH, PIPELINE, BATCH}  # batch.py uses only _execute and _ticket_mint (see its own test)
-PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute", "_mcp", "_sessions"}
+PRIVATE = {
+    "call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute", "_mcp", "_sessions", "harness_read",
+}
+# harness_read: the Dispatcher's ticketless read; only Pipeline._run_harness_reads calls it (Task 12).
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
 SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
@@ -219,7 +222,7 @@ def test_batch_has_no_dispatcher_or_key():
     assert (ROOT / BATCH).is_file()
     tree = dict(_sources())[BATCH]
     names = {name for _, name, _ in _accesses(tree)}
-    assert not names & {"_dispatcher", "_key", "_transport", "call_tool"}
+    assert not names & {"_dispatcher", "_key", "_transport", "call_tool", "harness_read"}
     assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
     assert not any(isinstance(n, ast.Name) and n.id == "Dispatcher" for n in ast.walk(tree))
     assert not any(isinstance(n, ast.ImportFrom) and (n.module or "").startswith("gavel.mcp") for n in ast.walk(tree))

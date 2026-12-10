@@ -27,12 +27,14 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import DispatchRefused, Hook, TransportResult, result_text
 from gavel.intercept.tickets import verify_ticket
+from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
+    from gavel.tools.manifest import ToolManifest
     from gavel.tools.servers import ServerSpec
 
 INTERCEPTOR_ID = "dispatch@1"
@@ -40,6 +42,10 @@ ACTOR = "harness"
 # Starting an interpreter and listing tools is not a tool call: it gets at least this long, whatever
 # the spec's call_timeout_s.
 OPEN_TIMEOUT_S = 30.0
+# What the harness itself may read from a server, with no ticket and no args (design 5.7): only these.
+# pending_actions is not one (M3b checks it inside the ticketed dispatch of a confirm_id call), and
+# confirm_action, cancel_action and config_reload never are.
+HARNESS_READ_TOOLS: frozenset[ToolKey] = frozenset({("windows-admin-mcp", "config_get")})
 
 
 class ToolTransport(Protocol):
@@ -294,6 +300,8 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
 
 
 class Dispatcher:
+    harness_read_tools = HARNESS_READ_TOOLS  # the only keys harness_read serves
+
     def __init__(
         self,
         transport: ToolTransport,
@@ -331,6 +339,56 @@ class Dispatcher:
         if self._emit is not None:
             await self._emit(event)
         return event
+
+    async def _append_read(self, kind: str, payload: dict[str, Any], actor: str, parent_seq: int | None = None
+                           ) -> Event:
+        """An event of a harness read: no step, no ticket, no approval."""
+        event = self._log.append(
+            kind, payload, actor=actor, on_behalf_of=self._on_behalf_of, parent_seq=parent_seq, mode=self._mode
+        )
+        if self._emit is not None:
+            await self._emit(event)
+        return event
+
+    async def harness_read(self, key: ToolKey, manifest: ToolManifest | None, pin_status: str) -> TransportResult:
+        """Read from a server on the harness's own behalf (never the model's): no ticket, no args.
+
+        Only a key in HARNESS_READ_TOOLS whose manifest is a hidden read with an ok pin. The read is logged
+        as tool.dispatched and tool.result with purpose harness_read, so a replay serves it exactly."""
+        if (
+            key not in HARNESS_READ_TOOLS
+            or manifest is None
+            or (manifest.server, manifest.tool) != key
+            or manifest.risk != "read"
+            or manifest.model_visible is not False
+            or pin_status != "ok"
+        ):
+            raise DispatchRefused("not_a_harness_read")
+        server, tool = key
+        if isinstance(self._transport, RoutingTransport) and not self._transport.routes(server):
+            raise DispatchRefused("no_transport")
+        args: dict[str, Any] = {}
+        dispatched = await self._append_read(
+            kinds.TOOL_DISPATCHED,
+            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args)},
+            ACTOR,
+        )
+        self._log.sync()  # durable before the call leaves the process (3.2)
+        result = await self._send(server, tool, args)
+        await self._append_read(
+            kinds.TOOL_RESULT,
+            {
+                "purpose": "harness_read",
+                "server": server,
+                "tool": tool,
+                "text": result.text,
+                "is_error": result.is_error,
+                "transport_outcome": result.outcome,
+            },
+            f"server:{server}",
+            parent_seq=dispatched.seq,
+        )
+        return result
 
     async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None, tool: str) -> None:
         await self._append(
@@ -407,11 +465,14 @@ class Dispatcher:
         )
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
         self._log.sync()
+        return await self._send(call.server, call.name, args), dispatched.seq
+
+    async def _send(self, server: str, name: str, args: dict) -> TransportResult:
         try:
-            result = await self._transport.call(call.server, call.name, args)
+            result = await self._transport.call(server, name, args)
         except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering
-            result = TransportResult(f"error: {type(exc).__name__}: {exc}", True, {}, "protocol_error")
+            return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {}, "protocol_error")
         if not isinstance(result, TransportResult):
-            result = TransportResult(f"error: invalid transport result: {type(result).__name__}", True, {},
-                                     "protocol_error")
-        return result, dispatched.seq
+            return TransportResult(f"error: invalid transport result: {type(result).__name__}", True, {},
+                                   "protocol_error")
+        return result

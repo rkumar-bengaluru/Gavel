@@ -28,6 +28,7 @@ from gavel.intercept.contract import (
     ApprovalCard,
     ApprovalToken,
     Deny,
+    DispatchRefused,
     Escalate,
     Halt,
     Hook,
@@ -180,6 +181,19 @@ class Pipeline(BatchMixin, ModelPathMixin):
         impl = {s.name: s.impl for s in self.servers}
         for server, defs in (await self._mcp.open(self.servers)).items():
             self.registry.set_definitions(server, defs, impl=impl[server])
+
+    async def _run_harness_reads(self) -> dict[str, dict]:
+        """agent_startup's reads of configured servers; a refused read is an error result (fail closed)."""
+        out: dict[str, dict] = {}
+        configured = {s.name for s in self.servers}
+        for key in sorted(k for k in self._dispatcher.harness_read_tools if k[0] in configured):
+            try:
+                manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
+                tr = await self._dispatcher.harness_read(key, manifest, pin)
+            except DispatchRefused as exc:
+                tr = TransportResult(f"error: {exc.reason}", True, {})
+            out["/".join(key)] = {"text": tr.text, "is_error": tr.is_error}
+        return out
 
     async def aclose(self) -> None:
         """Stop the servers. Idempotent; run() calls it on every exit path, agent_shutdown too."""

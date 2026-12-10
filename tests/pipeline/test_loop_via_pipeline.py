@@ -117,9 +117,11 @@ async def _completes_on_no_tool_call(tmp_path, profile, variant):
     assert res.parent_seq == parent.seq
     assert res.actor == "server:toy"
     assert all(e.on_behalf_of == "tester" for e in log.events)
-    # Only the Pipeline lists manifests; manifest.loaded comes first, then one tools.listed per server.
+    # Only the Pipeline lists manifests; manifest.loaded comes first, then one tools.listed per server, then
+    # the agent_startup gates (wam_config abstains: no windows-admin-mcp configured, so no harness read).
     head = ["run.started", "prompt.pinned"] + (["manifest.loaded"] if variant == "pipeline" else [])
-    assert kinds(log)[: len(head) + 2] == [*head, "tools.listed", "input.received"]
+    startup = ["decision.made"] if variant == "pipeline" else []
+    assert kinds(log)[: len(head) + 2 + len(startup)] == [*head, "tools.listed", *startup, "input.received"]
     check_log(log)
 
 
@@ -348,7 +350,7 @@ def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     gate = next(i for i in p.interceptors if i.id == "manifest_gate")
     assert gate.registry is p.registry
     assert p.registry.manifest(("toy", "word_count")).risk == "read"
-    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2)
+    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2) | {"wam_config"}
     assert type(p.approval_port).__name__ == "CLIApprovalPort"
 
 
@@ -547,7 +549,7 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
             {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
-                ("approval_gate", "gate", 90), ("budget", "gate", 10),
+                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("wam_config", "gate", 10),
             ]
         ),
         key=lambda d: (d["id"], d["version"]),
