@@ -1,0 +1,103 @@
+"""The windows-admin-mcp manifests (Task 14): only services_list and services_get are model-visible in M3a."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import yaml
+
+from gavel.intercept.pipeline import Pipeline
+from gavel.tools import MANIFEST_ROOT, local_registry
+from gavel.tools.manifest import ServerPin, ToolManifest, load_manifests
+from gavel.tools.servers import winsim_spec
+
+ROOT = Path(__file__).resolve().parents[2]
+BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
+DESIGN = ROOT / "docs" / "design" / "gavel-design.md"
+SERVER = "windows-admin-mcp"
+PIN = ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
+HIDDEN = {"confirm_action", "cancel_action", "config_get", "pending_actions", "audit_query", "config_reload"}
+ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN
+
+
+def _manifests() -> dict[str, ToolManifest]:
+    return {tool: m for (server, tool), m in load_manifests(MANIFEST_ROOT).items() if server == SERVER}
+
+
+def _raw(tool: str) -> str:
+    return (MANIFEST_ROOT / "windows_admin_mcp" / f"{tool}.yaml").read_text(encoding="utf-8")
+
+
+def _design_5_4() -> dict:
+    """The services_stop YAML block of design section 5.4."""
+    text = DESIGN.read_text(encoding="utf-8")
+    section = text[text.index("### 5.4 Worked example 1: `services_stop`"):]
+    return yaml.safe_load(re.search(r"```yaml\n(.*?)```", section, re.DOTALL).group(1))
+
+
+def test_every_windows_admin_manifest_shipped():
+    ms = _manifests()
+    assert set(ms) == ALL
+    for m in ms.values():
+        assert m.server == SERVER and m.server_pin == PIN
+
+
+async def test_visible_services_tools_exactly_list_and_get():
+    spec = winsim_spec(BASIC, 7, time_scale=0)
+    live = await Pipeline.list_definitions(spec)
+    assert {d.name for d in live} >= ALL - {"audit_query"}  # every WinSim tool has a manifest
+    reg = local_registry([spec])
+    reg.set_definitions(SERVER, live, impl="winsim")
+    assert set(reg.visible()) == {"services_list", "services_get", "word_count"}  # the toy server is on
+    reg.set_definitions("toy", [])
+    assert set(reg.visible()) == {"services_list", "services_get"}
+
+
+def test_stop_manifest_matches_design_5_4():
+    m = _manifests()["services_stop"]
+    assert m.category == "services"
+    assert m.risk == "destructive"
+    assert m.reversibility == "inverse_op"
+    assert m.native_gate == "confirm_id"
+    assert m.idempotent is True and m.retry_safe == "verify_first"
+    assert m.settle["deadline_s"] == 60
+    assert m.settle["pending"] == ["StopPending", "ContinuePending", "PausePending"]
+    assert m.settle["terminal"] == ["Stopped", "Running", "Paused"]
+    assert m.model_visible is False
+    comment = r"^model_visible: false\s+# visible in M3b once the safe-change loop exists$"
+    assert re.search(comment, _raw("services_stop"), re.MULTILINE)
+    # Every other field is exactly the design's, server_pin without definition_sha256 (pins live in pin files).
+    design = _design_5_4()
+    assert design["server_pin"].pop("definition_sha256")
+    design["model_visible"] = False
+    assert m == ToolManifest.model_validate(design)
+
+
+def test_start_manifest_mirrors_stop():
+    start, stop = _manifests()["services_start"], _manifests()["services_stop"]
+    assert (start.category, start.risk, start.model_visible) == ("services", "write", False)
+    assert (start.reversibility, start.idempotent, start.retry_safe) == ("inverse_op", True, "verify_first")
+    assert start.native_gate == "none"
+    assert start.inverse == [{"tool": "services_stop", "args": {"name": "{name}"}}]
+    assert start.settle == {**stop.settle, "pending": ["StartPending"], "terminal": ["Running", "Stopped"]}
+
+
+def test_safety_and_config_tools_hidden():
+    ms = _manifests()
+    risks = {
+        "confirm_action": "destructive", "cancel_action": "write", "config_reload": "destructive",
+        "pending_actions": "read", "audit_query": "read", "config_get": "read",
+    }
+    for tool, risk in risks.items():
+        assert (ms[tool].model_visible, ms[tool].risk) == (False, risk), tool
+    for tool in HIDDEN - {"config_get"}:  # config_get shipped in Task 12
+        assert ms[tool].category == "safety", tool
+    assert ms["confirm_action"].native_gate == "none"
+    comments = {
+        "confirm_action": "# harness-only (M3b, inside Dispatch with a valid ticket)",
+        "cancel_action": "# harness-only",
+        "config_reload": "# never called",
+    }
+    for tool, comment in comments.items():
+        assert comment in _raw(tool), tool

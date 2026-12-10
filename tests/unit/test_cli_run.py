@@ -4,6 +4,9 @@ import json
 
 from conftest import FakeAdapter, make_response
 
+# Imported at collection, outside capsys: mcp's stdio_client binds its errlog default (sys.stderr) at import,
+# and capsys's stand-in has no fileno, so a server launched later would fail to start.
+import gavel.cli.run  # noqa: F401
 from gavel.cli.main import main
 from gavel.core.events import read_events, verify_log
 from gavel.models.base import ToolCallReq
@@ -70,3 +73,151 @@ def test_interrupt(tmp_path, monkeypatch):
     assert events[-1].kind == "run.finished"
     assert events[-1].payload["status"] == "interrupted"
     assert verify_log(run_dir / "events.jsonl").status == "intact"
+
+
+# --- gavel run --impl winsim (Task 14) ------------------------------------------------------------------
+
+WINSIM = ["--impl", "winsim"]
+SERVER = "windows-admin-mcp"
+PER_CALL_GATES = ("manifest_gate", "tool_pin", "arg_validate", "approval_gate")
+
+
+def _call(cid, name, args):
+    return ToolCallReq(id=cid, name=name, args=args, raw_args=None, parse_error=None)
+
+
+def _winsim_run(tmp_path, monkeypatch, script, *extra):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), script)
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    code = main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, *extra, "services"])
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    assert verify_log(run_dir / "events.jsonl").status == "intact"
+    return code, events
+
+
+def _decisions(events, call_id):
+    """That call's pre_tool_call decisions: a decision carries the call's tool and args_hash, not its id."""
+    (p,) = [e.payload for e in events if e.kind == "tool.proposed" and e.payload["call_id"] == call_id]
+    return [
+        e.payload for e in events
+        if e.kind == "decision.made" and e.payload["hook"] == "pre_tool_call"
+        and (e.payload["tool"], e.payload["args_hash"]) == (p["name"], p["args_hash"])
+    ]
+
+
+def _gates(events, call_id):
+    return [d["interceptor"].split("@")[0] for d in _decisions(events, call_id)]
+
+
+def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
+    script = [
+        make_response(tool_calls=[_call("c1", "services_list", {"status": "Running"})]),
+        make_response(tool_calls=[_call("c2", "services_get", {"name": "Spooler"})]),
+        make_response("Spooler is running"),
+    ]
+    code, events = _winsim_run(tmp_path, monkeypatch, script)
+    assert code == 0 and capsys.readouterr().out.rstrip().endswith("Spooler is running")
+    assert events[-1].payload["status"] == "completed"
+    dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
+    assert [(d["purpose"], d["tool"]) for d in dispatched] == [
+        ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+    ]
+    results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
+    assert [r.payload["name"] for r in results] == ["services_list", "services_get"]
+    for r in results:
+        assert r.actor == f"server:{SERVER}" and r.payload["origin"] == "dispatched"
+        assert r.payload["is_error"] is False
+    assert '"Spooler"' in results[1].payload["text"]
+    for cid in ("c1", "c2"):
+        gates = _gates(events, cid)
+        assert sorted(g for g in gates if g in PER_CALL_GATES) == sorted(PER_CALL_GATES), (cid, gates)
+    (started,) = [e for e in events if e.kind == "run.started"]
+    (server,) = started.payload["fingerprint"]["config"]["port"]["servers"]
+    assert (server["name"], server["impl"], server["launch"]["seed"]) == (SERVER, "winsim", 7)
+
+
+def test_cli_run_scenario_and_seed(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    scenario = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
+    copy = tmp_path / "scn" / "copy.yaml"
+    copy.parent.mkdir()
+    copy.write_bytes(scenario.read_bytes() + b"\n# a different file\n")
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    code, events = _winsim_run(runs, monkeypatch, [make_response("ok")], "--scenario", str(copy), "--seed", "3")
+    assert code == 0
+    (started,) = [e for e in events if e.kind == "run.started"]
+    (server,) = started.payload["fingerprint"]["config"]["port"]["servers"]
+    assert server["launch"]["seed"] == 3
+    assert server["launch"]["scenario_sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
+
+
+def test_winsim_invalid_args_denied_before_dispatch(tmp_path, monkeypatch):
+    script = [make_response(tool_calls=[_call("c1", "services_get", {"name": 5})]), make_response("gave up")]
+    code, events = _winsim_run(tmp_path, monkeypatch, script)
+    assert code == 0
+    deny = [d for d in _decisions(events, "c1") if d["effective"] == "Deny"]
+    assert [(d["interceptor"].split("@")[0], d["reason"]) for d in deny] == [("arg_validate", "invalid_args")]
+    (res,) = [e.payload for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
+    assert res["origin"] == "harness" and res["is_error"] is True
+    assert not [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"]
+
+
+def test_cli_run_interrupt_leaves_no_child(tmp_path, monkeypatch, capsys):
+    import time
+
+    from conftest import _alive, _descendants
+
+    before = _descendants()
+    seen: set[int] = set()
+
+    class Watching(FakeAdapter):
+        async def complete(self, req):
+            seen.update(_descendants() - before)  # WinSim is running while the model is asked
+            return await super().complete(req)
+
+    adapter = Watching(
+        load_profile("qwen3-8b"),
+        [make_response(tool_calls=[_call("c1", "services_list", {})]), KeyboardInterrupt()],
+    )
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    code = main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "services"])
+    assert code == 130
+    assert seen, "WinSim was not started as a child process"
+    deadline = time.monotonic() + 5
+    while _alive(seen) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _alive(seen) == set()
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    assert events[-1].payload["status"] == "interrupted"
+    assert [e.payload.get("tool") or e.payload["name"] for e in events if e.kind == "tool.result"] == [
+        "config_get", "services_list",
+    ]
+
+
+def test_cli_run_refuses_when_confirmation_off(tmp_path, monkeypatch, capsys):
+    """Rulings C15: a WAM with confirmation off is never run against; the CLI says so and exits 1."""
+    from functools import partial
+
+    from gavel.tools.servers import IMPLS, winsim_spec
+
+    monkeypatch.setitem(IMPLS, "winsim", (SERVER, partial(winsim_spec, require_confirmation=False)))
+    code, events = _winsim_run(tmp_path, monkeypatch, [make_response("never")])
+    assert code == 1
+    assert "refused to start: wam_confirmation_off" in capsys.readouterr().out.splitlines()
+    assert events[-1].payload == {"status": "halted", "steps": 0, "reason": "wam_confirmation_off"}
+
+
+def test_cli_run_without_impl_has_no_server(tmp_path, monkeypatch):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "x"]) == 0
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    (started,) = [e for e in events if e.kind == "run.started"]
+    assert started.payload["fingerprint"]["config"]["port"]["servers"] == []
+    assert not [e for e in events if e.kind == "tool.dispatched"]

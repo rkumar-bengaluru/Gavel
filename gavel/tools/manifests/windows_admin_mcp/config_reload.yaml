@@ -1,0 +1,6 @@
+tool: config_reload
+server: windows-admin-mcp
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
+category: safety
+model_visible: false  # never called
+risk: destructive

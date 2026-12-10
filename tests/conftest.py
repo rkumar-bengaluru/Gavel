@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 
 from gavel.core.budgets import Budgets, BudgetState
@@ -184,3 +186,56 @@ def registry_of(manifests, specs=(), server=None):
     for s in sorted({d.server for d in defs}):
         reg.set_definitions(s, [d for d in defs if d.server == s])
     return reg
+
+
+# --- process helpers (test-only: find the children this test process started) ------------------------
+
+
+def _parents() -> dict[int, int]:
+    """pid -> parent pid for every process on the machine."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        out: dict[int, int] = {}
+        try:
+            e = Entry()
+            e.dwSize = ctypes.sizeof(Entry)
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[e.th32ProcessID] = e.th32ParentProcessID
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(snap))
+        return out
+    text = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+    return {int(a): int(b) for a, b in (line.split() for line in text.splitlines() if line.strip())}
+
+
+def _descendants() -> set[int]:
+    parents = _parents()
+    found, frontier = set(), {os.getpid()}
+    while frontier:
+        frontier = {p for p, pp in parents.items() if pp in frontier and p not in found}
+        found |= frontier
+    return found
+
+
+def _alive(pids: set[int]) -> set[int]:
+    return pids & set(_parents())
+
+
+def _direct_children(pids: set[int]) -> set[int]:
+    parents = _parents()
+    return {p for p in pids if parents.get(p) == os.getpid()}

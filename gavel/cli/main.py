@@ -22,6 +22,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--profile", required=True)
     r.add_argument("--runs-dir", default="runs")
     r.add_argument("--cache", action="store_true", help="cache model responses")
+    r.add_argument("--impl", choices=sorted(IMPLS), default=None, help="run against this MCP server implementation")
+    r.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
+    r.add_argument("--seed", type=int, default=7, help="WinSim seed")
     r.add_argument("task")
     pr = sub.add_parser("prompt", help="inspect prompts")
     pr_sub = pr.add_subparsers(dest="prompt_command", metavar="<subcommand>", required=True)
@@ -57,7 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         from gavel.cli import run as cli_run
 
-        return cli_run.cmd_run(args.profile, args.task, args.runs_dir, args.cache)
+        return cli_run.cmd_run(
+            args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed
+        )
     if args.command == "prompt":
         from gavel.cli import run as cli_run
 

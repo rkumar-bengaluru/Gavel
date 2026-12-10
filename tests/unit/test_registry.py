@@ -205,7 +205,7 @@ def test_cli_duplicate_visible_names_refuse_to_start(tmp_path, monkeypatch, caps
 
     from gavel.cli.main import main
 
-    def dup():
+    def dup(servers=()):
         m = man("word_count", "other")
         reg = build([man("word_count", "toy"), m], [defn("word_count", "toy"), defn("word_count", "other")])
         return reg
@@ -286,10 +286,11 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     assert kinds[4:6] == ["decision.made", "input.received"]  # wam_config abstains (no WAM configured)
     loaded = events[2].payload
     fp = events[0].payload["fingerprint"]
-    assert loaded["tools"] == [
-        ["toy", "word_count"], ["windows-admin-mcp", "config_get"], ["windows-admin-mcp", "services_get"],
-        ["windows-admin-mcp", "services_list"],
+    wam = [
+        "audit_query", "cancel_action", "config_get", "config_reload", "confirm_action", "pending_actions",
+        "services_get", "services_list", "services_start", "services_stop",
     ]
+    assert loaded["tools"] == [["toy", "word_count"], *(["windows-admin-mcp", t] for t in wam)]
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
     assert fp["config"]["port"]["pins_hash"]
     listed = events[3]

@@ -27,6 +27,7 @@ from gavel.models.factory import make_adapter
 from gavel.models.profiles import load_profile
 from gavel.tools import TOOLS, local_registry
 from gavel.tools.registry import DuplicateVisibleTool
+from gavel.tools.servers import IMPLS, WINSIM_SCENARIO, ServerSpec
 
 EXIT_CODES = {
     "completed": 0,
@@ -38,9 +39,26 @@ EXIT_CODES = {
 }
 
 
-def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
+def _refused_at_startup(reason: str) -> bool:
+    """Halt reasons of WamConfigGate's agent_startup check: the run never reached its task."""
+    return reason == "wam_confirmation_off" or reason.startswith("wam_config_unreadable:")
+
+
+def _servers(impl: str | None, scenario: str | None, seed: int) -> list[ServerSpec]:
+    if impl is None:
+        return []
+    _, factory = IMPLS[impl]
+    return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, seed)]
+
+
+def cmd_run(
+    profile_name: str, task: str, runs_dir: str, cache: bool, *, impl: str | None = None,
+    scenario: str | None = None, seed: int = 7,
+) -> int:
+    """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child."""
     profile = load_profile(profile_name)
-    registry = local_registry()  # manifests and pin files: a bad one fails here, before a log exists
+    servers = _servers(impl, scenario, seed)  # a missing scenario fails here, before a log exists
+    registry = local_registry(servers)  # manifests and pin files: a bad one fails here, before a log exists
     run_id = new_ulid()
     run_dir = Path(runs_dir) / run_id
     log = EventLog.create(run_dir, run_id)
@@ -57,6 +75,7 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
         CLIApprovalPort(Console()),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
         registry=registry,
+        servers=servers,
         adapter=make_adapter(profile),
     )
     try:
@@ -83,6 +102,11 @@ def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
         return 130
     finally:
         log.close()
+    reason = log.last.payload.get("reason", "") if log.last is not None else ""
+    if result.status == "halted" and result.steps == 0 and _refused_at_startup(reason):
+        print(f"refused to start: {reason}")
+        print(run_dir)
+        return 1
     print(run_dir)
     print(result.final_text if result.final_text is not None else f"[{result.status}]")
     return EXIT_CODES[result.status]
