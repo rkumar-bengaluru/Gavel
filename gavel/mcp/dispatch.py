@@ -3,27 +3,43 @@
 Nothing outside gavel/intercept/pipeline.py imports this module at runtime. The Dispatcher runs a tool
 only for a ticket the Pipeline minted (HMAC under a key only the Pipeline holds), once, for exactly the
 args hash the gate chain allowed, and with a live single-use approval token when one was required.
+
+The MCP client session is built here and never leaves this module: McpTransport holds it privately and
+hands out only ToolDefinitions and TransportResults.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Protocol
+
+import anyio
+from mcp import ClientSession, MCPError, StdioServerParameters, stdio_client
+from mcp.server import NotificationOptions
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams, ToolListChangedNotification
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import DispatchRefused, Hook, TransportResult, result_text
 from gavel.intercept.tickets import verify_ticket
+from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
+    from gavel.tools.servers import ServerSpec
 
 INTERCEPTOR_ID = "dispatch@1"
 ACTOR = "harness"
+# Starting an interpreter and listing tools is not a tool call: it gets at least this long, whatever
+# the spec's call_timeout_s.
+OPEN_TIMEOUT_S = 30.0
 
 
 class ToolTransport(Protocol):
@@ -47,6 +63,205 @@ class LocalToolTransport:
         except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, as the model sees it
             return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {})
         return result_text(out)
+
+
+class RoutingTransport:
+    """Routes a call by server: the toy server to the local transport, each ServerSpec.name to MCP."""
+
+    def __init__(self, routes: Mapping[str, ToolTransport], default: ToolTransport | None = None) -> None:
+        self._routes = dict(routes)
+        self._default = default  # M2 pipelines name their local tools' server freely
+
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        route = self._routes.get(server, self._default)
+        if route is None:
+            return TransportResult(f"error: no transport for server '{server}'", True, {})
+        return await route.call(server, name, args)
+
+
+class ServerError(Exception):
+    """A server could not be opened or listed (it exited, timed out or answered with an error)."""
+
+
+class McpTransport:
+    """The MCP client side: one stdio (or, in tests, in-process) session per ServerSpec.
+
+    One supervisor task enters every server's transport and session on its own AsyncExitStack and exits
+    them on close(), so no context manager is entered in one task and exited in another. The SDK's stdio
+    client kills the server's process tree when its context exits (a Job Object on Windows). M3a never
+    restarts a server: once it has exited, every call to it says so.
+    """
+
+    def __init__(self, on_list_changed: Callable[[str], None] | None = None) -> None:
+        self.on_list_changed = on_list_changed
+        self._specs: dict[str, ServerSpec] = {}
+        self._sessions: dict[str, ClientSession] = {}
+        self._exited: set[str] = set()
+        self._supervisor: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
+        # One future per in-flight call: a line the SDK cannot parse carries no request id, so a transport
+        # fault fails every call then in flight on that server (any of them may be the one it answered).
+        self._faults: dict[str, set[asyncio.Future[Exception]]] = {}
+
+    async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
+        """Start and initialise every server, then list each one's tools."""
+        specs = list(specs)
+        if self._supervisor is not None:
+            raise RuntimeError("McpTransport is already open")
+        if len({s.name for s in specs}) != len(specs):
+            raise ValueError("server names must be unique")
+        self._specs = {s.name: s for s in specs}
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._supervisor = asyncio.create_task(self._supervise(specs, ready))
+        try:
+            await asyncio.wait({ready, self._supervisor}, return_when=asyncio.FIRST_COMPLETED)
+            if not ready.done():
+                exc = None if self._supervisor.cancelled() else self._supervisor.exception()
+                leaf = _leaf(exc)
+                raise ServerError(f"server failed to start: {type(leaf).__name__}: {leaf}") from exc
+            return {s.name: await self.list(s.name) for s in specs}
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _supervise(self, specs: list[ServerSpec], ready: asyncio.Future[None]) -> None:
+        try:
+            async with AsyncExitStack() as stack:
+                for spec in specs:
+                    read, write = await stack.enter_async_context(_streams(spec))
+                    session = await stack.enter_async_context(
+                        ClientSession(read, write, message_handler=self._message_handler(spec.name))
+                    )
+                    with anyio.fail_after(max(spec.call_timeout_s, OPEN_TIMEOUT_S)):
+                        await session.initialize()  # the handshake era (2025-11-25): list_changed is delivered
+                    self._sessions[spec.name] = session
+                ready.set_result(None)
+                await self._stop.wait()
+        finally:
+            self._exited.update(self._specs)
+
+    def _message_handler(self, server: str) -> Callable[[Any], Awaitable[None]]:
+        async def handle(message: Any) -> None:
+            if isinstance(message, Exception):  # a transport fault, e.g. a line the SDK cannot parse
+                for fault in self._faults.get(server, ()):
+                    if not fault.done():
+                        fault.set_result(message)
+            elif isinstance(message, ToolListChangedNotification) and self.on_list_changed is not None:
+                self.on_list_changed(server)
+
+        return handle
+
+    def _session(self, server: str) -> ClientSession | None:
+        if server in self._exited or self._supervisor is None or self._supervisor.done():
+            return None
+        return self._sessions.get(server)
+
+    async def list(self, server: str) -> list[ToolDefinition]:
+        """The server's tools/list, every page, as ToolDefinitions."""
+        session = self._session(server)
+        if session is None:
+            raise ServerError(f"server '{server}' exited")
+        out: list[ToolDefinition] = []
+        cursor: str | None = None
+        try:
+            while True:
+                params = PaginatedRequestParams(cursor=cursor) if cursor else None
+                res = await asyncio.wait_for(session.list_tools(params=params), self._open_timeout(server))
+                for t in res.tools:
+                    ann = t.annotations.model_dump(mode="json", by_alias=True, exclude_none=True) if t.annotations else None
+                    out.append(ToolDefinition(server, t.name, t.description or "", t.input_schema, ann))
+                cursor = res.next_cursor
+                if not cursor:
+                    return out
+        except MCPError as exc:
+            if exc.code == CONNECTION_CLOSED:
+                self._exited.add(server)
+            raise ServerError(f"server '{server}': mcp {exc.code}: {exc.message}") from exc
+        except TimeoutError as exc:
+            raise ServerError(f"server '{server}': tools/list timed out") from exc
+
+    def _open_timeout(self, server: str) -> float:
+        return max(self._specs[server].call_timeout_s, OPEN_TIMEOUT_S)
+
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        exited = TransportResult(f"error: server '{server}' exited", True, {}, "server_exited")
+        session = self._session(server)
+        if session is None:
+            return exited
+        timeout = self._specs[server].call_timeout_s
+        timed_out = TransportResult(f"error: tool call timed out after {timeout} s", True, {}, "timeout")
+        fault: asyncio.Future[Exception] = asyncio.get_running_loop().create_future()
+        faults = self._faults.setdefault(server, set())
+        faults.add(fault)
+        # The SDK's own read timeout cancels the call on the server; the wait's timeout is only the backstop.
+        request = asyncio.ensure_future(session.call_tool(name, args, read_timeout_seconds=timeout))
+        try:
+            await asyncio.wait({request, fault}, timeout=timeout + 5, return_when=asyncio.FIRST_COMPLETED)
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                if fault.done():
+                    return _protocol_error(f"error: mcp parse: {type(fault.result()).__name__}")
+                return timed_out
+            res = request.result()
+            text = "\n".join(c.text for c in res.content if c.type == "text")
+            return TransportResult(text, bool(res.is_error), res.model_dump(mode="json", by_alias=True))
+        except MCPError as exc:
+            if exc.code == REQUEST_TIMEOUT:
+                return timed_out
+            if exc.code == CONNECTION_CLOSED:
+                self._exited.add(server)
+                return exited
+            return _protocol_error(f"error: mcp {exc.code}: {exc.message}")
+        except TimeoutError:
+            return timed_out
+        except Exception as exc:  # noqa: BLE001 - anything the SDK cannot parse (RecursionError included)
+            if self._session(server) is None:
+                return exited
+            return _protocol_error(f"error: mcp parse: {type(exc).__name__}")
+        finally:
+            faults.discard(fault)
+            if not request.done():  # this call was cancelled: never leave its request running
+                request.cancel()
+
+    async def close(self) -> None:
+        """Exit every session and stop every server. Idempotent."""
+        task = self._supervisor
+        self._exited.update(self._specs)
+        if task is None:
+            return
+        self._stop.set()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        elif not task.cancelled():
+            task.exception()  # retrieved: a server that died is reported by its calls, not here
+
+
+def _protocol_error(text: str) -> TransportResult:
+    return TransportResult(text, True, {}, "protocol_error")
+
+
+def _leaf(exc: BaseException | None) -> BaseException | None:
+    """The first real error inside the SDK's (possibly nested) task-group ExceptionGroups."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return exc
+
+
+@asynccontextmanager
+async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
+    """The read and write streams of one server: a stdio child process, or (tests only) spec.inproc."""
+    if spec.inproc is not None:
+        server: Any = spec.inproc
+        options = server.create_initialization_options(NotificationOptions(tools_changed=True))
+        async with create_client_server_memory_streams() as (client, srv), anyio.create_task_group() as tg:
+            tg.start_soon(server.run, srv[0], srv[1], options)
+            yield client
+            tg.cancel_scope.cancel()
+        return
+    params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
+    async with stdio_client(params) as streams:
+        yield streams
 
 
 class Dispatcher:

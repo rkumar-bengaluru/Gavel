@@ -175,7 +175,8 @@ def test_import_contract_covers_every_subpackage():
     assert set(sdk["source_modules"]) == expected - {"gavel.bench"}
     assert set(bench["source_modules"]) == {"gavel.bench"}
     assert set(bench["forbidden_modules"]) == {"gavel.core", "gavel.intercept", "gavel.mcp"}
-    assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"} and set(sdk["forbidden_modules"]) == {"mcp"}
+    assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"}
+    assert set(sdk["forbidden_modules"]) == {"mcp", "mcp_types"}  # mcp.types mirrors the standalone mcp_types
 
 
 def test_lint_imports_passes():

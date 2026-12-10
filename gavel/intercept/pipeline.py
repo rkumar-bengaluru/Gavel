@@ -48,14 +48,15 @@ from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.wraps import POLICY_NEUTRAL, run_wraps, select_wraps
-from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, ToolTransport
-from gavel.tools.registry import ToolRegistry
+from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
+from gavel.tools.registry import ToolDefinition, ToolRegistry
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import Principal
     from gavel.models.base import ModelAdapter, ToolSpec
+    from gavel.tools.servers import ServerSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +120,8 @@ class Pipeline(BatchMixin, ModelPathMixin):
         clock: Callable[[], float] = time.time,
         max_escalations: int = 5,
         tools: Mapping[str, Callable[[dict], Any]] | None = None,
-        transport: ToolTransport | None = None,
+        transport: ToolTransport | None = None,  # the local route only; MCP is reachable only via servers=
+        servers: Sequence[ServerSpec] = (),
         registry: ToolRegistry | None = None,
         adapter: ModelAdapter | None = None,
         id_source: Callable[[], str] = new_ulid,
@@ -144,8 +146,15 @@ class Pipeline(BatchMixin, ModelPathMixin):
         # The ticket key and the dispatcher are private: only this Pipeline can mint a valid ticket (4.10).
         self._key = secrets.token_bytes(32)
         self._ticket_mint = TicketMint(self._key)
+        self.servers = tuple(servers)
+        names = [s.name for s in self.servers]
+        if len(set(names)) != len(names) or "toy" in names:
+            raise ValueError(f"server names must be unique and not 'toy': {names}")
+        self._dirty_servers: set[str] = set()  # heard tools/list_changed; re-listed at the next batch (Task 13)
+        self._mcp = McpTransport(on_list_changed=self._dirty_servers.add)
+        local = transport if transport is not None else LocalToolTransport(tools or {})
         self._dispatcher = Dispatcher(
-            transport if transport is not None else LocalToolTransport(tools or {}),
+            RoutingTransport({"toy": local, **dict.fromkeys(names, self._mcp)}, default=local),
             self._key,
             log,
             clock,
@@ -158,6 +167,29 @@ class Pipeline(BatchMixin, ModelPathMixin):
         for i in self.interceptors:
             if isinstance(i, ReplayWrap):
                 i.bind_rerecord(self.append, self._note_dispatch)
+
+    # --- MCP servers (the session itself lives only in dispatch.py) ----------------------
+
+    async def _open_servers(self) -> None:
+        """Called by agent_startup: start the servers and load their definitions (replay launches none)."""
+        if not self.servers or self.run_mode == "replay":
+            return
+        impl = {s.name: s.impl for s in self.servers}
+        for server, defs in (await self._mcp.open(self.servers)).items():
+            self.registry.set_definitions(server, defs, impl=impl[server])
+
+    async def aclose(self) -> None:
+        """Stop the servers. Idempotent; run() calls it on every exit path, agent_shutdown too."""
+        await self._mcp.close()
+
+    @staticmethod
+    async def list_definitions(spec: ServerSpec) -> list[ToolDefinition]:
+        """Open one server, list it and close it: the only way gavel.cli reaches MCP (tools pin)."""
+        transport = McpTransport()
+        try:
+            return (await transport.open([spec]))[spec.name]
+        finally:
+            await transport.close()
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:

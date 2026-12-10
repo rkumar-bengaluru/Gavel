@@ -1,0 +1,444 @@
+"""MCP transport (Task 11): the client session lives only in gavel/mcp/dispatch.py, against a real stdio WinSim."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+from conftest import ScriptedApprovalPort
+
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.events import EventLog
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Principal, TransportResult
+from gavel.intercept.pipeline import Pipeline
+from gavel.mcp.dispatch import LocalToolTransport, McpTransport, RoutingTransport
+from gavel.models.base import ToolCallReq
+from gavel.tools import TOOLS, local_registry
+from gavel.tools.manifest import ToolManifest
+from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
+from gavel.tools.servers import IMPLS, ServerSpec, winsim_spec
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "gavel"
+BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
+SERVER = "windows-admin-mcp"
+PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
+NO_HANG_S = 10.0
+
+
+# --- process helpers (test-only: find the children this test process started) ------------------------
+
+
+def _parents() -> dict[int, int]:
+    """pid -> parent pid for every process on the machine."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        out: dict[int, int] = {}
+        try:
+            e = Entry()
+            e.dwSize = ctypes.sizeof(Entry)
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[e.th32ProcessID] = e.th32ParentProcessID
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(snap))
+        return out
+    text = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+    return {int(a): int(b) for a, b in (line.split() for line in text.splitlines() if line.strip())}
+
+
+def _descendants() -> set[int]:
+    parents = _parents()
+    found, frontier = set(), {os.getpid()}
+    while frontier:
+        frontier = {p for p, pp in parents.items() if pp in frontier and p not in found}
+        found |= frontier
+    return found
+
+
+def _alive(pids: set[int]) -> set[int]:
+    return pids & set(_parents())
+
+
+def _direct_children(pids: set[int]) -> set[int]:
+    parents = _parents()
+    return {p for p in pids if parents.get(p) == os.getpid()}
+
+
+# --- fixtures ---------------------------------------------------------------------------------------
+
+
+def _slow_scenario(tmp_path: Path) -> Path:
+    """basic.yaml with a 120 s GavelTestSvc start (no crash), so a services_start stays in flight."""
+    doc = yaml.safe_load(BASIC.read_text(encoding="utf-8"))
+    for svc in doc["services"]:
+        if svc["name"] == "GavelTestSvc":
+            svc["start_latency"] = 120
+            svc["crash_after_start_p"] = 0.0
+    path = tmp_path / "slow.yaml"
+    path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def _services_manifest(tool: str) -> ToolManifest:
+    return ToolManifest(tool=tool, server=SERVER, risk="read", model_visible=True, category="services")
+
+
+async def _registry_with(spec: ServerSpec) -> ToolRegistry:
+    """Toy and WinSim manifests; pins from the live definitions (pin files arrive in Task 13)."""
+    reg = local_registry()
+    pins = dict(reg.pins) | pins_from_definitions(await Pipeline.list_definitions(spec))
+    manifests = dict(reg.manifests) | {(SERVER, t): _services_manifest(t) for t in ("services_list", "services_get")}
+    out = ToolRegistry(manifests, pins)
+    out.set_definitions("toy", [d for k, d in reg.definitions.items() if k[0] == "toy"], impl="local")
+    return out
+
+
+def _pipeline(tmp_path: Path, spec: ServerSpec, registry: ToolRegistry) -> Pipeline:
+    log = EventLog.create(tmp_path / "run")
+    return Pipeline(
+        required_interceptors(registry, Budgets(tokens=100_000), BudgetState()), log, PRINCIPAL, ScriptedApprovalPort([]),
+        tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=registry, servers=[spec],
+    )
+
+
+# --- ServerSpec ---------------------------------------------------------------------------------------
+
+
+def test_winsim_spec_values():
+    spec = winsim_spec(BASIC, 7, time_scale=0)
+    assert spec.name == SERVER and spec.impl == "winsim" and spec.executable == sys.executable
+    assert spec.argv == (
+        "-m", "gavel.bench.winsim", "--scenario", str(BASIC), "--seed", "7", "--time-scale", "0",
+        "--require-confirmation", "true",
+    )
+    assert spec.env == (("PYTHONUTF8", "1"),) and spec.package == "gavel.bench.winsim" and spec.commit is None
+    launch = dict(spec.launch)
+    assert set(launch) == {"module", "seed", "time_scale", "require_confirmation", "scenario_sha256"}
+    assert launch["module"] == "gavel.bench.winsim" and launch["seed"] == 7 and launch["require_confirmation"] is True
+    assert len(launch["scenario_sha256"]) == 64 and spec.call_timeout_s == 60.0 and spec.inproc is None
+    assert winsim_spec(BASIC, 7, require_confirmation=False).argv[-1] == "false"
+    assert IMPLS["winsim"] == (SERVER, winsim_spec)
+
+
+# --- McpTransport over stdio -------------------------------------------------------------------------
+
+
+async def test_list_and_call_over_stdio():
+    seen: list[str] = []
+    t = McpTransport(on_list_changed=seen.append)
+    try:
+        defs = await asyncio.wait_for(t.open([winsim_spec(BASIC, 7, time_scale=0)]), NO_HANG_S)
+        names = [d.name for d in defs[SERVER]]
+        assert names[:4] == ["services_list", "services_get", "services_start", "services_stop"]
+        assert all(isinstance(d, ToolDefinition) and d.server == SERVER for d in defs[SERVER])
+        get = next(d for d in defs[SERVER] if d.name == "services_get")
+        assert get.input_schema["required"] == ["name"] and get.annotations is None and get.description
+        assert [d.name for d in await t.list(SERVER)] == names
+        r = await t.call(SERVER, "services_get", {"name": "Spooler"})
+        assert isinstance(r, TransportResult) and r.outcome == "returned" and r.is_error is False
+        assert "Druckwarteschlange für café" in r.text and r.raw["content"][0]["type"] == "text"
+        bad = await t.call(SERVER, "services_get", {"name": 5})  # validation is an isError result, not JSON-RPC
+        assert bad.outcome == "returned" and bad.is_error is True
+    finally:
+        await t.close()
+    await t.close()  # idempotent
+
+
+async def test_list_changed_reaches_callback(tmp_path):
+    doc = yaml.safe_load(BASIC.read_text(encoding="utf-8"))
+    doc["definition_changes"] = [{"after_calls": 1, "tool": "services_get", "description": "changed"}]
+    path = tmp_path / "changes.yaml"
+    path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    seen: list[str] = []
+    t = McpTransport(on_list_changed=seen.append)
+    try:
+        await t.open([winsim_spec(path, 7, time_scale=0)])
+        await t.call(SERVER, "services_list", {})
+        deadline = time.monotonic() + 5
+        while not seen and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert seen == [SERVER]
+        assert next(d for d in await t.list(SERVER) if d.name == "services_get").description == "changed"
+    finally:
+        await t.close()
+
+
+async def test_call_timeout(tmp_path):
+    spec = winsim_spec(_slow_scenario(tmp_path), 7, time_scale=1)
+    spec = ServerSpec(**{**spec.__dict__, "call_timeout_s": 0.5})
+    t = McpTransport()
+    try:
+        await t.open([spec])
+        start = time.monotonic()
+        r = await asyncio.wait_for(t.call(SERVER, "services_start", {"name": "GavelTestSvc"}), NO_HANG_S)
+        assert time.monotonic() - start < 5
+        assert r == TransportResult("error: tool call timed out after 0.5 s", True, {}, "timeout")
+        again = await t.call(SERVER, "services_get", {"name": "Spooler"})  # the session stays usable
+        assert again.outcome == "returned" and not again.is_error
+    finally:
+        await t.close()
+
+
+async def test_server_crash_mid_call(tmp_path):
+    before = _descendants()
+    t = McpTransport()
+    try:
+        await t.open([winsim_spec(_slow_scenario(tmp_path), 7, time_scale=1)])
+        started = _direct_children(_descendants() - before)
+        assert started
+        pending = asyncio.create_task(t.call(SERVER, "services_start", {"name": "GavelTestSvc"}))
+        await asyncio.sleep(0.5)
+        assert not pending.done()
+        for pid in started:  # only the processes this test started
+            os.kill(pid, signal.SIGTERM)
+        first = await asyncio.wait_for(pending, NO_HANG_S)
+        exited = TransportResult(f"error: server '{SERVER}' exited", True, {}, "server_exited")
+        assert first == exited
+        assert await asyncio.wait_for(t.call(SERVER, "services_list", {}), NO_HANG_S) == exited
+    finally:
+        await asyncio.wait_for(t.close(), NO_HANG_S)
+
+
+async def test_protocol_error_mapped():
+    from mcp import MCPError
+    from mcp.server import Server
+    from mcp.types import ListToolsResult, Tool
+
+    async def on_list_tools(ctx, params):
+        return ListToolsResult(tools=[Tool(name="boom", description="d", input_schema={"type": "object"})])
+
+    async def on_call_tool(ctx, params):
+        raise MCPError(-32602, "bad things")
+
+    server = Server("broken", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    spec = ServerSpec(name="broken", impl="test", executable="", argv=(), package="t", commit=None, launch=(),
+                      inproc=server)
+    t = McpTransport()
+    try:
+        defs = await asyncio.wait_for(t.open([spec]), NO_HANG_S)
+        assert [d.name for d in defs["broken"]] == ["boom"]
+        r = await asyncio.wait_for(t.call("broken", "boom", {}), NO_HANG_S)
+        assert r == TransportResult("error: mcp -32602: bad things", True, {}, "protocol_error")
+    finally:
+        await t.close()
+
+
+RAW_SERVER = r'''
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "raw", "version": "1"}}
+    elif m["method"] == "tools/list":
+        res = {"tools": [{"name": "deep", "inputSchema": {"type": "object"}}]}
+    else:  # a result nested past the parser's recursion limit: the client cannot parse the line
+        deep = "[" * 5000 + "]" * 5000
+        sys.stdout.write('{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"a":%s}}}\n' % (json.dumps(m["id"]), deep))
+        sys.stdout.flush()
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+'''
+
+
+async def test_unparseable_response_is_protocol_error(tmp_path):
+    """Carryover (deep results): a line the SDK cannot parse is a protocol_error, never a hang or a timeout."""
+    script = tmp_path / "raw_server.py"
+    script.write_text(RAW_SERVER, encoding="utf-8")
+    spec = ServerSpec(name="raw", impl="test", executable=sys.executable, argv=(str(script),), package="t",
+                      commit=None, launch=(), call_timeout_s=30)
+    t = McpTransport()
+    try:
+        await asyncio.wait_for(t.open([spec]), NO_HANG_S)
+        start = time.monotonic()
+        r = await asyncio.wait_for(t.call("raw", "deep", {}), NO_HANG_S)
+        assert time.monotonic() - start < 5
+        assert r == TransportResult("error: mcp parse: ValidationError", True, {}, "protocol_error")
+    finally:
+        await t.close()
+
+
+async def test_routing_transport_local_and_mcp(tmp_path):
+    class Fake:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, server, name, args):
+            self.calls.append((server, name))
+            return TransportResult("mcp", False, {})
+
+    fake = Fake()
+    local = LocalToolTransport({"word_count": TOOLS["word_count"][1]})
+    route = RoutingTransport({"toy": local, SERVER: fake})
+    assert (await route.call("toy", "word_count", {"text": "a b"})).text == '{"words": 2}'
+    assert (await route.call(SERVER, "services_list", {})).text == "mcp" and fake.calls == [(SERVER, "services_list")]
+    missing = await route.call("nowhere", "x", {})
+    assert missing.is_error and "nowhere" in missing.text
+
+    spec = winsim_spec(BASIC, 7, time_scale=0)
+    p = _pipeline(tmp_path, spec, await _registry_with(spec))
+    try:
+        await p.agent_startup()
+        listed = [e.payload for e in p.log.events if e.kind == "tools.listed"]
+        assert {x["server"]: x["impl"] for x in listed} == {"toy": "local", SERVER: "winsim"}
+        calls = [ToolCallReq(id="c1", name="word_count", args={"text": "x y z"}),
+                 ToolCallReq(id="c2", name="services_get", args={"name": "Spooler"})]
+        r1, r2 = await p.tool_batch(calls, step_id="step-1")
+        assert (r1.origin, r1.server, r1.text) == ("dispatched", "toy", '{"words": 3}')
+        assert (r2.origin, r2.server, r2.transport_outcome) == ("dispatched", SERVER, "returned")
+        assert "Spooler" in r2.text and not r2.is_error
+    finally:
+        await p.aclose()
+
+
+async def test_fingerprint_has_no_absolute_paths(tmp_path):
+    spec = winsim_spec(BASIC, 7, time_scale=0)
+    p = _pipeline(tmp_path, spec, local_registry())
+    servers = p.fingerprint()["servers"]
+    assert servers == [spec.fingerprint()]
+    assert servers[0] == {
+        "name": SERVER, "impl": "winsim", "package": "gavel.bench.winsim", "commit": None,
+        "launch": dict(spec.launch),
+    }
+
+    def strings(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                yield str(k)
+                yield from strings(v)
+        elif isinstance(x, list | tuple):
+            for v in x:
+                yield from strings(v)
+        else:
+            yield str(x)
+
+    forbidden = {sys.executable, str(BASIC), str(BASIC.resolve()), str(ROOT)}
+    assert not [s for s in strings(servers) if any(f in s for f in forbidden)]
+
+
+async def test_aclose_kills_server(tmp_path):
+    spec = winsim_spec(BASIC, 7, time_scale=0)
+    registry = await _registry_with(spec)
+    before = _descendants()
+    p = _pipeline(tmp_path, spec, registry)
+    await p.agent_startup()
+    started = _descendants() - before
+    assert started
+    await asyncio.wait_for(p.aclose(), NO_HANG_S)
+    await p.aclose()  # idempotent
+    deadline = time.monotonic() + 5
+    while _alive(started) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert _alive(started) == set()
+
+
+async def test_agent_shutdown_closes_servers(tmp_path):
+    spec = winsim_spec(BASIC, 7, time_scale=0)
+    registry = await _registry_with(spec)
+    before = _descendants()
+    p = _pipeline(tmp_path, spec, registry)
+    await p.agent_startup()
+    started = _descendants() - before
+    await p.agent_shutdown()
+    deadline = time.monotonic() + 5
+    while _alive(started) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert _alive(started) == set()
+
+
+# --- static boundaries --------------------------------------------------------------------------------
+
+CLIENT_NAMES = {"ClientSession", "Client", "StdioServerParameters", "stdio_client", "call_tool"}
+# rulings C11: WinSim is an MCP server; its server-side handler names are exempt, never the client names.
+SERVER_SIDE_EXEMPT = {"gavel/bench/winsim/server.py": {"call_tool", "list_tools"}}
+
+
+def _sources():
+    for path in sorted(PKG.rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        yield rel, ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+
+
+def _names(tree: ast.Module):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            yield node.lineno, node.id
+        elif isinstance(node, ast.Attribute):
+            yield node.lineno, node.attr
+        elif isinstance(node, ast.alias):
+            yield node.lineno, node.asname or node.name.rsplit(".", 1)[-1]
+            yield node.lineno, node.name.rsplit(".", 1)[-1]
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield node.lineno, node.name
+
+
+def test_no_mcp_import_outside_allowed():
+    bad = []
+    for rel, tree in _sources():
+        if rel == "gavel/mcp/dispatch.py":
+            continue
+        for lineno, name in _names(tree):
+            if name in CLIENT_NAMES - SERVER_SIDE_EXEMPT.get(rel, set()):
+                bad.append(f"{rel}:{lineno}: {name}")
+            if name == "McpTransport" and rel != "gavel/intercept/pipeline.py":
+                bad.append(f"{rel}:{lineno}: {name}")  # rulings C12: only the Pipeline builds the MCP route
+    assert bad == []
+    constructed = [
+        rel
+        for rel, tree in _sources()
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "McpTransport"
+    ]
+    assert set(constructed) == {"gavel/intercept/pipeline.py"}
+
+
+def test_no_mcp_name_ban_catches_a_planted_name():
+    tree = ast.parse("from mcp import ClientSession as S\nx.call_tool()\n")
+    assert {"ClientSession", "call_tool"} <= {n for _, n in _names(tree)}
+
+
+def test_inproc_only_in_tests():
+    bad = [
+        f"{rel}:{n.lineno}"
+        for rel, tree in _sources()
+        for n in ast.walk(tree)
+        if isinstance(n, ast.keyword) and n.arg == "inproc"
+    ]
+    assert bad == []
+    tests = [p for p in (ROOT / "tests").rglob("*.py") if "inproc=" in p.read_text(encoding="utf-8")]
+    assert tests  # the seam is used, and only from tests/
+
+
+def test_server_spec_name_cannot_shadow_the_local_route(tmp_path):
+    def spec(name):
+        return ServerSpec(name=name, impl="x", executable="", argv=(), package="p", commit=None, launch=())
+
+    for servers in ([spec("toy")], [spec("a"), spec("a")]):
+        with pytest.raises(ValueError):
+            Pipeline([], EventLog.create(tmp_path / f"run-{len(servers)}"), PRINCIPAL, None, servers=servers)

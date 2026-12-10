@@ -59,7 +59,10 @@ class ModelPathMixin:
     principal: Any
     specs: Any
     registry: ToolRegistry
+    servers: tuple[Any, ...]
     _event_mode: str
+    _open_servers: Callable[[], Awaitable[None]]
+    aclose: Callable[[], Awaitable[None]]
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -72,8 +75,10 @@ class ModelPathMixin:
     # --- lifecycle ----------------------------------------------------------------------
 
     async def agent_startup(self) -> None:
-        """Write tools.listed, refuse to start unless the required bundle is present (design 4.5), then run
-        the agent_startup gates. tools.listed goes straight to the log, as the loop's own events do."""
+        """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
+        bundle is present (design 4.5), then run the agent_startup gates. tools.listed goes straight to the
+        log, as the loop's own events do."""
+        await self._open_servers()
         events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
         for payload, defs in self.registry.listed():
             events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
@@ -95,9 +100,6 @@ class ModelPathMixin:
             raise
         await self._gate_or_halt(Hook.AGENT_STARTUP)
 
-    async def aclose(self) -> None:
-        """Release resources. Idempotent; nothing to release before MCP servers (M3a Task 11)."""
-
     async def input(self, task: str) -> str:
         await self._gate_or_halt(Hook.INPUT, attrs={"task": task})
         return task
@@ -113,7 +115,8 @@ class ModelPathMixin:
 
     def fingerprint(self) -> dict:
         """config.port for run.started (design 3.5): the active interceptors (policy-neutral wraps are left
-        out so a replay's fingerprint equals the live one) and the manifest bundle and pin hashes."""
+        out so a replay's fingerprint equals the live one), the manifest bundle and pin hashes, and the
+        servers' portable launch facts (ServerSpec.fingerprint: no machine paths)."""
         rows = [
             {"id": i.id, "version": i.version, "mode": i.mode, "kind": str(i.kind), "priority": i.priority}
             for i in self.interceptors
@@ -123,10 +126,14 @@ class ModelPathMixin:
             "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
             "manifest_bundle_hash": self.registry.bundle_hash(),
             "pins_hash": self.registry.pins_hash(),
+            "servers": [s.fingerprint() for s in self.servers],
         }
 
     async def agent_shutdown(self) -> None:
-        await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
+        try:
+            await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
+        finally:
+            await self.aclose()
 
     # --- model call and tool batch -------------------------------------------------------
 

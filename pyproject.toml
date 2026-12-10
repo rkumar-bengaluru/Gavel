@@ -63,7 +63,7 @@ allow_indirect_imports = true
 name = "Nothing imports the MCP SDK outside gavel.mcp.dispatch (design 4.10)"
 type = "forbidden"
 source_modules = ["gavel.approval", "gavel.cli", "gavel.core", "gavel.intercept", "gavel.models", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.tools"]
-forbidden_modules = ["mcp"]
+forbidden_modules = ["mcp", "mcp_types"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
