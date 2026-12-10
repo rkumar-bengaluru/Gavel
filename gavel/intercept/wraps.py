@@ -11,7 +11,8 @@ Modes (4.9 applied to wraps):
 - enforce: the wrap's result is applied.
 - shadow: the wrap runs around the call and its result is logged, never applied. A Substitute (or any
   other replacement result) is logged as decision.made{verdict: "Substitute", mode: "shadow",
-  effective: "Allow"}; an error result as verdict "Deny". The pipeline then returns the inner chain's own
+  effective: "Allow"}; an error result as verdict "Deny"; a pass-through as verdict "Allow" (except the
+  POLICY_NEUTRAL wraps, which log nothing on a pass-through). The pipeline then returns the inner chain's own
   result, awaiting the inner chain itself (exactly once) if the wrap never did. A shadow wrap's call_next
   always runs the inner chain with the context the pipeline handed the wrap, so a shadow wrap cannot
   change what is dispatched.
@@ -24,10 +25,12 @@ snapshot, dispatch and rollback when called under shadow.
 A raising wrap (4.5): an exception from a wrap's own code is decision.made{verdict: "Deny",
 reason: "host_error:<Type>"} with a traceback blob. In enforce it is effective "Deny" and run_wraps raises
 WrapFailed(reason); the tool path turns that into the error result "error: host_error:<Type>", the model
-path into PipelineHalted. In shadow it is effective "Allow" and the inner result is used. Two kinds of
+path into PipelineHalted. A wrong result type or an invalid Substitute dump is the same, with reason
+"host_error:invalid_result". In shadow it is effective "Allow" and the inner result is used. Two kinds of
 exception propagate unchanged: one re-raised from call_next (the very object the inner chain raised: an
 adapter or dispatch failure, or an inner wrap's WrapFailed), and anything ReplayWrap raises (it re-raises
-recorded outcomes on purpose).
+recorded outcomes on purpose). A cancelled inner call is never memoised: a later await of the same
+call_next raises RuntimeError("inner chain cancelled").
 """
 
 from __future__ import annotations
@@ -46,6 +49,13 @@ if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
 
 REPLAY_ID = "replay"
+INVALID_RESULT = "host_error:invalid_result"
+# Infrastructure wraps that change no allow/deny outcome. They are left out of the token policy_hash
+# (pipeline.py) so a replay (ReplayWrap) or a cached run (ModelCacheWrap) binds approvals to the same policy
+# as the live run, and in shadow a pass-through logs nothing, so a replay's event stream equals the live one.
+# Note: a shadow model_cache *hit* is still logged (Substitute/cache_hit) and would break replay equality;
+# the CLI only builds ModelCacheWrap in enforce, so a recorded run never contains one (M3a Task 5 ledger).
+POLICY_NEUTRAL = frozenset({REPLAY_ID, "model_cache"})
 
 
 class WrapFailed(Exception):
@@ -73,6 +83,7 @@ class _Once:
     def __init__(self, inner: Callable[[InterceptContext], Awaitable[Any]]) -> None:
         self._inner = inner
         self._done: asyncio.Event | None = None
+        self._cancelled = False
         self.result: Any = None
         self.exc: BaseException | None = None
 
@@ -85,6 +96,9 @@ class _Once:
             self._done = asyncio.Event()
             try:
                 self.result = await self._inner(ctx)
+            except asyncio.CancelledError:
+                self._cancelled = True  # never memoised: a cancellation belongs to the awaiting task
+                raise
             except BaseException as exc:
                 self.exc = exc
                 raise
@@ -92,6 +106,8 @@ class _Once:
                 self._done.set()
         else:
             await self._done.wait()
+        if self._cancelled:
+            raise RuntimeError("inner chain cancelled")
         if self.exc is not None:
             raise self.exc
         return self.result
@@ -132,22 +148,32 @@ async def run_wraps(
         start = time.perf_counter()
         try:
             out = await w.around(wctx, call_next)  # type: ignore[attr-defined]
-            result = accept(out)
         except Exception as exc:
             if exc is inner.exc or w.id == REPLAY_ID:
                 raise
-            reason = f"host_error:{type(exc).__name__}"
-            tb = traceback.format_exc()
-            await _log(w, c, "Deny", reason, start, tb)
-            if not shadow:
-                raise WrapFailed(reason) from exc
-            return await inner(c)
+            return await _failed(w, c, inner, f"host_error:{type(exc).__name__}", start, exc)
+        try:
+            result = accept(out)
+        except Exception as exc:  # noqa: BLE001 - a wrong type or an invalid Substitute dump
+            return await _failed(w, c, inner, INVALID_RESULT, start, exc)
         if not shadow:
             return result
         if not (inner.called and inner.exc is None and result is inner.result):
             err = error_of(result) if not isinstance(out, Substitute) else None
             verdict, reason = ("Deny", err) if err is not None else ("Substitute", getattr(out, "reason", ""))
             await _log(w, c, verdict, reason, start, None)
+        elif w.id not in POLICY_NEUTRAL:
+            await _log(w, c, "Allow", "", start, None)
+        return await inner(c)
+
+    async def _failed(
+        w: Interceptor, c: InterceptContext, inner: _Once, reason: str, start: float, exc: Exception
+    ) -> Any:
+        """A wrap's own failure: Deny with a traceback; enforce raises WrapFailed, shadow uses the inner result."""
+        tb = "".join(traceback.format_exception(exc))
+        await _log(w, c, "Deny", reason, start, tb)
+        if w.mode != "shadow":
+            raise WrapFailed(reason) from exc
         return await inner(c)
 
     async def _log(w: Interceptor, c: InterceptContext, verdict: str, reason: str, start: float, tb: str | None):

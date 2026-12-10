@@ -46,7 +46,7 @@ from gavel.intercept.contract import (
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
-from gavel.intercept.wraps import WrapFailed, run_wraps, select_wraps
+from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, DispatchRefused, LocalToolTransport, ToolTransport
 from gavel.tools.manifest import ToolManifest
 
@@ -77,9 +77,6 @@ class CallDecision:
 MAX_TRANSFORM_RESTARTS = 3
 CANCELLED_TEXT = "cancelled: sibling rejected"
 HALTED_TEXT = "cancelled: run halted"
-# Infrastructure wraps that change no allow/deny outcome; they are left out of the token policy_hash so a
-# replay (ReplayWrap) or a cached run (ModelCacheWrap) binds approvals to the same policy as the live run.
-POLICY_NEUTRAL = frozenset({"replay", "model_cache"})
 
 
 def _unknown_manifest(name: str) -> ToolManifest:

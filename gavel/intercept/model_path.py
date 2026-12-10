@@ -14,7 +14,7 @@ from gavel.core.canon import sha256_hex
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
-from gavel.intercept.wraps import WrapFailed, run_wraps
+from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 
 if TYPE_CHECKING:
@@ -107,8 +107,6 @@ class ModelPathMixin:
     def fingerprint(self) -> dict:
         """config.port for run.started (design 3.5): the active interceptors; policy-neutral wraps are left
         out so a replay's fingerprint equals the live one."""
-        from gavel.intercept.pipeline import POLICY_NEUTRAL
-
         rows = [
             {"id": i.id, "version": i.version, "mode": i.mode, "kind": str(i.kind), "priority": i.priority}
             for i in self.interceptors

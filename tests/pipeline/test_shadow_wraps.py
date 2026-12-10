@@ -168,7 +168,21 @@ async def test_shadow_wrap_sees_mode_attr(tmp_path):
     assert [c.attrs["interceptor_mode"] for c in shadow.seen] == ["shadow"]
     assert [c.attrs["interceptor_mode"] for c in enforce.seen] == ["enforce"]
     assert len(t.calls) == 1
-    assert wrap_decisions(log) == []  # a pass-through shadow wrap has nothing to report
+    # A pass-through shadow wrap logs its Allow (4.9, as a shadow gate does); the enforce wrap logs nothing.
+    [d] = wrap_decisions(log)
+    assert d.payload["interceptor"] == "sh@1"
+    assert (d.payload["verdict"], d.payload["mode"], d.payload["effective"]) == ("Allow", "shadow", "Allow")
+
+
+async def test_policy_neutral_shadow_pass_through_logs_nothing(tmp_path):
+    async def passthrough(ctx, call_next):
+        return await call_next(ctx)
+
+    for wid in ("replay", "model_cache"):
+        p, log, t = make(tmp_path / wid, [W(wid, passthrough, mode="shadow")])
+        res = await one_call(p)
+        assert len(t.calls) == 1 and (res.text, res.is_error) == (TRANSPORT_TEXT, False)
+        assert wrap_decisions(log) == []  # replay equality: infrastructure wraps add no events
 
 
 async def test_shadow_wrap_cannot_change_dispatched_args(tmp_path):
@@ -288,6 +302,55 @@ async def test_enforce_wrap_raising_its_own_error_after_inner_failure_is_host_er
     assert e.value.reason == "host_error:RuntimeError"
 
 
+async def test_wrong_result_type_is_invalid_result(tmp_path, profile):
+    async def wrong(ctx, call_next):
+        await call_next(ctx)
+        return {"not": "an outcome"}
+
+    p, log, _ = make(tmp_path / "tool", [W("wrong", wrong)])
+    res = await one_call(p)
+    assert (res.text, res.is_error) == ("error: host_error:invalid_result", True)
+    [d] = wrap_decisions(log)
+    assert (d.payload["verdict"], d.payload["reason"], d.payload["effective"]) == (
+        "Deny", "host_error:invalid_result", "Deny",
+    )
+
+    async def bad_dump(ctx, call_next):
+        return Substitute({"text": 1}, "broken")
+
+    adapter = FakeAdapter(profile, [make_response("unused")])
+    result, log = await run_loop(
+        tmp_path / "model", profile, [], [W("bad_dump", bad_dump, hooks=(Hook.WRAP_MODEL,))], adapter=adapter
+    )
+    assert result.status == "halted"
+    fin = [e for e in log.events if e.kind == "run.finished"][-1]
+    assert fin.payload["reason"] == "host_error:invalid_result"
+
+
+async def test_cancelled_inner_call_is_not_memoised(tmp_path, profile):
+    import asyncio
+
+    outcomes = []
+
+    async def twice(ctx, call_next):
+        try:
+            await call_next(ctx)
+        except asyncio.CancelledError:
+            outcomes.append("cancelled")
+        try:
+            await call_next(ctx)
+        except RuntimeError as exc:
+            outcomes.append(str(exc))
+        return make_response("done")
+
+    adapter = FakeAdapter(profile, [asyncio.CancelledError()])
+    p, _, _ = make(tmp_path, [W("twice", twice, hooks=(Hook.WRAP_MODEL,))], adapter)
+    resp = await p(request(), step_id="step-1")
+    assert resp.text == "done"
+    assert outcomes == ["cancelled", "inner chain cancelled"]
+    assert len(adapter.requests) == 1
+
+
 async def test_inner_exception_through_wrap_propagates(tmp_path, profile):
     for n, (exc, status) in enumerate(((ModelRefused("no"), "refused"), (ModelUnavailable("x"), "errored"))):
         cache = ModelCache(tmp_path / f"cache{n}")
@@ -326,9 +389,9 @@ def cache_key(req, profile):
     return sha256_hex(req.model_dump(mode="json")) + ":" + profile_hash(profile)
 
 
-async def run_loop(path, profile, script, extra):
+async def run_loop(path, profile, script, extra, adapter=None):
     log = EventLog.create(path)
-    adapter = FakeAdapter(profile, script)
+    adapter = adapter or FakeAdapter(profile, script)
     budgets, state = Budgets(tokens=10**9), BudgetState()
     p = Pipeline(
         [*required_interceptors(MANIFESTS, (), budgets, state), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),

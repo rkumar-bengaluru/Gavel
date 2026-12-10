@@ -279,9 +279,22 @@ async def test_forged_ticket_skipping_approval_is_refused(tmp_path):
 
 
 async def test_replayed_ticket_is_refused(tmp_path):
+    """A ticket is single-use: sending the same minted ticket through the dispatcher again runs nothing."""
+    p, log, _, t = make(tmp_path, [])
+    await p.agent_startup()
+    call = ToolCall.from_req(ToolCallReq(id="a", name="wtool", args={"n": 1}), MANIFESTS["wtool"])
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    await p.run_wrap_tool(p._tool_ctx("st"), call, ticket, None)
+    with pytest.raises(DispatchRefused) as exc:
+        await p.run_wrap_tool(p._tool_ctx("st"), call, ticket, None)
+    assert exc.value.reason == "ticket_reused"
+    assert len(t.calls) == 1
+    assert dispatch_denies(log) == ["ticket_reused"]
+
+
+async def test_retrying_wrap_cannot_redispatch(tmp_path):
     """A wrap that retries cannot reach the dispatcher twice: call_next is memoised (M3a Task 5), so the second
-    await returns the first result and the ticket is never re-sent. The dispatcher's own single-use check is
-    covered directly by tests/pipeline/test_dispatch.py::test_ticket_single_use."""
+    await returns the first result and the ticket is never re-sent."""
     retry = RetryWrap()
     p, log, _, t = make(tmp_path, [], [retry])
     await p.agent_startup()
