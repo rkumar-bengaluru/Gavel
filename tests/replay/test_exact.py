@@ -10,7 +10,7 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import Principal
+from gavel.intercept.contract import Hook, Kind, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
 from gavel.models.profiles import load_profile
@@ -304,3 +304,61 @@ def test_replay_refuses_v1_fingerprint(tmp_path, capsys):
     _edit_run_started(run_dir, lambda fp: fp.pop("v"))
     assert main(["replay", "--exact", str(run_dir)]) == 1
     assert capsys.readouterr().out.startswith("refused: recorded with fingerprint v1; re-record the run")
+
+
+# --- final review I1: a non-neutral wrap decision breaks exact replay (M3b open decision 1) ----------
+
+
+class _ShadowPassWrap:
+    """A shadow wrap that only passes through: its recorded decision.made Allow is not reproduced in replay."""
+
+    id = "snap"
+    version = "1"
+    kind = Kind.WRAP
+    hooks = frozenset({Hook.WRAP_TOOL})
+    priority = 50
+    mode = "shadow"
+    on_error = "deny"
+    timeout_s = 5.0
+
+    async def around(self, ctx, call_next):
+        return await call_next(ctx)
+
+
+@pytest.mark.xfail(strict=True, reason="M3b: replay cut level, open decision 1")
+def test_shadow_wrap_run_replays_equal(tmp_path):
+    profile = load_profile("qwen3-8b")
+    run_dir = tmp_path / "RUN1"
+    log = EventLog.create(run_dir, "RUN1")
+    call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
+    adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), make_response("three")])
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    registry = local_registry()
+    pipeline = Pipeline(
+        [*required_interceptors(registry, budgets, state), _ShadowPassWrap()],
+        log,
+        Principal(user="user:t", host="h", elevation="standard", session_id="s"),
+        ScriptedApprovalPort([]),
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        registry=registry,
+        adapter=adapter,
+    )
+    asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
+                    extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+    log.close()
+    report = replay_exact(run_dir, tmp_path / "replay", extra_interceptors=[_ShadowPassWrap()])
+    assert report.equal, report.first_diff
+
+
+# --- final review M8: the fingerprint version is checked first, and named --------------------------------
+
+
+@pytest.mark.parametrize(("edit", "v"), [(lambda fp: fp.pop("v"), 1), (lambda fp: fp.update(v=3), 3)])
+def test_replay_checks_fingerprint_version_before_budget_wall(tmp_path, capsys, edit, v):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
+    _edit_run_started(run_dir, edit)
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert capsys.readouterr().out == f"refused: recorded with fingerprint v{v}; re-record the run\n"

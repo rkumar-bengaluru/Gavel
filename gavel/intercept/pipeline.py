@@ -18,9 +18,10 @@ from gavel.approval.cards import build_card
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ulid import new_ulid
-from gavel.intercept.batch import ACTOR, BatchMixin
+from gavel.intercept.batch import BatchMixin
 from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.contract import (
+    ACTOR,
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
     SEVERITY,
@@ -154,7 +155,7 @@ class Pipeline(BatchMixin, ModelPathMixin):
         if len(set(names)) != len(names) or "toy" in names:
             raise ValueError(f"server names must be unique and not 'toy': {names}")
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
-        self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs)  # replay: no server
+        self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded)  # replay: no server
         local = transport if transport is not None else LocalToolTransport(tools or {})
         self._dispatcher = Dispatcher(
             RoutingTransport(  # the local route serves only servers the registry records as impl "local"

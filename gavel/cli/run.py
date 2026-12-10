@@ -12,6 +12,7 @@ from pathlib import Path
 from rich.console import Console
 
 from gavel.approval.cli import CLIApprovalPort
+from gavel.cli.escape import escape_lines, escape_text
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
@@ -41,7 +42,7 @@ EXIT_CODES = {
 
 def _refused_at_startup(reason: str) -> bool:
     """Halt reasons of WamConfigGate's agent_startup check: the run never reached its task."""
-    return reason == "wam_confirmation_off" or reason.startswith("wam_config_unreadable:")
+    return reason in ("wam_confirmation_off", "wam_config_unreadable") or reason.startswith("wam_config_unreadable:")
 
 
 _SERVER_START = "ServerError: server failed to start: "
@@ -51,9 +52,7 @@ def _server_start_error(error: str) -> str | None:
     """The one line to print when a run errored because a server failed to start (escaped), else None."""
     if not error.startswith(_SERVER_START):
         return None
-    from gavel.cli.logview import _text
-
-    return f"server failed to start: {_text(error.removeprefix(_SERVER_START))}"
+    return f"server failed to start: {escape_text(error.removeprefix(_SERVER_START))}"
 
 
 def _servers(impl: str | None, scenario: str | None, seed: int | None) -> list[ServerSpec]:
@@ -107,7 +106,7 @@ def cmd_run(
         print(f"refused to start: missing {', '.join(exc.missing)}")
         return 1
     except DuplicateVisibleTool as exc:
-        print(f"refused to start: duplicate tool names {', '.join(exc.names)}")
+        print(f"refused to start: duplicate tool names {escape_text(', '.join(exc.names))}")
         return 1
     except KeyboardInterrupt:
         print(f"interrupted: {run_dir}")
@@ -117,13 +116,13 @@ def cmd_run(
     last = log.last.payload if log.last is not None else {}
     reason = last.get("reason", "")
     if result.status == "halted" and result.steps == 0 and _refused_at_startup(reason):
-        print(f"refused to start: {reason}")
+        print(f"refused to start: {escape_text(reason)}")
         print(run_dir)
         return 1
     if result.status == "errored" and (line := _server_start_error(last.get("error", ""))) is not None:
         print(line)
     print(run_dir)
-    print(result.final_text if result.final_text is not None else f"[{result.status}]")
+    print(escape_lines(result.final_text) if result.final_text is not None else f"[{result.status}]")
     return EXIT_CODES[result.status]
 
 
@@ -152,10 +151,10 @@ def cmd_replay_exact(run_dir: str) -> int:
     try:
         report = replay_exact(src, out_dir, run_id=replay_id)
     except ReplayRefused as exc:
-        print(f"refused: {exc}")
+        print(f"refused: {escape_text(exc)}")
         return 1
     except ReplayDivergence as div:
-        print(f"divergence: {div}")
+        print(f"divergence: {escape_text(div)}")
         return 1
     if report.warning:
         print(f"warning: {report.warning}")
@@ -164,5 +163,5 @@ def cmd_replay_exact(run_dir: str) -> int:
     if report.equal:
         print(f"fidelity: equal ({report.events} events)")
         return 0
-    print(f"fidelity: DIFFERENT {json.dumps(report.first_diff, ensure_ascii=False)}")
+    print(f"fidelity: DIFFERENT {escape_text(json.dumps(report.first_diff, ensure_ascii=False))}")
     return 1

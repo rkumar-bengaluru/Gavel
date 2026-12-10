@@ -36,8 +36,8 @@ REGISTRY = {"make": local_registry}  # tests swap the factory to change the toy 
 def destructive_toy(monkeypatch):
     """Make word_count destructive for the live run and for replay_exact (which builds its own registry)."""
 
-    def factory():
-        registry = local_registry()
+    def factory(servers=()):
+        registry = local_registry(servers)
         registry.manifests[("toy", "word_count")] = ToolManifest(
             tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
         )
@@ -116,6 +116,7 @@ def test_dispatched_result_parent_is_tool_dispatched(tmp_path, profile):
     [d] = of(log, kinds.TOOL_DISPATCHED)
     [r] = of(log, kinds.TOOL_RESULT)
     assert d.payload["purpose"] == "model_call"
+    assert d.payload["server"] == "toy"  # final review M2: as a harness read's tool.dispatched names it
     assert r.parent_seq == d.seq
     assert r.actor == "server:toy"
     assert r.payload["origin"] == "dispatched"

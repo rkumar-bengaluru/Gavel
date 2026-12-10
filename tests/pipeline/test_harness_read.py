@@ -404,3 +404,23 @@ def h(d):
 def test_harness_read_called_only_from_startup():
     assert _calls_of("harness_read") == [("gavel/intercept/pipeline.py", "_run_harness_reads")]
     assert _calls_of("_run_harness_reads") == [("gavel/intercept/model_path.py", "agent_startup")]
+
+
+# --- final review M3: the RecordedTransport serves only the allowlisted harness reads --------------------
+
+
+def test_recorded_transport_ignores_reads_outside_the_allowlist(tmp_path):
+    from gavel.core import kinds
+    from gavel.mcp.dispatch import RecordedTransport
+
+    rec = EventLog.create(tmp_path / "rec")
+    for server, tool, text in (("toy", "word_count", "forged"), ("windows-admin-mcp", "config_get", "{}")):
+        rec.append(
+            kinds.TOOL_RESULT,
+            {"purpose": "harness_read", "server": server, "tool": tool, "text": text, "is_error": False,
+             "transport_outcome": "returned"},
+            actor="harness", on_behalf_of="u",
+        )
+    transport = RecordedTransport(rec.events)
+    result = asyncio.run(transport.call("windows-admin-mcp", "config_get", {}))
+    assert result.text == "{}"  # the read outside HARNESS_READ_TOOLS was never collected

@@ -28,13 +28,12 @@ from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.builtin.replay import ReplayDivergence
-from gavel.intercept.contract import DispatchRefused, Hook, TransportResult, result_text
+from gavel.intercept.contract import ACTOR, DispatchRefused, Hook, TransportResult, result_text
 from gavel.intercept.tickets import verify_ticket
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
-    from gavel.core.blobs import BlobStore
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
@@ -42,7 +41,6 @@ if TYPE_CHECKING:
     from gavel.tools.servers import ServerSpec
 
 INTERCEPTOR_ID = "dispatch@1"
-ACTOR = "harness"
 # Starting an interpreter and listing tools is not a tool call: it gets at least this long, whatever
 # the spec's call_timeout_s.
 OPEN_TIMEOUT_S = 30.0
@@ -137,12 +135,12 @@ class McpTransport:
 
     @classmethod
     def for_run(
-        cls, run_mode: str, on_list_changed: Callable[[str], None], recorded: Sequence[Event] | None, blobs: Any
+        cls, run_mode: str, on_list_changed: Callable[[str], None], recorded: Sequence[Event] | None
     ) -> McpTransport | RecordedTransport:
         """The Pipeline's MCP side: live and bench runs talk to the servers; a replay talks to none, and gets the
         RecordedTransport, which serves the recording's harness reads."""
         if run_mode == "replay":
-            return RecordedTransport(recorded or (), blobs)
+            return RecordedTransport(recorded or ())
         return cls(on_list_changed=on_list_changed)
 
     async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
@@ -290,14 +288,16 @@ class McpTransport:
 
 class RecordedTransport:
     """Replay's MCP side (design 11.1): it launches no server and lists nothing. It serves the recorded harness
-    reads (tool.result{purpose: harness_read}) in recorded order, each only to a read of the same (server, tool)
-    with no args; anything else raises ReplayDivergence, which the Dispatcher lets through (never a server's
-    answer). It never serves a model's call: ReplayWrap does, so none reaches a transport in replay."""
+    reads (tool.result{purpose: harness_read} whose (server, tool) is in HARNESS_READ_TOOLS; others are never
+    collected) in recorded order, each only to a read of the same (server, tool) with no args; anything else
+    raises ReplayDivergence, which the Dispatcher lets through (never a server's answer). It never
+    serves a model's call: ReplayWrap does, so none reaches a transport in replay."""
 
-    def __init__(self, recorded: Sequence[Event], blobs: BlobStore | None = None) -> None:
-        self._blobs = blobs  # a harness read's text is in its payload; kept for reads that will carry blobs
+    def __init__(self, recorded: Sequence[Event]) -> None:
         self._reads = [
-            e for e in recorded if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "harness_read"
+            e for e in recorded
+            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "harness_read"
+            and (e.payload.get("server"), e.payload.get("tool")) in HARNESS_READ_TOOLS
         ]
 
     @staticmethod
@@ -526,7 +526,8 @@ class Dispatcher:
             self._used_tokens.add(ticket.approval_id)
         dispatched = await self._append(
             kinds.TOOL_DISPATCHED,
-            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "tool": call.name, "purpose": "model_call"},
+            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
+             "purpose": "model_call"},
             ticket,
         )
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).

@@ -101,6 +101,11 @@ def _no_server(monkeypatch) -> None:
     async def refuse(*args, **kwargs):
         raise AssertionError("replay must not reach an MCP server")
 
+    def refuse_sync(*args, **kwargs):
+        raise AssertionError("replay must not reach an MCP server")
+
+    monkeypatch.setattr(McpTransport, "__init__", refuse_sync)  # no live transport is even built
+    monkeypatch.setattr("gavel.mcp.dispatch.stdio_client", refuse_sync)  # nor a server process launched
     monkeypatch.setattr(McpTransport, "open", refuse)
     monkeypatch.setattr(McpTransport, "call", refuse)
     monkeypatch.setattr(McpTransport, "list", refuse)
@@ -123,7 +128,8 @@ def test_replay_launches_no_server(recorded, tmp_path, monkeypatch):
 
 
 def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
-    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it."""
+    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it. A read
+    outside HARNESS_READ_TOOLS is not collected at all (final review M3), so none is left to serve."""
     run_dir = _copy(recorded, tmp_path / "copy")
 
     def edit(d):
@@ -134,7 +140,7 @@ def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
     with pytest.raises(ReplayDivergence) as div:
         replay_exact(run_dir, tmp_path / "replay")
     assert div.value.step == 0  # at agent_startup's harness read, before any model call
-    assert div.value.expected == (SERVER, "pending_actions", {}) and div.value.got == (SERVER, "config_get", {})
+    assert div.value.expected == "no recorded harness read" and div.value.got == (SERVER, "config_get", {})
 
 
 def test_replay_edited_harness_text_differs(recorded, tmp_path):

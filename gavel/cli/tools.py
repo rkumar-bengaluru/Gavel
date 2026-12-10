@@ -11,6 +11,7 @@ import asyncio
 import difflib
 from pathlib import Path
 
+from gavel.cli.escape import escape_text
 from gavel.core.canon import canonical
 from gavel.intercept.pipeline import Pipeline
 from gavel.tools.pins import load_pins, pin_path, write_pins
@@ -19,7 +20,8 @@ from gavel.tools.servers import IMPLS, WINSIM_SCENARIO
 
 
 def _definition_lines(d: ToolDefinition) -> list[str]:
-    lines = ["description:", *d.description.splitlines(), "inputSchema (JCS):", canonical(d.input_schema).decode("utf-8")]
+    # split on a newline only: any other line break (CR, U+2028, NEL) stays in its line and is escaped
+    lines = ["description:", *d.description.split("\n"), "inputSchema (JCS):", canonical(d.input_schema).decode("utf-8")]
     if d.annotations is not None:
         lines += ["annotations (JCS):", canonical(d.annotations).decode("utf-8")]
     return lines
@@ -45,7 +47,8 @@ def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool) -> int:
         print(f"pins unchanged: {path}")
         return 0
     for _, name in sorted(k for k in set(live) | set(pinned) if live.get(k) != pinned.get(k)):
-        print("\n".join(_diff(server, name, pinned.get((server, name)), defs.get(name))))
+        for line in _diff(server, name, pinned.get((server, name)), defs.get(name)):
+            print(escape_text(line))  # the name, description and schema are server-supplied
     if not yes:
         try:
             reply = input("write pins? [y/N] ")

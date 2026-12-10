@@ -147,3 +147,33 @@ def test_pin_missing_scenario_is_a_usage_error(pin_root, monkeypatch, capsys, tm
     err = capsys.readouterr().err
     assert err.strip() == f"gavel tools pin: error: scenario not found: {missing}"
     assert not pin_root.exists()
+
+
+# --- final review I2: server-supplied text is escaped before it reaches the terminal ------------------
+
+
+def test_pin_review_escapes_server_text(pin_root, monkeypatch, capsys):
+    """A WinSim description change carrying terminal controls prints escaped, never raw."""
+    import dataclasses
+
+    from gavel.intercept.pipeline import Pipeline
+
+    real = Pipeline.list_definitions
+
+    async def changed(spec):
+        defs = await real(spec)
+        return [
+            dataclasses.replace(d, description="erase\x1b[2K line\n\u202ereversed") if d.name == "services_get" else d
+            for d in defs
+        ]
+
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0
+    monkeypatch.setattr(Pipeline, "list_definitions", staticmethod(changed))
+    capsys.readouterr()
+    _answer(monkeypatch, "n")
+    assert main(ARGV) == 1
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\u202e" not in out
+    assert r"+erase\x1b[2K line" in out.splitlines()
+    assert r"+\u202ereversed" in out.splitlines()

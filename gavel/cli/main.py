@@ -52,9 +52,9 @@ def _check_scenario(prog: str, scenario: str | None) -> int | None:
     Checked before any spec or log exists."""
     if scenario is None or Path(scenario).is_file():
         return None
-    from gavel.cli.logview import _text
+    from gavel.cli.escape import escape_text
 
-    print(f"{prog}: error: scenario not found: {_text(scenario)}", file=sys.stderr)
+    print(f"{prog}: error: scenario not found: {escape_text(scenario)}", file=sys.stderr)
     return 2
 
 

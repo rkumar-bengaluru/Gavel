@@ -184,7 +184,7 @@ def registry_of(manifests, specs=(), server=None):
     ]
     reg = ToolRegistry({(m.server, m.tool): m for m in ms}, pins_from_definitions(defs))
     for s in sorted({d.server for d in defs}):
-        reg.set_definitions(s, [d for d in defs if d.server == s])
+        reg.set_definitions(s, [d for d in defs if d.server == s], impl="local")
     return reg
 
 

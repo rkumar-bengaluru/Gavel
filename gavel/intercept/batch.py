@@ -14,6 +14,7 @@ from gavel.core import kinds
 from gavel.core.ports import ToolResult
 from gavel.intercept.builtin.manifest_gate import unavailable_text
 from gavel.intercept.contract import (
+    ACTOR,
     Allow,
     ApprovalToken,
     Deny,
@@ -41,8 +42,6 @@ if TYPE_CHECKING:
     from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ToolCallReq
     from gavel.tools.registry import ToolRegistry
-
-ACTOR = "harness"  # the actor of every event the harness itself writes (pipeline.py imports it)
 
 CANCELLED_TEXT = "cancelled: sibling rejected"
 HALTED_TEXT = "cancelled: run halted"

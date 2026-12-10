@@ -50,7 +50,7 @@ async def test_visible_services_tools_exactly_list_and_get():
     reg = local_registry([spec])
     reg.set_definitions(SERVER, live, impl="winsim")
     assert set(reg.visible()) == {"services_list", "services_get", "word_count"}  # the toy server is on
-    reg.set_definitions("toy", [])
+    reg.set_definitions("toy", [], impl="local")
     assert set(reg.visible()) == {"services_list", "services_get"}
 
 

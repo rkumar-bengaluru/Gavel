@@ -30,7 +30,7 @@ def defn(tool, server="s", schema=None, desc="d", annotations=None):
 def build(manifests, defs):
     reg = ToolRegistry({(m.server, m.tool): m for m in manifests}, pins_from_definitions(defs))
     for s in sorted({d.server for d in defs}):
-        reg.set_definitions(s, [d for d in defs if d.server == s])
+        reg.set_definitions(s, [d for d in defs if d.server == s], impl="local")
     return reg
 
 
@@ -73,7 +73,7 @@ def test_hidden_or_definitionless_or_unpinned_tool_not_visible():
 
 def test_changed_definition_not_offered_but_still_resolves():
     reg = build([man("t")], [defn("t")])
-    reg.set_definitions("s", [defn("t", desc="changed")])
+    reg.set_definitions("s", [defn("t", desc="changed")], impl="local")
     assert reg.pin_status(("s", "t")) == "changed"
     assert reg.visible() == {} and reg.specs() == []
     assert reg.resolve("t") == (("s", "t"), man("t"))  # C9: ToolPin, not the floor, must deny it
@@ -87,7 +87,7 @@ def test_manifest_lookup_by_key_includes_hidden():
 
 def test_set_definitions_replaces_only_that_server():
     reg = build([man("a", "one"), man("b", "two")], [defn("a", "one"), defn("b", "two")])
-    reg.set_definitions("one", [defn("a2", "one")])
+    reg.set_definitions("one", [defn("a2", "one")], impl="local")
     assert sorted(reg.definitions) == [("one", "a2"), ("two", "b")]
 
 
@@ -245,7 +245,7 @@ async def test_manifest_gate_message_matches_floor(tmp_path):
 
 async def test_unpinned_visible_tool_denied_by_tool_pin(tmp_path):
     reg = build([man("t")], [defn("t")])
-    reg.set_definitions("s", [defn("t", desc="rug pulled")])
+    reg.set_definitions("s", [defn("t", desc="rug pulled")], impl="local")
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
     p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
@@ -317,3 +317,14 @@ async def test_duplicate_visible_name_refused_at_startup(tmp_path):
     assert last.kind == "run.finished"
     assert last.payload == {"status": "refused_to_start", "duplicates": ["x"]}
     assert [e.kind for e in log.events] == ["manifest.loaded", "tools.listed", "tools.listed", "run.finished"]
+
+
+def test_set_definitions_requires_impl_keyword():
+    """Final review M5: no default impl, so a server's impl is always stated, never silently "local"."""
+    reg = ToolRegistry({}, {})
+    with pytest.raises(TypeError):
+        reg.set_definitions("s", [defn("t")])  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        reg.set_definitions("s", [defn("t")], "local")  # type: ignore[misc]
+    reg.set_definitions("s", [defn("t")], impl="winsim")
+    assert reg.impls["s"] == "winsim"

@@ -4,31 +4,11 @@ from __future__ import annotations
 
 import json
 import sys
-import unicodedata
 from pathlib import Path
 
+from gavel.cli.escape import escape as _escape
+from gavel.cli.escape import escape_text
 from gavel.core.events import Event, read_events, verify_log
-
-_FORMAT_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
-
-
-def _escape(text: str, *, c0: bool) -> str:
-    """Escape what could drive a terminal. c0=False leaves C0 to json.dumps."""
-    out = []
-    for ch in text:
-        o = ord(ch)
-        if unicodedata.category(ch) in _FORMAT_CATEGORIES:
-            out.append(f"\\u{o:04x}" if o <= 0xFFFF else f"\\U{o:08x}")
-        elif o == 0x7F or 0x80 <= o <= 0x9F or (c0 and o < 0x20):
-            out.append(f"\\x{o:02x}")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _text(v: object) -> str:
-    """Escape an envelope field or message that is not a payload value (no backslash doubling)."""
-    return _escape(v if isinstance(v, str) else str(v), c0=True)
 
 
 def format_value(v: object) -> str:
@@ -52,14 +32,15 @@ def summary(e: Event) -> str:
 
 def format_event(e: Event) -> str:
     return (
-        f"{_text(e.seq):>5} {_text(str(e.ts)[11:23])} {_text(e.kind):<22} {_text(e.actor):<28} {summary(e)}"
+        f"{escape_text(e.seq):>5} {escape_text(str(e.ts)[11:23])} {escape_text(e.kind):<22}"
+        f" {escape_text(e.actor):<28} {summary(e)}"
     )
 
 
 def _log_path(run_dir: str) -> Path | None:
     path = Path(run_dir) / "events.jsonl"
     if not path.is_file():
-        print(f"error: no events.jsonl in {_text(run_dir)}", file=sys.stderr)
+        print(f"error: no events.jsonl in {escape_text(run_dir)}", file=sys.stderr)
         return None
     return path
 
@@ -75,7 +56,7 @@ def cmd_verify(run_dir: str) -> int:
     if r.status == "truncated":
         print(f"truncated: {r.valid_events} valid events")
         return 2
-    print(f"broken at seq {_text(r.first_bad_seq)}: {_text(r.reason)}")
+    print(f"broken at seq {escape_text(r.first_bad_seq)}: {escape_text(r.reason)}")
     return 1
 
 
@@ -88,7 +69,7 @@ def cmd_show(run_dir: str) -> int:
         print(format_event(e))
     r = verify_log(path)
     if r.status == "broken":
-        print(f"warning: log broken at seq {_text(r.first_bad_seq)}: {_text(r.reason)}")
+        print(f"warning: log broken at seq {escape_text(r.first_bad_seq)}: {escape_text(r.reason)}")
         return 1
     if r.status == "truncated":
         print(f"warning: log truncated after {r.valid_events} valid events")

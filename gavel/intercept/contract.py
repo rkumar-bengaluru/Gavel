@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from gavel.tools.manifest import ToolManifest
 
 
+# The actor of every event the harness itself writes (batch, dispatch, model path and pipeline import it).
+ACTOR = "harness"
+
 # Interceptors without a timeout_s attribute use this (pipeline: getattr(i, "timeout_s", DEFAULT_TIMEOUT_S)).
 DEFAULT_TIMEOUT_S = 5.0
 

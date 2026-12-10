@@ -13,7 +13,7 @@ from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.bundle import BundleMissing, check_bundle
-from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.contract import ACTOR, Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 from gavel.tools.registry import DuplicateVisibleTool
@@ -95,7 +95,7 @@ class ModelPathMixin:
             events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
         for kind, payload, blobs in events:
             self.log.append(
-                kind, payload, actor="harness", on_behalf_of=self.principal.user, mode=self._event_mode, blobs=blobs
+                kind, payload, actor=ACTOR, on_behalf_of=self.principal.user, mode=self._event_mode, blobs=blobs
             )
         try:
             self.registry.check_unique()
@@ -119,7 +119,7 @@ class ModelPathMixin:
     def _load_recorded_servers(self) -> None:
         """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""
         for change in self.tool_lists.startup({s.name for s in self.servers}):
-            self.registry.set_definitions(change.server, change.definitions, impl=change.impl or "local")
+            self.registry.set_definitions(change.server, change.definitions, impl=change.impl)
 
     async def input(self, task: str) -> str:
         await self._gate_or_halt(Hook.INPUT, attrs={"task": task})

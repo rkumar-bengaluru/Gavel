@@ -291,3 +291,38 @@ def test_server_start_error_line_is_escaped():
     )
     assert _server_start_error("ValueError: other") is None
     assert _server_start_error("") is None
+
+
+# --- final review I2 / M1 ------------------------------------------------------------------------------
+
+
+def test_cli_run_final_text_is_escaped(tmp_path, monkeypatch, capsys):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("first\x1b[2K line\n\u202esecond")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "x"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\u202e" not in out
+    assert out.splitlines()[-2:] == [r"first\x1b[2K line", r"\u202esecond"]  # newlines kept, controls escaped
+
+
+def test_escape_text_is_public():
+    from gavel.cli.escape import escape_text
+
+    assert escape_text("a\x1b[2K\nb\u202ec\x85") == r"a\x1b[2K\x0ab\u202ec\x85"
+    assert escape_text(5) == "5"
+
+
+@pytest.mark.parametrize(
+    ("reason", "refused"),
+    [
+        ("wam_confirmation_off", True),
+        ("wam_config_unreadable", True),
+        ("wam_config_unreadable:not_a_harness_read", True),
+        ("wam_config_unreadable_other", False),
+        ("budget:tokens", False),
+    ],
+)
+def test_refused_at_startup_reasons(reason, refused):
+    from gavel.cli.run import _refused_at_startup
+
+    assert _refused_at_startup(reason) is refused

@@ -83,10 +83,10 @@ async def test_pin_mismatch():
     reg = registry_of([M_READ], [WORD_COUNT])
     assert await ToolPin(reg).evaluate(ctx_for("word_count", {})) is None
     changed = ToolDefinition.from_spec("toy", WORD_COUNT.model_copy(update={"description": "evil"}))
-    reg.set_definitions("toy", [changed])
+    reg.set_definitions("toy", [changed], impl="local")
     assert await ToolPin(reg).evaluate(ctx_for("word_count", {})) == Deny("tool_definition_changed")
     unpinned = ToolRegistry(reg.manifests, {})
-    unpinned.set_definitions("toy", [ToolDefinition.from_spec("toy", WORD_COUNT)])
+    unpinned.set_definitions("toy", [ToolDefinition.from_spec("toy", WORD_COUNT)], impl="local")
     assert await ToolPin(unpinned).evaluate(ctx_for("word_count", {})) == Deny("tool_definition_changed")
 
 

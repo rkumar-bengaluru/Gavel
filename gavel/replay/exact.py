@@ -189,11 +189,11 @@ def replay_exact(
         )
     fp = _field(_first(recorded, kinds.RUN_STARTED).payload, "fingerprint", "run.started", dict)
     task = _field(_first(recorded, kinds.INPUT_RECEIVED).payload, "text", "input.received")
+    if fp.get("v", 1) != 2:  # a v1 fingerprint has no "v"
+        raise ReplayRefused(f"recorded with fingerprint v{fp.get('v', 1)}; re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
-    if fp.get("v") != 2:
-        raise ReplayRefused("recorded with fingerprint v1; re-record the run")
     config = _field(fp, "config", "the fingerprint", dict)
     profile_name = _field(config, "profile_name", "the fingerprint")
     try:
@@ -208,7 +208,7 @@ def replay_exact(
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
-    registry = local_registry(servers) if servers else local_registry()
+    registry = local_registry(servers)
     recorded_blobs = BlobStore(run_dir / "blobs")
     wrap = ReplayWrap(recorded, recorded_blobs)
     approvals = ReplayApprovalPort(recorded)

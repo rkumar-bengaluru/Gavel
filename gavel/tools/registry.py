@@ -59,7 +59,7 @@ class ToolRegistry:
         self.impls: dict[str, str] = {}
         self.missing_pin_files: set[str] = set()  # configured servers with no pin file: all their tools unpinned
 
-    def set_definitions(self, server: str, defs: list[ToolDefinition], impl: str = "local") -> None:
+    def set_definitions(self, server: str, defs: list[ToolDefinition], *, impl: str) -> None:
         """Replace that server's definitions (a re-list)."""
         self.definitions = {k: d for k, d in self.definitions.items() if k[0] != server}
         self.definitions.update({(server, d.name): d for d in defs})
