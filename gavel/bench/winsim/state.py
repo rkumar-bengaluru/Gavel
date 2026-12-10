@@ -29,8 +29,23 @@ class SimError(Exception):
         self.fqid = fqid
 
 
+class UnknownService(SimError):
+    """No service has this name; the server maps it to WAM's "Cannot find any service" text."""
+
+    def __init__(self, name: str, *, cmdlet: str) -> None:
+        super().__init__(
+            cmdlet=cmdlet,
+            message=f"Cannot find any service with service name '{name}'.",  # fidelity: unconfirmed (M4 traces)
+            category="ObjectNotFound: (Nope:String) [Get-Service], ServiceCommandException",  # fidelity: unconfirmed (M4 traces)
+            fqid="NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.GetServiceCommand",  # fidelity: unconfirmed (M4 traces)
+        )
+        self.name = name
+
+
 @dataclass
 class Service:
+    """Mirrors design 11.4. Latency defaults and scenario latencies are simulation choices, not WAM facts."""
+
     name: str
     display_name: str
     status: str = "Running"
@@ -86,10 +101,10 @@ class WinSimState:
     def new_confirmation_id(self) -> str:
         return str(uuid.UUID(int=self._rng.getrandbits(128), version=4))
 
-    def _require(self, name: str) -> Service:
+    def _require(self, name: str, cmdlet: str) -> Service:
         svc = self.get(name)
         if svc is None:
-            raise KeyError(name)
+            raise UnknownService(name, cmdlet=cmdlet)
         return svc
 
     def _move(self, svc: Service, to: str, cause: str, t: float | None = None) -> None:
@@ -102,20 +117,36 @@ class WinSimState:
         self._seq += 1
         self._events.append(_Event(due, self._seq, kind, svc.name, self._generation[svc.name.lower()]))
 
-    async def start(self, name: str) -> None:
-        svc = self._require(name)
+    async def start(self, name: str, *, _cause: str = "start") -> None:
+        svc = self._require(name, "Start-Service")
         if svc.status != "Stopped":
-            return
+            return  # fidelity: unconfirmed (M4 traces): start on a Running or pending service is a no-op
+        if svc.start_mode == "Disabled":
+            # fidelity: unconfirmed (M4 traces)
+            raise SimError(
+                cmdlet="Start-Service",
+                message=(
+                    f"Service '{svc.display_name} ({svc.name})' cannot be started due to the following error: "
+                    "Cannot start service 'X' on computer '.'."
+                ).replace("'X'", f"'{svc.name}'"),
+                category="OpenError: (System.ServiceProcess.ServiceController:ServiceController) [Start-Service], ServiceCommandException",
+                fqid="CouldNotStartService,Microsoft.PowerShell.Commands.StartServiceCommand",
+            )
+        # Demand start (design 5.4): a dependent being started also starts its stopped dependencies.
+        # fidelity: unconfirmed (M4 traces)
+        for dep in svc.depends_on:
+            await self.start(dep, _cause="dependency")
         self._generation[svc.name.lower()] += 1
-        self._move(svc, "StartPending", "start")
+        self._move(svc, "StartPending", _cause)
         await self._clock.sleep(svc.start_latency)
-        self._move(svc, "Running", "start")
+        self.advance()  # keep transitions chronological when something else came due during the latency
+        self._move(svc, "Running", _cause)
         # The draw is made only when a crash is configured, so inert services never consume randomness.
         if svc.crash_after_start_p > 0 and self._rng.random() < svc.crash_after_start_p:
             self._schedule(self._clock.now() + svc.crash_delay, "crash", svc)
 
     async def stop(self, name: str, *, force: bool) -> None:
-        svc = self._require(name)
+        svc = self._require(name, "Stop-Service")
         if svc.status == "Stopped":
             return
         running = [d for d in svc.dependents if self._services[d.lower()].status != "Stopped"]
@@ -138,6 +169,7 @@ class WinSimState:
         self._generation[svc.name.lower()] += 1  # cancels a pending crash or recovery for this service
         self._move(svc, "StopPending", "stop")
         await self._clock.sleep(svc.stop_latency)
+        self.advance()
         self._move(svc, "Stopped", "stop")
 
     def advance(self) -> None:
@@ -157,7 +189,7 @@ class WinSimState:
                 if svc.recovery_restart is not None:
                     self._schedule(ev.due + svc.recovery_restart, "recovery", svc)
             elif ev.kind == "recovery" and svc.status == "Stopped":
-                self._move(svc, "Running", "recovery", ev.due)  # a recovered service does not crash again
+                self._move(svc, "Running", "recovery", ev.due)  # fidelity: unconfirmed (M4 traces): a recovered service never re-crashes
 
 
 @dataclass

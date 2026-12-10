@@ -1,3 +1,4 @@
+# Latencies (1-2 s) are simulation choices, not WAM facts. fidelity: unconfirmed (M4 traces)
 services:
   - name: Spooler
     display_name: "Druckwarteschlange für café"

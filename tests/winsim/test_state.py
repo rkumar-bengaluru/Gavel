@@ -156,3 +156,57 @@ def test_clocks():
     asyncio.run(c.sleep(2.5))
     assert c.now() == 2.5
     asyncio.run(RealClock(0).sleep(100))  # time_scale 0 is instant
+
+
+def test_start_auto_starts_stopped_dependencies_first():
+    _, sc = _load()
+    st = sc.state
+    asyncio.run(st.stop("Spooler", force=True))
+    n = len(st.transitions)
+    asyncio.run(st.start("Fax"))
+    assert st.get("Spooler").status == "Running" and st.get("Fax").status == "Running"
+    new = [(t["service"], t["to"], t["cause"]) for t in st.transitions[n:]]
+    assert new == [
+        ("Spooler", "StartPending", "dependency"),
+        ("Spooler", "Running", "dependency"),
+        ("Fax", "StartPending", "start"),
+        ("Fax", "Running", "start"),
+    ]
+
+
+def test_start_dependencies_recursive_and_disabled_fails():
+    svcs = [
+        Service(name="A", display_name="A", status="Stopped"),
+        Service(name="B", display_name="B", status="Stopped", depends_on=["A"]),
+        Service(name="C", display_name="C", status="Stopped", depends_on=["b"]),
+        Service(name="D", display_name="D", status="Stopped", start_mode="Disabled"),
+        Service(name="E", display_name="E", status="Stopped", depends_on=["D"]),
+    ]
+    st = WinSimState(svcs, clock=ManualClock(), seed=0)
+    asyncio.run(st.start("C"))
+    assert [t["service"] for t in st.transitions if t["to"] == "Running"] == ["A", "B", "C"]
+    with pytest.raises(SimError) as ei:
+        asyncio.run(st.start("E"))
+    assert ei.value.cmdlet == "Start-Service" and "D" in ei.value.message
+    assert st.get("E").status == "Stopped"
+
+
+def test_crash_due_mid_stop_is_recorded_in_order():
+    svcs = [
+        Service(name="A", display_name="A", status="Stopped", crash_after_start_p=1.0, crash_delay=1.0),
+        Service(name="B", display_name="B", stop_latency=3.0),
+    ]
+    st = WinSimState(svcs, clock=ManualClock(), seed=0)
+    asyncio.run(st.start("A"))
+    asyncio.run(st.stop("B", force=False))
+    ts = [t["t"] for t in st.transitions]
+    assert ts == sorted(ts)
+    assert [(t["service"], t["to"]) for t in st.transitions][-2:] == [("A", "Stopped"), ("B", "Stopped")]
+
+
+def test_unknown_service_raises_sim_error_with_name():
+    _, sc = _load()
+    for call in (lambda: sc.state.start("Nope"), lambda: sc.state.stop("Nope", force=False)):
+        with pytest.raises(SimError) as ei:
+            asyncio.run(call())
+        assert ei.value.name == "Nope"
