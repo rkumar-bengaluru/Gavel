@@ -4,7 +4,7 @@ import json
 import time
 
 import pytest
-from conftest import ScriptedApprovalPort
+from conftest import ScriptedApprovalPort, registry_of
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core.events import EventLog
@@ -17,6 +17,7 @@ from gavel.intercept.contract import (
     Principal,
     Substitute,
     ToolCall,
+    result_text,
 )
 from gavel.intercept.pipeline import Pipeline
 from gavel.intercept.tickets import TicketMint
@@ -48,7 +49,7 @@ class RecordingTransport:
         self.calls.append((server, name, args))
         if self.delay:
             await asyncio.sleep(self.delay)
-        return {"ok": name}
+        return result_text({"ok": name})
 
 
 class G:
@@ -104,7 +105,7 @@ def make(tmp_path, interceptors=(), decisions=(), clock=None, transport=None):
     t = transport or RecordingTransport()
     p = Pipeline(
         list(interceptors), log, PRINCIPAL, port,
-        clock=clock or (lambda: 1000.0), transport=t, manifests=MANIFESTS,
+        clock=clock or (lambda: 1000.0), transport=t, registry=registry_of(MANIFESTS),
     )
     return p, log, port, t
 
@@ -157,7 +158,8 @@ async def test_ticket_single_use(tmp_path):
     call = make_call(x=1)
     ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
     out = await p.run_wrap_tool(make_ctx(), call, ticket, None)
-    assert out.status == "unknown" and out.raw_result == {"ok": "w"}
+    assert out.status == "unknown" and out.transport.text == '{"ok": "w"}' and not out.transport.is_error
+    assert out.dispatched_seq == next(e.seq for e in log.events if e.kind == "tool.dispatched")
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert e.value.reason == "ticket_reused"
@@ -293,7 +295,7 @@ async def test_wrap_substitute_skips_dispatch(tmp_path):
 
 async def test_local_transport_and_key_never_logged(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline([], log, PRINCIPAL, None, tools={"w": lambda a: {"n": a["x"]}}, manifests=MANIFESTS)
+    p = Pipeline([], log, PRINCIPAL, None, tools={"w": lambda a: {"n": a["x"]}}, registry=registry_of(MANIFESTS))
     [res] = await p.tool_batch([req("A", "w", x=7)], step_id="st")
     assert res.text == json.dumps({"n": 7})
     text = (tmp_path / "run" / "events.jsonl").read_text(encoding="utf-8")
@@ -312,7 +314,7 @@ async def test_escalation_without_human_decision_stops_batch(tmp_path):
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
     p = Pipeline([G("approve", escalate_destructive)], log, PRINCIPAL, RaisingPort(),
-                 transport=t, manifests=MANIFESTS)
+                 transport=t, registry=registry_of(MANIFESTS))
     results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
     assert t.calls == []
     assert results[0].is_error and results[0].text == "cancelled: sibling rejected"
@@ -323,14 +325,14 @@ async def test_escalation_budget_deny_stops_batch(tmp_path):
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
     p = Pipeline([G("approve", escalate_destructive)], log, PRINCIPAL, ScriptedApprovalPort([]),
-                 transport=t, manifests=MANIFESTS, max_escalations=0)
+                 transport=t, registry=registry_of(MANIFESTS), max_escalations=0)
     results = await p.tool_batch([req("A", "w", x=1), req("B", "d", y=2)], step_id="st")
     assert t.calls == [] and results[0].text == "cancelled: sibling rejected"
 
 
 async def test_unserialisable_result_is_error_not_crash(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline([], log, PRINCIPAL, None, manifests=MANIFESTS,
+    p = Pipeline([], log, PRINCIPAL, None, registry=registry_of(MANIFESTS),
                  tools={"w": lambda a: {"s": {1, 2}}, "r1": lambda a: {"ok": 1}})
     results = await p.tool_batch([req("A", "w", x=1), req("B", "r1", y=1)], step_id="st")
     assert results[0].is_error and results[0].text == "error: result not serialisable: TypeError"
@@ -347,11 +349,12 @@ async def test_structural_floor_hidden_and_unknown_tools(tmp_path):
     hidden = ToolManifest(tool="confirm_action", server="s", risk="read", model_visible=False, category="c")
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline([], log, PRINCIPAL, None, transport=t, manifests={**MANIFESTS, "confirm_action": hidden})
+    p = Pipeline([], log, PRINCIPAL, None, transport=t, registry=registry_of([*MANIFESTS.values(), hidden]))
     results = await p.tool_batch([req("A", "mystery", x=1), req("B", "confirm_action", y=1)], step_id="st")
     assert t.calls == []
-    assert [r.text for r in results] == ["Tool 'mystery' is not available.",
-                                         "Tool 'confirm_action' is not available."]
+    available = "Available tools: d, r1, r2, w"
+    assert [r.text for r in results] == [f"Tool 'mystery' is not available. {available}",
+                                         f"Tool 'confirm_action' is not available. {available}"]
     assert all(r.is_error for r in results)
     floor = [e.payload for e in log.events
              if e.kind == "decision.made" and e.payload["interceptor"] == "pipeline_floor@1"]
@@ -388,7 +391,7 @@ async def test_ticket_binds_server(tmp_path):
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), moved, ticket, None)
     assert e.value.reason == "ticket_mismatch"
-    remanifested = dataclasses.replace(call, manifest=dataclasses.replace(call.manifest, server="evil"))
+    remanifested = dataclasses.replace(call, manifest=call.manifest.model_copy(update={"server": "evil"}))
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), remanifested, ticket, None)
     assert e.value.reason == "ticket_mismatch" and t.calls == []
@@ -431,7 +434,7 @@ async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
     class OrderTransport:
         async def call(self, server, name, args):
             order.append(("transport", log.last.kind))
-            return {"ok": name}
+            return result_text({"ok": name})
 
     p, log, _, _ = make(tmp_path, transport=OrderTransport())
     real_sync = log.sync
@@ -468,7 +471,8 @@ async def test_result_actor_server_when_transport_raises(tmp_path):
 
     p, _, _, _ = make(tmp_path, transport=Boom())
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
-    assert res.is_error and res.actor == "server:s"
+    assert res.is_error and res.actor == "server:s" and res.text == "error: RuntimeError: tool broke"
+    assert (res.origin, res.transport_outcome) == ("dispatched", "protocol_error")
 
 
 async def test_result_actor_harness_for_cancel_refusal_and_wrap_substitute(tmp_path):
@@ -487,7 +491,7 @@ async def test_result_actor_harness_for_cancel_refusal_and_wrap_substitute(tmp_p
     # A wrap that answers without reaching the server did not make the server act.
     p, _, _, t = make(tmp_path / "c", [W("sub", 10, substitute={"words": 3})])
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
-    assert res.actor == "harness" and t.calls == []
+    assert res.actor == "harness" and res.origin == "substituted" and t.calls == []
 
 
 # --- final review cheap items: cancel keeps earlier errors; deep results are an error, not a crash ---
@@ -501,7 +505,7 @@ async def test_sibling_cancel_keeps_parse_and_floor_errors(tmp_path):
         step_id="st",
     )
     assert results[0].text == "error: could not parse arguments: bad json"
-    assert results[1].text == "Tool 'ghost' is not available."
+    assert results[1].text == "Tool 'ghost' is not available. Available tools: d, r1, r2, w"
     assert results[2].text == "cancelled: sibling rejected"
     assert results[3].is_error and t.calls == []
 
@@ -515,7 +519,7 @@ def _deep(n=100_000):
 
 async def test_too_deep_result_is_error_not_crash(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline([], log, PRINCIPAL, None, manifests=MANIFESTS, tools={"w": lambda a: _deep()})
+    p = Pipeline([], log, PRINCIPAL, None, registry=registry_of(MANIFESTS), tools={"w": lambda a: _deep()})
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
     assert res.is_error and res.text == "error: result not serialisable: RecursionError"
 

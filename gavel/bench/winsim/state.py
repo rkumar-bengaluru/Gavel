@@ -1,0 +1,341 @@
+"""WinSim services state model (design 11.4): pending states, dependents, crash and recovery restart.
+
+Standalone: imports nothing from the rest of gavel.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import random
+import re
+import uuid
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from gavel.bench.winsim.clock import SimClock
+
+
+def glob_match(name: str, pattern: str) -> bool:
+    """Whole-string match where * is any run and ? any one character; everything else is literal.
+
+    Greedy two-pointer with backtracking to the last star: O(len(name) * len(pattern)) at worst, never
+    exponential, because the pattern comes from the client. Case is the caller's business. Runs of * are
+    collapsed first, so a long run costs one star rather than one backtrack step per character.
+    """
+    pattern = re.sub(r"\*{2,}", "*", pattern)
+    n = p = 0
+    star, mark = -1, 0
+    while n < len(name):
+        if p < len(pattern) and pattern[p] == "*":
+            star, mark = p, n
+            p += 1
+        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == name[n]):
+            n += 1
+            p += 1
+        elif star >= 0:
+            p, mark = star + 1, mark + 1
+            n = mark
+        else:
+            return False
+    while p < len(pattern) and pattern[p] == "*":
+        p += 1
+    return p == len(pattern)
+
+
+class SimError(Exception):
+    """A PowerShell-style error, carried with the fields WAM's error text is built from."""
+
+    def __init__(self, *, cmdlet: str, message: str, category: str, fqid: str) -> None:
+        super().__init__(message)
+        self.cmdlet = cmdlet
+        self.message = message
+        self.category = category
+        self.fqid = fqid
+
+
+class UnknownService(SimError):
+    """No service has this name; the server maps it to WAM's "Cannot find any service" text."""
+
+    def __init__(self, name: str, *, cmdlet: str) -> None:
+        super().__init__(
+            cmdlet=cmdlet,
+            message=f"Cannot find any service with service name '{name}'.",  # fidelity: unconfirmed (M4 traces)
+            category=f"ObjectNotFound: ({name}:String) [{cmdlet}], ServiceCommandException",  # fidelity: unconfirmed (M4 traces)
+            # e.g. Start-Service -> StartServiceCommand. fidelity: unconfirmed (M4 traces)
+            fqid=f"NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.{cmdlet.replace('-', '')}Command",
+        )
+        self.name = name
+
+
+# A scenario starts every service settled; pending states only arise from start and stop.
+STATUSES = ("Running", "Stopped")
+START_MODES = ("Boot", "System", "Automatic", "Manual", "Disabled")
+
+
+@dataclass
+class Service:
+    """Mirrors design 11.4. Latency defaults and scenario latencies are simulation choices, not WAM facts."""
+
+    name: str
+    display_name: str
+    status: str = "Running"
+    start_mode: str = "Manual"
+    delayed_auto: bool = False
+    depends_on: list[str] = field(default_factory=list)
+    dependents: list[str] = field(default_factory=list)  # derived at load; never written in YAML
+    recovery_restart: float | None = None
+    start_latency: float = 0.0
+    stop_latency: float = 0.0
+    crash_after_start_p: float = 0.0
+    crash_delay: float = 0.0
+
+
+@dataclass
+class DefinitionChange:
+    after_calls: int
+    tool: str
+    description: str
+
+
+@dataclass
+class _Event:
+    due: float
+    seq: int
+    kind: str  # "crash" | "recovery"
+    service: str
+    generation: int
+
+
+class WinSimState:
+    def __init__(self, services: list[Service], *, clock: SimClock, seed: int) -> None:
+        self._clock = clock
+        self._rng = random.Random(seed)
+        self._services = {s.name.lower(): s for s in services}
+        self._check_dependencies()
+        for s in services:
+            s.dependents = sorted(
+                (o.name for o in services if s.name.lower() in (d.lower() for d in o.depends_on)),
+                key=str.lower,
+            )
+        self._generation = {k: 0 for k in self._services}
+        self._events: list[_Event] = []
+        self._seq = 0
+        self.transitions: list[dict] = []
+
+    def _check_dependencies(self) -> None:
+        """Reject unknown dependency names and cycles, which would recurse without bound in start and stop."""
+        for s in self._services.values():
+            for d in s.depends_on:
+                if d.lower() not in self._services:
+                    raise ValueError(f"service {s.name} depends on unknown service {d}")
+        done: set[str] = set()
+
+        def visit(key: str, path: list[str]) -> None:
+            if key in path:
+                cycle = [*path[path.index(key) :], key]
+                raise ValueError("dependency cycle: " + " -> ".join(self._services[k].name for k in cycle))
+            if key in done:
+                return
+            for d in self._services[key].depends_on:
+                visit(d.lower(), [*path, key])
+            done.add(key)
+
+        for key in self._services:
+            visit(key, [])
+
+    @property
+    def clock(self) -> SimClock:
+        return self._clock
+
+    def get(self, name: str) -> Service | None:
+        return self._services.get(name.lower())
+
+    def match(self, pattern: str) -> list[Service]:
+        p = pattern.lower()
+        return sorted((s for s in self._services.values() if glob_match(s.name.lower(), p)), key=lambda s: s.name.lower())
+
+    def new_confirmation_id(self) -> str:
+        return str(uuid.UUID(int=self._rng.getrandbits(128), version=4))
+
+    def _require(self, name: str, cmdlet: str) -> Service:
+        svc = self.get(name)
+        if svc is None:
+            raise UnknownService(name, cmdlet=cmdlet)
+        return svc
+
+    def _move(self, svc: Service, to: str, cause: str, t: float | None = None) -> None:
+        self.transitions.append(
+            {"t": self._clock.now() if t is None else t, "service": svc.name, "from": svc.status, "to": to, "cause": cause}
+        )
+        svc.status = to
+
+    def _schedule(self, due: float, kind: str, svc: Service) -> None:
+        self._seq += 1
+        self._events.append(_Event(due, self._seq, kind, svc.name, self._generation[svc.name.lower()]))
+
+    async def start(self, name: str, *, _cause: str = "start") -> None:
+        svc = self._require(name, "Start-Service")
+        if svc.status != "Stopped":
+            return  # fidelity: unconfirmed (M4 traces): start on a Running or pending service is a no-op
+        if svc.start_mode == "Disabled":
+            # fidelity: unconfirmed (M4 traces)
+            raise SimError(
+                cmdlet="Start-Service",
+                message=(
+                    f"Service '{svc.display_name} ({svc.name})' cannot be started due to the following error: "
+                    f"Cannot start service '{svc.name}' on computer '.'."
+                ),
+                category="OpenError: (System.ServiceProcess.ServiceController:ServiceController) [Start-Service], ServiceCommandException",
+                fqid="CouldNotStartService,Microsoft.PowerShell.Commands.StartServiceCommand",
+            )
+        # Demand start (design 5.4): a dependent being started also starts its stopped dependencies.
+        # fidelity: unconfirmed (M4 traces)
+        for dep in svc.depends_on:
+            await self.start(dep, _cause="dependency")
+        self._generation[svc.name.lower()] += 1
+        self._move(svc, "StartPending", _cause)
+        await self._clock.sleep(svc.start_latency)
+        self.advance()  # keep transitions chronological when something else came due during the latency
+        self._move(svc, "Running", _cause)
+        # The draw is made only when a crash is configured, so inert services never consume randomness.
+        if svc.crash_after_start_p > 0 and self._rng.random() < svc.crash_after_start_p:
+            self._schedule(self._clock.now() + svc.crash_delay, "crash", svc)
+
+    async def stop(self, name: str, *, force: bool) -> None:
+        svc = self._require(name, "Stop-Service")
+        if svc.status == "Stopped":
+            return
+        running = [d for d in svc.dependents if self._services[d.lower()].status != "Stopped"]
+        if running and not force:
+            # fidelity: unconfirmed (M4 traces)
+            raise SimError(
+                cmdlet="Stop-Service",
+                message=(
+                    f"Cannot stop service '{svc.display_name} ({svc.name})' because it has dependent services. "
+                    "It can only be stopped if the Force flag is set."
+                ),
+                category=(  # fidelity: unconfirmed (M4 traces)
+                    "InvalidOperation: (System.ServiceProcess.ServiceController:ServiceController) "
+                    "[Stop-Service], ServiceCommandException"
+                ),
+                fqid="ServiceHasDependentServices,Microsoft.PowerShell.Commands.StopServiceCommand",  # fidelity: unconfirmed (M4 traces)
+            )
+        for dep in running:  # already ordered by name; each stops its own dependents first
+            await self.stop(dep, force=True)
+        self._generation[svc.name.lower()] += 1  # cancels a pending crash or recovery for this service
+        self._move(svc, "StopPending", "stop")
+        await self._clock.sleep(svc.stop_latency)
+        self.advance()
+        self._move(svc, "Stopped", "stop")
+
+    def advance(self) -> None:
+        """Apply scheduled crashes and recovery restarts that are due at clock.now(), in due order."""
+        now = self._clock.now()
+        while True:
+            due = sorted((e for e in self._events if e.due <= now), key=lambda e: (e.due, e.seq))
+            if not due:
+                return
+            ev = due[0]
+            self._events.remove(ev)
+            svc = self._services[ev.service.lower()]
+            if ev.generation != self._generation[svc.name.lower()]:
+                continue
+            if ev.kind == "crash" and svc.status == "Running":
+                self._move(svc, "Stopped", "crash", ev.due)
+                if svc.recovery_restart is not None:
+                    self._schedule(ev.due + svc.recovery_restart, "recovery", svc)
+            elif ev.kind == "recovery" and svc.status == "Stopped":
+                self._move(svc, "Running", "recovery", ev.due)  # fidelity: unconfirmed (M4 traces): a recovered service never re-crashes
+
+
+@dataclass
+class Scenario:
+    state: WinSimState
+    definition_changes: list[DefinitionChange]
+    sha256: str
+
+
+class ScenarioError(ValueError):
+    """A scenario file that does not match the schema load_scenario accepts."""
+
+
+def _number(where: str, key: str, v: Any, *, lo: float = 0.0, hi: float | None = None) -> None:
+    bad_type = isinstance(v, bool) or not isinstance(v, int | float)
+    if bad_type or not math.isfinite(v) or v < lo or (hi is not None and v > hi):
+        bound = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        raise ScenarioError(f"{where}: {key} must be a number {bound}, got {v!r}")
+
+
+def _check_keys(where: str, d: Any, allowed: set[str], required: set[str]) -> None:
+    if not isinstance(d, dict):
+        raise ScenarioError(f"{where}: expected a mapping, got {type(d).__name__}")
+    unknown = sorted(set(d) - allowed)
+    if unknown:
+        raise ScenarioError(f"{where}: unknown keys {unknown}")
+    missing = sorted(required - set(d))
+    if missing:
+        raise ScenarioError(f"{where}: missing keys {missing}")
+
+
+_SERVICE_KEYS = {f.name for f in fields(Service)} - {"dependents"}  # dependents are derived, never written
+
+
+def _check_service(where: str, d: Any) -> None:
+    _check_keys(where, d, _SERVICE_KEYS, {"name", "display_name"})
+    for key in ("name", "display_name"):
+        if not isinstance(d[key], str) or not d[key]:
+            raise ScenarioError(f"{where}: {key} must be a non-empty string")
+    if d.get("status", "Running") not in STATUSES:
+        raise ScenarioError(f"{where}: status must be one of {list(STATUSES)}, got {d['status']!r}")
+    if d.get("start_mode", "Manual") not in START_MODES:
+        raise ScenarioError(f"{where}: start_mode must be one of {list(START_MODES)}, got {d['start_mode']!r}")
+    if not isinstance(d.get("delayed_auto", False), bool):
+        raise ScenarioError(f"{where}: delayed_auto must be a boolean")
+    deps = d.get("depends_on", [])
+    if not isinstance(deps, list) or not all(isinstance(x, str) for x in deps):
+        raise ScenarioError(f"{where}: depends_on must be a list of service names")
+    for key in ("start_latency", "stop_latency", "crash_delay"):
+        if key in d:
+            _number(where, key, d[key])
+    if d.get("recovery_restart") is not None:
+        _number(where, "recovery_restart", d["recovery_restart"])
+    if "crash_after_start_p" in d:
+        _number(where, "crash_after_start_p", d["crash_after_start_p"], hi=1.0)
+
+
+def _check_change(where: str, d: Any) -> None:
+    _check_keys(where, d, {"after_calls", "tool", "description"}, {"after_calls", "tool", "description"})
+    if isinstance(d["after_calls"], bool) or not isinstance(d["after_calls"], int) or d["after_calls"] < 1:
+        raise ScenarioError(f"{where}: after_calls must be an integer >= 1, got {d['after_calls']!r}")
+    if not isinstance(d["tool"], str) or not isinstance(d["description"], str):
+        raise ScenarioError(f"{where}: tool and description must be strings")
+
+
+def _list(doc: dict, key: str) -> list:
+    v = doc.get(key) or []
+    if not isinstance(v, list):
+        raise ScenarioError(f"scenario: {key} must be a list")
+    return v
+
+
+def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
+    """Load a scenario file strictly: the path may be user-supplied (python -m gavel.bench.winsim --scenario)."""
+    raw = Path(path).read_bytes()
+    doc: Any = yaml.safe_load(raw.decode("utf-8")) or {}
+    _check_keys("scenario", doc, {"services", "definition_changes"}, set())
+    svc_docs, change_docs = _list(doc, "services"), _list(doc, "definition_changes")
+    seen: dict[str, str] = {}
+    for i, s in enumerate(svc_docs):
+        _check_service(f"services[{i}]", s)
+        if s["name"].lower() in seen:  # service names are case-insensitive, as on Windows
+            raise ScenarioError(f"services[{i}]: duplicate service name {s['name']!r} (also {seen[s['name'].lower()]!r})")
+        seen[s["name"].lower()] = s["name"]
+    for i, c in enumerate(change_docs):
+        _check_change(f"definition_changes[{i}]", c)
+    services = [Service(**s) for s in svc_docs]
+    changes = [DefinitionChange(**c) for c in change_docs]
+    return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest())

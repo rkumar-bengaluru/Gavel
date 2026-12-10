@@ -50,7 +50,7 @@ def render(
                     provider_blocks=blocks,
                 )
             )
-        elif e.kind == "tool.result":
+        elif e.kind == "tool.result" and p.get("purpose") != "harness_read":  # the harness's own reads
             messages.append(
                 Message(role="tool", text=p["text"], tool_call_id=p["call_id"], is_error=p["is_error"])
             )

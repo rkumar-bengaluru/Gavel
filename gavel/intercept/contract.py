@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from gavel.core.canon import sha256_hex
+from gavel.core.ports import TransportOutcome
 
 if TYPE_CHECKING:
-    from gavel.core.events import Event, EventLog
+    from gavel.core.events import Event
+    from gavel.intercept.history import HistoryView
     from gavel.models.base import ToolCallReq
     from gavel.tools.manifest import ToolManifest
 
+
+# The actor of every event the harness itself writes (batch, dispatch, model path and pipeline import it).
+ACTOR = "harness"
 
 # Interceptors without a timeout_s attribute use this (pipeline: getattr(i, "timeout_s", DEFAULT_TIMEOUT_S)).
 DEFAULT_TIMEOUT_S = 5.0
@@ -215,8 +221,32 @@ class InterceptContext:
     preview: dict | None = None
     snapshot_ref: str | None = None
     findings: tuple[Finding, ...] = ()
-    history: EventLog | None = None
+    history: HistoryView | None = None
     attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class TransportResult:
+    """What a transport returned for one tool call. timeout, server_exited and protocol_error all mean the
+    call may have left the process with no ack: M3b's ledger maps each to outcome unknown (design 6.8, R8)."""
+
+    text: str
+    is_error: bool
+    raw: dict
+    outcome: TransportOutcome = "returned"
+
+
+# A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.
+_SERIALISE_ERRORS = (TypeError, ValueError, RecursionError)
+
+
+def result_text(x: Any) -> TransportResult:
+    """The one serialisation of an in-process result (a local tool's return value, a Substitute)."""
+    try:
+        text = json.dumps(x, ensure_ascii=False)
+    except _SERIALISE_ERRORS as exc:
+        return TransportResult(f"error: result not serialisable: {type(exc).__name__}", True, {})
+    return TransportResult(text, False, x if isinstance(x, dict) else {})
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +257,9 @@ class ToolOutcome:
     finding: Finding | None = None
     rolled_back: bool = False
     rollback_verified: bool | None = None
+    # The innermost layer sets both; a wrap that substitutes sets its own transport and no dispatched_seq.
+    transport: TransportResult | None = None
+    dispatched_seq: int | None = None
 
 
 class Interceptor(Protocol):
@@ -257,3 +290,11 @@ class Wrap(Interceptor, Protocol):
 @runtime_checkable
 class Observer(Interceptor, Protocol):
     async def on_event(self, event: Event) -> None: ...
+
+
+class DispatchRefused(Exception):
+    """The Dispatcher refused a ticket (defined here so batch.py can catch it without importing gavel.mcp)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason

@@ -11,7 +11,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response
+from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response, registry_of
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -24,7 +24,7 @@ from gavel.intercept.contract import Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq, ToolSpec
 from gavel.models.profiles import load_profile
-from gavel.tools import MANIFESTS, TOOLS
+from gavel.tools import TOOLS, local_registry
 from gavel.tools.manifest import ToolManifest
 
 HIDDEN = ("confirm_action", "cancel_action", "config_reload")
@@ -56,7 +56,9 @@ turns_st = st.lists(st.lists(call_st, min_size=1, max_size=3), min_size=1, max_s
 
 
 async def _run(turns, run_dir: Path):
-    manifests = {**MANIFESTS, **HIDDEN_MANIFESTS}
+    registry = registry_of(
+        [*local_registry().manifests.values(), *HIDDEN_MANIFESTS.values()], [WORD_COUNT_SPEC, *HIDDEN_SPECS]
+    )
     budgets = Budgets(tokens=10**9)
     state = BudgetState()
     log = EventLog.create(run_dir)
@@ -67,18 +69,17 @@ async def _run(turns, run_dir: Path):
     ] + [make_response(text="done")]
     adapter = FakeAdapter(PROFILE, script)
     pipeline = Pipeline(
-        required_interceptors(manifests, [WORD_COUNT_SPEC, *HIDDEN_SPECS], budgets, state),
+        required_interceptors(registry, budgets, state),
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 50),
         transport=transport,
-        manifests=manifests,
-        specs=[WORD_COUNT_SPEC],
+        registry=registry,
         adapter=adapter,
     )
     try:
         result = await run(
-            "do it", profile=PROFILE, model=pipeline, tools=pipeline, log=log, principal="tester",
+            "do it", profile=PROFILE, port=pipeline, log=log, principal="tester",
             budgets=budgets, budget_state=state,
         )
     finally:
@@ -103,3 +104,68 @@ def test_hidden_tools_never_reach_the_transport(turns):
         r = results[f"s{k}c{i}"]
         assert r["is_error"] is True
         assert "is not available" in r["text"], r["text"]
+
+
+# --- over MCP (Task 15): WinSim as windows-admin-mcp, with the shipped manifests and pins -----------------
+
+WAM = "windows-admin-mcp"
+WAM_HIDDEN = ("confirm_action", "cancel_action", "config_reload", "config_get", "pending_actions", "audit_query")
+wam_call_st = st.tuples(st.sampled_from(WAM_HIDDEN), st.dictionaries(st.text(max_size=8), json_value, max_size=4))
+wam_turns_st = st.lists(st.lists(wam_call_st, min_size=1, max_size=3), min_size=1, max_size=3)
+
+
+async def _run_wam(turns, run_dir: Path):
+    from gavel.bench.winsim.clock import ManualClock
+    from gavel.bench.winsim.server import build_server
+    from gavel.bench.winsim.state import load_scenario
+    from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec
+
+    server_calls: list[tuple[str, dict]] = []
+    server = build_server(
+        load_scenario(WINSIM_SCENARIO, clock=ManualClock(), seed=7),
+        on_call=lambda name, args: server_calls.append((name, args)),
+    )
+    spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
+                      inproc=server)
+    registry = local_registry([spec])  # the shipped manifests (every WAM tool here is hidden) and pin files
+    budgets = Budgets(tokens=10**9)
+    state = BudgetState()
+    log = EventLog.create(run_dir)
+    script = [
+        make_response(tool_calls=[ToolCallReq(id=f"s{k}c{i}", name=n, args=a) for i, (n, a) in enumerate(turn)])
+        for k, turn in enumerate(turns)
+    ] + [make_response(text="done")]
+    pipeline = Pipeline(
+        required_interceptors(registry, budgets, state),
+        log,
+        Principal(user="tester", host="h", elevation="standard", session_id="s"),
+        ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 50),
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        registry=registry,
+        servers=[spec],
+        adapter=FakeAdapter(PROFILE, script),
+    )
+    try:
+        result = await run(
+            "do it", profile=PROFILE, port=pipeline, log=log, principal="tester", budgets=budgets, budget_state=state,
+        )
+    finally:
+        log.close()
+    return result, log, server_calls
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(turns=wam_turns_st)
+def test_hidden_wam_tools_never_reach_winsim(turns):
+    with tempfile.TemporaryDirectory() as tmp:
+        result, log, server_calls = asyncio.run(_run_wam(turns, Path(tmp) / "run"))
+    assert result.status == "completed", log.events[-1].payload
+    assert server_calls == [("config_get", {})]  # Gavel's own startup read, and nothing the model asked for
+    dispatched = [e.payload for e in log.events if e.kind == "tool.dispatched"]
+    assert [(d["purpose"], d["tool"]) for d in dispatched] == [("harness_read", "config_get")]
+    results = {e.payload["call_id"]: e.payload for e in log.events if e.kind == "tool.result" and "call_id" in e.payload}
+    for k, turn in enumerate(turns):
+        for i, (name, _) in enumerate(turn):
+            r = results[f"s{k}c{i}"]
+            assert r["is_error"] is True and r["origin"] == "harness"
+            assert r["text"].startswith(f"Tool '{name}' is not available."), r["text"]

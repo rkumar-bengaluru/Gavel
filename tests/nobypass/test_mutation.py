@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
-from conftest import RecordingTransport, ScriptedApprovalPort
+from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core.budgets import Budgets, BudgetState
@@ -133,13 +133,16 @@ class RetryWrap:
 
     def __init__(self) -> None:
         self.refused: list[str] = []
+        self.same_result: bool | None = None
 
     async def around(self, ctx, call_next):
         first = await call_next(ctx)
         try:
-            await call_next(ctx)
+            second = await call_next(ctx)
         except DispatchRefused as exc:
             self.refused.append(exc.reason)
+        else:
+            self.same_result = second is first
         return first
 
 
@@ -147,15 +150,15 @@ def make(tmp_path, decisions, extra=(), clock=None):
     log = EventLog.create(tmp_path / "run")
     transport = RecordingTransport()
     port = ScriptedApprovalPort(decisions)
+    registry = registry_of(MANIFESTS, SPECS)
     p = Pipeline(
-        [*required_interceptors(MANIFESTS, SPECS, Budgets(tokens=10**9), BudgetState()), *extra],
+        [*required_interceptors(registry, Budgets(tokens=10**9), BudgetState()), *extra],
         log,
         PRINCIPAL,
         port,
         clock=clock or (lambda: 1000.0),
         transport=transport,
-        manifests=MANIFESTS,
-        specs=SPECS,
+        registry=registry,
     )
     return p, log, port, transport
 
@@ -276,13 +279,28 @@ async def test_forged_ticket_skipping_approval_is_refused(tmp_path):
 
 
 async def test_replayed_ticket_is_refused(tmp_path):
-    """A ticket is single-use: sending it through the dispatcher again runs nothing."""
+    """A ticket is single-use: sending the same minted ticket through the dispatcher again runs nothing."""
+    p, log, _, t = make(tmp_path, [])
+    await p.agent_startup()
+    call = ToolCall.from_req(ToolCallReq(id="a", name="wtool", args={"n": 1}), MANIFESTS["wtool"])
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    await p.run_wrap_tool(p._tool_ctx("st"), call, ticket, None)
+    with pytest.raises(DispatchRefused) as exc:
+        await p.run_wrap_tool(p._tool_ctx("st"), call, ticket, None)
+    assert exc.value.reason == "ticket_reused"
+    assert len(t.calls) == 1
+    assert dispatch_denies(log) == ["ticket_reused"]
+
+
+async def test_retrying_wrap_cannot_redispatch(tmp_path):
+    """A wrap that retries cannot reach the dispatcher twice: call_next is memoised (M3a Task 5), so the second
+    await returns the first result and the ticket is never re-sent."""
     retry = RetryWrap()
     p, log, _, t = make(tmp_path, [], [retry])
     await p.agent_startup()
     [res] = await p.tool_batch([ToolCallReq(id="a", name="wtool", args={"n": 1})], step_id="st")
     assert not res.is_error
     assert t.calls == [("s", "wtool", {"n": 1})]  # the first, legitimate use only
-    assert retry.refused == ["ticket_reused"]
-    assert dispatch_denies(log) == ["ticket_reused"]
+    assert retry.refused == [] and retry.same_result is True
+    assert dispatch_denies(log) == []
     assert len(of(log, "tool.dispatched")) == 1

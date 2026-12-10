@@ -32,12 +32,14 @@ def _git(args: list[str], cwd: Path) -> str | None:
     return result.stdout
 
 
-def collect_fingerprint(extra: dict[str, Any], *, repo_root: Path | None = None) -> dict[str, Any]:
-    """Return the config fingerprint, merging ``extra`` and adding ``fingerprint_hash``.
+def collect_fingerprint(config: dict[str, Any], *, repo_root: Path | None = None) -> dict[str, Any]:
+    """Return ``{"v": 2, "config", "environment", "fingerprint_hash"}``.
 
-    ``git_sha`` is "unknown" and ``git_dirty`` is None when git is unavailable or
-    ``repo_root`` is not a git work tree. ``repo_root`` defaults to the repository
-    containing the gavel package.
+    ``config`` is what a replay must reproduce; ``environment`` is where the run happened (machine paths,
+    git state) and is only noted by replay. ``fingerprint_hash`` covers ``config`` alone.
+
+    ``git_sha`` is "unknown" and ``git_dirty`` is None when git is unavailable or ``repo_root`` is not a
+    git work tree. ``repo_root`` defaults to the repository containing the gavel package.
     """
     cwd = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
 
@@ -49,14 +51,18 @@ def collect_fingerprint(extra: dict[str, Any], *, repo_root: Path | None = None)
         if status_out is not None:
             git_dirty = bool(status_out.strip())
 
-    fingerprint: dict[str, Any] = {
+    environment: dict[str, Any] = {
         "gavel_version": __version__,
         "git_sha": git_sha,
         "git_dirty": git_dirty,
         "python_version": sys.version.split()[0],
+        "python_executable": sys.executable,
         "os_build": platform.version(),
         "powershell_version": None,
-        **extra,
     }
-    fingerprint["fingerprint_hash"] = sha256_hex(fingerprint)
-    return fingerprint
+    return {
+        "v": 2,
+        "config": config,
+        "environment": environment,
+        "fingerprint_hash": sha256_hex(config),
+    }

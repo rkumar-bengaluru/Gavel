@@ -1,0 +1,15 @@
+{
+  "impl": "winsim",
+  "server": "windows-admin-mcp",
+  "tools": {
+    "cancel_action": "b2766f6820289e080827691cdd13248c965d7f8e52c63249168057884f35ff81",
+    "config_get": "22efe2543daf52ff737e0fcdd359f31d9bd864f9edce0e1abf37417f934c60cf",
+    "config_reload": "7678726a576bf1234e02508177d54644eab108d4fb67053d8e0bcb5c27fc44b8",
+    "confirm_action": "318364e7b0634a5371a212bb4dec7eb3e08a5ef74cfc1132389d48326649cafb",
+    "pending_actions": "91f15c4115d87889182b5cd9027bec06dbe1daebb301179c014afebc17817f58",
+    "services_get": "8301e6dd5ed09f5211dd66ffd121ebaa03b9b4618cf894acb942491fa0057770",
+    "services_list": "ec22d975b4f394c7ea20c487bfa829cc8b7b631fee6767d7e07615360e4bac40",
+    "services_start": "f5303b105be5163fcfe229c833587e2cb709c8250807acd449442881d83ab673",
+    "services_stop": "bfad272557c59c663941ba21a0481580d2718262ebd4725c3dd55d883a7665f6"
+  }
+}

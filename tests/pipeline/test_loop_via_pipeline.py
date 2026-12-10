@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import DirectModelCaller, DirectToolRunner, FakeAdapter, ScriptedApprovalPort, make_response
+from conftest import DirectPort, FakeAdapter, ScriptedApprovalPort, make_response
 
 from gavel.approval.port import ApprovalDecision
 from gavel.cli.main import main
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events, verify_log
 from gavel.core.loop import run
-from gavel.core.ports import Lifecycle
+from gavel.core.ports import GovernedPort
 from gavel.intercept.builtin.model_cache import ModelCacheWrap
 from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, required_interceptors
@@ -22,7 +22,8 @@ from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
 from gavel.models.cache import ModelCache
 from gavel.models.profiles import load_profile
 from gavel.replay.exact import replay_exact
-from gavel.tools import MANIFESTS, TOOLS, toy
+from gavel.tools import TOOLS, local_registry, toy
+from gavel.tools.manifest import ToolManifest
 
 SPECS = [spec for spec, _ in TOOLS.values()]
 FNS = {name: fn for name, (_, fn) in TOOLS.items()}
@@ -43,15 +44,15 @@ def call(i, name="word_count", args=None, parse_error=None):
     )
 
 
-def make_pipeline(log, adapter, budgets, state, *, extra=(), port=None, principal="tester", manifests=MANIFESTS):
+def make_pipeline(log, adapter, budgets, state, *, extra=(), port=None, principal="tester", registry=None):
+    registry = registry or local_registry()
     return Pipeline(
-        [*required_interceptors(manifests, SPECS, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state), *extra],
         log,
         Principal(user=principal, host="h", elevation="standard", session_id="s"),
         port or ScriptedApprovalPort([]),
         tools=FNS,
-        manifests=manifests,
-        specs=SPECS,
+        registry=registry,
         adapter=adapter,
     )
 
@@ -60,18 +61,16 @@ async def go(tmp_path, profile, script, variant, budgets=None, extra=()):
     log = EventLog.create(tmp_path / "run")
     adapter = FakeAdapter(profile, script)
     if variant == "direct":
-        model = DirectModelCaller(adapter, log)
-        tools = DirectToolRunner({"word_count": (toy.WORD_COUNT, toy.word_count)}, log)
+        port = DirectPort(adapter, {"word_count": (toy.WORD_COUNT, toy.word_count)}, log, budgets=budgets)
         state = None
     else:
         state = BudgetState()
         b = budgets or Budgets(tokens=profile.token_budget)
-        model = tools = make_pipeline(log, adapter, b, state, extra=extra)
+        port = make_pipeline(log, adapter, b, state, extra=extra)
     result = await run(
         "count",
         profile=profile,
-        model=model,
-        tools=tools,
+        port=port,
         log=log,
         principal="tester",
         budgets=budgets,
@@ -110,11 +109,19 @@ async def _completes_on_no_tool_call(tmp_path, profile, variant):
     tool_msgs = [m for m in adapter.requests[1].messages if m.role == "tool"]
     assert json.loads(tool_msgs[0].text) == {"words": 3}
     res = next(e for e in log.events if e.kind == "tool.result")
-    prop = next(e for e in log.events if e.kind == "tool.proposed")
-    assert res.parent_seq == prop.seq
+    # The parent is the call's own tool.dispatched when one was written (the pipeline), else its proposal.
+    parent = next((e for e in log.events if e.kind == "tool.dispatched"), None) or next(
+        e for e in log.events if e.kind == "tool.proposed"
+    )
+    assert (variant == "pipeline") == (parent.kind == "tool.dispatched")
+    assert res.parent_seq == parent.seq
     assert res.actor == "server:toy"
     assert all(e.on_behalf_of == "tester" for e in log.events)
-    assert kinds(log)[:4] == ["run.started", "prompt.pinned", "tools.listed", "input.received"]
+    # Only the Pipeline lists manifests; manifest.loaded comes first, then one tools.listed per server, then
+    # the agent_startup gates (wam_config abstains: no windows-admin-mcp configured, so no harness read).
+    head = ["run.started", "prompt.pinned"] + (["manifest.loaded"] if variant == "pipeline" else [])
+    startup = ["decision.made"] if variant == "pipeline" else []
+    assert kinds(log)[: len(head) + 2 + len(startup)] == [*head, "tools.listed", *startup, "input.received"]
     check_log(log)
 
 
@@ -204,12 +211,12 @@ async def test_m1_loop_tests_still_pass(tmp_path, profile, case, variant):
     await M1_CASES[case](tmp_path, profile, variant)
 
 
-def test_pipeline_is_lifecycle_and_direct_is_not(tmp_path, profile):
+def test_pipeline_and_direct_port_are_governed_ports(tmp_path, profile):
     log = EventLog.create(tmp_path / "run")
     try:
         p = make_pipeline(log, FakeAdapter(profile, []), Budgets(tokens=10), BudgetState())
-        assert isinstance(p, Lifecycle)
-        assert not isinstance(DirectModelCaller(FakeAdapter(profile, []), log), Lifecycle)
+        assert isinstance(p, GovernedPort)
+        assert isinstance(DirectPort(FakeAdapter(profile, []), {}, log), GovernedPort)
     finally:
         log.close()
 
@@ -307,7 +314,7 @@ async def test_missing_bundle_refuses_to_start(tmp_path, profile):
     from gavel.intercept.bundle import BundleMissing
 
     with pytest.raises(BundleMissing):
-        await run("x", profile=profile, model=p, tools=p, log=log, principal="tester")
+        await run("x", profile=profile, port=p, log=log, principal="tester")
     log.close()
     events, _ = read_events(log.run_dir / "events.jsonl")
     assert events[-1].payload == {"status": "refused_to_start", "missing": sorted(REQUIRED_BUNDLE_M2)}
@@ -325,7 +332,7 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     )
 
 
-def test_cli_default_pipeline_shares_manifests(monkeypatch, tmp_path, profile):
+def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     import gavel.cli.run as cli_run
 
     seen = {}
@@ -341,9 +348,9 @@ def test_cli_default_pipeline_shares_manifests(monkeypatch, tmp_path, profile):
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
     p = seen["p"]
     gate = next(i for i in p.interceptors if i.id == "manifest_gate")
-    assert gate.manifests is p.manifests is MANIFESTS
-    assert MANIFESTS["word_count"].risk == "read"
-    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2)
+    assert gate.registry is p.registry
+    assert p.registry.manifest(("toy", "word_count")).risk == "read"
+    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2) | {"wam_config"}
     assert type(p.approval_port).__name__ == "CLIApprovalPort"
 
 
@@ -377,16 +384,19 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     assert all(e.mode == "replay" for e in replayed)
 
 
+def _destructive_registry(servers=()):
+    registry = local_registry(servers)
+    registry.manifests[("toy", "word_count")] = ToolManifest(
+        tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
+    )
+    return registry
+
+
 def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     """A destructive tool: approve; then edit, whose re-run chain escalates again and is approved. Replay
     serves all three decisions and the same approval ids."""
-    from gavel.tools.manifest import ToolManifest
-
-    monkeypatch.setitem(
-        MANIFESTS,
-        "word_count",
-        ToolManifest(tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"),
-    )
+    registry = _destructive_registry()
+    monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
     script = [
         make_response(tool_calls=[call(1, args={"text": "a b"})]),
         make_response(tool_calls=[call(2, args={"text": "x"})]),
@@ -402,12 +412,14 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     log = EventLog.create(tmp_path / "RUN1", "RUN1")
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
-    p = make_pipeline(log, FakeAdapter(profile, script), budgets, state, port=port, principal="user:t")
+    p = make_pipeline(
+        log, FakeAdapter(profile, script), budgets, state, port=port, principal="user:t", registry=registry
+    )
     import asyncio
 
     result = asyncio.run(
         run(
-            "count", profile=profile, model=p, tools=p, log=log, principal="user:t",
+            "count", profile=profile, port=p, log=log, principal="user:t",
             budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
         )
     )
@@ -477,7 +489,7 @@ def test_post_model_halt_records_response_and_replays(tmp_path, profile):
     p = make_pipeline(log, adapter, budgets, state, extra=[gate()], principal="user:t")
     result = asyncio.run(
         run(
-            "count", profile=profile, model=p, tools=p, log=log, principal="user:t",
+            "count", profile=profile, port=p, log=log, principal="user:t",
             budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
         )
     )
@@ -531,20 +543,20 @@ async def test_shutdown_exception_after_halt_seals_log(tmp_path, profile, monkey
 async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
     w = ReplayWrap([], None)
     _, log, _ = await go(tmp_path / "p", profile, [make_response("x")], "pipeline", extra=[w])
-    fp = log.events[0].payload["fingerprint"]
+    fp = log.events[0].payload["fingerprint"]["config"]["port"]
     expected = sorted(
         (
             {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
-                ("approval_gate", "gate", 90), ("budget", "gate", 10),
+                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("wam_config", "gate", 10),
             ]
         ),
         key=lambda d: (d["id"], d["version"]),
     )
     assert fp["interceptors"] == expected  # ReplayWrap is policy-neutral, so live and replay match
     _, dlog, _ = await go(tmp_path / "d", profile, [make_response("x")], "direct")
-    assert dlog.events[0].payload["fingerprint"]["interceptors"] == []
+    assert dlog.events[0].payload["fingerprint"]["config"]["port"]["interceptors"] == []
 
 
 async def test_replay_wrap_keeps_first_divergence():
@@ -575,7 +587,7 @@ async def test_wall_clock_starts_at_run_started_not_state_construction(tmp_path,
     log = EventLog.create(tmp_path / "run")
     p = make_pipeline(log, FakeAdapter(profile, [make_response("ok")]), budgets, state)
     result = await run(
-        "t", profile=profile, model=p, tools=p, log=log, principal="tester", budgets=budgets, budget_state=state
+        "t", profile=profile, port=p, log=log, principal="tester", budgets=budgets, budget_state=state
     )
     log.close()
     assert result.status == "completed"
@@ -610,7 +622,7 @@ def test_tool_result_actor_harness_unless_dispatched_and_replays_equal(tmp_path,
     p = make_pipeline(log, FakeAdapter(profile, script), budgets, state, principal="user:t")
     result = asyncio.run(
         run(
-            "count", profile=profile, model=p, tools=p, log=log, principal="user:t",
+            "count", profile=profile, port=p, log=log, principal="user:t",
             budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
         )
     )
@@ -620,24 +632,6 @@ def test_tool_result_actor_harness_unless_dispatched_and_replays_equal(tmp_path,
     assert actors == [("ghost", "harness"), ("word_count", "server:toy"), ("word_count", "harness")]
     report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
     assert report.equal is True, report.first_diff
-
-
-# --- final review I5: a governed run is one object ----------------------------------------------
-
-
-@pytest.mark.parametrize("wiring", ["pipeline_model_direct_tools", "direct_model_pipeline_tools"])
-async def test_mixed_wiring_refused_before_anything_is_logged(tmp_path, profile, wiring):
-    log = EventLog.create(tmp_path / "run")
-    adapter = FakeAdapter(profile, [make_response("x")])
-    budgets = Budgets(tokens=profile.token_budget)
-    p = make_pipeline(log, adapter, budgets, BudgetState())
-    direct_model = DirectModelCaller(adapter, log)
-    direct_tools = DirectToolRunner({"word_count": (toy.WORD_COUNT, toy.word_count)}, log)
-    model, tools = (p, direct_tools) if wiring == "pipeline_model_direct_tools" else (direct_model, p)
-    with pytest.raises(TypeError, match="same Pipeline"):
-        await run("t", profile=profile, model=model, tools=tools, log=log, principal="tester")
-    log.close()
-    assert log.events == [] and adapter.requests == []
 
 
 # --- final review cheap item: a failed sync in finish() leaves exactly one run.finished ------------
@@ -656,7 +650,7 @@ async def test_sync_failure_in_finish_seals_once(tmp_path, profile):
         real_sync()
 
     log.sync = flaky_sync
-    result = await run("t", profile=profile, model=p, tools=p, log=log, principal="tester", budgets=budgets)
+    result = await run("t", profile=profile, port=p, log=log, principal="tester", budgets=budgets)
     log.close()
     finished = [e for e in log.events if e.kind == "run.finished"]
     assert failed and len(finished) == 1

@@ -7,6 +7,7 @@ adapter and the Dispatcher are never reached.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -15,11 +16,13 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
+    DispatchRefused,
     Hook,
     InterceptContext,
     Kind,
     Substitute,
     ToolOutcome,
+    TransportResult,
 )
 from gavel.models.base import ModelRefused
 
@@ -28,7 +31,7 @@ if TYPE_CHECKING:
     from gavel.core.events import Event
 
 DISPATCH_REFUSAL = "dispatch@1"
-_ERROR_PREFIX = "error: "
+HARNESS_READ = "harness_read"
 
 
 class ReplayDivergence(Exception):
@@ -47,7 +50,10 @@ def _step(step_id: str | None) -> int:
 
 
 def _is_boundary(e: Event) -> bool:
-    """What the Dispatcher recorded for a call that reached it: dispatched, or refused."""
+    """What the Dispatcher recorded for a model's call that reached it: dispatched, or refused. A harness
+    read is not one: it never passes through the wraps."""
+    if e.payload.get("purpose") == HARNESS_READ:
+        return False
     return e.kind == kinds.TOOL_DISPATCHED or (
         e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == DISPATCH_REFUSAL
     )
@@ -71,11 +77,23 @@ class ReplayWrap:
         self._boundary = [e for e in recorded if _is_boundary(e)]
         self._results: dict[tuple[str | None, str], list[Event]] = {}
         for e in recorded:
-            if e.kind == kinds.TOOL_RESULT:
+            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") != HARNESS_READ:  # no call_id (C14)
                 self._results.setdefault((e.step_id, e.payload["call_id"]), []).append(e)
+        self._rerecord: Callable[..., Awaitable[Event]] | None = None
+        self._note_dispatch: Callable[[str | None, str, int, TransportResult], None] | None = None
         self._mk = 0
         self._tk = 0
         self.divergence: ReplayDivergence | None = None
+
+    def bind_rerecord(
+        self,
+        append: Callable[..., Awaitable[Event]],
+        note_dispatch: Callable[[str | None, str, int, TransportResult], None] | None = None,
+    ) -> None:
+        """The pipeline's append (re-recorded events go through it so observers see them), and its record of
+        what the innermost layer produced: ReplayWrap stands in for the Dispatcher."""
+        self._rerecord = append
+        self._note_dispatch = note_dispatch
 
     def _diverge(self, step: int, expected: Any, got: Any) -> ReplayDivergence:
         # The loop turns exceptions into status "errored"; replay_exact re-raises the FIRST divergence.
@@ -91,7 +109,7 @@ class ReplayWrap:
             return await call_next(ctx)
         if ctx.hook == Hook.WRAP_MODEL:
             return self._model(ctx)
-        return self._tool(ctx)
+        return await self._tool(ctx)
 
     # --- model ----------------------------------------------------------------------------
 
@@ -123,7 +141,7 @@ class ReplayWrap:
 
     # --- tool -----------------------------------------------------------------------------
 
-    def _tool(self, ctx: InterceptContext) -> Substitute | ToolOutcome:
+    async def _tool(self, ctx: InterceptContext) -> ToolOutcome:
         call = ctx.tool
         assert call is not None
         step = _step(ctx.step_id)
@@ -137,10 +155,12 @@ class ReplayWrap:
         pending = self._results.get((ctx.step_id, call.id))
         if got != expected or not pending:
             raise self._diverge(step, expected, got)
-        result = pending.pop(0)
+        result_event = pending.pop(0)
+        result = result_event.payload
+        rerecorded: Event | None = None
         # Re-record what the Dispatcher recorded (tool.dispatched, or its refusal), so the streams match.
-        if ctx.history is not None:
-            ctx.history.append(
+        if self._rerecord is not None:
+            rerecorded = await self._rerecord(
                 b.kind,
                 b.payload,
                 actor=b.actor,
@@ -150,18 +170,37 @@ class ReplayWrap:
                 mode="replay",
                 blobs=b.blobs,
             )
-        return self._outcome(step, result.payload["text"], result.payload["is_error"])
+        if b.kind == kinds.DECISION_MADE:
+            # A recorded refusal: raise what the Dispatcher raised, so the pipeline builds the live result (C8).
+            raise DispatchRefused(str(b.payload.get("reason", "")))
+        origin = result.get("origin", "dispatched")  # recorded before origin existed: the server answered
+        seq = rerecorded.seq if rerecorded is not None else None
+        # Live kept the dispatched_seq iff the result hangs off this tool.dispatched (always when dispatched).
+        keep = seq is not None and (origin == "dispatched" or result_event.parent_seq == b.seq)
+        if "transport_outcome" in result and result["transport_outcome"] is None:
+            # A wrap answered with no transport result: rebuild that outcome so the text and null match.
+            outcome = self._bare(step, result["text"], result["is_error"])
+        else:  # the recorded text, byte for byte
+            served = TransportResult(
+                result["text"], result["is_error"], {}, result.get("transport_outcome", "returned")
+            )
+            if seq is not None and self._note_dispatch is not None:
+                self._note_dispatch(ctx.step_id, call.id, seq, served)
+            # A substituted result: an equal but distinct object, as a wrap's own result was live.
+            outcome = ToolOutcome(
+                status="unknown", transport=served if origin == "dispatched" else dataclasses.replace(served)
+            )
+        return dataclasses.replace(outcome, dispatched_seq=seq if keep else None)
 
-    def _outcome(self, step: int, text: str, is_error: bool) -> Substitute | ToolOutcome:
-        """A wrap result the pipeline turns back into exactly the recorded ToolResult text and is_error."""
-        if is_error:
-            if not text.startswith(_ERROR_PREFIX) or len(text) == len(_ERROR_PREFIX):
-                raise self._diverge(step, "a reproducible tool error", text)
-            return ToolOutcome(status="error", error=text[len(_ERROR_PREFIX):])
-        try:
-            result = json.loads(text)
-        except ValueError:
-            raise self._diverge(step, "a JSON tool result", text) from None
-        if json.dumps(result, ensure_ascii=False) != text:
-            raise self._diverge(step, text, json.dumps(result, ensure_ascii=False))
-        return Substitute(result=result, reason="replay")
+    def _bare(self, step: int, text: str, is_error: bool) -> ToolOutcome:
+        """A wrap outcome without a transport result that the pipeline turns back into exactly `text`."""
+        if is_error and text.startswith("error: ") and len(text) > len("error: "):
+            return ToolOutcome(status="error", error=text[len("error: "):])
+        if not is_error:
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                raw = None
+            if raw is not None and json.dumps(raw, ensure_ascii=False) == text:
+                return ToolOutcome(status="unknown", raw_result=raw)
+        raise self._diverge(step, "a reproducible wrap result", text)

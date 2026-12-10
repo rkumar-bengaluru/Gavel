@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from gavel.intercept.contract import DEFAULT_TIMEOUT_S, Escalate, Hook, InterceptContext, Kind, Mode, Verdict
+from gavel.tools.registry import ToolRegistry
 
 
 class ApprovalGate:
@@ -14,7 +15,8 @@ class ApprovalGate:
     on_error = "deny"
     timeout_s = DEFAULT_TIMEOUT_S
 
-    def __init__(self, *, mode: Mode = "enforce") -> None:
+    def __init__(self, registry: ToolRegistry, *, mode: Mode = "enforce") -> None:
+        self.registry = registry
         self.mode: Mode = mode
 
     async def evaluate(self, ctx: InterceptContext) -> Verdict | None:

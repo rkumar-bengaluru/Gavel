@@ -1,0 +1,18 @@
+tool: services_start
+server: windows-admin-mcp
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
+category: services
+model_visible: false  # visible in M3b once the safe-change loop exists
+risk: write
+reversibility: inverse_op
+idempotent: true                      # starting a Running service changes nothing
+retry_safe: verify_first
+settle:                               # the mirror of services_stop
+  consistency: eventual
+  poll: {initial_ms: 500, backoff: 1.5, max_ms: 2000}
+  deadline_s: 60
+  pending: [StartPending]
+  terminal: [Running, Stopped]
+  stability: derived
+inverse:
+  - {tool: services_stop, args: {name: "{name}"}}

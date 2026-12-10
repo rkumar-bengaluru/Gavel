@@ -40,7 +40,8 @@ class TG:
 
 
 def make_call(args, risk="read"):
-    m = ToolManifest(tool="t", server="s", risk=risk, model_visible=True, category="c")
+    # model_construct skips validation so the fail-closed "unknown" risk (not a loadable value) stays covered.
+    m = ToolManifest.model_construct(tool="t", server="s", risk=risk, model_visible=True, category="c")
     return ToolCall(id="c1", server="s", name="t", args=args, args_hash=sha256_hex(args), manifest=m)
 
 

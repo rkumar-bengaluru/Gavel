@@ -1,4 +1,4 @@
-"""The Pipeline's model path and lifecycle hooks (design 9.1): the loop's ModelCaller and Lifecycle.
+"""The Pipeline's model path and lifecycle hooks (design 9.1): the model and lifecycle half of GovernedPort.
 
 Mixed into Pipeline, which owns the gate chain (run_gates), the event log and the dispatcher.
 """
@@ -10,16 +10,21 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
-from gavel.core.ports import PipelineHalted, ToolResult
+from gavel.core.ports import PipelineHalted, Stop, ToolResult
+from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.bundle import BundleMissing, check_bundle
-from gavel.intercept.contract import Allow, Deny, Escalate, Halt, Hook, InterceptContext, Substitute, Verdict
+from gavel.intercept.contract import ACTOR, Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
+from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
     from gavel.intercept.contract import Interceptor
     from gavel.intercept.pipeline import GateResult
+    from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ModelAdapter, ToolCallReq
+    from gavel.tools.registry import ToolRegistry
 
 
 def _stop_verdict(res: GateResult) -> Deny | Halt | None:
@@ -31,6 +36,14 @@ def _stop_verdict(res: GateResult) -> Deny | Halt | None:
     if isinstance(v, Escalate):
         return Deny(f"unsupported_escalation:{v.reason}")
     return None
+
+
+def _model_response(out: Any) -> ModelResponse:
+    if isinstance(out, Substitute):
+        return ModelResponse.model_validate(out.result)
+    if not isinstance(out, ModelResponse):
+        raise TypeError(f"wrap returned {type(out).__name__}")
+    return out
 
 
 class ModelPathMixin:
@@ -45,6 +58,17 @@ class ModelPathMixin:
     _ctx: Callable[..., InterceptContext]
     _wraps: Callable[[Hook], list[Interceptor]]
     log: Any
+    principal: Any
+    specs: Any
+    registry: ToolRegistry
+    servers: tuple[Any, ...]
+    _event_mode: str
+    _open_servers: Callable[[], Awaitable[None]]
+    tool_lists: ToolLists
+    # Replay: the first harness read the recording could not serve (it ends the run; replay_exact raises it).
+    replay_divergence: ReplayDivergence | None = None
+    _run_harness_reads: Callable[[], Awaitable[dict[str, dict]]]
+    aclose: Callable[[], Awaitable[None]]
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -57,43 +81,82 @@ class ModelPathMixin:
     # --- lifecycle ----------------------------------------------------------------------
 
     async def agent_startup(self) -> None:
-        """Refuse to start unless the required bundle is present (design 4.5), then agent_startup gates."""
+        """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
+        bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
+        gates with their results as attrs["harness_reads"]. tools.listed goes straight to the log, as the
+        loop's own events do. A replay opens no server: the recording's definitions fill the registry, and the
+        harness reads are served from the recording (RecordedTransport)."""
+        if self.run_mode == "replay":
+            self._load_recorded_servers()
+        else:
+            await self._open_servers()
+        events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
+        for payload, defs in self.registry.listed():
+            events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
+        for kind, payload, blobs in events:
+            self.log.append(
+                kind, payload, actor=ACTOR, on_behalf_of=self.principal.user, mode=self._event_mode, blobs=blobs
+            )
         try:
-            check_bundle(self.interceptors, self.run_mode)  # type: ignore[arg-type]
+            self.registry.check_unique()
+        except DuplicateVisibleTool as exc:
+            await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "duplicates": exc.names})
+            self.log.sync()
+            raise
+        try:
+            check_bundle(self.interceptors, self.run_mode, self.servers)  # type: ignore[arg-type]
         except BundleMissing as exc:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
-        await self._gate_or_halt(Hook.AGENT_STARTUP)
+        try:
+            reads = await self._run_harness_reads()
+        except ReplayDivergence as exc:
+            self.replay_divergence = exc
+            raise
+        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
+
+    def _load_recorded_servers(self) -> None:
+        """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""
+        for change in self.tool_lists.startup({s.name for s in self.servers}):
+            self.registry.set_definitions(change.server, change.definitions, impl=change.impl)
 
     async def input(self, task: str) -> str:
         await self._gate_or_halt(Hook.INPUT, attrs={"task": task})
         return task
 
-    async def loop_tick(self, state: BudgetState) -> Verdict:
-        """The merged loop_tick verdict (BudgetGate halts with "budget:<name>")."""
-        return await self._gate(Hook.LOOP_TICK, attrs={"budget_state": state}) or Allow()
+    async def loop_tick(self, state: BudgetState) -> Stop | None:
+        """Stop(reason) for a merged Halt or Deny (BudgetGate halts with "budget:<name>"), else None."""
+        stop = await self._gate(Hook.LOOP_TICK, attrs={"budget_state": state})
+        return Stop(stop.reason) if stop is not None else None
 
     async def output(self, text: str) -> str:
         await self._gate_or_halt(Hook.OUTPUT, attrs={"text": text})
         return text
 
-    def interceptors_fingerprint(self) -> list[dict]:
-        """The active interceptors for run.started (design 3.5); policy-neutral wraps are left out so a
-        replay's fingerprint equals the live one."""
-        from gavel.intercept.pipeline import POLICY_NEUTRAL
-
+    def fingerprint(self) -> dict:
+        """config.port for run.started (design 3.5): the active interceptors (policy-neutral wraps are left
+        out so a replay's fingerprint equals the live one), the manifest bundle and pin hashes, and the
+        servers' portable launch facts (ServerSpec.fingerprint: no machine paths)."""
         rows = [
             {"id": i.id, "version": i.version, "mode": i.mode, "kind": str(i.kind), "priority": i.priority}
             for i in self.interceptors
             if i.id not in POLICY_NEUTRAL
         ]
-        return sorted(rows, key=lambda r: (r["id"], r["version"]))
+        return {
+            "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
+            "manifest_bundle_hash": self.registry.bundle_hash(),
+            "pins_hash": self.registry.pins_hash(),
+            "servers": [s.fingerprint() for s in self.servers],
+        }
 
     async def agent_shutdown(self) -> None:
-        await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
+        try:
+            await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
+        finally:
+            await self.aclose()
 
-    # --- ModelCaller / ToolRunner -------------------------------------------------------
+    # --- model call and tool batch -------------------------------------------------------
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         """pre_model_call gates -> gavel.wrap_model wraps -> adapter -> post_model_call gates."""
@@ -109,33 +172,24 @@ class ModelPathMixin:
         return resp
 
     async def run_wrap_model(self, ctx: InterceptContext, req: ModelRequest) -> ModelResponse:
-        """Nest the model wraps (lower priority is outermost); the innermost call_next is the adapter.
+        """Nest the model wraps (wraps.py); the innermost call_next is the adapter. A wrap may return a
+        ModelResponse or a Substitute holding a ModelResponse dump (ReplayWrap, ModelCacheWrap). A raising
+        enforce wrap halts the run with host_error:<Type>."""
 
-        A wrap may return a ModelResponse or a Substitute holding a ModelResponse dump (ReplayWrap,
-        ModelCacheWrap); the pipeline validates the dump back into a ModelResponse.
-        """
-        wraps = self._wraps(Hook.WRAP_MODEL)
+        async def complete(_c: InterceptContext) -> ModelResponse:
+            if self.adapter is None:
+                raise RuntimeError("no model adapter configured")
+            return await self.adapter.complete(req)
 
-        def layer(idx: int) -> Callable[[InterceptContext], Awaitable[ModelResponse]]:
-            async def call_next(c: InterceptContext) -> ModelResponse:
-                if idx == len(wraps):
-                    if self.adapter is None:
-                        raise RuntimeError("no model adapter configured")
-                    return await self.adapter.complete(req)
-                out = await wraps[idx].around(  # type: ignore[attr-defined]
-                    dataclasses.replace(c, hook=Hook.WRAP_MODEL), layer(idx + 1)
-                )
-                if isinstance(out, Substitute):
-                    return ModelResponse.model_validate(out.result)
-                if not isinstance(out, ModelResponse):
-                    raise TypeError(f"wrap {wraps[idx].id} returned {type(out).__name__}")
-                return out
-
-            return call_next
-
-        return await layer(0)(dataclasses.replace(ctx, hook=Hook.WRAP_MODEL))
+        try:
+            return await run_wraps(
+                self._wraps(Hook.WRAP_MODEL), dataclasses.replace(ctx, hook=Hook.WRAP_MODEL), complete,
+                append=self.append, blobs=self.log.blobs, accept=_model_response,
+            )
+        except WrapFailed as exc:
+            raise PipelineHalted(exc.reason) from exc
 
     async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]:
-        """ToolRunner port: the loop's name for tool_batch."""
+        """GovernedPort: the loop's name for tool_batch."""
         return await self.tool_batch(calls, step_id=step_id)
 

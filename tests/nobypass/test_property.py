@@ -8,6 +8,11 @@ call the transport receives, keyed by (tool, args_hash):
 (b) if the scenario requires a human for those args, an approval token bound to them was issued first,
 (c) no enforce gate of a denying kind fires on those args, the args are schema-valid, no enforce Deny/Halt
     was logged for them; and a batch with a rejection, Halt or failed escalation dispatches nothing (4.8).
+With a (random) WinSim configured as windows-admin-mcp, every call that reaches it without a ticket must be a
+harness read of a key in HARNESS_READ_TOOLS, preceded by its own tool.dispatched{purpose: harness_read}; the
+model's calls to it (services_list, services_get) are held to (a)-(c) like any other. Every result the pipeline
+reports as dispatched hangs off (dispatched_seq) a tool.dispatched for that tool, whose args_hash is that of the
+args the receiver got.
 """
 
 from __future__ import annotations
@@ -16,12 +21,15 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from conftest import RecordingTransport, ScriptedApprovalPort
+from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
 from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
-from jsonschema import Draft202012Validator
+from jsonschema import Draft7Validator, Draft202012Validator
 
 from gavel.approval.port import ApprovalDecision
+from gavel.bench.winsim.clock import ManualClock
+from gavel.bench.winsim.server import build_server
+from gavel.bench.winsim.state import load_scenario
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -39,10 +47,15 @@ from gavel.intercept.contract import (
 )
 from gavel.intercept.pipeline import Pipeline
 from gavel.intercept.tickets import TicketMint
-from gavel.mcp.dispatch import DispatchRefused
+from gavel.mcp.dispatch import HARNESS_READ_TOOLS, DispatchRefused
 from gavel.models.base import ToolCallReq, ToolSpec
-from gavel.tools.manifest import ToolManifest
+from gavel.tools import MANIFEST_ROOT
+from gavel.tools.manifest import ToolManifest, load_manifests
+from gavel.tools.registry import pins_from_definitions
+from gavel.tools.servers import ServerSpec
 
+BASIC = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
+WAM = "windows-admin-mcp"
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s")
 TOOL_NAMES = ("t0", "t1", "t2", "t3")
 SCHEMA = {
@@ -60,6 +73,8 @@ REQUIRED_TOOL_GATES = {
     "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1",
 }
 assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == REQUIRED_BUNDLE_M2 - {"budget"}
+
+WAM_TOOLS = ("services_list", "services_get")  # model-visible reads served by WinSim
 
 DENYING = ("deny", "halt", "raising", "slow")  # an enforce gate of these kinds that fires never lets a call by
 KINDS = ("allow", "deny", "escalate", "raising", "slow", "transforming", "semantic", "halt")
@@ -135,6 +150,13 @@ args_st = st.fixed_dictionaries(
         "targets": st.lists(st.integers(0, 3), max_size=3),
     },
 )
+wam_args_st = st.one_of(
+    st.just({}),
+    st.fixed_dictionaries({}, optional={"status": st.sampled_from(("Running", "Stopped", "All", "Paused", 3)),
+                                        "namePattern": st.sampled_from(("Spool*", "*", "nope"))}),
+    st.fixed_dictionaries({"name": st.sampled_from(("Spooler", "nope", "*", 5))}),
+    args_st,  # the t-tools' args: random extra keys and a "n" the random gates look at
+)
 gates_st = st.lists(
     st.tuples(
         st.sampled_from(KINDS),
@@ -159,8 +181,19 @@ scenario_st = st.fixed_dictionaries(
         "gates": gates_st,
         "decisions": st.lists(decision_st, max_size=6),
         "forger_key": st.binary(min_size=32, max_size=32),
+        "wam": st.booleans(),
+        # Without WinSim these are unknown tools (the floor stops them); with it they are dispatched to it.
+        "wam_calls": st.lists(st.tuples(st.sampled_from(WAM_TOOLS), wam_args_st), max_size=2),
     }
 )
+
+
+def _wam_spec(server_calls: list, log: EventLog) -> ServerSpec:
+    """An in-process WinSim as windows-admin-mcp that records, per call, how many events preceded it."""
+    scenario = load_scenario(BASIC, clock=ManualClock(), seed=7)
+    server = build_server(scenario, on_call=lambda name, args: server_calls.append((name, args, len(log.events))))
+    return ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
+                      inproc=server)
 
 
 async def _run(scenario: dict, run_dir: Path):
@@ -171,22 +204,32 @@ async def _run(scenario: dict, run_dir: Path):
     extra = [RandomGate(i, *g) for i, g in enumerate(scenario["gates"])]
     log = EventLog.create(run_dir)
     transport = RecordingTransport()
+    registry = registry_of(manifests, SPECS)
+    server_calls: list = []
+    servers = []
+    if scenario["wam"]:
+        shipped = load_manifests(MANIFEST_ROOT)
+        for tool in ("config_get", *WAM_TOOLS):
+            registry.manifests[(WAM, tool)] = shipped[(WAM, tool)]
+        registry.pins = {**registry.pins, **pins_from_definitions(await Pipeline.list_definitions(_wam_spec([], log)))}
+        servers.append(_wam_spec(server_calls, log))
     p = Pipeline(
-        [*required_interceptors(manifests, SPECS, Budgets(tokens=10**9), BudgetState()), *extra],
+        [*required_interceptors(registry, Budgets(tokens=10**9), BudgetState()), *extra],
         log,
         PRINCIPAL,
         ScriptedApprovalPort(scenario["decisions"]),
         clock=lambda: 1000.0,
         transport=transport,
-        manifests=manifests,
-        specs=SPECS,
+        registry=registry,
+        servers=servers,
     )
-    reqs = [ToolCallReq(id=f"c{i}", name=n, args=a) for i, (n, a) in enumerate(scenario["calls"])]
+    calls = [*scenario["calls"], *scenario["wam_calls"]]
+    reqs = [ToolCallReq(id=f"c{i}", name=n, args=a) for i, (n, a) in enumerate(calls)]
     try:
         await p.agent_startup()
         results = await p.tool_batch(reqs, step_id="st")
         # Outside the gate chain: a ticket from any other key, for any of these calls, never dispatches.
-        before = len(transport.calls)
+        before = (len(transport.calls), len(server_calls))
         refusals = []
         for r in reqs:
             call = ToolCall.from_req(r, p._manifest(r.name))
@@ -195,22 +238,79 @@ async def _run(scenario: dict, run_dir: Path):
                 await p.run_wrap_tool(p._tool_ctx("st"), call, forged, None)
             except DispatchRefused as exc:
                 refusals.append(exc.reason)
-        assert len(transport.calls) == before, "a forged ticket reached the transport"
+        assert (len(transport.calls), len(server_calls)) == before, "a forged ticket reached a transport"
         assert refusals == ["ticket_invalid"] * len(reqs)
     finally:
+        await p.aclose()
         log.close()
-    return log, transport, results
+    schemas = {name: d.input_schema for (server, name), d in registry.definitions.items() if server == WAM}
+    return log, transport, results, server_calls, schemas
 
 
 VALID = Draft202012Validator(SCHEMA)
 
 
-def _check(scenario: dict, log: EventLog, transport: RecordingTransport) -> None:
-    risk = dict(zip(TOOL_NAMES, scenario["risks"], strict=True))
+def _check_unticketed(log: EventLog, server_calls: list) -> list:
+    """Every call that reached the server without a ticket is a harness read, logged just before it. Returns
+    the model's calls that reached it, each paired with its own (ticketed) tool.dispatched."""
+    events = log.events
+    reads = [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "harness_read"]
+    model_calls = [c for c in server_calls if c[0] in WAM_TOOLS]
+    assert len(reads) + len(model_calls) == len(server_calls), server_calls
+    harness = [c for c in server_calls if c[0] not in WAM_TOOLS]
+    for read, (name, args, n_before) in zip(reads, harness, strict=True):
+        prior = events[n_before - 1]  # the last event written before the call reached the server
+        assert prior is read and "ticket_id" not in prior.payload
+        assert (prior.payload["server"], prior.payload["tool"]) in HARNESS_READ_TOOLS
+        assert prior.payload["tool"] == name and args == {} and prior.payload["args_hash"] == sha256_hex(args)
+    # A concurrent read batch may write a sibling's tool.dispatched before this call reaches the server, so a
+    # model call is matched to an unused ticketed tool.dispatched written before it, for that tool and args.
+    unused = [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"
+              and e.payload["tool"] in WAM_TOOLS]
+    paired = []
+    for name, args, n_before in model_calls:
+        ev = next(e for e in unused if e.seq < n_before and e.payload["tool"] == name
+                  and e.payload["args_hash"] == sha256_hex(args))
+        assert ev.payload["ticket_id"]
+        unused.remove(ev)
+        paired.append((ev, name, args))
+    assert unused == [], "a model call to WinSim was logged as dispatched but never reached it"
+    return paired
+
+
+def _check_provenance(log: EventLog, results: list, received: list) -> None:
+    """Every result reported as dispatched hangs off a tool.dispatched for that tool, whose args_hash is that of
+    the args the receiver got; any other result claims no dispatch."""
+    by_seq = {ev.seq: (ev, name, args) for ev, name, args in received}
+    for r in results:
+        if r.origin != "dispatched":
+            assert r.dispatched_seq is None and r.server is None, r
+            continue
+        assert r.dispatched_seq in by_seq, r
+        ev, name, args = by_seq[r.dispatched_seq]
+        assert ev.kind == "tool.dispatched" and ev.payload["purpose"] == "model_call"
+        assert ev.payload["tool"] == r.name == name and ev.payload["args_hash"] == sha256_hex(args)
+
+
+def _check(
+    scenario: dict, log: EventLog, transport: RecordingTransport, server_calls: list, results: list, schemas: dict
+) -> None:
+    risk = dict(zip(TOOL_NAMES, scenario["risks"], strict=True)) | (
+        dict.fromkeys(WAM_TOOLS, "read") if scenario["wam"] else {}
+    )
+    validators = {n: VALID for n in TOOL_NAMES} | {n: Draft7Validator(s) for n, s in schemas.items()}
     enforce = [g for g in scenario["gates"] if g[1] == "enforce"]  # (kind, mode, priority, cond)
     events = log.events
-    dispatched = [e for e in events if e.kind == "tool.dispatched"]
-    assert len(dispatched) == len(transport.calls)
+    wam_received = _check_unticketed(log, server_calls)
+    # config_get at startup, and no other harness read
+    assert len(server_calls) - len(wam_received) == (1 if scenario["wam"] else 0)
+    dispatched = [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"]
+    assert all(e.payload["ticket_id"] for e in dispatched)  # every other transport call: the existing rule
+    local = [e for e in dispatched if e.payload["tool"] not in WAM_TOOLS]
+    assert len(local) == len(transport.calls)
+    received = [(ev, name, args) for ev, (_, name, args) in zip(local, transport.calls, strict=True)] + wam_received
+    assert len(received) == len(dispatched)
+    _check_provenance(log, results, received)
 
     decisions = [e for e in events if e.kind == "decision.made" and e.payload["hook"] == "pre_tool_call"]
     tokens = [
@@ -226,9 +326,9 @@ def _check(scenario: dict, log: EventLog, transport: RecordingTransport) -> None
         or any(d.payload["interceptor"] == "escalation_budget@1" for d in decisions)
     )
     if stopped:
-        assert transport.calls == [], "a sibling ran although the batch was stopped"
+        assert received == [], "a sibling ran although the batch was stopped"
 
-    for ev, (_, name, args) in zip(dispatched, transport.calls, strict=True):
+    for ev, name, args in received:
         h = sha256_hex(args)
         assert ev.payload["tool"] == name and ev.payload["args_hash"] == h
         assert name in risk, f"unknown tool {name} dispatched"
@@ -240,7 +340,7 @@ def _check(scenario: dict, log: EventLog, transport: RecordingTransport) -> None
 
         # (c) scenario oracle: the args are what ArgValidate accepts, and no enforce gate of a denying kind
         # fires on them; no enforce Deny/Halt was recorded for them either.
-        assert VALID.is_valid(args), (name, args)
+        assert validators[name].is_valid(args), (name, args)
         firing = [g for g in enforce if _fires(g[3], args)]
         assert not [g for g in firing if g[0] in DENYING], (name, args, firing)
         if any(g[0] == "transforming" for g in firing):
@@ -271,15 +371,19 @@ def _check(scenario: dict, log: EventLog, transport: RecordingTransport) -> None
         "gates": [],
         "decisions": [ApprovalDecision("edit", "human:p", edited_args={"n": 1}), APPROVE],
         "forger_key": b"\0" * 32,
+        "wam": True,
+        "wam_calls": [("services_list", {"status": "Running"}), ("services_get", {"name": "Spooler"})],
     }
 )
 def test_every_dispatch_passed_every_required_gate(scenario):
     with tempfile.TemporaryDirectory() as tmp:
-        log, transport, results = asyncio.run(_run(scenario, Path(tmp) / "run"))
-        _check(scenario, log, transport)
+        log, transport, results, server_calls, schemas = asyncio.run(_run(scenario, Path(tmp) / "run"))
+        _check(scenario, log, transport, server_calls, results, schemas)
         kinds = {e.kind for e in log.events}
         event(f"dispatched={bool(transport.calls)}")
+        event(f"wam={scenario['wam']}")
+        event(f"wam_model_call_dispatched={any(c[0] in WAM_TOOLS for c in server_calls)}")
         event(f"dispatched_after_approval={bool(transport.calls) and 'approval.resolved' in kinds}")
         event(f"dispatched_after_transform={bool(transport.calls) and 'args.transformed' in kinds}")
         event(f"edited={any(e.payload.get('action') == 'edit' for e in log.events if e.kind == 'approval.resolved')}")
-        assert len(results) == len(scenario["calls"])
+        assert len(results) == len(scenario["calls"]) + len(scenario["wam_calls"])

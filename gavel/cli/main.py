@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import gavel
+from gavel.tools.servers import IMPLS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,7 +23,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--profile", required=True)
     r.add_argument("--runs-dir", default="runs")
     r.add_argument("--cache", action="store_true", help="cache model responses")
+    r.add_argument("--impl", choices=sorted(IMPLS), default=None, help="run against this MCP server implementation")
+    r.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
+    r.add_argument("--seed", type=int, default=None, help="WinSim seed (default 7)")
     r.add_argument("task")
+    r.set_defaults(subparser=r)
     pr = sub.add_parser("prompt", help="inspect prompts")
     pr_sub = pr.add_subparsers(dest="prompt_command", metavar="<subcommand>", required=True)
     ps = pr_sub.add_parser("show", help="print the first request payload")
@@ -30,7 +36,26 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("replay", help="replay a recorded run")
     rp.add_argument("--exact", action="store_true", required=True, help="exact replay with fidelity check")
     rp.add_argument("run_dir")
+    tl = sub.add_parser("tools", help="manage tool definition pins")
+    tl_sub = tl.add_subparsers(dest="tools_command", metavar="<subcommand>", required=True)
+    tp = tl_sub.add_parser("pin", help="review a server's live tools/list against its pin file")
+    tp.add_argument("--impl", required=True, choices=sorted(IMPLS))
+    tp.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
+    tp.add_argument("--seed", type=int, default=7)
+    tp.add_argument("--review", action="store_true", required=True, help="show the diff and ask before writing")
+    tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
     return parser
+
+
+def _check_scenario(prog: str, scenario: str | None) -> int | None:
+    """2 (a usage error, as argparse's) for a --scenario that is not a file; None when it is fine or absent.
+    Checked before any spec or log exists."""
+    if scenario is None or Path(scenario).is_file():
+        return None
+    from gavel.cli.escape import escape_text
+
+    print(f"{prog}: error: scenario not found: {escape_text(scenario)}", file=sys.stderr)
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -48,7 +73,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         from gavel.cli import run as cli_run
 
-        return cli_run.cmd_run(args.profile, args.task, args.runs_dir, args.cache)
+        if args.impl is None and (args.scenario is not None or args.seed is not None):
+            args.subparser.error("--scenario/--seed require --impl")
+        if (code := _check_scenario("gavel run", args.scenario)) is not None:
+            return code
+        return cli_run.cmd_run(
+            args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed
+        )
     if args.command == "prompt":
         from gavel.cli import run as cli_run
 
@@ -57,6 +88,12 @@ def main(argv: list[str] | None = None) -> int:
         from gavel.cli import run as cli_run
 
         return cli_run.cmd_replay_exact(args.run_dir)
+    if args.command == "tools":
+        from gavel.cli import tools as cli_tools
+
+        if (code := _check_scenario("gavel tools pin", args.scenario)) is not None:
+            return code
+        return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes)
     parser.print_help()
     return 0
 

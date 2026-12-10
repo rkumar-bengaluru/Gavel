@@ -1,4 +1,5 @@
 import pytest
+from conftest import registry_of
 
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
@@ -7,7 +8,7 @@ from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
-from gavel.intercept.builtin.tool_pin import ToolPin, compute_pins
+from gavel.intercept.builtin.tool_pin import ToolPin
 from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, BundleMissing, check_bundle
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
@@ -24,12 +25,15 @@ from gavel.intercept.contract import (
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolSpec
 from gavel.tools.manifest import ToolManifest
+from gavel.tools.registry import ToolDefinition, ToolRegistry
 from gavel.tools.toy import WORD_COUNT
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 M_READ = ToolManifest(tool="word_count", server="toy", risk="read", model_visible=True, category="toy")
 M_HIDDEN = ToolManifest(tool="secret", server="toy", risk="read", model_visible=False, category="toy")
 M_DESTRUCTIVE = ToolManifest(tool="nuke", server="toy", risk="destructive", model_visible=True, category="toy")
+M_ALPHA = ToolManifest(tool="alpha", server="toy", risk="read", model_visible=True, category="toy")
+M_TYPED = ToolManifest(tool="typed", server="toy", risk="read", model_visible=True, category="toy")
 TYPED = ToolSpec(
     name="typed",
     description="d",
@@ -50,19 +54,18 @@ def ctx_for(name, args, manifest=M_READ, hook=Hook.PRE_TOOL_CALL):
 
 
 def all_five():
-    manifests = {"word_count": M_READ}
-    specs = {"word_count": WORD_COUNT}
+    reg = registry_of([M_READ], [WORD_COUNT])
     return [
-        ManifestGate(manifests),
-        ToolPin(compute_pins([WORD_COUNT]), specs),
-        ArgValidate(specs),
-        ApprovalGate(),
+        ManifestGate(reg),
+        ToolPin(reg),
+        ArgValidate(reg),
+        ApprovalGate(reg),
         BudgetGate(Budgets(tokens=100), BudgetState()),
     ]
 
 
 async def test_unknown_tool_denied_with_list():
-    g = ManifestGate({"word_count": M_READ, "alpha": M_READ, "secret": M_HIDDEN})
+    g = ManifestGate(registry_of([M_READ, M_ALPHA, M_HIDDEN]))
     v = await g.evaluate(ctx_for("nope", {}))
     assert isinstance(v, Deny)
     assert v.model_message == "Tool 'nope' is not available. Available tools: alpha, word_count"
@@ -70,27 +73,25 @@ async def test_unknown_tool_denied_with_list():
 
 
 async def test_hidden_tool_denied():
-    g = ManifestGate({"word_count": M_READ, "secret": M_HIDDEN})
+    g = ManifestGate(registry_of([M_READ, M_HIDDEN]))
     v = await g.evaluate(ctx_for("secret", {}, M_HIDDEN))
     assert isinstance(v, Deny) and v.reason == "tool_not_available"
     assert "secret" not in v.model_message.split("Available tools:")[1]
 
 
 async def test_pin_mismatch():
-    pins = compute_pins([WORD_COUNT])
-    ok = ToolPin(pins, {"word_count": WORD_COUNT})
-    assert await ok.evaluate(ctx_for("word_count", {})) is None
-    changed = WORD_COUNT.model_copy(update={"description": "evil"})
-    bad = ToolPin(pins, {"word_count": changed})
-    v = await bad.evaluate(ctx_for("word_count", {}))
-    assert v == Deny("tool_definition_changed")
-    assert await ToolPin({}, {"word_count": WORD_COUNT}).evaluate(ctx_for("word_count", {})) == Deny(
-        "tool_definition_changed"
-    )
+    reg = registry_of([M_READ], [WORD_COUNT])
+    assert await ToolPin(reg).evaluate(ctx_for("word_count", {})) is None
+    changed = ToolDefinition.from_spec("toy", WORD_COUNT.model_copy(update={"description": "evil"}))
+    reg.set_definitions("toy", [changed], impl="local")
+    assert await ToolPin(reg).evaluate(ctx_for("word_count", {})) == Deny("tool_definition_changed")
+    unpinned = ToolRegistry(reg.manifests, {})
+    unpinned.set_definitions("toy", [ToolDefinition.from_spec("toy", WORD_COUNT)], impl="local")
+    assert await ToolPin(unpinned).evaluate(ctx_for("word_count", {})) == Deny("tool_definition_changed")
 
 
 async def test_coercion_is_syntactic_transform():
-    g = ArgValidate({"typed": TYPED})
+    g = ArgValidate(registry_of([M_TYPED], [TYPED]))
     v = await g.evaluate(ctx_for("typed", {"flag": "true", "n": "42"}))
     assert isinstance(v, Transform) and v.semantic is False and v.reason == "syntactic_coercion"
     assert {"op": "replace", "path": "/flag", "value": True} in v.patch
@@ -99,7 +100,7 @@ async def test_coercion_is_syntactic_transform():
 
 
 async def test_invalid_args_denied():
-    g = ArgValidate({"typed": TYPED})
+    g = ArgValidate(registry_of([M_TYPED], [TYPED]))
     v = await g.evaluate(ctx_for("typed", {"flag": "maybe"}))
     assert isinstance(v, Deny) and v.reason == "invalid_args"
     assert v.model_message.startswith("Invalid arguments for 'typed': ")
@@ -107,7 +108,7 @@ async def test_invalid_args_denied():
 
 
 async def test_destructive_escalates():
-    g = ApprovalGate()
+    g = ApprovalGate(registry_of([M_READ, M_DESTRUCTIVE]))
     v = await g.evaluate(ctx_for("nuke", {}, M_DESTRUCTIVE))
     assert v == Escalate("destructive tool")
     assert await g.evaluate(ctx_for("word_count", {})) is None
@@ -127,7 +128,7 @@ def test_builtin_attributes():
         ids.add(g.id)
         assert g.version == "1" and g.mode == "enforce" and g.timeout_s == DEFAULT_TIMEOUT_S
     assert ids == REQUIRED_BUNDLE_M2
-    assert ArgValidate({}).kind == Kind.TRANSFORM
+    assert ArgValidate(ToolRegistry({}, {})).kind == Kind.TRANSFORM
     assert [g.priority for g in all_five()[:4]] == [10, 20, 30, 90]
 
 

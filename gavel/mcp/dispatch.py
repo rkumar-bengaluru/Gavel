@@ -3,37 +3,56 @@
 Nothing outside gavel/intercept/pipeline.py imports this module at runtime. The Dispatcher runs a tool
 only for a ticket the Pipeline minted (HMAC under a key only the Pipeline holds), once, for exactly the
 args hash the gate chain allowed, and with a live single-use approval token when one was required.
+
+The MCP client session is built here and never leaves this module: McpTransport holds it privately and
+hands out only ToolDefinitions and TransportResults.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Protocol
+
+import anyio
+from mcp import ClientSession, MCPError, StdioServerParameters, stdio_client
+from mcp.server import NotificationOptions
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams, ToolListChangedNotification
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
-from gavel.intercept.contract import Hook
+from gavel.intercept.builtin.replay import ReplayDivergence
+from gavel.intercept.contract import ACTOR, DispatchRefused, Hook, TransportResult, result_text
 from gavel.intercept.tickets import verify_ticket
+from gavel.tools.manifest import ToolKey
+from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
+    from gavel.tools.manifest import ToolManifest
+    from gavel.tools.servers import ServerSpec
 
 INTERCEPTOR_ID = "dispatch@1"
-ACTOR = "harness"
-
-
-class DispatchRefused(Exception):
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+# Starting an interpreter and listing tools is not a tool call: it gets at least this long, whatever
+# the spec's call_timeout_s.
+OPEN_TIMEOUT_S = 30.0
+MAX_LIST_PAGES = 100  # a tools/list that keeps paginating is an error (a fail-closed re-list), never a hang
+# What the harness itself may read from a server, with no ticket and no args (design 5.7): only these.
+# pending_actions is not one (M3b checks it inside the ticketed dispatch of a confirm_id call), and
+# confirm_action, cancel_action and config_reload never are.
+HARNESS_READ_TOOLS: frozenset[ToolKey] = frozenset({("windows-admin-mcp", "config_get")})
 
 
 class ToolTransport(Protocol):
-    async def call(self, server: str, name: str, args: dict) -> dict: ...
+    async def call(self, server: str, name: str, args: dict) -> TransportResult: ...
 
 
 class LocalToolTransport:
@@ -42,17 +61,313 @@ class LocalToolTransport:
     def __init__(self, tools: Mapping[str, Callable[[dict], Any]]) -> None:
         self._tools = dict(tools)
 
-    async def call(self, server: str, name: str, args: dict) -> dict:
-        fn = self._tools.get(name)
-        if fn is None:
-            raise LookupError(f"unknown tool '{name}'")
-        out = fn(args)
-        if inspect.isawaitable(out):
-            out = await out
-        return out
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        try:
+            fn = self._tools.get(name)
+            if fn is None:
+                raise LookupError(f"unknown tool '{name}'")
+            out = fn(args)
+            if inspect.isawaitable(out):
+                out = await out
+        except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, as the model sees it
+            return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {})
+        return result_text(out)
+
+
+class RoutingTransport:
+    """Routes a call by server: the toy server to the local transport, each ServerSpec.name to MCP.
+
+    The default route (the local transport) serves only servers that default_for accepts: the Pipeline
+    passes "the registry records this server as impl local", so a call judged under an MCP server that
+    has no route never reaches a same-named local function (fail closed). The Dispatcher asks routes()
+    before it writes tool.dispatched and refuses an unrouted call as no_transport.
+    """
+
+    def __init__(
+        self,
+        routes: Mapping[str, ToolTransport],
+        default: ToolTransport | None = None,
+        default_for: Callable[[str], bool] | None = None,
+    ) -> None:
+        self._routes = dict(routes)
+        self._default = default
+        self._default_for = default_for or (lambda _server: False)
+
+    def _route(self, server: str) -> ToolTransport | None:
+        if server in self._routes:
+            return self._routes[server]
+        return self._default if self._default is not None and self._default_for(server) else None
+
+    def routes(self, server: str) -> bool:
+        return self._route(server) is not None
+
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        route = self._route(server)
+        if route is None:  # the Dispatcher refuses before this; never run anything for an unrouted server
+            raise LookupError(f"no transport for server '{server}'")
+        return await route.call(server, name, args)
+
+
+class ServerError(Exception):
+    """A server could not be opened or listed (it exited, timed out or answered with an error)."""
+
+
+class McpTransport:
+    """The MCP client side: one stdio (or, in tests, in-process) session per ServerSpec.
+
+    One supervisor task enters every server's transport and session on its own AsyncExitStack and exits
+    them on close(), so no context manager is entered in one task and exited in another. The SDK's stdio
+    client kills the server's process tree when its context exits (a Job Object on Windows). M3a never
+    restarts a server: once it has exited, every call to it says so.
+    """
+
+    def __init__(self, on_list_changed: Callable[[str], None] | None = None) -> None:
+        self.on_list_changed = on_list_changed
+        self._specs: dict[str, ServerSpec] = {}
+        self._sessions: dict[str, ClientSession] = {}
+        self._exited: set[str] = set()
+        self._supervisor: asyncio.Task[None] | None = None
+        self._ready: asyncio.Future[None] | None = None
+        self._stop = asyncio.Event()
+        # One future per in-flight call: a line the SDK cannot parse carries no request id, so a transport
+        # fault fails every call then in flight on that server (any of them may be the one it answered).
+        self._faults: dict[str, set[asyncio.Future[Exception]]] = {}
+
+    @classmethod
+    def for_run(
+        cls, run_mode: str, on_list_changed: Callable[[str], None], recorded: Sequence[Event] | None
+    ) -> McpTransport | RecordedTransport:
+        """The Pipeline's MCP side: live and bench runs talk to the servers; a replay talks to none, and gets the
+        RecordedTransport, which serves the recording's harness reads."""
+        if run_mode == "replay":
+            return RecordedTransport(recorded or ())
+        return cls(on_list_changed=on_list_changed)
+
+    async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
+        """Start and initialise every server, then list each one's tools."""
+        specs = list(specs)
+        if self._supervisor is not None:
+            raise RuntimeError("McpTransport is already open")
+        if len({s.name for s in specs}) != len(specs):
+            raise ValueError("server names must be unique")
+        self._specs = {s.name: s for s in specs}
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._ready = ready
+        self._supervisor = asyncio.create_task(self._supervise(specs, ready))
+        try:
+            await asyncio.wait({ready, self._supervisor}, return_when=asyncio.FIRST_COMPLETED)
+            if not ready.done():
+                exc = None if self._supervisor.cancelled() else self._supervisor.exception()
+                leaf = _leaf(exc)
+                what = str(leaf) if isinstance(leaf, ServerError) else f"{type(leaf).__name__}: {leaf}"
+                raise ServerError(f"server failed to start: {what}") from exc
+            return {s.name: await self.list(s.name) for s in specs}
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _supervise(self, specs: list[ServerSpec], ready: asyncio.Future[None]) -> None:
+        try:
+            async with AsyncExitStack() as stack:
+                for spec in specs:
+                    read, write = await stack.enter_async_context(_streams(spec))
+                    session = await stack.enter_async_context(
+                        ClientSession(read, write, message_handler=self._message_handler(spec.name))
+                    )
+                    limit = max(spec.call_timeout_s, OPEN_TIMEOUT_S)
+                    try:
+                        with anyio.fail_after(limit):
+                            await session.initialize()  # handshake era (2025-11-25): list_changed is delivered
+                    except TimeoutError as exc:
+                        raise ServerError(f"initialize timed out after {limit} s") from exc
+                    self._sessions[spec.name] = session
+                ready.set_result(None)
+                await self._stop.wait()
+        finally:
+            self._exited.update(self._specs)
+
+    def _message_handler(self, server: str) -> Callable[[Any], Awaitable[None]]:
+        async def handle(message: Any) -> None:
+            if isinstance(message, Exception):  # a transport fault, e.g. a line the SDK cannot parse
+                for fault in self._faults.get(server, ()):
+                    if not fault.done():
+                        fault.set_result(message)
+            elif isinstance(message, ToolListChangedNotification) and self.on_list_changed is not None:
+                self.on_list_changed(server)
+
+        return handle
+
+    def _session(self, server: str) -> ClientSession | None:
+        if server in self._exited or self._supervisor is None or self._supervisor.done():
+            return None
+        return self._sessions.get(server)
+
+    async def list(self, server: str) -> list[ToolDefinition]:
+        """The server's tools/list, every page, as ToolDefinitions."""
+        session = self._session(server)
+        if session is None:
+            raise ServerError(f"server '{server}' exited")
+        out: list[ToolDefinition] = []
+        cursor: str | None = None
+        try:
+            for _ in range(MAX_LIST_PAGES):
+                params = PaginatedRequestParams(cursor=cursor) if cursor else None
+                res = await asyncio.wait_for(session.list_tools(params=params), self._open_timeout(server))
+                for t in res.tools:
+                    ann = t.annotations.model_dump(mode="json", by_alias=True, exclude_none=True) if t.annotations else None
+                    out.append(ToolDefinition(server, t.name, t.description or "", t.input_schema, ann))
+                cursor = res.next_cursor
+                if not cursor:
+                    return out
+            raise ServerError(f"server '{server}': tools/list exceeded {MAX_LIST_PAGES} pages")
+        except MCPError as exc:
+            if exc.code == CONNECTION_CLOSED:
+                self._exited.add(server)
+            raise ServerError(f"server '{server}': mcp {exc.code}: {exc.message}") from exc
+        except TimeoutError as exc:
+            raise ServerError(f"server '{server}': tools/list timed out") from exc
+
+    def _open_timeout(self, server: str) -> float:
+        return max(self._specs[server].call_timeout_s, OPEN_TIMEOUT_S)
+
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        exited = TransportResult(f"error: server '{server}' exited", True, {}, "server_exited")
+        session = self._session(server)
+        if session is None:
+            return exited
+        timeout = self._specs[server].call_timeout_s
+        timed_out = TransportResult(f"error: tool call timed out after {timeout} s", True, {}, "timeout")
+        fault: asyncio.Future[Exception] = asyncio.get_running_loop().create_future()
+        faults = self._faults.setdefault(server, set())
+        faults.add(fault)
+        # The SDK's own read timeout cancels the call on the server; the wait's timeout is only the backstop.
+        request = asyncio.ensure_future(session.call_tool(name, args, read_timeout_seconds=timeout))
+        try:
+            await asyncio.wait({request, fault}, timeout=timeout + 5, return_when=asyncio.FIRST_COMPLETED)
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                if fault.done():
+                    return _protocol_error(f"error: mcp parse: {type(fault.result()).__name__}")
+                return timed_out
+            res = request.result()
+            text = "\n".join(c.text for c in res.content if c.type == "text")
+            return TransportResult(text, bool(res.is_error), res.model_dump(mode="json", by_alias=True))
+        except MCPError as exc:
+            if exc.code == REQUEST_TIMEOUT:
+                return timed_out
+            if exc.code == CONNECTION_CLOSED:
+                self._exited.add(server)
+                return exited
+            return _protocol_error(f"error: mcp {exc.code}: {exc.message}")
+        except TimeoutError:
+            return timed_out
+        except Exception as exc:  # noqa: BLE001 - anything the SDK cannot parse (RecursionError included)
+            if self._session(server) is None:
+                return exited
+            return _protocol_error(f"error: mcp parse: {type(exc).__name__}")
+        finally:
+            faults.discard(fault)
+            if not request.done():  # this call was cancelled: never leave its request running
+                request.cancel()
+
+    async def close(self) -> None:
+        """Exit every session and stop every server. Idempotent."""
+        task = self._supervisor
+        self._exited.update(self._specs)
+        if task is None:
+            return
+        self._stop.set()
+        if not task.done():
+            if self._ready is None or not self._ready.done():
+                task.cancel()  # still starting (e.g. open() was cancelled): do not wait out initialize
+            await asyncio.gather(task, return_exceptions=True)
+        elif not task.cancelled():
+            task.exception()  # retrieved: a server that died is reported by its calls, not here
+
+
+class RecordedTransport:
+    """Replay's MCP side (design 11.1): it launches no server and lists nothing. It serves the recorded harness
+    reads (tool.result{purpose: harness_read} whose (server, tool) is in HARNESS_READ_TOOLS; others are never
+    collected) in recorded order, each only to a read of the same (server, tool) with no args; anything else
+    raises ReplayDivergence, which the Dispatcher lets through (never a server's answer). It never
+    serves a model's call: ReplayWrap does, so none reaches a transport in replay."""
+
+    def __init__(self, recorded: Sequence[Event]) -> None:
+        self._reads = [
+            e for e in recorded
+            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "harness_read"
+            and (e.payload.get("server"), e.payload.get("tool")) in HARNESS_READ_TOOLS
+        ]
+
+    @staticmethod
+    def _diverge(expected: Any, got: Any) -> ReplayDivergence:
+        return ReplayDivergence(0, expected, got)  # step 0: harness reads happen at agent_startup
+
+    async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
+        raise ServerError("replay launches no server")
+
+    async def list(self, server: str) -> list[ToolDefinition]:
+        raise ServerError(f"server '{server}': replay lists nothing (the recorded tools.listed are applied)")
+
+    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+        got = (server, name, args)
+        if not self._reads:
+            raise self._diverge("no recorded harness read", got)
+        p = self._reads.pop(0).payload
+        expected = (p.get("server"), p.get("tool"), {})
+        outcome = p.get("transport_outcome", "returned")
+        if got != expected or not isinstance(p.get("text"), str) or not isinstance(p.get("is_error"), bool):
+            raise self._diverge(expected, got)
+        return TransportResult(p["text"], p["is_error"], {}, outcome)
+
+    async def close(self) -> None:
+        return None
+
+
+def _protocol_error(text: str) -> TransportResult:
+    return TransportResult(text, True, {}, "protocol_error")
+
+
+def _leaf(exc: BaseException | None) -> BaseException | None:
+    """The first real error inside the SDK's (possibly nested) task-group ExceptionGroups."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return exc
+
+
+@asynccontextmanager
+async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
+    """The read and write streams of one server: a stdio child process, or (tests only) spec.inproc."""
+    if spec.inproc is not None:
+        server: Any = spec.inproc
+        options = server.create_initialization_options(NotificationOptions(tools_changed=True))
+        async with create_client_server_memory_streams() as (client, srv), anyio.create_task_group() as tg:
+            tg.start_soon(server.run, srv[0], srv[1], options)
+            yield client
+            tg.cancel_scope.cancel()
+        return
+    params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
+    async with stdio_client(params, errlog=_errlog()) as streams:
+        yield streams
+
+
+def _errlog() -> Any:
+    """Where a server's stderr goes, chosen at launch (the SDK's default is sys.stderr as it was at import): this
+    process's stderr if it is a real file, else the original one, else nowhere. A stand-in without a file
+    descriptor (pytest's capsys) cannot be handed to a child process."""
+    for stream in (sys.stderr, sys.__stderr__):
+        try:
+            if stream is not None and stream.fileno() >= 0:
+                return stream
+        except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both OSError and ValueError
+            continue
+    return subprocess.DEVNULL
 
 
 class Dispatcher:
+    harness_read_tools = HARNESS_READ_TOOLS  # the only keys harness_read serves
+
     def __init__(
         self,
         transport: ToolTransport,
@@ -77,7 +392,7 @@ class Dispatcher:
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
 
-    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> None:
+    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> Event:
         event = self._log.append(
             kind,
             payload,
@@ -89,6 +404,57 @@ class Dispatcher:
         )
         if self._emit is not None:
             await self._emit(event)
+        return event
+
+    async def _append_read(self, kind: str, payload: dict[str, Any], actor: str, parent_seq: int | None = None
+                           ) -> Event:
+        """An event of a harness read: no step, no ticket, no approval."""
+        event = self._log.append(
+            kind, payload, actor=actor, on_behalf_of=self._on_behalf_of, parent_seq=parent_seq, mode=self._mode
+        )
+        if self._emit is not None:
+            await self._emit(event)
+        return event
+
+    async def harness_read(self, key: ToolKey, manifest: ToolManifest | None, pin_status: str) -> TransportResult:
+        """Read from a server on the harness's own behalf (never the model's): no ticket, no args.
+
+        Only a key in HARNESS_READ_TOOLS whose manifest is a hidden read with an ok pin. The read is logged
+        as tool.dispatched and tool.result with purpose harness_read, so a replay serves it exactly."""
+        if (
+            key not in HARNESS_READ_TOOLS
+            or manifest is None
+            or (manifest.server, manifest.tool) != key
+            or manifest.risk != "read"
+            or manifest.model_visible is not False
+            or pin_status != "ok"
+        ):
+            raise DispatchRefused("not_a_harness_read")
+        server, tool = key
+        if isinstance(self._transport, RoutingTransport) and not self._transport.routes(server):
+            raise DispatchRefused("no_transport")
+        args: dict[str, Any] = {}
+        dispatched = await self._append_read(
+            kinds.TOOL_DISPATCHED,
+            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args)},
+            ACTOR,
+        )
+        self._log.sync()  # durable before the call leaves the process (3.2)
+        result = await self._send(server, tool, args)
+        await self._append_read(
+            kinds.TOOL_RESULT,
+            {
+                "purpose": "harness_read",
+                "server": server,
+                "tool": tool,
+                "text": result.text,
+                "is_error": result.is_error,
+                "transport_outcome": result.outcome,
+            },
+            f"server:{server}",
+            parent_seq=dispatched.seq,
+        )
+        return result
 
     async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None, tool: str) -> None:
         await self._append(
@@ -138,9 +504,14 @@ class Dispatcher:
                 return "approval_expired"
             if token.approval_id in self._used_tokens:
                 return "approval_reused"
+        if isinstance(self._transport, RoutingTransport) and not self._transport.routes(call.server):
+            return "no_transport"  # nothing can serve this server: refuse before tool.dispatched is written
         return None
 
-    async def call(self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None) -> dict:
+    async def call(
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None
+    ) -> tuple[TransportResult, int]:
+        """Run the call; returns the transport's result and the seq of the tool.dispatched written for it."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
         args = copy.deepcopy(call.args)
         try:
@@ -153,11 +524,24 @@ class Dispatcher:
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
-        await self._append(
+        dispatched = await self._append(
             kinds.TOOL_DISPATCHED,
-            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "tool": call.name},
+            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
+             "purpose": "model_call"},
             ticket,
         )
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
         self._log.sync()
-        return await self._transport.call(call.server, call.name, args)
+        return await self._send(call.server, call.name, args), dispatched.seq
+
+    async def _send(self, server: str, name: str, args: dict) -> TransportResult:
+        try:
+            result = await self._transport.call(server, name, args)
+        except ReplayDivergence:
+            raise  # replay could not follow the recording: never turn that into a server's answer
+        except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering
+            return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {}, "protocol_error")
+        if not isinstance(result, TransportResult):
+            return TransportResult(f"error: invalid transport result: {type(result).__name__}", True, {},
+                                   "protocol_error")
+        return result

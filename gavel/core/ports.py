@@ -1,11 +1,12 @@
-"""Ports the loop depends on. M2's interceptor Pipeline implements the same ports."""
+"""The port the loop depends on: one governed object (the interceptor Pipeline in production)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from gavel.models.base import ModelRequest, ModelResponse, ToolCallReq, ToolSpec
 
@@ -13,25 +14,38 @@ if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
 
 
+# How a transport call ended (contract.TransportResult.outcome); only "returned" means the server answered.
+TransportOutcome = Literal["returned", "timeout", "server_exited", "protocol_error"]
+
+
 class ToolResult(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    """One tool result for the model, with where it came from (design 3.2).
+
+    origin: "dispatched" (the server answered a dispatched call), "substituted" (a wrap answered instead) or
+    "harness" (the harness made it for the model call, e.g. a Deny). actor is derived from it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     call_id: str
     name: str
     text: str
     is_error: bool
-    # Who produced the result (design 3.2): "server:<name>" when the call was dispatched, else "harness".
-    actor: str = "harness"
+    origin: Literal["dispatched", "substituted", "harness"]
+    server: str | None = None
+    dispatched_seq: int | None = None
+    approval_id: str | None = None
+    transport_outcome: TransportOutcome | None = None
 
+    @model_validator(mode="after")
+    def _dispatched_names_server(self) -> ToolResult:
+        if self.origin == "dispatched" and not self.server:
+            raise ValueError("a dispatched result names its server")
+        return self
 
-class ModelCaller(Protocol):
-    async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse: ...
-
-
-class ToolRunner(Protocol):
-    specs: tuple[ToolSpec, ...]
-
-    async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]: ...
+    @property
+    def actor(self) -> str:
+        return f"server:{self.server}" if self.origin == "dispatched" else "harness"
 
 
 class PipelineHalted(Exception):
@@ -43,21 +57,48 @@ class PipelineHalted(Exception):
         self.response = response  # set when post_model_call halted: the loop still records it
 
 
+@dataclass(frozen=True)
+class Stop:
+    """The loop_tick verdict that ends the run: a merged Halt or Deny. `budget:<name>` marks a budget."""
+
+    reason: str
+
+
 @runtime_checkable
-class Lifecycle(Protocol):
-    """The lifecycle hooks of design 9.1. The loop calls them when its model port implements them."""
+class GovernedPort(Protocol):
+    """The one object the loop runs on: lifecycle hooks (design 9.1), the model call and the tool batch.
+
+    A run cannot be wired from a gated model beside an ungated tool runner, because there is only one port.
+    """
 
     @property
     def halted(self) -> str | None: ...
 
-    async def agent_startup(self) -> None: ...
+    @property
+    def specs(self) -> tuple[ToolSpec, ...]:
+        """The tools the model is offered now; re-read on every render."""
+        ...
+
+    async def agent_startup(self) -> None:
+        """Write tools.listed, then run the agent_startup gates."""
+        ...
 
     async def input(self, task: str) -> str: ...
 
-    async def loop_tick(self, state: BudgetState) -> Any: ...  # the merged loop_tick Verdict
+    async def loop_tick(self, state: BudgetState) -> Stop | None: ...
 
     async def output(self, text: str) -> str: ...
 
     async def agent_shutdown(self) -> None: ...
 
-    def interceptors_fingerprint(self) -> list[dict]: ...
+    async def aclose(self) -> None:
+        """Release resources (idempotent). The loop awaits it after run.finished on every exit path."""
+        ...
+
+    def fingerprint(self) -> dict:
+        """What the port contributes to config.port in run.started (known before agent_startup)."""
+        ...
+
+    async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse: ...
+
+    async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]: ...

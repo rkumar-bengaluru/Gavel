@@ -1,0 +1,7 @@
+{
+  "impl": "local",
+  "server": "toy",
+  "tools": {
+    "word_count": "6c5668d322f3905ba150094c6f92228d0897892314f013e63f21448f9c815a91"
+  }
+}

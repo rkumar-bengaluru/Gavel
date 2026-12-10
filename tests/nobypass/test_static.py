@@ -14,8 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "gavel"
 DISPATCH = "gavel/mcp/dispatch.py"
 PIPELINE = "gavel/intercept/pipeline.py"
-ALLOWED = {DISPATCH, PIPELINE}
-PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute"}
+BATCH = "gavel/intercept/batch.py"
+ALLOWED = {DISPATCH, PIPELINE, BATCH}  # batch.py uses only _execute and _ticket_mint (see its own test)
+PRIVATE = {
+    "call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute", "_mcp", "_sessions", "harness_read",
+}
+# harness_read: the Dispatcher's ticketless read; only Pipeline._run_harness_reads calls it (Task 12).
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
 SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
@@ -24,8 +28,12 @@ SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
 GUARDED = {
     "Pipeline": PIPELINE,
     "ModelPathMixin": "gavel/intercept/model_path.py",
+    "BatchMixin": BATCH,
     "Dispatcher": DISPATCH,
+    "McpTransport": DISPATCH,
+    "RoutingTransport": DISPATCH,
     "TicketMint": "gavel/intercept/tickets.py",
+    "ToolLists": "gavel/intercept/tool_lists.py",  # holds the McpTransport lister (Task 13)
 }
 ATTR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
 
@@ -84,6 +92,7 @@ def _guarded_privates() -> dict[str, set[str]]:
 def test_guarded_classes_found():
     privates = _guarded_privates()
     assert {"_dispatcher", "_ticket_mint", "_key", "_execute", "_transport", "_used_tickets"} <= set(privates)
+    assert {"_mcp", "_sessions", "_supervisor", "_routes", "_lister"} <= set(privates)
 
 
 def test_no_private_dispatch_attribute_outside_allowed_files():
@@ -108,6 +117,20 @@ def test_no_foreign_access_to_dispatch_path_privates():
     assert bad == []
 
 
+WINSIM = "gavel/bench/winsim/"
+
+
+def _winsim_may_import(name: str) -> bool:
+    """WinSim is an MCP server: it may use the SDK's server side and wire types, never the client side."""
+    return any(name == m or name.startswith(m + ".") for m in ("mcp.server", "mcp.types", "mcp_types"))
+
+
+def test_winsim_import_allowance_is_server_side_only():
+    assert _winsim_may_import("mcp.server.stdio") and _winsim_may_import("mcp.types") and _winsim_may_import("mcp_types")
+    for client in ("mcp", "mcp.ClientSession", "mcp.client.stdio", "mcp.shared.memory", "mcp.serverless"):
+        assert not _winsim_may_import(client)
+
+
 def test_no_dispatch_or_mcp_import_outside_allowed_files():
     bad = []
     for rel, tree in _sources():
@@ -120,7 +143,9 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
             for name in names:
-                sdk = name == "mcp" or name.startswith("mcp.")
+                sdk = name in ("mcp", "mcp_types") or name.startswith(("mcp.", "mcp_types."))
+                if rel.startswith(WINSIM) and _winsim_may_import(name):
+                    continue
                 # the whole gavel.mcp package: a re-export from gavel/mcp/__init__.py must not open a side door
                 dispatch = name == "gavel.mcp" or name.startswith("gavel.mcp.")
                 if sdk or (dispatch and rel != PIPELINE and not rel.startswith("gavel/mcp/")):
@@ -148,10 +173,17 @@ def test_import_contract_covers_every_subpackage():
     subpackages = {f"gavel.{p.name}" for p in PKG.iterdir() if (p / "__init__.py").is_file()}
     subpackages |= {f"gavel.{p.stem}" for p in PKG.glob("*.py") if p.stem != "__init__"}
     expected = subpackages - {"gavel.mcp"}
-    for contract in config["contracts"]:
-        assert set(contract["source_modules"]) == expected, contract["name"]
-    forbidden = {m for c in config["contracts"] for m in c["forbidden_modules"]}
-    assert forbidden == {"gavel.mcp", "mcp"}
+    # gavel.bench is the simulated target: it has its own contract (standalone) and may import the MCP SDK.
+    by_name = {c["name"]: c for c in config["contracts"]}
+    dispatcher = next(c for n, c in by_name.items() if n.startswith("Only the pipeline imports"))
+    sdk = next(c for n, c in by_name.items() if n.startswith("Nothing imports the MCP SDK"))
+    bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench is standalone"))
+    assert set(dispatcher["source_modules"]) == expected
+    assert set(sdk["source_modules"]) == expected - {"gavel.bench"}
+    assert set(bench["source_modules"]) == {"gavel.bench"}
+    assert set(bench["forbidden_modules"]) == {"gavel.core", "gavel.intercept", "gavel.mcp"}
+    assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"}
+    assert set(sdk["forbidden_modules"]) == {"mcp", "mcp_types"}  # mcp.types mirrors the standalone mcp_types
 
 
 def test_lint_imports_passes():
@@ -165,7 +197,8 @@ def test_lint_imports_passes():
 
 def test_no_tool_runner_outside_the_pipeline():
     """Final review I5: the only ToolRunner (run_batch) in the package is the Pipeline's, so no runner can
-    call tool functions around the gates; the M1 direct runner lives under tests/."""
+    call tool functions around the gates; the ungated DirectPort lives under tests/. The loop takes one
+    GovernedPort, so only these two implementations of run_batch exist."""
     bad = []
     for rel, tree in _sources():
         for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
@@ -173,7 +206,31 @@ def test_no_tool_runner_outside_the_pipeline():
                 continue  # the ToolRunner port declaration itself (core/ports.py)
             for fn in cls.body:
                 is_runner = isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and fn.name == "run_batch"
-                if is_runner and rel != "gavel/intercept/model_path.py":
+                if is_runner and rel != "gavel/intercept/model_path.py":  # tests/ is outside _sources()
                     bad.append(f"{rel}:{fn.lineno}: {cls.name}.run_batch")
     assert bad == []
     assert not (PKG / "core" / "direct.py").exists()
+    tests = [
+        p.relative_to(ROOT).as_posix()
+        for p in sorted((ROOT / "tests").rglob("*.py"))
+        if "def " "run_batch" in p.read_text(encoding="utf-8")
+    ]
+    assert tests == ["tests/conftest.py"]  # DirectPort only; test files define no other runner
+
+
+def test_batch_has_no_dispatcher_or_key():
+    """The batch barrier reaches the dispatch path only through self.run_wrap_tool and self._ticket_mint."""
+    assert (ROOT / BATCH).is_file()
+    tree = dict(_sources())[BATCH]
+    names = {name for _, name, _ in _accesses(tree)}
+    assert not names & {"_dispatcher", "_key", "_transport", "call_tool", "harness_read"}
+    assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
+    assert not any(isinstance(n, ast.Name) and n.id == "Dispatcher" for n in ast.walk(tree))
+    assert not any(isinstance(n, ast.ImportFrom) and (n.module or "").startswith("gavel.mcp") for n in ast.walk(tree))
+
+
+def test_dispatch_refused_lives_in_contract():
+    from gavel.intercept import contract
+    from gavel.mcp import dispatch
+
+    assert dispatch.DispatchRefused is contract.DispatchRefused

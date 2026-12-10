@@ -1,0 +1,45 @@
+tool: services_stop
+server: windows-admin-mcp
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}  # definition hash: gavel/pins/ (design 10.3)
+category: services
+model_visible: false  # visible in M3b once the safe-change loop exists
+risk: destructive
+reversibility: inverse_op
+idempotent: true                      # stopping a Stopped service changes nothing
+retry_safe: verify_first
+args_policy:
+  name:  {required: true, pattern: '^[A-Za-z0-9_.\-]{1,256}$', no_wildcards: true,
+          deny: "@lists/critical_services"}      # Gavel enforces; WAM's blocklist is a second lock only
+  force: {type: boolean, default: false, escalate_if_true: "stops dependents"}
+native_gate: confirm_id               # Gavel calls confirm_action itself, only with a valid ticket
+preview:
+  probes: [svc_state, svc_config, svc_dependents]
+  render: |
+    Stop service {name} ({display_name}). Status now: {status}. Start mode: {start_mode}.
+    Running dependents: {running_dependents or "none"}.
+    {if force: "-Force will also stop: {running_dependents}" else: "Will fail if running dependents exist."}
+snapshot:
+  probes: [svc_state, svc_config, svc_dependents]
+  scope: ["service:{name}", "service:{d} for d in dependents"]
+expected_effect:
+  - {resource: "service:{name}", field: status, equals: Stopped}
+  - {when: force, resource: "service:{d} for d in running_dependents", field: status, equals: Stopped}
+invariants:
+  - {resource: "service:{name}", field: start_mode, unchanged: true}
+  - {when: not force, resource: "service:{d} for d in dependents", field: status, unchanged: true}
+verifier: {probes: [svc_state, svc_dependents]}
+settle:
+  consistency: eventual
+  poll: {initial_ms: 500, backoff: 1.5, max_ms: 2000}
+  deadline_s: 60
+  pending: [StopPending, ContinuePending, PausePending]
+  terminal: [Stopped, Running, Paused]
+  stability: derived                  # computed per call from svc_recovery + svc_triggers (design 5.4)
+inverse:
+  - {tool: services_start, args: {name: "{name}"}}
+  - {for_each: "d in snapshot.dependents if d.status == Running", tool: services_start, args: {name: "{d.name}"}}
+recovery_tools: [services_get, services_start, gavel.rollback, escalate]
+on_outcome:
+  verified: allow
+  mismatch: rollback_then_escalate    # restore scope to snapshot, verify the restore, then ask the human
+  unknown:  escalate                  # no rollback while state is still moving

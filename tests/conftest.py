@@ -1,9 +1,13 @@
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
-from gavel.core.ports import ToolResult
+from gavel.core.ports import Stop, ToolResult
 from gavel.models.base import ModelAdapter, ModelRequest, ModelResponse, ToolCallReq, ToolSpec
 
 os.environ["PYTHONUTF8"] = "1"
@@ -82,38 +86,74 @@ class RecordingTransport:
 
     async def call(self, server, name, args):
         self.calls.append((server, name, args))
-        return {"ok": name, "n": len(self.calls)}
+        from gavel.intercept.contract import result_text
+
+        return result_text({"ok": name, "n": len(self.calls)})
 
 
-# --- M1 direct ports (no interceptors), test-only since the final review (I5): a production runner that
-# called tool functions directly could be wired beside a Pipeline and bypass every gate. ---------------
+# --- The M1 direct port (no interceptors), test-only since the final review (I5): a production port that
+# called tool functions directly could bypass every gate. It implements GovernedPort without gating. ------
 
 
-class DirectModelCaller:
-    """M1 ModelCaller: the adapter, no gates. Appends no events."""
+class DirectPort:
+    """Ungated, test-only GovernedPort: the adapter for the model, tool functions called directly.
 
-    def __init__(self, adapter: ModelAdapter, log: EventLog) -> None:
+    Lifecycle hooks do nothing except agent_startup (writes tools.listed, like the Pipeline) and loop_tick
+    (the M1 budget check)."""
+
+    def __init__(
+        self,
+        adapter: ModelAdapter,
+        tools: Mapping[str, tuple[ToolSpec, Callable[[dict], dict]]],
+        log: EventLog,
+        *,
+        budgets: Budgets | None = None,
+        principal: str = "tester",
+    ) -> None:
         self.adapter = adapter
+        self.tools = dict(tools)
         self.log = log
+        self.budgets = budgets or Budgets(tokens=10**9)
+        self.principal = principal
+        self.halted: str | None = None
+        self.closed = 0
+        self.specs = tuple(spec for spec, _ in self.tools.values())
+
+    async def agent_startup(self) -> None:
+        hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}
+        self.log.append(
+            "tools.listed", {"tool_def_hashes": hashes}, actor="harness", on_behalf_of=self.principal, mode="live"
+        )
+
+    async def input(self, task: str) -> str:
+        return task
+
+    async def loop_tick(self, state: BudgetState) -> Stop | None:
+        reason = state.exceeded(self.budgets)
+        return Stop(reason) if reason else None
+
+    async def output(self, text: str) -> str:
+        return text
+
+    async def agent_shutdown(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+    def fingerprint(self) -> dict:
+        return {"interceptors": []}
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         return await self.adapter.complete(req)
-
-
-class DirectToolRunner:
-    """M1 ToolRunner: calls tool functions directly. Never wire it beside a Pipeline."""
-
-    def __init__(self, tools: Mapping[str, tuple[ToolSpec, Callable[[dict], dict]]], log: EventLog) -> None:
-        self.tools = dict(tools)
-        self.log = log
-        self.specs = tuple(spec for spec, _ in self.tools.values())
 
     async def run_batch(self, calls: Sequence[ToolCallReq], *, step_id: str) -> list[ToolResult]:
         return [self._run_one(c) for c in calls]
 
     def _run_one(self, c: ToolCallReq) -> ToolResult:
-        def res(text: str, is_error: bool, actor: str = "harness") -> ToolResult:
-            return ToolResult(call_id=c.id, name=c.name, text=text, is_error=is_error, actor=actor)
+        def res(text: str, is_error: bool, server: str | None = None) -> ToolResult:
+            origin = "dispatched" if server else "harness"
+            return ToolResult(call_id=c.id, name=c.name, text=text, is_error=is_error, origin=origin, server=server)
 
         if c.parse_error is not None:
             return res(f"error: could not parse arguments: {c.parse_error}", True)
@@ -122,6 +162,80 @@ class DirectToolRunner:
             avail = ", ".join(sorted(self.tools))
             return res(f"error: unknown tool '{c.name}'. Available tools: {avail}", True)
         try:
-            return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "server:toy")
+            return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "toy")
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
-            return res(f"error: {type(exc).__name__}: {exc}", True, "server:toy")
+            return res(f"error: {type(exc).__name__}: {exc}", True, "toy")
+
+
+def registry_of(manifests, specs=(), server=None):
+    """A ToolRegistry over `manifests` (a name -> manifest dict or an iterable) for pipeline tests.
+
+    A manifest whose name has a spec in `specs` gets that definition; any other gets a permissive
+    `{"type": "object"}` one. Every definition is pinned, so every model-visible tool is offered."""
+    from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
+
+    ms = list(manifests.values() if isinstance(manifests, Mapping) else manifests)
+    by_name = {s.name: s for s in specs}
+    defs = [
+        ToolDefinition.from_spec(m.server, by_name[m.tool])
+        if m.tool in by_name
+        else ToolDefinition(m.server, m.tool, "", {"type": "object"}, None)
+        for m in ms
+    ]
+    reg = ToolRegistry({(m.server, m.tool): m for m in ms}, pins_from_definitions(defs))
+    for s in sorted({d.server for d in defs}):
+        reg.set_definitions(s, [d for d in defs if d.server == s], impl="local")
+    return reg
+
+
+# --- process helpers (test-only: find the children this test process started) ------------------------
+
+
+def _parents() -> dict[int, int]:
+    """pid -> parent pid for every process on the machine."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        out: dict[int, int] = {}
+        try:
+            e = Entry()
+            e.dwSize = ctypes.sizeof(Entry)
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[e.th32ProcessID] = e.th32ParentProcessID
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(snap))
+        return out
+    text = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+    return {int(a): int(b) for a, b in (line.split() for line in text.splitlines() if line.strip())}
+
+
+def _descendants() -> set[int]:
+    parents = _parents()
+    found, frontier = set(), {os.getpid()}
+    while frontier:
+        frontier = {p for p, pp in parents.items() if pp in frontier and p not in found}
+        found |= frontier
+    return found
+
+
+def _alive(pids: set[int]) -> set[int]:
+    return pids & set(_parents())
+
+
+def _direct_children(pids: set[int]) -> set[int]:
+    parents = _parents()
+    return {p for p in pids if parents.get(p) == os.getpid()}

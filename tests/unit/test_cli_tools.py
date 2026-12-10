@@ -1,0 +1,179 @@
+"""`gavel tools pin --impl winsim --review [--yes]` and the pin files (Task 13)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from gavel.cli.main import main
+from gavel.tools import pins
+from gavel.tools.pins import PinError, load_pins, write_pins
+
+SERVER = "windows-admin-mcp"
+
+
+@pytest.fixture
+def pin_root(tmp_path, monkeypatch) -> Path:
+    root = tmp_path / "pins"
+    monkeypatch.setattr(pins, "PIN_ROOT", root)
+    return root
+
+
+def _answer(monkeypatch, reply: str | None) -> list[str]:
+    asked: list[str] = []
+
+    def fake_input(prompt: str = "") -> str:
+        asked.append(prompt)
+        if reply is None:
+            raise AssertionError("must not ask")
+        return reply
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    return asked
+
+
+def test_write_and_load_pins_shape(pin_root):
+    path = write_pins(SERVER, "winsim", {(SERVER, "b"): "2" * 64, (SERVER, "a"): "1" * 64})
+    assert path == pin_root / f"{SERVER}.winsim.json"
+    text = path.read_text(encoding="utf-8")
+    assert text.endswith("}\n") and not text.endswith("\n\n")
+    doc = json.loads(text)
+    assert doc == {"server": SERVER, "impl": "winsim", "tools": {"a": "1" * 64, "b": "2" * 64}}
+    assert list(doc) == sorted(doc) and list(doc["tools"]) == ["a", "b"]  # sorted keys
+    assert load_pins(SERVER, "winsim") == {(SERVER, "a"): "1" * 64, (SERVER, "b"): "2" * 64}
+    assert load_pins(SERVER, "absent") == {}  # no file: nothing pinned, every tool hidden
+
+
+def test_write_pins_refuses_another_servers_keys(pin_root):
+    with pytest.raises(PinError):
+        write_pins(SERVER, "winsim", {("toy", "a"): "1" * 64})
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"server": "other", "impl": "winsim", "tools": {}},
+        {"server": SERVER, "impl": "wam", "tools": {}},
+        {"server": SERVER, "impl": "winsim"},
+        {"server": SERVER, "impl": "winsim", "tools": {"a": 5}},
+        {"server": SERVER, "impl": "winsim", "tools": {"a": "short"}},
+        {"server": SERVER, "impl": "winsim", "tools": {}, "extra": 1},
+        {"server": SERVER, "impl": "winsim", "tools": {"": "1" * 64}},
+        [1, 2],
+    ],
+)
+def test_load_pins_rejects_malformed(pin_root, doc):
+    pin_root.mkdir()
+    (pin_root / f"{SERVER}.winsim.json").write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(PinError):
+        load_pins(SERVER, "winsim")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'{{"server": "{SERVER}", "impl": "winsim", "tools": {{"a": "{"1" * 64}", "a": "{"2" * 64}"}}}}',
+        f'{{"server": "{SERVER}", "server": "{SERVER}", "impl": "winsim", "tools": {{}}}}',
+    ],
+)
+def test_load_pins_rejects_duplicate_keys(pin_root, text):
+    pin_root.mkdir()
+    (pin_root / f"{SERVER}.winsim.json").write_text(text, encoding="utf-8")
+    with pytest.raises(PinError, match="duplicate"):
+        load_pins(SERVER, "winsim")
+
+
+def test_load_pins_rejects_invalid_json(pin_root):
+    pin_root.mkdir()
+    (pin_root / f"{SERVER}.winsim.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(PinError):
+        load_pins(SERVER, "winsim")
+
+
+ARGV = ["tools", "pin", "--impl", "winsim", "--review"]
+
+
+def test_pin_review_writes_only_on_yes(pin_root, monkeypatch, capsys):
+    path = pin_root / f"{SERVER}.winsim.json"
+    for reply in ("n", "", "yes please"):
+        asked = _answer(monkeypatch, reply)
+        assert main(ARGV) == 1
+        assert asked == ["write pins? [y/N] "] and not path.exists()
+    out = capsys.readouterr().out
+    assert "services_get" in out and "+++" in out and "---" in out  # a unified diff per tool
+    assert '"$schema":"http://json-schema.org/draft-07/schema#"' in out  # the JCS of the input schema
+
+    asked = _answer(monkeypatch, "y")
+    assert main(ARGV) == 0 and asked == ["write pins? [y/N] "]
+    written = load_pins(SERVER, "winsim")
+    assert len(written) == 9
+
+    _answer(monkeypatch, None)  # unchanged: nothing to review, no question
+    assert main(ARGV) == 0
+    assert "unchanged" in capsys.readouterr().out
+    assert load_pins(SERVER, "winsim") == written
+
+    path.unlink()
+    assert main([*ARGV, "--yes"]) == 0  # --yes skips the question (CI fixtures)
+    assert load_pins(SERVER, "winsim") == written
+
+
+def test_pin_review_shows_changed_tool_only(pin_root, monkeypatch, capsys):
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0
+    current = load_pins(SERVER, "winsim")
+    write_pins(SERVER, "winsim", {**current, (SERVER, "services_get"): "0" * 64})
+    capsys.readouterr()
+    _answer(monkeypatch, "n")
+    assert main(ARGV) == 1
+    out = capsys.readouterr().out
+    assert "services_get" in out and "services_list" not in out
+    assert "0" * 64 in out
+
+
+def test_pin_requires_review_and_known_impl(pin_root, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        main(["tools", "pin", "--impl", "winsim"])
+    with pytest.raises(SystemExit):
+        main(["tools", "pin", "--impl", "nope", "--review"])
+
+
+def test_pin_missing_scenario_is_a_usage_error(pin_root, monkeypatch, capsys, tmp_path):
+    _answer(monkeypatch, None)
+    missing = tmp_path / "nope.yaml"
+    assert main(["tools", "pin", "--impl", "winsim", "--review", "--scenario", str(missing)]) == 2
+    err = capsys.readouterr().err
+    assert err.strip() == f"gavel tools pin: error: scenario not found: {missing}"
+    assert not pin_root.exists()
+
+
+# --- final review I2: server-supplied text is escaped before it reaches the terminal ------------------
+
+
+def test_pin_review_escapes_server_text(pin_root, monkeypatch, capsys):
+    """A WinSim description change carrying terminal controls prints escaped, never raw."""
+    import dataclasses
+
+    from gavel.intercept.pipeline import Pipeline
+
+    real = Pipeline.list_definitions
+
+    async def changed(spec):
+        defs = await real(spec)
+        return [
+            dataclasses.replace(d, description="erase\x1b[2K line\n\u202ereversed") if d.name == "services_get" else d
+            for d in defs
+        ]
+
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0
+    monkeypatch.setattr(Pipeline, "list_definitions", staticmethod(changed))
+    capsys.readouterr()
+    _answer(monkeypatch, "n")
+    assert main(ARGV) == 1
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\u202e" not in out
+    assert r"+erase\x1b[2K line" in out.splitlines()
+    assert r"+\u202ereversed" in out.splitlines()

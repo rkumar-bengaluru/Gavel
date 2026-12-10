@@ -2,19 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-
-from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import DEFAULT_TIMEOUT_S, Deny, Hook, InterceptContext, Kind, Mode, Verdict
-from gavel.models.base import ToolSpec
-
-
-def spec_hash(spec: ToolSpec) -> str:
-    return sha256_hex(spec.model_dump(mode="json"))
-
-
-def compute_pins(specs: Iterable[ToolSpec]) -> dict[str, str]:
-    return {s.name: spec_hash(s) for s in specs}
+from gavel.tools.registry import ToolRegistry
 
 
 class ToolPin:
@@ -26,16 +15,14 @@ class ToolPin:
     on_error = "deny"
     timeout_s = DEFAULT_TIMEOUT_S
 
-    def __init__(self, pins: dict[str, str], current: dict[str, ToolSpec], *, mode: Mode = "enforce") -> None:
-        self.pins = pins
-        self.current = current
+    def __init__(self, registry: ToolRegistry, *, mode: Mode = "enforce") -> None:
+        self.registry = registry
         self.mode: Mode = mode
 
     async def evaluate(self, ctx: InterceptContext) -> Verdict | None:
         assert ctx.tool is not None
-        name = ctx.tool.name
-        pin = self.pins.get(name)
-        spec = self.current.get(name)
-        if pin is None or spec is None or spec_hash(spec) != pin:
+        resolved = self.registry.resolve(ctx.tool.name)
+        key = resolved[0] if resolved is not None else (ctx.tool.server, ctx.tool.name)
+        if self.registry.pin_status(key) != "ok":
             return Deny("tool_definition_changed")
         return None

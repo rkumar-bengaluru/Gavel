@@ -1,0 +1,9 @@
+tool: services_get
+server: windows-admin-mcp
+category: services
+model_visible: true
+risk: read
+idempotent: true
+retry_safe: idempotent
+args_policy: {}  # nothing enforces args_policy before PolicyGate (M3b)
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
