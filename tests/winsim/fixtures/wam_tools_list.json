@@ -1,0 +1,262 @@
+{
+  "wam_commit": "35b2c93",
+  "sdk": "1.32.2",
+  "zod": "4.6.7",
+  "tools": [
+    {
+      "name": "services_list",
+      "description": "List Windows services. Optionally filter by status (Running, Stopped) or name pattern.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by service status",
+            "type": "string",
+            "enum": [
+              "Running",
+              "Stopped",
+              "All"
+            ]
+          },
+          "namePattern": {
+            "description": "Filter by service name (wildcard supported, e.g. 'sql*')",
+            "type": "string"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "services_get",
+      "description": "Get detailed information about a specific Windows service.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Service name (e.g. 'wuauserv', 'Spooler')"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "services_start",
+      "description": "Start a Windows service.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Service name to start"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "services_stop",
+      "description": "Stop a Windows service. If safety.requireConfirmation is enabled, returns a confirmationId that must be passed to confirm_action to proceed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Service name to stop"
+          },
+          "force": {
+            "description": "Force stop (also stops dependent services)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "services_restart",
+      "description": "Restart a Windows service. If safety.requireConfirmation is enabled, returns a confirmationId that must be passed to confirm_action to proceed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Service name to restart"
+          },
+          "force": {
+            "description": "Force restart (also restarts dependent services)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "services_set_startup",
+      "description": "Change the startup type of a Windows service.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Service name"
+          },
+          "startupType": {
+            "type": "string",
+            "enum": [
+              "Automatic",
+              "Manual",
+              "Disabled",
+              "AutomaticDelayedStart"
+            ],
+            "description": "Startup type"
+          }
+        },
+        "required": [
+          "name",
+          "startupType"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "config_get",
+      "description": "Get the current safety and audit configuration for windows-admin-mcp.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "config_reload",
+      "description": "Reload configuration from config.json file. Use after editing the config file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "confirm_action",
+      "description": "Confirm a pending destructive action. When safety.requireConfirmation is enabled, destructive operations (kill, stop, delete, bulk) return a confirmationId instead of executing immediately. Call this tool with that ID to proceed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "confirmationId": {
+            "type": "string",
+            "description": "The confirmation ID returned by the destructive action"
+          }
+        },
+        "required": [
+          "confirmationId"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "pending_actions",
+      "description": "List all pending destructive actions awaiting confirmation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "cancel_action",
+      "description": "Cancel a pending destructive action.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "confirmationId": {
+            "type": "string",
+            "description": "The confirmation ID to cancel"
+          }
+        },
+        "required": [
+          "confirmationId"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "audit_query",
+      "description": "Query the audit log. Returns recent operations performed through the MCP server.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "default": 50,
+            "description": "Number of recent entries to return",
+            "type": "number",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "tool": {
+            "description": "Filter by tool name",
+            "type": "string"
+          },
+          "result": {
+            "description": "Filter by result type",
+            "type": "string",
+            "enum": [
+              "success",
+              "error",
+              "blocked",
+              "pending_confirmation"
+            ]
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
+  ]
+}
