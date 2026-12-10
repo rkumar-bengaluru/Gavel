@@ -20,7 +20,16 @@ from gavel.core.render import render
 from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.builtin.wam_config import WamConfigGate
 from gavel.intercept.bundle import BundleMissing, check_bundle, required_interceptors
-from gavel.intercept.contract import DispatchRefused, Halt, Hook, InterceptContext, Principal, ToolCall
+from gavel.intercept.contract import (
+    DispatchRefused,
+    Halt,
+    Hook,
+    InterceptContext,
+    Kind,
+    Principal,
+    ToolCall,
+    Transform,
+)
 from gavel.intercept.pipeline import Pipeline
 from gavel.mcp.dispatch import HARNESS_READ_TOOLS, Dispatcher, RoutingTransport
 from gavel.models.base import ToolCallReq
@@ -100,6 +109,31 @@ async def test_harness_read_requires_hidden_read_manifest_and_ok_pin(tmp_path):
     assert len(t.calls) == 1
 
 
+async def test_harness_read_refuses_mutating_and_mismatched(tmp_path):
+    d, t, log = _dispatcher(tmp_path)
+    for key, m in [
+        ((SERVER, "services_stop"), HIDDEN_READ.model_copy(update={"tool": "services_stop"})),
+        ((SERVER, "services_start"), HIDDEN_READ.model_copy(update={"tool": "services_start"})),
+        ((SERVER, "services_stop"), HIDDEN_READ),  # manifest/key mismatch
+        (KEY, HIDDEN_READ.model_copy(update={"tool": "services_stop"})),  # listed key, another tool's manifest
+        (KEY, HIDDEN_READ.model_copy(update={"server": "toy"})),
+        (("toy", "word_count"), HIDDEN_READ.model_copy(update={"server": "toy", "tool": "word_count"})),
+    ]:
+        with pytest.raises(DispatchRefused) as e:
+            await d.harness_read(key, m, "ok")
+        assert e.value.reason == "not_a_harness_read"
+    assert t.calls == [] and log.events == []
+
+
+async def test_harness_read_refuses_unrouted_server(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    d = Dispatcher(RoutingTransport({"toy": t}), b"k" * 32, log, lambda: 1000.0, on_behalf_of="u")
+    with pytest.raises(DispatchRefused) as e:
+        await d.harness_read(KEY, HIDDEN_READ, "ok")
+    assert e.value.reason == "no_transport" and t.calls == [] and log.events == []
+
+
 def test_config_get_manifest_shipped():
     m = load_manifests(MANIFEST_ROOT)[KEY]
     assert (m.tool, m.server, m.category, m.model_visible, m.risk) == ("config_get", SERVER, "services", False, "read")
@@ -138,6 +172,11 @@ async def test_wam_config_gate_verdicts():
         ({"text": _cfg("true"), "is_error": False}, Halt("wam_confirmation_off")),
         ({"text": _cfg(1), "is_error": False}, Halt("wam_confirmation_off")),
         ({"text": _cfg(True), "is_error": False}, None),
+        ({"is_error": False}, Halt("wam_config_unreadable")),  # no text: unreadable, not a host error
+        ("not a dict", Halt("wam_config_unreadable")),
+        ({"text": "", "is_error": True, "refused": "not_a_harness_read"},
+         Halt("wam_config_unreadable:not_a_harness_read")),
+        ({"text": "", "is_error": True, "refused": "no_transport"}, Halt("wam_config_unreadable:no_transport")),
     ]
     for read, want in cases:
         assert await g.evaluate(_ctx({READ_KEY: read})) == want, read
@@ -191,14 +230,14 @@ async def _registry(spec: ServerSpec) -> ToolRegistry:
     return out
 
 
-async def _loop(tmp_path: Path, spec: ServerSpec, script: list, registry: ToolRegistry | None = None):
+async def _loop(tmp_path: Path, spec: ServerSpec, script: list, registry: ToolRegistry | None = None, extra=()):
     profile = load_profile("qwen3-8b")
     reg = registry or await _registry(spec)
     state = BudgetState()
     log = EventLog.create(tmp_path / "run")
     adapter = FakeAdapter(profile, script)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log, PRINCIPAL,
+        [*extra, *required_interceptors(reg, Budgets(tokens=profile.token_budget), state)], log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=adapter,
     )
@@ -261,8 +300,35 @@ async def test_refused_read_fails_closed(tmp_path):
     reg = await _registry(spec)
     reg.pins = {**reg.pins, KEY: "0" * 64}
     result, log, _, _ = await _loop(tmp_path, spec, [make_response("never")], registry=reg)
-    assert result.status == "halted" and log.events[-1].payload["reason"] == "wam_config_unreadable"
+    assert result.status == "halted"
+    assert log.events[-1].payload["reason"] == "wam_config_unreadable:not_a_harness_read"  # the refusal's reason
     assert not [e for e in log.events if e.kind in ("tool.dispatched", "input.received")]
+
+
+class StartupTransform:
+    """An enforce transform at agent_startup, ordered before wam_config (findings r1 item 1)."""
+
+    id = "startup_noop"
+    version = "1"
+    kind = Kind.TRANSFORM
+    hooks = frozenset({Hook.AGENT_STARTUP})
+    priority = 1
+    on_error = "deny"
+    timeout_s = 5.0
+    mode = "enforce"
+
+    async def evaluate(self, ctx):
+        return Transform([], "noop")
+
+
+async def test_startup_transform_does_not_skip_wam_config(tmp_path):
+    """At a hook with no tool, a Transform has nothing to change: it abstains and the chain goes on."""
+    spec = _spec(require_confirmation=False)
+    result, log, adapter, _ = await _loop(tmp_path, spec, [make_response("never")], extra=[StartupTransform()])
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "wam_confirmation_off"
+    decided = {e.payload["interceptor"]: e.payload for e in log.events if e.kind == "decision.made"}
+    assert decided["startup_noop@1"]["verdict"] == "Transform" and decided["startup_noop@1"]["effective"] == "Abstain"
+    assert decided["wam_config@1"]["effective"] == "Halt" and adapter.requests == []
 
 
 # --- replay ignores harness reads (rulings C14) -----------------------------------------------------------
@@ -294,24 +360,45 @@ async def test_replay_wrap_ignores_harness_reads(tmp_path):
 # --- AST: harness_read only from Pipeline._run_harness_reads, which only agent_startup calls (rulings C13) ---
 
 
+ATTR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
+
+
+def _refs_in(tree: ast.Module, attr: str) -> list[str]:
+    """Enclosing function of every `.attr` reference (called or not) and every getattr(x, "attr") form."""
+    out = []
+
+    def visit(node: ast.AST, fn: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Attribute) and child.attr == attr or (
+                isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id in ATTR_FUNCS
+                and any(isinstance(a, ast.Constant) and a.value == attr for a in child.args)
+            ):
+                out.append(fn)
+            visit(child, child.name if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) else fn)
+
+    visit(tree, "<module>")
+    return out
+
+
 def _calls_of(attr: str) -> list[tuple[str, str]]:
-    """(file, enclosing function) for every call of `.attr(...)` in gavel/."""
+    """(file, enclosing function) for every reference to `.attr` in gavel/."""
     out = []
     for path in sorted(PKG.rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-
-        def visit(node: ast.AST, fn: str, rel: str = rel) -> None:
-            for child in ast.iter_child_nodes(node):
-                name = child.name if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) else fn
-                if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == attr:
-                    out.append((rel, fn))
-                if isinstance(child, ast.Attribute) and child.attr == attr and not isinstance(node, ast.Call):
-                    out.append((rel, fn))  # a reference that is not a call (aliasing) counts too
-                visit(child, name, rel)
-
-        visit(tree, "<module>")
+        out += [(rel, fn) for fn in _refs_in(ast.parse(path.read_text(encoding="utf-8"), filename=rel), attr)]
     return out
+
+
+def test_harness_read_ast_catches_planted_references():
+    planted = """
+async def f(d):
+    await d.harness_read(k, m, 'ok')
+def g(d):
+    h = d.harness_read
+def h(d):
+    return getattr(d, 'harness_read')
+"""
+    assert _refs_in(ast.parse(planted), "harness_read") == ["f", "g", "h"]
 
 
 def test_harness_read_called_only_from_startup():

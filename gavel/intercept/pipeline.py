@@ -190,9 +190,9 @@ class Pipeline(BatchMixin, ModelPathMixin):
             try:
                 manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
                 tr = await self._dispatcher.harness_read(key, manifest, pin)
-            except DispatchRefused as exc:
-                tr = TransportResult(f"error: {exc.reason}", True, {})
-            out["/".join(key)] = {"text": tr.text, "is_error": tr.is_error}
+                out["/".join(key)] = {"text": tr.text, "is_error": tr.is_error}
+            except DispatchRefused as exc:  # the reason reaches the gate: wam_config_unreadable:<reason>
+                out["/".join(key)] = {"text": "", "is_error": True, "refused": exc.reason}
         return out
 
     async def aclose(self) -> None:
@@ -310,9 +310,9 @@ class Pipeline(BatchMixin, ModelPathMixin):
         """Decide what a Transform actually becomes, so decision.made logs the applied verdict."""
         if not isinstance(applied, Transform):
             return applied
-        if applied.target == "result" and ctx.hook == Hook.PRE_TOOL_CALL:
-            return None  # result transforms belong to post_tool_call
-        if ctx.tool is None or not applied.semantic or ctx.tool.manifest.risk == "read":
+        if ctx.tool is None or (applied.target == "result" and ctx.hook == Hook.PRE_TOOL_CALL):
+            return None  # no tool: nothing to change, the chain goes on; result transforms are post_tool_call's
+        if not applied.semantic or ctx.tool.manifest.risk == "read":
             return applied
         new_args = _apply_patch(ctx.tool.args, applied.patch)
         if new_args is None:

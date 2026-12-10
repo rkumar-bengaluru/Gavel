@@ -30,10 +30,11 @@ class WamConfigGate:
         read = (ctx.attrs.get("harness_reads") or {}).get(READ_KEY)
         if read is None:
             return None  # no windows-admin-mcp configured
-        if read.get("is_error") is not False:
-            return Halt("wam_config_unreadable")
+        if not isinstance(read, dict) or read.get("is_error") is not False:
+            refused = read.get("refused") if isinstance(read, dict) else None
+            return Halt(f"wam_config_unreadable:{refused}" if refused else "wam_config_unreadable")
         try:
-            config = json.loads(read["text"])
+            config = json.loads(read.get("text"))
         except (TypeError, ValueError):
             return Halt("wam_config_unreadable")
         if not isinstance(config, dict):
