@@ -208,9 +208,13 @@ class _WinSim:
             "ServicesDependedOn": [self._brief(d) for d in s.depends_on],
         }
 
-    def _name_status(self, name: str) -> str:
-        """Get-Service -Name '<name>' | Select-Object Name, Status, after a start or stop (object, array or null)."""
-        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[s.status]} for s in self.state.match(name)]))
+    @staticmethod
+    def _name_status(targets: list[Service]) -> str:
+        """Get-Service -Name '<name>' | Select-Object Name, Status, after a start or stop (object, array or null).
+
+        The services matched before the action are the ones matched after: start and stop never rename or add.
+        """
+        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[s.status]} for s in targets]))
 
     async def _each(self, name: str, cmdlet: str, command: str, act: Callable[[str], Awaitable[None]]) -> str:
         """Run Start-/Stop-Service -Name '<name>' over every service the name matches (-Name takes wildcards).
@@ -230,7 +234,7 @@ class _WinSim:
                 errors.append(_record(e, command))
         if errors:
             raise _ExecutionError("\n".join(errors))
-        return self._name_status(name)
+        return self._name_status(targets)
 
     # ---- services module -------------------------------------------------------------------------------------
 

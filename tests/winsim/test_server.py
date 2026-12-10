@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -443,6 +444,30 @@ async def test_glob_patterns_are_linear():
             assert await _call(s, "services_list", {"namePattern": "*" * 25 + "Z"}) == ("null", False)
             text, err = await _call(s, "services_get", {"name": "*a" * 20 + long})
             assert err and text.startswith("Service '")
+
+
+async def test_long_star_runs_are_linear():
+    """A run of '*' costs one star, not one per character (fail_after cannot interrupt a blocked loop, so time it)."""
+    _, sc, server = _make()
+    for pat, want in (("*" * 2_000_000, 10), ("*" * (2_000_000 - 1) + "Z", 0)):
+        t0 = time.monotonic()
+        assert len(sc.state.match(pat)) == want
+        assert time.monotonic() - t0 < 1, pat[-3:]
+    async with _connect(server) as s:
+        t0 = time.monotonic()
+        assert await _call(s, "services_list", {"namePattern": "*" * (2_000_000 - 1) + "Z"}) == ("null", False)
+        assert time.monotonic() - t0 < 3
+
+
+async def test_start_and_stop_match_once(monkeypatch):
+    _, sc, server = _make(require_confirmation=False)
+    calls: list[str] = []
+    real = sc.state.match
+    monkeypatch.setattr(sc.state, "match", lambda p: calls.append(p) or real(p))
+    async with _connect(server) as s:
+        assert await _call(s, "services_stop", {"name": "Fax"}) == (dump({"Name": "Fax", "Status": 1}), False)
+        assert await _call(s, "services_start", {"name": "F*"}) == (dump({"Name": "Fax", "Status": 4}), False)
+    assert calls == ["Fax", "F*"]
 
 
 def test_glob_semantics():

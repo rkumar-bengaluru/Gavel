@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
 import uuid
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -22,8 +23,10 @@ def glob_match(name: str, pattern: str) -> bool:
     """Whole-string match where * is any run and ? any one character; everything else is literal.
 
     Greedy two-pointer with backtracking to the last star: O(len(name) * len(pattern)) at worst, never
-    exponential, because the pattern comes from the client. Case is the caller's business.
+    exponential, because the pattern comes from the client. Case is the caller's business. Runs of * are
+    collapsed first, so a long run costs one star rather than one backtrack step per character.
     """
+    pattern = re.sub(r"\*{2,}", "*", pattern)
     n = p = 0
     star, mark = -1, 0
     while n < len(name):
