@@ -66,16 +66,36 @@ class LocalToolTransport:
 
 
 class RoutingTransport:
-    """Routes a call by server: the toy server to the local transport, each ServerSpec.name to MCP."""
+    """Routes a call by server: the toy server to the local transport, each ServerSpec.name to MCP.
 
-    def __init__(self, routes: Mapping[str, ToolTransport], default: ToolTransport | None = None) -> None:
+    The default route (the local transport) serves only servers that default_for accepts: the Pipeline
+    passes "the registry records this server as impl local", so a call judged under an MCP server that
+    has no route never reaches a same-named local function (fail closed). The Dispatcher asks routes()
+    before it writes tool.dispatched and refuses an unrouted call as no_transport.
+    """
+
+    def __init__(
+        self,
+        routes: Mapping[str, ToolTransport],
+        default: ToolTransport | None = None,
+        default_for: Callable[[str], bool] | None = None,
+    ) -> None:
         self._routes = dict(routes)
-        self._default = default  # M2 pipelines name their local tools' server freely
+        self._default = default
+        self._default_for = default_for or (lambda _server: False)
+
+    def _route(self, server: str) -> ToolTransport | None:
+        if server in self._routes:
+            return self._routes[server]
+        return self._default if self._default is not None and self._default_for(server) else None
+
+    def routes(self, server: str) -> bool:
+        return self._route(server) is not None
 
     async def call(self, server: str, name: str, args: dict) -> TransportResult:
-        route = self._routes.get(server, self._default)
-        if route is None:
-            return TransportResult(f"error: no transport for server '{server}'", True, {})
+        route = self._route(server)
+        if route is None:  # the Dispatcher refuses before this; never run anything for an unrouted server
+            raise LookupError(f"no transport for server '{server}'")
         return await route.call(server, name, args)
 
 
@@ -98,6 +118,7 @@ class McpTransport:
         self._sessions: dict[str, ClientSession] = {}
         self._exited: set[str] = set()
         self._supervisor: asyncio.Task[None] | None = None
+        self._ready: asyncio.Future[None] | None = None
         self._stop = asyncio.Event()
         # One future per in-flight call: a line the SDK cannot parse carries no request id, so a transport
         # fault fails every call then in flight on that server (any of them may be the one it answered).
@@ -112,13 +133,15 @@ class McpTransport:
             raise ValueError("server names must be unique")
         self._specs = {s.name: s for s in specs}
         ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._ready = ready
         self._supervisor = asyncio.create_task(self._supervise(specs, ready))
         try:
             await asyncio.wait({ready, self._supervisor}, return_when=asyncio.FIRST_COMPLETED)
             if not ready.done():
                 exc = None if self._supervisor.cancelled() else self._supervisor.exception()
                 leaf = _leaf(exc)
-                raise ServerError(f"server failed to start: {type(leaf).__name__}: {leaf}") from exc
+                what = str(leaf) if isinstance(leaf, ServerError) else f"{type(leaf).__name__}: {leaf}"
+                raise ServerError(f"server failed to start: {what}") from exc
             return {s.name: await self.list(s.name) for s in specs}
         except BaseException:
             await self.close()
@@ -132,8 +155,12 @@ class McpTransport:
                     session = await stack.enter_async_context(
                         ClientSession(read, write, message_handler=self._message_handler(spec.name))
                     )
-                    with anyio.fail_after(max(spec.call_timeout_s, OPEN_TIMEOUT_S)):
-                        await session.initialize()  # the handshake era (2025-11-25): list_changed is delivered
+                    limit = max(spec.call_timeout_s, OPEN_TIMEOUT_S)
+                    try:
+                        with anyio.fail_after(limit):
+                            await session.initialize()  # handshake era (2025-11-25): list_changed is delivered
+                    except TimeoutError as exc:
+                        raise ServerError(f"initialize timed out after {limit} s") from exc
                     self._sessions[spec.name] = session
                 ready.set_result(None)
                 await self._stop.wait()
@@ -232,6 +259,8 @@ class McpTransport:
             return
         self._stop.set()
         if not task.done():
+            if self._ready is None or not self._ready.done():
+                task.cancel()  # still starting (e.g. open() was cancelled): do not wait out initialize
             await asyncio.gather(task, return_exceptions=True)
         elif not task.cancelled():
             task.exception()  # retrieved: a server that died is reported by its calls, not here
@@ -351,6 +380,8 @@ class Dispatcher:
                 return "approval_expired"
             if token.approval_id in self._used_tokens:
                 return "approval_reused"
+        if isinstance(self._transport, RoutingTransport) and not self._transport.routes(call.server):
+            return "no_transport"  # nothing can serve this server: refuse before tool.dispatched is written
         return None
 
     async def call(

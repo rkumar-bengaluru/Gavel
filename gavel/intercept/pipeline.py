@@ -154,7 +154,10 @@ class Pipeline(BatchMixin, ModelPathMixin):
         self._mcp = McpTransport(on_list_changed=self._dirty_servers.add)
         local = transport if transport is not None else LocalToolTransport(tools or {})
         self._dispatcher = Dispatcher(
-            RoutingTransport({"toy": local, **dict.fromkeys(names, self._mcp)}, default=local),
+            RoutingTransport(  # the local route serves only servers the registry records as impl "local"
+                {"toy": local, **dict.fromkeys(names, self._mcp)}, default=local,
+                default_for=lambda server: self.registry.impls.get(server) == "local",
+            ),
             self._key,
             log,
             clock,

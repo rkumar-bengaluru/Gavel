@@ -16,7 +16,7 @@ DISPATCH = "gavel/mcp/dispatch.py"
 PIPELINE = "gavel/intercept/pipeline.py"
 BATCH = "gavel/intercept/batch.py"
 ALLOWED = {DISPATCH, PIPELINE, BATCH}  # batch.py uses only _execute and _ticket_mint (see its own test)
-PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute"}
+PRIVATE = {"call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute", "_mcp", "_sessions"}
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
 SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
@@ -27,6 +27,8 @@ GUARDED = {
     "ModelPathMixin": "gavel/intercept/model_path.py",
     "BatchMixin": BATCH,
     "Dispatcher": DISPATCH,
+    "McpTransport": DISPATCH,
+    "RoutingTransport": DISPATCH,
     "TicketMint": "gavel/intercept/tickets.py",
 }
 ATTR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
@@ -86,6 +88,7 @@ def _guarded_privates() -> dict[str, set[str]]:
 def test_guarded_classes_found():
     privates = _guarded_privates()
     assert {"_dispatcher", "_ticket_mint", "_key", "_execute", "_transport", "_used_tickets"} <= set(privates)
+    assert {"_mcp", "_sessions", "_supervisor", "_routes"} <= set(privates)
 
 
 def test_no_private_dispatch_attribute_outside_allowed_files():

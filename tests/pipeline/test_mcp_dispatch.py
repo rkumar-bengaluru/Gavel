@@ -247,6 +247,76 @@ async def test_protocol_error_mapped():
         await t.close()
 
 
+async def _unrouted_call(tmp_path: Path, servers: list[ServerSpec]):
+    """A model-visible word_count whose manifest and definition belong to windows-admin-mcp, beside a local
+    word_count function of the same name (reviewer probe, findings r1 item 1)."""
+    from gavel.tools import toy
+
+    ran: list[dict] = []
+    m = ToolManifest(tool="word_count", server=SERVER, risk="read", model_visible=True, category="x")
+    d = ToolDefinition.from_spec(SERVER, toy.WORD_COUNT)
+    reg = ToolRegistry({(SERVER, "word_count"): m}, pins_from_definitions([d]))
+    reg.set_definitions(SERVER, [d], impl="winsim")  # e.g. pinned definitions, but no server launched
+    log = EventLog.create(tmp_path / "run")
+    p = Pipeline(
+        required_interceptors(reg, Budgets(tokens=100_000), BudgetState()), log, PRINCIPAL,
+        ScriptedApprovalPort([]), tools={"word_count": lambda a: ran.append(a) or {"words": 0}}, registry=reg,
+        servers=servers,
+    )
+    (r,) = await p.tool_batch([ToolCallReq(id="c1", name="word_count", args={"text": "a b"})], step_id="s1")
+    return r, ran, log
+
+
+def _assert_refused_no_transport(r, ran, log):
+    assert ran == []  # the local function never runs
+    assert (r.origin, r.server, r.dispatched_seq, r.transport_outcome) == ("harness", None, None, None)
+    assert r.is_error and r.text == "error: no_transport"
+    assert not [e for e in log.events if e.kind == "tool.dispatched"]
+    denies = [e.payload for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "dispatch@1"]
+    assert [(x["verdict"], x["reason"], x["tool"]) for x in denies] == [("Deny", "no_transport", "word_count")]
+
+
+async def test_unrouted_mcp_server_never_falls_back_to_local(tmp_path):
+    _assert_refused_no_transport(*await _unrouted_call(tmp_path, []))
+
+
+async def test_misnamed_mcp_spec_never_falls_back_to_local(tmp_path):
+    typo = ServerSpec(name="windows-admin-mpc", impl="winsim", executable="", argv=(), package="p", commit=None,
+                      launch=())
+    _assert_refused_no_transport(*await _unrouted_call(tmp_path, [typo]))
+
+
+SILENT_SERVER = "import sys\nfor _ in sys.stdin:\n    pass\n"  # reads requests, never answers initialize
+
+
+async def test_cancelled_open_returns_promptly(tmp_path):
+    script = tmp_path / "silent.py"
+    script.write_text(SILENT_SERVER, encoding="utf-8")
+    spec = ServerSpec(name="silent", impl="test", executable=sys.executable, argv=(str(script),), package="t",
+                      commit=None, launch=())
+    t = McpTransport()
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(t.open([spec]), 1.0)  # open() is cancelled while initialize is pending
+    assert time.monotonic() - start < 5
+    assert await t.call("silent", "x", {}) == TransportResult("error: server 'silent' exited", True, {},
+                                                               "server_exited")
+
+
+async def test_initialize_timeout_message(tmp_path, monkeypatch):
+    from gavel.mcp import dispatch
+
+    monkeypatch.setattr(dispatch, "OPEN_TIMEOUT_S", 1.0)
+    script = tmp_path / "silent.py"
+    script.write_text(SILENT_SERVER, encoding="utf-8")
+    spec = ServerSpec(name="silent", impl="test", executable=sys.executable, argv=(str(script),), package="t",
+                      commit=None, launch=(), call_timeout_s=0.5)
+    t = McpTransport()
+    with pytest.raises(dispatch.ServerError) as e:
+        await asyncio.wait_for(t.open([spec]), NO_HANG_S)
+    assert str(e.value) == "server failed to start: initialize timed out after 1.0 s"
+
+
 RAW_SERVER = r'''
 import json, sys
 for line in sys.stdin:
@@ -298,8 +368,13 @@ async def test_routing_transport_local_and_mcp(tmp_path):
     route = RoutingTransport({"toy": local, SERVER: fake})
     assert (await route.call("toy", "word_count", {"text": "a b"})).text == '{"words": 2}'
     assert (await route.call(SERVER, "services_list", {})).text == "mcp" and fake.calls == [(SERVER, "services_list")]
-    missing = await route.call("nowhere", "x", {})
-    assert missing.is_error and "nowhere" in missing.text
+    assert route.routes("toy") and route.routes(SERVER) and not route.routes("nowhere")
+    with pytest.raises(LookupError):
+        await route.call("nowhere", "x", {})
+    gated = RoutingTransport({SERVER: fake}, default=local, default_for=lambda s: s == "s")
+    assert gated.routes("s") and not gated.routes("other")
+    assert (await gated.call("s", "word_count", {"text": "a"})).text == '{"words": 1}'
+    assert not RoutingTransport({}, default=local).routes("s")  # no predicate: the default serves nothing
 
     spec = winsim_spec(BASIC, 7, time_scale=0)
     p = _pipeline(tmp_path, spec, await _registry_with(spec))
