@@ -4,6 +4,7 @@ tests/pipeline/test_loop_via_pipeline.py, where they run over both DirectPort an
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -83,12 +84,30 @@ async def test_aclose_called_once_on_normal_finish(tmp_path, profile):
     assert result.status == "completed" and port.closed == 1
 
 
+class _StartupGate:
+    from gavel.intercept.contract import Hook, Kind
+
+    id = "startup-probe"
+    kind = Kind.GATE
+    version = "1"
+    mode = "enforce"
+    on_error = "deny"
+    timeout_s = 5.0
+    priority = 50
+    hooks = frozenset({Hook.AGENT_STARTUP})
+
+    async def evaluate(self, ctx):
+        from gavel.intercept.contract import Allow
+
+        return Allow()
+
+
 async def test_event_order_unchanged(tmp_path, profile):
     from conftest import ScriptedApprovalPort
 
     from gavel.core.budgets import Budgets, BudgetState
     from gavel.intercept.bundle import required_interceptors
-    from gavel.intercept.contract import Principal
+    from gavel.intercept.contract import Hook, Principal
     from gavel.intercept.pipeline import Pipeline
     from gavel.tools import MANIFESTS, TOOLS
 
@@ -96,7 +115,7 @@ async def test_event_order_unchanged(tmp_path, profile):
     budgets, state = Budgets(tokens=10**9), BudgetState()
     log = EventLog.create(tmp_path / "run")
     pipeline = Pipeline(
-        required_interceptors(MANIFESTS, specs, budgets, state),
+        [*required_interceptors(MANIFESTS, specs, budgets, state), _StartupGate()],
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
@@ -109,6 +128,41 @@ async def test_event_order_unchanged(tmp_path, profile):
     log.close()
     kinds = [e.kind for e in log.events]
     assert kinds[:3] == ["run.started", "prompt.pinned", "tools.listed"]
-    # whatever agent_startup gates decide is logged between tools.listed and the first loop event
     between = log.events[3 : kinds.index("input.received")]
-    assert all(e.kind == "decision.made" and e.payload["hook"] == "gavel.agent_startup" for e in between)
+    assert between, "the agent_startup gate must have recorded a decision"
+    assert all(e.kind == "decision.made" and e.payload["hook"] == Hook.AGENT_STARTUP.value for e in between)
+
+
+class _InputInterrupt(DirectPort):
+    async def input(self, task):
+        raise KeyboardInterrupt
+
+
+class _StartupInterrupt(DirectPort):
+    async def agent_startup(self):
+        raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize("cls", [_InputInterrupt, _StartupInterrupt])
+async def test_interrupt_during_startup_seals_the_log(tmp_path, profile, cls):
+    log = EventLog.create(tmp_path / "run")
+    port = cls(FakeAdapter(profile, []), TOY, log)
+    result = await run("t", profile=profile, port=port, log=log, principal="tester")
+    log.close()
+    assert result.status == "interrupted"
+    assert log.events[-1].kind == "run.finished" and log.events[-1].payload["status"] == "interrupted"
+    assert port.closed == 1
+
+
+class _BadClose(DirectPort):
+    async def aclose(self):
+        raise RuntimeError("pipe stuck")
+
+
+async def test_aclose_failure_is_visible_and_keeps_result(tmp_path, profile, capsys):
+    log = EventLog.create(tmp_path / "run")
+    port = _BadClose(FakeAdapter(profile, [make_response("ok")]), TOY, log)
+    result = await run("t", profile=profile, port=port, log=log, principal="tester")
+    log.close()
+    assert result.status == "completed"
+    assert "warning: port release failed: RuntimeError: pipe stuck" in capsys.readouterr().err

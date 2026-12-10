@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -46,8 +47,8 @@ async def run(
     finally:
         try:
             await port.aclose()  # after run.finished, on every exit path; a release failure keeps the result
-        except Exception:  # noqa: BLE001, S110
-            pass
+        except Exception as exc:  # noqa: BLE001 - the log is sealed; say so on stderr, keep the result
+            print(f"warning: port release failed: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 async def _run(
@@ -86,6 +87,12 @@ async def _run(
         log.sync()
         return sealed[0]
 
+    def _interrupted() -> RunResult:
+        try:
+            return finish("interrupted")
+        except OSError:
+            return RunResult("interrupted", None, state.steps)
+
     _, prompt_sha = load_system_prompt()
     tool_hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in port.specs}
     fp_extra = {
@@ -107,6 +114,8 @@ async def _run(
         task = await port.input(task)
     except PipelineHalted as exc:
         return await done("halted", reason=exc.reason)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return _interrupted()
     except Exception as exc:
         if log.last is not None and log.last.kind == kinds.RUN_FINISHED:
             raise  # refused to start (BundleMissing): the pipeline already sealed the log
@@ -201,10 +210,7 @@ async def _run(
     except PipelineHalted as exc:
         return await done("halted", reason=exc.reason)
     except (KeyboardInterrupt, asyncio.CancelledError):
-        try:
-            return finish("interrupted")
-        except OSError:
-            return RunResult("interrupted", None, state.steps)
+        return _interrupted()
     except Exception as exc:  # noqa: BLE001 - any failure ends the run without an answer (§4.5)
         return await done("errored", error=f"{type(exc).__name__}: {exc}")
 
