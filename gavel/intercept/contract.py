@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from gavel.core.canon import sha256_hex
 
 if TYPE_CHECKING:
-    from gavel.core.events import Event, EventLog
+    from gavel.core.events import Event
+    from gavel.intercept.history import HistoryView
     from gavel.models.base import ToolCallReq
     from gavel.tools.manifest import ToolManifest
 
@@ -215,7 +216,7 @@ class InterceptContext:
     preview: dict | None = None
     snapshot_ref: str | None = None
     findings: tuple[Finding, ...] = ()
-    history: EventLog | None = None
+    history: HistoryView | None = None
     attrs: dict[str, Any] = field(default_factory=dict)
 
 

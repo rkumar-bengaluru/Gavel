@@ -73,9 +73,14 @@ class ReplayWrap:
         for e in recorded:
             if e.kind == kinds.TOOL_RESULT:
                 self._results.setdefault((e.step_id, e.payload["call_id"]), []).append(e)
+        self._rerecord: Callable[..., Awaitable[Event]] | None = None
         self._mk = 0
         self._tk = 0
         self.divergence: ReplayDivergence | None = None
+
+    def bind_rerecord(self, append: Callable[..., Awaitable[Event]]) -> None:
+        """The pipeline's append: re-recorded events go through it so observers see them."""
+        self._rerecord = append
 
     def _diverge(self, step: int, expected: Any, got: Any) -> ReplayDivergence:
         # The loop turns exceptions into status "errored"; replay_exact re-raises the FIRST divergence.
@@ -91,7 +96,7 @@ class ReplayWrap:
             return await call_next(ctx)
         if ctx.hook == Hook.WRAP_MODEL:
             return self._model(ctx)
-        return self._tool(ctx)
+        return await self._tool(ctx)
 
     # --- model ----------------------------------------------------------------------------
 
@@ -123,7 +128,7 @@ class ReplayWrap:
 
     # --- tool -----------------------------------------------------------------------------
 
-    def _tool(self, ctx: InterceptContext) -> Substitute | ToolOutcome:
+    async def _tool(self, ctx: InterceptContext) -> Substitute | ToolOutcome:
         call = ctx.tool
         assert call is not None
         step = _step(ctx.step_id)
@@ -139,8 +144,8 @@ class ReplayWrap:
             raise self._diverge(step, expected, got)
         result = pending.pop(0)
         # Re-record what the Dispatcher recorded (tool.dispatched, or its refusal), so the streams match.
-        if ctx.history is not None:
-            ctx.history.append(
+        if self._rerecord is not None:
+            await self._rerecord(
                 b.kind,
                 b.payload,
                 actor=b.actor,

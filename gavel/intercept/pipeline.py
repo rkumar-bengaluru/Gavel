@@ -20,6 +20,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ports import ToolResult
 from gavel.core.ulid import new_ulid
+from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
@@ -42,6 +43,7 @@ from gavel.intercept.contract import (
     Warn,
     merge,
 )
+from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.mcp.dispatch import Dispatcher, DispatchRefused, LocalToolTransport, ToolTransport
@@ -150,6 +152,7 @@ class Pipeline(ModelPathMixin):
         self._specs = tuple(specs)
         self.adapter = adapter
         self._new_approval_id = id_source  # replay serves the recorded approval ids
+        self._history = HistoryView(log, log.blobs)
         self.halted: str | None = None
         self._approval_lock = asyncio.Lock()
         # The ticket key and the dispatcher are private: only this Pipeline can mint a valid ticket (4.10).
@@ -164,6 +167,9 @@ class Pipeline(ModelPathMixin):
             mode=self._event_mode,
             emit=self.emit,
         )
+        for i in self.interceptors:
+            if isinstance(i, ReplayWrap):
+                i.bind_rerecord(self.append)
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
@@ -186,14 +192,10 @@ class Pipeline(ModelPathMixin):
         """Append to the log, then notify observers."""
         if ctx is not None:
             kw.setdefault("step_id", ctx.step_id)
-        event = self.log.append(
-            kind,
-            payload,
-            actor=ACTOR,
-            on_behalf_of=self.principal.user,
-            mode=self._event_mode,
-            **kw,
-        )
+        kw.setdefault("actor", ACTOR)
+        kw.setdefault("on_behalf_of", self.principal.user)
+        kw.setdefault("mode", self._event_mode)
+        event = self.log.append(kind, payload, **kw)
         await self.emit(event)
         return event
 
@@ -503,7 +505,7 @@ class Pipeline(ModelPathMixin):
             principal=self.principal,
             actor=ACTOR,
             on_behalf_of=self.principal.user,
-            history=self.log,
+            history=self._history,
             attrs={"run_mode": self.run_mode, **(attrs or {})},
             **kw,
         )
