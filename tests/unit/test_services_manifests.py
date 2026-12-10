@@ -91,7 +91,7 @@ def test_safety_and_config_tools_hidden():
     }
     for tool, risk in risks.items():
         assert (ms[tool].model_visible, ms[tool].risk) == (False, risk), tool
-    for tool in HIDDEN - {"config_get"}:  # config_get shipped in Task 12
+    for tool in HIDDEN:
         assert ms[tool].category == "safety", tool
     assert ms["confirm_action"].native_gate == "none"
     comments = {

@@ -44,16 +44,28 @@ def _refused_at_startup(reason: str) -> bool:
     return reason == "wam_confirmation_off" or reason.startswith("wam_config_unreadable:")
 
 
-def _servers(impl: str | None, scenario: str | None, seed: int) -> list[ServerSpec]:
+_SERVER_START = "ServerError: server failed to start: "
+
+
+def _server_start_error(error: str) -> str | None:
+    """The one line to print when a run errored because a server failed to start (escaped), else None."""
+    if not error.startswith(_SERVER_START):
+        return None
+    from gavel.cli.logview import _text
+
+    return f"server failed to start: {_text(error.removeprefix(_SERVER_START))}"
+
+
+def _servers(impl: str | None, scenario: str | None, seed: int | None) -> list[ServerSpec]:
     if impl is None:
         return []
     _, factory = IMPLS[impl]
-    return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, seed)]
+    return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, 7 if seed is None else seed)]
 
 
 def cmd_run(
     profile_name: str, task: str, runs_dir: str, cache: bool, *, impl: str | None = None,
-    scenario: str | None = None, seed: int = 7,
+    scenario: str | None = None, seed: int | None = None,
 ) -> int:
     """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child."""
     profile = load_profile(profile_name)
@@ -102,11 +114,14 @@ def cmd_run(
         return 130
     finally:
         log.close()
-    reason = log.last.payload.get("reason", "") if log.last is not None else ""
+    last = log.last.payload if log.last is not None else {}
+    reason = last.get("reason", "")
     if result.status == "halted" and result.steps == 0 and _refused_at_startup(reason):
         print(f"refused to start: {reason}")
         print(run_dir)
         return 1
+    if result.status == "errored" and (line := _server_start_error(last.get("error", ""))) is not None:
+        print(line)
     print(run_dir)
     print(result.final_text if result.final_text is not None else f"[{result.status}]")
     return EXIT_CODES[result.status]

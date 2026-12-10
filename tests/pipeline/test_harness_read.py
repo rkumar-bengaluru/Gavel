@@ -136,7 +136,7 @@ async def test_harness_read_refuses_unrouted_server(tmp_path):
 
 def test_config_get_manifest_shipped():
     m = load_manifests(MANIFEST_ROOT)[KEY]
-    assert (m.tool, m.server, m.category, m.model_visible, m.risk) == ("config_get", SERVER, "services", False, "read")
+    assert (m.tool, m.server, m.category, m.model_visible, m.risk) == ("config_get", SERVER, "safety", False, "read")
     assert m.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
     text = (MANIFEST_ROOT / "windows_admin_mcp" / "config_get.yaml").read_text(encoding="utf-8")
     assert "model_visible: false  # harness-only" in text

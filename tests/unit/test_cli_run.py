@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from conftest import FakeAdapter, make_response
 
 # Imported at collection, outside capsys: mcp's stdio_client binds its errlog default (sys.stderr) at import,
@@ -221,3 +222,75 @@ def test_cli_run_without_impl_has_no_server(tmp_path, monkeypatch):
     (started,) = [e for e in events if e.kind == "run.started"]
     assert started.payload["fingerprint"]["config"]["port"]["servers"] == []
     assert not [e for e in events if e.kind == "tool.dispatched"]
+
+
+# --- fix round 1 (R25) --------------------------------------------------------------------------------
+
+
+def _no_adapter(monkeypatch):
+    def fail(profile):
+        raise AssertionError("no run may start")
+
+    monkeypatch.setattr("gavel.cli.run.make_adapter", fail)
+
+
+def test_cli_run_missing_scenario_is_a_usage_error(tmp_path, monkeypatch, capsys):
+    _no_adapter(monkeypatch)
+    missing = tmp_path / "nope.yaml"
+    runs = tmp_path / "runs"
+    argv = ["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WINSIM, "--scenario", str(missing), "x"]
+    assert main(argv) == 2
+    assert capsys.readouterr().err.strip() == f"gavel run: error: scenario not found: {missing}"
+    assert not runs.exists()  # no log was created
+
+
+@pytest.mark.parametrize("extra", [["--scenario", "basic.yaml"], ["--seed", "3"]])
+def test_cli_run_scenario_or_seed_requires_impl(tmp_path, monkeypatch, capsys, extra):
+    _no_adapter(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "x"])
+    assert e.value.code == 2
+    assert "--scenario/--seed require --impl" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_run_refuses_when_config_unreadable(tmp_path, monkeypatch, capsys):
+    """A changed config_get pin makes the startup read refuse: the run never starts, the CLI says why."""
+    import gavel.cli.run as cli_run
+
+    real = cli_run.local_registry
+
+    def changed_pin(servers=()):
+        reg = real(servers)
+        reg.pins = {**reg.pins, (SERVER, "config_get"): "0" * 64}
+        return reg
+
+    monkeypatch.setattr("gavel.cli.run.local_registry", changed_pin)
+    code, events = _winsim_run(tmp_path, monkeypatch, [make_response("never")])
+    assert code == 1
+    assert "refused to start: wam_config_unreadable:not_a_harness_read" in capsys.readouterr().out.splitlines()
+    assert events[-1].payload["reason"] == "wam_config_unreadable:not_a_harness_read"
+
+
+def test_cli_run_server_failed_to_start(tmp_path, monkeypatch, capsys):
+    bad = tmp_path / "scn" / "bad.yaml"
+    bad.parent.mkdir()
+    bad.write_text("services: [{name: 5}]\n", encoding="utf-8")  # WinSim refuses it and exits
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    code, events = _winsim_run(runs, monkeypatch, [make_response("never")], "--scenario", str(bad))
+    assert code == 1
+    assert events[-1].payload["status"] == "errored"
+    lines = capsys.readouterr().out.splitlines()
+    (line,) = [ln for ln in lines if ln.startswith("server failed to start: ")]
+    assert lines.index(line) == 0 and line != "server failed to start: "
+
+
+def test_server_start_error_line_is_escaped():
+    from gavel.cli.run import _server_start_error
+
+    assert _server_start_error("ServerError: server failed to start: bad\x1b[31m\nline") == (
+        r"server failed to start: bad\x1b[31m\x0aline"
+    )
+    assert _server_start_error("ValueError: other") is None
+    assert _server_start_error("") is None

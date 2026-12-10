@@ -141,3 +141,12 @@ def test_pin_requires_review_and_known_impl(pin_root, monkeypatch, capsys):
         main(["tools", "pin", "--impl", "winsim"])
     with pytest.raises(SystemExit):
         main(["tools", "pin", "--impl", "nope", "--review"])
+
+
+def test_pin_missing_scenario_is_a_usage_error(pin_root, monkeypatch, capsys, tmp_path):
+    _answer(monkeypatch, None)
+    missing = tmp_path / "nope.yaml"
+    assert main(["tools", "pin", "--impl", "winsim", "--review", "--scenario", str(missing)]) == 2
+    err = capsys.readouterr().err
+    assert err.strip() == f"gavel tools pin: error: scenario not found: {missing}"
+    assert not pin_root.exists()
