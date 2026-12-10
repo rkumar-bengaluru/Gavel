@@ -48,6 +48,7 @@ from gavel.intercept.contract import (
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
+from gavel.intercept.tool_lists import ToolLists
 from gavel.intercept.wraps import POLICY_NEUTRAL, run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
 from gavel.tools.registry import ToolDefinition, ToolRegistry
@@ -126,6 +127,7 @@ class Pipeline(BatchMixin, ModelPathMixin):
         registry: ToolRegistry | None = None,
         adapter: ModelAdapter | None = None,
         id_source: Callable[[], str] = new_ulid,
+        recorded: Sequence[Event] | None = None, recorded_blobs: Any = None,  # replay: the recording, its BlobStore
     ) -> None:
         self.interceptors = tuple(interceptors)
         self.log = log
@@ -151,8 +153,8 @@ class Pipeline(BatchMixin, ModelPathMixin):
         names = [s.name for s in self.servers]
         if len(set(names)) != len(names) or "toy" in names:
             raise ValueError(f"server names must be unique and not 'toy': {names}")
-        self._dirty_servers: set[str] = set()  # heard tools/list_changed; re-listed at the next batch (Task 13)
-        self._mcp = McpTransport(on_list_changed=self._dirty_servers.add)
+        self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
+        self._mcp = McpTransport(on_list_changed=self.tool_lists.mark)  # marks only: applied at the next batch
         local = transport if transport is not None else LocalToolTransport(tools or {})
         self._dispatcher = Dispatcher(
             RoutingTransport(  # the local route serves only servers the registry records as impl "local"

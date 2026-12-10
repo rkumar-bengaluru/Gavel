@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from gavel.intercept.history import HistoryView
     from gavel.intercept.pipeline import CallDecision
     from gavel.intercept.tickets import DispatchTicket, TicketMint
+    from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ToolCallReq
     from gavel.tools.registry import ToolRegistry
 
@@ -97,6 +98,8 @@ class BatchMixin:
     run_mode: str
     halted: str | None
     registry: ToolRegistry
+    tool_lists: ToolLists
+    _event_mode: str
     _history: HistoryView
     _ticket_mint: TicketMint
     _produced: dict[tuple[str | None, str], tuple[int, TransportResult]]
@@ -108,6 +111,19 @@ class BatchMixin:
     ]
 
     # --- tool batches (design 4.8) ------------------------------------------------------
+
+    async def _apply_list_changes(self, step_id: str | None) -> None:
+        """Re-list the servers that announced list_changed (replay: apply the recorded re-lists of this step)
+        and log one tools.listed each. A changed tool's pin is no longer ok: it leaves visible(), and ToolPin
+        denies its calls tool_definition_changed."""
+        for change in await self.tool_lists.due(step_id, replay=self.run_mode == "replay"):
+            impl = change.impl if change.impl is not None else self.registry.impls[change.server]
+            self.registry.set_definitions(change.server, change.definitions, impl=impl)
+            payload, defs = self.registry.listed_server(change.server)
+            self.log.append(
+                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id, actor=ACTOR,
+                on_behalf_of=self.principal.user, mode=self._event_mode, blobs={"definitions": self.log.blobs.put_json(defs)},
+            )
 
     def _manifest(self, name: str) -> ToolManifest:
         resolved = self.registry.resolve(name)
@@ -188,6 +204,7 @@ class BatchMixin:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
         if self.halted is not None:  # nothing dispatches once the run is halted
             return [_harness(r.id, r.name, HALTED_TEXT) for r in calls]
+        await self._apply_list_changes(step_id)  # before any gate of this batch runs
         ctx = self._tool_ctx(step_id)
         results: list[ToolResult | None] = [None] * len(calls)
         work: list[tuple[int, ToolCall]] = []

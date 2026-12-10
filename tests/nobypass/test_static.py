@@ -33,6 +33,7 @@ GUARDED = {
     "McpTransport": DISPATCH,
     "RoutingTransport": DISPATCH,
     "TicketMint": "gavel/intercept/tickets.py",
+    "ToolLists": "gavel/intercept/tool_lists.py",  # holds the McpTransport lister (Task 13)
 }
 ATTR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
 
@@ -91,7 +92,7 @@ def _guarded_privates() -> dict[str, set[str]]:
 def test_guarded_classes_found():
     privates = _guarded_privates()
     assert {"_dispatcher", "_ticket_mint", "_key", "_execute", "_transport", "_used_tickets"} <= set(privates)
-    assert {"_mcp", "_sessions", "_supervisor", "_routes"} <= set(privates)
+    assert {"_mcp", "_sessions", "_supervisor", "_routes", "_lister"} <= set(privates)
 
 
 def test_no_private_dispatch_attribute_outside_allowed_files():

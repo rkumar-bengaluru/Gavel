@@ -40,13 +40,13 @@ EXIT_CODES = {
 
 def cmd_run(profile_name: str, task: str, runs_dir: str, cache: bool) -> int:
     profile = load_profile(profile_name)
+    registry = local_registry()  # manifests and pin files: a bad one fails here, before a log exists
     run_id = new_ulid()
     run_dir = Path(runs_dir) / run_id
     log = EventLog.create(run_dir, run_id)
     principal = "user:" + getpass.getuser()
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-    registry = local_registry()
     interceptors: list[Interceptor] = required_interceptors(registry, budgets, state)
     if cache:
         interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))

@@ -1,0 +1,58 @@
+"""`gavel tools pin --impl <impl> --review [--yes]`: review a server's live tools/list against its pin file.
+
+The live definitions come from Pipeline.list_definitions (the only way gavel.cli reaches MCP). A pin file
+holds hashes only, so each changed tool's diff shows the pinned hash against the full live definition: its
+description and the JCS of its input schema (and annotations, when the server sends any).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+from pathlib import Path
+
+from gavel.core.canon import canonical
+from gavel.intercept.pipeline import Pipeline
+from gavel.tools.pins import load_pins, pin_path, write_pins
+from gavel.tools.registry import ToolDefinition, pins_from_definitions
+from gavel.tools.servers import IMPLS, WINSIM_SCENARIO
+
+
+def _definition_lines(d: ToolDefinition) -> list[str]:
+    lines = ["description:", *d.description.splitlines(), "inputSchema (JCS):", canonical(d.input_schema).decode("utf-8")]
+    if d.annotations is not None:
+        lines += ["annotations (JCS):", canonical(d.annotations).decode("utf-8")]
+    return lines
+
+
+def _diff(server: str, name: str, pinned: str | None, live: ToolDefinition | None) -> list[str]:
+    old = f"{server}/{name} pinned {pinned or '(not pinned)'}"
+    new = f"{server}/{name} live {live.pin_hash() if live else '(no longer listed)'}"
+    body = _definition_lines(live) if live is not None else []
+    out = list(difflib.unified_diff([], body, fromfile=old, tofile=new, lineterm=""))
+    return out or [f"--- {old}", f"+++ {new}"]
+
+
+def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool) -> int:
+    """0 when the pins are unchanged or written, 1 when the reviewer declines."""
+    server, factory = IMPLS[impl]
+    spec = factory(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
+    defs = {d.name: d for d in asyncio.run(Pipeline.list_definitions(spec))}
+    live = pins_from_definitions(defs.values())
+    pinned = load_pins(server, impl)
+    path = pin_path(server, impl)
+    if live == pinned:
+        print(f"pins unchanged: {path}")
+        return 0
+    for _, name in sorted(k for k in set(live) | set(pinned) if live.get(k) != pinned.get(k)):
+        print("\n".join(_diff(server, name, pinned.get((server, name)), defs.get(name))))
+    if not yes:
+        try:
+            reply = input("write pins? [y/N] ")
+        except EOFError:
+            reply = ""
+        if reply.strip().lower() != "y":
+            print("pins not written")
+            return 1
+    print(f"pins written: {write_pins(server, impl, live)}")
+    return 0

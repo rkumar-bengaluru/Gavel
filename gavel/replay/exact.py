@@ -179,7 +179,8 @@ def replay_exact(
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     registry = local_registry()
-    wrap = ReplayWrap(recorded, BlobStore(run_dir / "blobs"))
+    recorded_blobs = BlobStore(run_dir / "blobs")
+    wrap = ReplayWrap(recorded, recorded_blobs)
     approvals = ReplayApprovalPort(recorded)
     principal = recorded[0].on_behalf_of
     # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
@@ -195,6 +196,8 @@ def replay_exact(
         registry=registry,
         adapter=None,
         id_source=approvals.next_id,
+        recorded=recorded,  # mid-run tools.listed are applied from the recording, never re-listed
+        recorded_blobs=recorded_blobs,
     )
     try:
         asyncio.run(

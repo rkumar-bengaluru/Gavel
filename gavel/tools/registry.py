@@ -43,7 +43,8 @@ class ToolDefinition:
 
 
 def pins_from_definitions(defs: Iterable[ToolDefinition]) -> dict[ToolKey, str]:
-    """Pins for local tools; servers with pin files get theirs from those instead."""
+    """The pins these definitions would have: `gavel tools pin` writes them to a pin file, and tests use them.
+    A running registry's pins come only from the pin files (gavel/tools/pins.py)."""
     return {(d.server, d.name): d.pin_hash() for d in defs}
 
 
@@ -125,18 +126,15 @@ class ToolRegistry:
 
     def listed(self) -> list[tuple[dict, list[dict]]]:
         """One (tools.listed payload, full definitions) per server with definitions."""
-        clashing = set(self.clashes())
-        out = []
-        for server in sorted({k[0] for k in self.definitions}):
-            defs = sorted((d for k, d in self.definitions.items() if k[0] == server), key=lambda d: d.name)
-            payload = {
-                "server": server,
-                "impl": self.impls.get(server, "local"),
-                "tools": [
-                    {"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))}
-                    for d in defs
-                ],
-                "clashes": sorted(clashing & {d.name for d in defs}),
-            }
-            out.append((payload, [asdict(d) for d in defs]))
-        return out
+        return [self.listed_server(server) for server in sorted({k[0] for k in self.definitions})]
+
+    def listed_server(self, server: str) -> tuple[dict, list[dict]]:
+        """That server's tools.listed payload and full definitions (none after a failed re-list)."""
+        defs = sorted((d for k, d in self.definitions.items() if k[0] == server), key=lambda d: d.name)
+        payload = {
+            "server": server,
+            "impl": self.impls.get(server, "local"),
+            "tools": [{"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))} for d in defs],
+            "clashes": sorted(set(self.clashes()) & {d.name for d in defs}),
+        }
+        return payload, [asdict(d) for d in defs]

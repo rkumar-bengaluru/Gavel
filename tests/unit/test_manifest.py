@@ -92,3 +92,10 @@ def test_manifest_yaml_duplicate_mapping_key_rejected(tmp_path):
     write(tmp_path, "one", "t", yaml_of() + "risk: destructive\n")
     with pytest.raises(ManifestError, match=r"t\.yaml.*risk"):
         load_manifests(tmp_path)
+
+
+def test_manifest_yaml_unhashable_key_is_manifest_error(tmp_path):
+    """A complex (unhashable) mapping key is a ManifestError naming the file, never a bare TypeError."""
+    write(tmp_path, "one", "t", yaml_of() + "? [a, b]\n: 1\n")
+    with pytest.raises(ManifestError, match=r"t\.yaml"):
+        load_manifests(tmp_path)

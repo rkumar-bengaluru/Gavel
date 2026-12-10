@@ -286,7 +286,10 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     assert kinds[4:6] == ["decision.made", "input.received"]  # wam_config abstains (no WAM configured)
     loaded = events[2].payload
     fp = events[0].payload["fingerprint"]
-    assert loaded["tools"] == [["toy", "word_count"], ["windows-admin-mcp", "config_get"]]
+    assert loaded["tools"] == [
+        ["toy", "word_count"], ["windows-admin-mcp", "config_get"], ["windows-admin-mcp", "services_get"],
+        ["windows-admin-mcp", "services_list"],
+    ]
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
     assert fp["config"]["port"]["pins_hash"]
     listed = events[3]

@@ -6,6 +6,7 @@ import argparse
 import sys
 
 import gavel
+from gavel.tools.servers import IMPLS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +31,14 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("replay", help="replay a recorded run")
     rp.add_argument("--exact", action="store_true", required=True, help="exact replay with fidelity check")
     rp.add_argument("run_dir")
+    tl = sub.add_parser("tools", help="manage tool definition pins")
+    tl_sub = tl.add_subparsers(dest="tools_command", metavar="<subcommand>", required=True)
+    tp = tl_sub.add_parser("pin", help="review a server's live tools/list against its pin file")
+    tp.add_argument("--impl", required=True, choices=sorted(IMPLS))
+    tp.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
+    tp.add_argument("--seed", type=int, default=7)
+    tp.add_argument("--review", action="store_true", required=True, help="show the diff and ask before writing")
+    tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
     return parser
 
 
@@ -57,6 +66,10 @@ def main(argv: list[str] | None = None) -> int:
         from gavel.cli import run as cli_run
 
         return cli_run.cmd_replay_exact(args.run_dir)
+    if args.command == "tools":
+        from gavel.cli import tools as cli_tools
+
+        return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes)
     parser.print_help()
     return 0
 
