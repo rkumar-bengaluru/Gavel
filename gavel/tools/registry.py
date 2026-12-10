@@ -49,6 +49,9 @@ def pins_from_definitions(defs: Iterable[ToolDefinition]) -> dict[ToolKey, str]:
 
 class ToolRegistry:
     def __init__(self, manifests: dict[ToolKey, ToolManifest], pins: Mapping[ToolKey, str]) -> None:
+        for key, m in manifests.items():
+            if key != (m.server, m.tool):
+                raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.definitions: dict[ToolKey, ToolDefinition] = {}
@@ -79,6 +82,8 @@ class ToolRegistry:
         return names
 
     def clashes(self) -> list[str]:
+        """Names offered by more than one server. Any model-visible tool with a definition counts, whatever
+        its pin status: a changed or unpinned tool still clashes."""
         return sorted(n for n, keys in self._by_name().items() if len(keys) > 1)
 
     def check_unique(self) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from jsonschema.validators import validator_for
@@ -18,8 +19,20 @@ from gavel.intercept.contract import (
 )
 from gavel.tools.registry import ToolRegistry
 
-_INT = re.compile(r"^-?[0-9]+$")
-_NUM = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
+_INT = re.compile(r"-?[0-9]+")
+_NUM = re.compile(r"-?[0-9]+(\.[0-9]+)?")
+_SAFE = 2**53 - 1  # the largest integer JCS (design 3.2) can hash
+
+
+def _coerce_number(value: str, integer: bool) -> int | float | None:
+    """The number a string spells, or None when it is malformed, non-finite or outside the JCS-safe range."""
+    if _INT.fullmatch(value):
+        n = int(value) if len(value) < 40 else None
+        return n if n is not None and abs(n) <= _SAFE else None
+    if integer or not _NUM.fullmatch(value):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
 
 
 def _escape(key: str) -> str:
@@ -52,11 +65,10 @@ class ArgValidate:
             want = props.get(key, {}).get("type") if isinstance(props.get(key), dict) else None
             if want == "boolean" and value in ("true", "false") and isinstance(value, str):
                 patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": value == "true"})
-            elif want == "integer" and isinstance(value, str) and _INT.match(value):
-                patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": int(value)})
-            elif want == "number" and isinstance(value, str) and _NUM.match(value):
-                number = int(value) if _INT.match(value) else float(value)
-                patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": number})
+            elif want in ("integer", "number") and isinstance(value, str):
+                number = _coerce_number(value, want == "integer")
+                if number is not None:
+                    patch.append({"op": "replace", "path": f"/{_escape(key)}", "value": number})
         if patch:
             return Transform(patch=patch, reason="syntactic_coercion", semantic=False)
         error = next(iter(validator_for(schema)(schema).iter_errors(args)), None)

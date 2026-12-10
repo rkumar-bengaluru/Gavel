@@ -171,6 +171,49 @@ async def test_arg_validate_coerces_number_strings(tmp_path):
                  registry=reg, transport=t)
     await p.tool_batch([ToolCallReq(id="a", name="t", args={"x": "2.5"})], step_id="st")
     assert t.calls == [("s", "t", {"x": 2.5})]
+    [ev] = [e.payload for e in log.events if e.kind == "args.transformed"]
+    assert (ev["reason"], ev["before"], ev["after"]) == ("syntactic_coercion", {"x": "2.5"}, {"x": 2.5})
+
+
+@pytest.mark.parametrize(
+    "value", ["1" * 400 + ".5", "9" * 400, "9007199254740993", "2.5" + chr(10), "7" + chr(10), "-9007199254740993"]
+)
+async def test_unsafe_or_malformed_number_strings_are_not_coerced(tmp_path, value):
+    schema = {"type": "object", "properties": {"x": {"type": "number"}, "n": {"type": "integer"}}}
+    reg = build([man("t")], [defn("t", schema=schema)])
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
+                 registry=reg, transport=t)
+    for arg in ("x", "n"):
+        [res] = await p.tool_batch([ToolCallReq(id=f"a{arg}", name="t", args={arg: value})], step_id="st")
+        assert res.is_error
+    assert t.calls == []
+    reasons = [e.payload["reason"] for e in log.events if e.kind == "decision.made" and e.payload["verdict"] == "Deny"]
+    assert reasons == ["invalid_args"] * 2
+
+
+def test_registry_rejects_misfiled_manifest():
+    with pytest.raises(ValueError, match="does not match"):
+        ToolRegistry({("other", "t"): man("t")}, {})
+    with pytest.raises(ValueError):
+        ToolRegistry({("s", "other"): man("t")}, {})
+
+
+def test_cli_duplicate_visible_names_refuse_to_start(tmp_path, monkeypatch, capsys):
+    from conftest import FakeAdapter, make_response
+
+    from gavel.cli.main import main
+
+    def dup():
+        m = man("word_count", "other")
+        reg = build([man("word_count", "toy"), m], [defn("word_count", "toy"), defn("word_count", "other")])
+        return reg
+
+    monkeypatch.setattr("gavel.cli.run.local_registry", dup)
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
+    assert "refused to start: duplicate tool names word_count" in capsys.readouterr().out
 
 
 async def test_floor_refusal_lists_visible_tools(tmp_path):

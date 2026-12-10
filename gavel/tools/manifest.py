@@ -18,7 +18,7 @@ class ManifestError(Exception):
 
 
 class ServerPin(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     package: str
     commit: str
@@ -27,7 +27,7 @@ class ServerPin(BaseModel):
 class ToolManifest(BaseModel):
     """Pinned definition hashes live only in pin files (design 10.3), never here."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid", protected_namespaces=())
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, protected_namespaces=())
 
     tool: str
     server: str
@@ -55,12 +55,25 @@ class ToolManifest(BaseModel):
         return sha256_hex(self.model_dump(mode="json"))
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a repeated mapping key instead of keeping the last."""
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise yaml.YAMLError(f"duplicate key {key!r}")
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
 def load_manifests(root: Path) -> dict[ToolKey, ToolManifest]:
     """Load `<root>/<server-dir>/<tool>.yaml` files, keyed (server, tool)."""
     out: dict[ToolKey, ToolManifest] = {}
     for path in sorted(Path(root).glob("*/*.yaml")):
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
             manifest = ToolManifest.model_validate(raw)
         except (OSError, yaml.YAMLError, ValidationError) as exc:
             raise ManifestError(f"{path}: {exc}") from exc

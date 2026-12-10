@@ -75,3 +75,20 @@ def test_shipped_toy_manifest_loads():
     got = load_manifests(MANIFEST_ROOT)
     m = got[("toy", "word_count")]
     assert (m.risk, m.model_visible, m.category) == ("read", True, "text")
+
+
+def test_manifest_yaml_is_strict_about_types(tmp_path):
+    for bad in ('model_visible: "false"', "model_visible: 0", "model_visible: yes_please"):
+        write(tmp_path, "one", "t", yaml_of().replace("model_visible: true", bad))
+        with pytest.raises(ManifestError):
+            load_manifests(tmp_path)
+    write(tmp_path, "one", "t", yaml_of() + "server_pin:\n  package: p\n  commit: c\n")
+    assert load_manifests(tmp_path)[("s", "t")].server_pin == ServerPin(package="p", commit="c")
+    with pytest.raises(ValidationError):
+        ToolManifest(**{**BASE, "model_visible": "false"})
+
+
+def test_manifest_yaml_duplicate_mapping_key_rejected(tmp_path):
+    write(tmp_path, "one", "t", yaml_of() + "risk: destructive\n")
+    with pytest.raises(ManifestError, match=r"t\.yaml.*risk"):
+        load_manifests(tmp_path)
