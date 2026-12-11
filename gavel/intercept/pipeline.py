@@ -57,6 +57,11 @@ def _outcome_error(out: ToolOutcome) -> str | None:
     return (out.error or out.status) if out.status in ("error", "not_executed") else None
 
 
+def _tool_replaced(out: ToolOutcome, inner: ToolOutcome | None) -> bool:
+    """A wrap that only annotates (keeps the inner transport result) is not a substitute."""
+    return inner is None or out.transport is not inner.transport
+
+
 class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPathMixin):
     def __init__(
         self,
@@ -199,11 +204,12 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
                 await self._append_deny("pipeline_floor@1", refusal[0], final.args_hash, ctx, final.name, call.id)
                 raise DispatchRefused(refusal[0])
             # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
-            tr, seq = await self._dispatcher.call(ticket, final, token)
+            tr, seq = await self._dispatcher.call(ticket, final, token, step_id=ctx.step_id)
             self._produced[(ctx.step_id, call.id)] = (seq, tr)  # only this outcome counts as dispatched
             return ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq)
 
         return await run_wraps(
             self._wraps(), dataclasses.replace(ctx, hook=Hook.WRAP_TOOL, tool=call), dispatch,
             append=self.append, blobs=self.log.blobs, accept=_tool_outcome, error_of=_outcome_error,
+            replaced=_tool_replaced,
         )

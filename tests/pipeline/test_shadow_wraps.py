@@ -426,3 +426,27 @@ async def test_model_cache_shadow_serves_nothing(tmp_path, profile):
     assert resp.text == "fresh" and len(adapter.requests) == 1
     assert cache.get(cache_key(miss, profile)) is None
     assert wrap_decisions(log) == []
+
+
+async def test_enforce_substitute_logged(tmp_path):
+    async def body(ctx, call_next):
+        return Substitute({"fake": True}, "cached")
+
+    p, log, t = make(tmp_path, [W("sub", body)])
+    await one_call(p)
+    assert t.calls == []
+    [d] = wrap_decisions(log)
+    assert d.payload["interceptor"] == "sub@1"
+    assert (d.payload["verdict"], d.payload["mode"], d.payload["effective"]) == ("Substitute", "enforce", "Substitute")
+    assert d.payload["reason"] == "cached"
+
+
+async def test_enforce_annotation_not_logged_as_substitute(tmp_path):
+    async def body(ctx, call_next):
+        out = await call_next(ctx)
+        return ToolOutcome(status="verified", transport=out.transport, dispatched_seq=out.dispatched_seq)
+
+    p, log, t = make(tmp_path, [W("note", body)])
+    await one_call(p)
+    assert len(t.calls) == 1
+    assert wrap_decisions(log) == []

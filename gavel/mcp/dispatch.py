@@ -453,9 +453,11 @@ class Dispatcher:
         return result
 
     async def _refuse(
-        self, reason: str, ticket: DispatchTicket, args_hash: str | None, call: ToolCall, checked_at: float | None
+        self, reason: str, ticket: DispatchTicket, args_hash: str | None, call: ToolCall, checked_at: float | None,
+        step_id: str | None,
     ) -> None:
-        await self._append(
+        # The envelope is the Pipeline's step and carries no approval: the ticket's own claims are only data here.
+        await self._write(
             kinds.DECISION_MADE,
             {
                 "interceptor": INTERCEPTOR_ID,
@@ -468,9 +470,12 @@ class Dispatcher:
                 "args_hash": args_hash,
                 "tool": call.name,
                 "call_id": call.id,
+                "ticket_step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
+                "ticket_approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None,
                 **({"token_checked_at": checked_at} if checked_at is not None else {}),
             },
-            ticket,
+            step_id=step_id,
+            approval_id=None,
         )
         raise DispatchRefused(reason)
 
@@ -511,7 +516,7 @@ class Dispatcher:
         return None
 
     async def call(
-        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, *, step_id: str | None
     ) -> tuple[TransportResult, int]:
         """Run the call; returns the transport's result and the seq of the tool.dispatched written for it."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
@@ -524,7 +529,7 @@ class Dispatcher:
         checked_at = self._clock() if isinstance(ticket.approval_id, str) else None
         reason = self._check(ticket, call, token, args_hash, checked_at)
         if reason is not None:
-            await self._refuse(reason, ticket, args_hash, call, checked_at)
+            await self._refuse(reason, ticket, args_hash, call, checked_at, step_id)
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)

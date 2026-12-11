@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 CANCELLED_TEXT = "cancelled: sibling rejected"
 HALTED_TEXT = "cancelled: run halted"
+SIBLING_FAILED_TEXT = "cancelled: sibling dispatch failed"
 
 
 def _unknown_manifest(name: str) -> ToolManifest:
@@ -187,26 +188,32 @@ class BatchMixin:
     async def _execute(
         self, decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool], ctx: InterceptContext
     ) -> ToolResult:
+        return (await self._execute_flagged(decided, ctx))[0]
+
+    async def _execute_flagged(
+        self, decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool], ctx: InterceptContext
+    ) -> tuple[ToolResult, bool]:
+        """(result, dispatch_failed): the flag is set when the dispatcher refused or an enforce wrap failed."""
         verdict, token, call, _ = decided
         if isinstance(verdict, Deny):
-            return _harness(call.id, call.name, verdict.model_message)
+            return _harness(call.id, call.name, verdict.model_message), False
         if isinstance(verdict, Halt):
-            return _harness(call.id, call.name, f"halted: {verdict.reason}")
+            return _harness(call.id, call.name, f"halted: {verdict.reason}"), False
         if isinstance(verdict, Substitute):  # a gate's answer: the harness made it
             tr = result_text(verdict.result)
-            return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness")
+            return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness"), False
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
-            return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
+            return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})"), False
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
         except (DispatchRefused, WrapFailed) as exc:
-            return _harness(call.id, call.name, f"error: {exc.reason}")
+            return _harness(call.id, call.name, f"error: {exc.reason}"), True
         except Exception as exc:  # noqa: BLE001 - any other failure goes back to the model
-            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}")
+            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}"), False
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
-        return _from_outcome(call, outcome, produced, token.approval_id if token is not None else None)
+        return _from_outcome(call, outcome, produced, token.approval_id if token is not None else None), False
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
@@ -252,6 +259,21 @@ class BatchMixin:
                 if _stops_batch(decided[-1]):
                     break  # the rest are cancelled; never ask the human about them
 
+        # Dedupe on the post-transform args: an allowed call equal to an earlier allowed one is not dispatched.
+        post_seen: dict[tuple[str, str], int] = {}
+        keep: list[int] = []
+        for k, ((n, _), d) in enumerate(zip(work, decided, strict=False)):
+            if isinstance(d[0], Allow | Warn):
+                post_key = (d[2].name, d[2].args_hash)
+                if post_key in post_seen:
+                    dup_of[n] = post_seen[post_key]
+                    continue
+                post_seen[post_key] = n
+            keep.append(k)
+        work_all = work
+        work = [work_all[k] for k in keep]
+        decided = [decided[k] for k in keep]
+
         stoppers = [(n, d) for (n, _), d in zip(work, decided, strict=False) if _stops_batch(d)]
         if stoppers:
             halt = next((d[0] for _, d in stoppers if isinstance(d[0], Halt)), None)
@@ -280,8 +302,12 @@ class BatchMixin:
                     raise r
                 results[n] = r[0]
         else:
+            failed = False
             for (n, _), d in zip(work, decided, strict=True):
-                results[n] = await self._execute(d, ctx)
+                if failed:  # a failed dispatch cancels every later sibling
+                    results[n] = _harness(calls[n].id, calls[n].name, SIBLING_FAILED_TEXT)
+                    continue
+                results[n], failed = await self._execute_flagged(d, ctx)
 
         for n, first in dup_of.items():
             if (src := results[first]) is not None:

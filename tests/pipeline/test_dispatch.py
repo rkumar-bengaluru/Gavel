@@ -9,6 +9,7 @@ from conftest import ScriptedApprovalPort, registry_of
 from gavel.approval.port import ApprovalDecision
 from gavel.core.events import EventLog
 from gavel.intercept.contract import (
+    ApprovalToken,
     Deny,
     Escalate,
     Hook,
@@ -17,6 +18,7 @@ from gavel.intercept.contract import (
     Principal,
     Substitute,
     ToolCall,
+    Transform,
     result_text,
 )
 from gavel.intercept.pipeline import Pipeline
@@ -539,3 +541,46 @@ async def test_transport_receives_its_dispatched_seq(tmp_path):
     for (_, name, _), seq in zip(t.calls, t.seqs, strict=True):
         event = log.events[seq]
         assert event.kind == "tool.dispatched" and event.payload["tool"] == name
+
+
+async def test_dispatch_failure_cancels_later_siblings(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(
+        [G("approve", escalate_destructive)], log, PRINCIPAL, ScriptedApprovalPort([ApprovalDecision("approve", "h")]),
+        clock=lambda: 1000.0, dispatch_clock=lambda: 9000.0, transport=t, registry=registry_of(MANIFESTS),
+    )
+    results = await p.tool_batch([req("A", "d", x=1), req("B", "w", x=2)], step_id="st")
+    assert results[0].text == "error: approval_expired"
+    assert (results[1].call_id, results[1].text, results[1].is_error) == ("B", "cancelled: sibling dispatch failed", True)
+    assert t.calls == []
+    assert dispatch_denies(log) == ["approval_expired"]
+
+
+async def test_dedupe_after_transform(tmp_path):
+    def trim(call):
+        text = call.args["text"]
+        return Transform([{"op": "replace", "path": "/text", "value": text.strip()}], "trim") if text != text.strip() else None
+
+    p, log, _, t = make(tmp_path, [G("trim", trim)])
+    results = await p.tool_batch([req("A", "w", text="a b"), req("B", "w", text=" a b")], step_id="st")
+    assert len(t.calls) == 1
+    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
+    assert [r.call_id for r in results] == ["A", "B"]
+    assert results[0].text == results[1].text and not results[1].is_error
+
+
+async def test_refusal_envelope_uses_pipeline_step(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    token = ApprovalToken(
+        approval_id="X", run_id=log.run_id, step_id="step-99", tool="w", args_hash=call.args_hash,
+        manifest_hash="m", policy_hash="p", preview_hash="v", approver="h", expires_at=2000.0,
+    )
+    forged = TicketMint(b"k" * 32).mint(call, token, log.run_id, "step-99")
+    with pytest.raises(DispatchRefused):
+        await p.run_wrap_tool(make_ctx(), call, forged, token)
+    [ev] = [e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "dispatch@1"]
+    assert ev.step_id == "st" and ev.approval_id is None
+    assert ev.payload["ticket_step_id"] == "step-99" and ev.payload["ticket_approval_id"] == "X"
+    assert t.calls == []

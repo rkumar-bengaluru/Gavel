@@ -121,12 +121,15 @@ async def run_wraps(
     blobs: BlobStore,
     accept: Callable[[Any], Any],
     error_of: Callable[[Any], str | None] = lambda _r: None,
+    replaced: Callable[[Any, Any], bool] = lambda r, inner: r is not inner,
 ) -> Any:
     """Nest `wraps` around `innermost` and run the chain for ctx (whose hook is the wrap hook).
 
     accept(out) turns a wrap's return value into the path's result type (a Substitute's dump into a
     ModelResponse or a ToolOutcome) and raises TypeError for anything else. error_of(result) is the error
-    text of an error result (logged as a shadow Deny), else None. Raises WrapFailed when an enforce wrap
+    text of an error result (logged as a shadow Deny), else None. replaced(result, inner_result) says whether an
+    enforce wrap's result replaces the inner one (inner_result is None when call_next never ran); it is logged as
+    an enforce Substitute, except for a POLICY_NEUTRAL wrap. Raises WrapFailed when an enforce wrap
     raised from its own code.
     """
     hook = ctx.hook
@@ -156,6 +159,9 @@ async def run_wraps(
         except Exception as exc:  # noqa: BLE001 - a wrong type or an invalid Substitute dump
             return await _failed(w, c, inner, INVALID_RESULT, start, exc)
         if not shadow:
+            if w.id not in POLICY_NEUTRAL and replaced(result, inner.result if inner.called else None):
+                reason = out.reason if isinstance(out, Substitute) else (error_of(result) or "")
+                await _log(w, c, "Substitute", reason, start, None, effective="Substitute")
             return result
         if not (inner.called and inner.exc is None and result is inner.result):
             err = error_of(result) if not isinstance(out, Substitute) else None
@@ -175,7 +181,8 @@ async def run_wraps(
             raise WrapFailed(reason) from exc
         return await inner(c)
 
-    async def _log(w: Interceptor, c: InterceptContext, verdict: str, reason: str, start: float, tb: str | None):
+    async def _log(w: Interceptor, c: InterceptContext, verdict: str, reason: str, start: float, tb: str | None, *, effective: str | None = None
+    ):
         await append(
             kinds.DECISION_MADE,
             {
@@ -185,7 +192,7 @@ async def run_wraps(
                 "reason": reason,
                 "latency_ms": int((time.perf_counter() - start) * 1000),
                 "mode": w.mode,
-                "effective": "Allow" if w.mode == "shadow" else "Deny",
+                "effective": effective or ("Allow" if w.mode == "shadow" else "Deny"),
                 "args_hash": c.tool.args_hash if c.tool else None,
                 "tool": c.tool.name if c.tool else None,
                 **({"call_id": c.tool.id} if c.tool else {}),
