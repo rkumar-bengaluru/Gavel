@@ -30,7 +30,7 @@ from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
-from gavel.intercept.tool_lists import ToolLists
+from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
 from gavel.tools.registry import ToolDefinition, ToolRegistry
@@ -121,7 +121,8 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             dispatch_clock if dispatch_clock is not None else clock,
             on_behalf_of=principal.user,
             mode=self._event_mode,
-            emit=self.emit,
+            write=self._append_as,  # through the per-call buffers; a harness read's result keeps actor server:<name>
+            notify=self.emit,
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
@@ -183,9 +184,14 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
     ) -> ToolOutcome:
         """Nest the wraps (wraps.py); the innermost call_next is the Dispatcher, whose outcome carries the
         transport result and the seq of its tool.dispatched. Raises WrapFailed if an enforce wrap raised
-        (host_error:<Type>), and DispatchRefused if the Dispatcher refuses the ticket."""
+        (host_error:<Type>), and DispatchRefused if the Dispatcher refuses the ticket or the server's tool list
+        changed since this batch was gated (checked here, after every wrap's own I/O: tool_list_changed)."""
 
         async def dispatch(c: InterceptContext) -> ToolOutcome:
+            if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
+                # list_changed heard after this batch was gated: never send a call gated on the old list
+                await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name, call.id)
+                raise DispatchRefused(REFUSAL_REASON)
             # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
             tr, seq = await self._dispatcher.call(ticket, c.tool or call, token)
             self._produced[(ctx.step_id, call.id)] = (seq, tr)  # only this outcome counts as dispatched

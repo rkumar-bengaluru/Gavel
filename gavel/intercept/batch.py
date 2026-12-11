@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
 from gavel.core.ports import ToolResult
+from gavel.intercept import eventbuf
 from gavel.intercept.builtin.manifest_gate import unavailable_text
 from gavel.intercept.contract import (
     ACTOR,
@@ -31,7 +32,6 @@ from gavel.intercept.contract import (
     Warn,
     result_text,
 )
-from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON
 from gavel.intercept.wraps import WrapFailed
 from gavel.tools.manifest import ToolManifest
 
@@ -109,6 +109,7 @@ class BatchMixin:
     _ticket_mint: TicketMint
     _produced: dict[tuple[str | None, str], tuple[int, TransportResult]]
     append: Callable[..., Awaitable[Any]]
+    flush: Callable[[Sequence[eventbuf.CallBuffer]], Awaitable[None]]
     evaluate_tool_call: Callable[[ToolCall, InterceptContext], Awaitable[CallDecision]]
     resolve_escalation: Callable[..., Awaitable[tuple[Verdict, ApprovalToken | None, ToolCall]]]
     run_wrap_tool: Callable[
@@ -196,10 +197,6 @@ class BatchMixin:
             return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness")
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
             return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
-        if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
-            # list_changed heard after this batch was gated: never send it a call gated on the old list (fail closed)
-            await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name, call.id)
-            return _harness(call.id, call.name, f"error: {REFUSAL_REASON}")
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
@@ -268,9 +265,20 @@ class BatchMixin:
                     continue  # stoppers, their duplicates and parse/floor errors keep their own result
                 results[n] = _harness(req.id, req.name, CANCELLED_TEXT)
         elif all_read:
-            done = await asyncio.gather(*(self._execute(d, ctx) for d in decided))
+            # Concurrent: each call's events after its own tool.dispatched are queued in its buffer and written
+            # here in model order, so the log does not depend on which server answered first (decision 3).
+            bufs = [eventbuf.CallBuffer() for _ in decided]
+            try:
+                done = await asyncio.gather(
+                    *(eventbuf.run_buffered(self._execute(d, ctx), b) for d, b in zip(decided, bufs, strict=True)),
+                    return_exceptions=True,
+                )
+            finally:
+                await self.flush(bufs)  # even when a call raised: what each call wrote is never lost
             for (n, _), r in zip(work, done, strict=True):
-                results[n] = r
+                if isinstance(r, BaseException):
+                    raise r
+                results[n] = r[0]
         else:
             for (n, _), d in zip(work, decided, strict=True):
                 results[n] = await self._execute(d, ctx)

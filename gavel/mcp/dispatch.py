@@ -354,44 +354,66 @@ class Dispatcher:
         *,
         on_behalf_of: str = "",
         mode: str = "live",
-        emit: Callable[[Event], Awaitable[None]] | None = None,
+        write: Callable[..., Awaitable[Event | None]] | None = None,
+        notify: Callable[[Event], Awaitable[None]] | None = None,
     ) -> None:
+        """write(kind, payload, *, actor=None (the harness) | "server:<name>", notify=True, step_id, parent_seq,
+        approval_id) is the Pipeline's writer (Pipeline._append_as): on behalf of its principal, in its mode,
+        through its per-call buffers and observers. It writes a tool.dispatched at once and syncs it. notify
+        tells observers of an event written with notify=False. Without a writer (tests), events go straight to
+        the log and nobody is notified."""
         self._transport = transport
         self._key = key
         self._log = log
         self._clock = clock
         self._on_behalf_of = on_behalf_of
         self._mode = mode
-        self._emit = emit
+        self._write = write if write is not None else self._write_log
+        self._notify = notify
         self._used_tickets: set[str] = set()
         self._used_tokens: set[str] = set()
 
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
 
-    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> Event:
+    async def _write_log(
+        self, kind: str, payload: dict[str, Any], *, actor: str | None = None, notify: bool = True, **kw: Any
+    ) -> Event:
         event = self._log.append(
-            kind,
-            payload,
-            actor=ACTOR,
-            on_behalf_of=self._on_behalf_of,
-            step_id=ticket.step_id if isinstance(ticket.step_id, str) else None,
-            approval_id=ticket.approval_id if isinstance(ticket.approval_id, str) else None,
-            mode=self._mode,
+            kind, payload, actor=actor or ACTOR, on_behalf_of=self._on_behalf_of, mode=self._mode, **kw
         )
-        if self._emit is not None:
-            await self._emit(event)
+        if kind == kinds.TOOL_DISPATCHED:
+            self._log.sync()  # durable before the call leaves the process (3.2)
         return event
 
-    async def _append_read(self, kind: str, payload: dict[str, Any], actor: str, parent_seq: int | None = None
-                           ) -> Event:
-        """An event of a harness read: no step, no ticket, no approval."""
-        event = self._log.append(
-            kind, payload, actor=actor, on_behalf_of=self._on_behalf_of, parent_seq=parent_seq, mode=self._mode
+    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> Event | None:
+        return await self._write(
+            kind, payload,
+            step_id=ticket.step_id if isinstance(ticket.step_id, str) else None,
+            approval_id=ticket.approval_id if isinstance(ticket.approval_id, str) else None,
         )
-        if self._emit is not None:
-            await self._emit(event)
+
+    async def _dispatched(self, payload: dict[str, Any], **kw: Any) -> Event:
+        """Write a tool.dispatched: at once, synced, never queued, observers not yet notified."""
+        event = await self._write(kinds.TOOL_DISPATCHED, payload, notify=False, **kw)
+        if event is None:  # a writer that queued it would break the record-before-send rule: never send
+            raise RuntimeError("tool.dispatched was not written")
         return event
+
+    async def _send_then_notify(
+        self, event: Event, server: str, name: str, args: dict
+    ) -> TransportResult:
+        """Start the transport call, then tell observers of its tool.dispatched: nothing is awaited between
+        the check and the send but the log write and sync."""
+        send = asyncio.ensure_future(self._send(server, name, args, dispatched_seq=event.seq))
+        try:
+            if self._notify is not None:
+                await asyncio.sleep(0)  # the send starts before any observer runs
+                await self._notify(event)
+            return await send
+        finally:
+            if not send.done():  # cancelled while notifying: never leave the call running unawaited
+                send.cancel()
 
     async def harness_read(self, key: ToolKey, manifest: ToolManifest | None, pin_status: str) -> TransportResult:
         """Read from a server on the harness's own behalf (never the model's): no ticket, no args.
@@ -411,14 +433,11 @@ class Dispatcher:
         if isinstance(self._transport, RoutingTransport) and not self._transport.routes(server):
             raise DispatchRefused("no_transport")
         args: dict[str, Any] = {}
-        dispatched = await self._append_read(
-            kinds.TOOL_DISPATCHED,
-            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args)},
-            ACTOR,
+        dispatched = await self._dispatched(
+            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args)}
         )
-        self._log.sync()  # durable before the call leaves the process (3.2)
-        result = await self._send(server, tool, args, dispatched_seq=dispatched.seq)
-        await self._append_read(
+        result = await self._send_then_notify(dispatched, server, tool, args)
+        await self._write(
             kinds.TOOL_RESULT,
             {
                 "purpose": "harness_read",
@@ -428,7 +447,7 @@ class Dispatcher:
                 "is_error": result.is_error,
                 "transport_outcome": result.outcome,
             },
-            f"server:{server}",
+            actor=f"server:{server}",
             parent_seq=dispatched.seq,
         )
         return result
@@ -509,16 +528,15 @@ class Dispatcher:
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
-        dispatched = await self._append(
-            kinds.TOOL_DISPATCHED,
+        # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
+        dispatched = await self._dispatched(
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
              "purpose": "model_call", "call_id": call.id,
              **({"token_checked_at": checked_at} if checked_at is not None else {})},
-            ticket,
+            step_id=ticket.step_id if isinstance(ticket.step_id, str) else None,
+            approval_id=ticket.approval_id if isinstance(ticket.approval_id, str) else None,
         )
-        # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
-        self._log.sync()
-        return await self._send(call.server, call.name, args, dispatched_seq=dispatched.seq), dispatched.seq
+        return await self._send_then_notify(dispatched, call.server, call.name, args), dispatched.seq
 
     async def _send(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
         try:
