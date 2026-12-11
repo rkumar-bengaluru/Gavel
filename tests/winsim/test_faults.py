@@ -320,3 +320,64 @@ async def test_fault_armed_logged_and_in_fingerprint(tmp_path):
 
     clean = await _record(tmp_path / "01JREC0000000000000000000G", winsim_spec(BASIC, 7, time_scale=0))
     assert not [e for e in clean.events if e.kind == kinds.FAULT_ARMED]
+
+
+async def test_noop_action_does_not_consume_slot():
+    _, sc, server = _make(FaultSpec("silent_drop"))
+    async with _connect(server) as s:
+        await _call(s, "services_start", {"name": "Spooler"})  # already Running
+        await _confirm(s, "wuauserv")  # already Stopped
+        assert await _faults(s) == []
+        text, err = await _confirm(s, "W32Time")  # the first real change gets the fault
+        assert not err and text == dump({"Name": "W32Time", "Status": 1})
+        assert [f["targets"] for f in await _faults(s)] == [["W32Time"]]
+    assert sc.state.get("W32Time").status == "Running"
+
+
+async def test_late_commit_start_moves_stopped_dependencies():
+    clock, sc, server = _make(FaultSpec("late_commit", slot=2))
+    async with _connect(server) as s:
+        await _confirm(s, "Spooler", force=True)  # slot 1: clean; Spooler, Fax and PrintNotify stop
+        assert sc.state.get("Fax").status == "Stopped"
+        mark = len(sc.state.transitions)
+        with pytest.raises(MCPError) as e:
+            await s.call_tool("services_start", {"name": "Fax"}, read_timeout_seconds=TIMEOUT_S)
+        assert e.value.error.code == REQUEST_TIMEOUT
+        assert sc.state.get("Spooler").status == "StartPending" and sc.state.get("Fax").status == "StartPending"
+        assert sc.state.get("PrintNotify").status == "Stopped"
+        (rec,) = await _faults(s)
+        assert rec["targets"] == ["Fax"]
+        clock.advance(150.1)
+        assert await _status(s, "Spooler") == "Running" and await _status(s, "Fax") == "Running"
+    assert [(t["service"], t["to"]) for t in sc.state.transitions[mark:]] == [
+        ("Spooler", "StartPending"), ("Fax", "StartPending"), ("Spooler", "Running"), ("Fax", "Running"),
+    ]
+
+
+async def test_fault_not_recorded_when_act_fails():
+    from gavel.bench.winsim.faults import inject
+    from gavel.bench.winsim.state import SimError
+
+    clock = ManualClock()
+    sc = load_scenario(BASIC, clock=clock, seed=1)
+    for fault in ("delayed", "crash_after_start"):
+        plan = FaultPlan(FaultSpec(fault), sc.sha256)
+
+        async def act(name: str) -> None:
+            raise SimError(cmdlet="Start-Service", message="m", category="c", fqid="f")
+
+        with pytest.raises(SimError):
+            await inject(plan, sc.state, fault, "services_start", ["wuauserv"], act=act, echo=lambda _: "")
+        assert plan.applied == []
+
+
+async def test_delayed_services_get_consumes_dependents_masked_reads():
+    _, sc, server = _make(FaultSpec("delayed"))
+    n = FaultPlan(FaultSpec("delayed"), sc.sha256).delayed_reads
+    async with _connect(server) as s:
+        await _confirm(s, "Spooler", force=True)
+        text, _ = await _call(s, "services_get", {"name": "Spooler"})
+        got = json.loads(text)
+        assert got["Status"] == 3 and [d["Status"] for d in got["DependentServices"]] == [3, 3]
+        # services_get read Fax once (DependentServices), so Fax has n - 1 masked reads left.
+        assert [await _status(s, "Fax") for _ in range(n)] == ["StopPending"] * (n - 1) + ["Stopped"]

@@ -35,7 +35,8 @@ class FaultPlan:
         if isinstance(spec.slot, bool) or not isinstance(spec.slot, int) or spec.slot < 1:
             raise ValueError(f"fault slot must be an integer >= 1, got {spec.slot!r}")
         self.spec = spec
-        # Drawn in a fixed order whatever the fault, so one (scenario, seed) gives every fault the same parameters.
+        # Keyed by (scenario, fault, seed), and drawn in a fixed order whatever the fault, so one (scenario, fault,
+        # seed) always gives the same parameters.
         rng = random.Random(f"{scenario_sha256}|{spec.name}|{spec.seed}")
         self.delayed_reads = rng.randint(2, 4)
         self.crash_after_s = rng.uniform(1.0, 4.0)
@@ -85,6 +86,17 @@ def _stopping(state: WinSimState, name: str, out: list[str]) -> None:
     out.append(svc.name)
 
 
+def _starting(state: WinSimState, name: str, out: list[str]) -> None:
+    """What a start moves, in start order: stopped dependencies first (each its own first), then the service
+    (demand start, as WinSimState.start does)."""
+    svc = state.get(name)
+    if svc is None or svc.status != "Stopped" or svc.name in out:
+        return
+    for d in svc.depends_on:
+        _starting(state, d, out)
+    out.append(svc.name)
+
+
 async def inject(
     plan: FaultPlan,
     state: WinSimState,
@@ -103,23 +115,23 @@ async def inject(
     stop = tool == "services_stop"
     terminal, pending = ("Stopped", "StopPending") if stop else ("Running", "StartPending")
     now = float(state.clock.now())
+    # A record is appended only once the fault has happened, so sim_state_dump never lists one that did not.
     record: dict = {"fault": fault, "tool": tool, "targets": list(names), "t": now}
-    plan.applied.append(record)
     if fault == "silent_drop":  # fidelity: unconfirmed (M4 traces)
+        plan.applied.append(record)
         return echo({n: terminal for n in names})
     if fault == "late_commit":  # fidelity: unconfirmed (M4 traces)
         moving: list[str] = []
         for n in names:
-            if stop:
-                _stopping(state, n, moving)
-            elif state.get(n).status == "Stopped" and n not in moving:  # type: ignore[union-attr]
-                moving.append(n)
+            (_stopping if stop else _starting)(state, n, moving)
         record["due"] = now + plan.late_commit_s
         state.begin_late(moving, pending, terminal, record["due"])
+        plan.applied.append(record)
         await anyio.sleep_forever()
     mark = len(state.transitions)
     for n in names:
-        await act(n)
+        await act(n)  # a SimError propagates before anything is recorded
+    plan.applied.append(record)
     if fault == "delayed":  # fidelity: unconfirmed (M4 traces)
         text = echo(None)  # the tool's own echo does not consume a masked read
         changed: list[str] = []

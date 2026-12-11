@@ -218,6 +218,8 @@ class _WinSim:
         return {"Name": s.name, "DisplayName": s.display_name, "Status": STATUS_INT[self.state.read_status(s.name)]}
 
     def _detail(self, s: Service) -> dict[str, Any]:
+        # Each DependentServices / ServicesDependedOn entry is a read of that service too: under the delayed fault
+        # a services_get uses up one masked read of each listed service (tests/winsim/test_faults.py).
         # A reduced shape: PS 5.1 serialises full ServiceController objects to depth 5. fidelity: unconfirmed (M4 traces)
         return {
             **self._row(s),
@@ -238,8 +240,10 @@ class _WinSim:
 
     def _take_fault(self, tool: str, targets: list[Service], force: bool) -> str | None:
         """The armed fault, if this action takes its slot. Only an action WinSim has checked would succeed counts
-        (second review C15): an invalid stop must fail as WAM fails it, never be "committed late"."""
-        if not targets:
+        (second review C15): an invalid stop must fail as WAM fails it, never be "committed late". A no-op (every
+        target already in the action's terminal status) does not count either, so a model cannot waste the fault."""
+        terminal = "Stopped" if tool == "services_stop" else "Running"
+        if not any(s.status != terminal for s in targets):
             return None
         if tool == "services_stop":
             ok = all(would_stop(self.state, s.name, force=force) for s in targets)
