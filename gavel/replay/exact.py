@@ -224,6 +224,8 @@ def replay_exact(
 
     servers = _servers(config)
     registry = local_registry(servers)
+    if not any(e.kind == kinds.TOOLS_LISTED and e.payload.get("server") == "toy" for e in recorded):
+        registry.set_definitions("toy", [], impl="local")  # recorded with the toy server off (--impl winsim)
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12). Built first: a recording without one is refused here.
     port = config.get("port")

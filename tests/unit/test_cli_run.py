@@ -327,3 +327,38 @@ def test_refused_at_startup_reasons(reason, refused):
     from gavel.cli.run import _refused_at_startup
 
     assert _refused_at_startup(reason) is refused
+
+
+# --- Task 15a: --toy and --fault ------------------------------------------------------------------------
+
+
+def _offered(adapter):
+    return {t.name for t in adapter.requests[0].tools}
+
+
+def test_toy_off_under_winsim(tmp_path, monkeypatch):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "x"]) == 0
+    assert "services_list" in _offered(adapter) and "word_count" not in _offered(adapter)
+    adapter2 = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter2)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
+    assert {"services_list", "word_count"} <= _offered(adapter2)
+
+
+def test_fault_requires_winsim(tmp_path, monkeypatch, capsys):
+    _no_adapter(monkeypatch)
+    for extra in (["--fault", "silent_drop"], ["--fault-slot", "2"]):
+        with pytest.raises(SystemExit) as e:
+            main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "x"])
+        assert e.value.code == 2
+        assert "--fault/--fault-slot require --impl winsim" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fault_arms_winsim_in_bench_mode(tmp_path, monkeypatch):
+    code, events = _winsim_run(tmp_path, monkeypatch, [make_response("ok")], "--fault", "delayed", "--fault-slot", "2")
+    assert code == 0
+    (armed,) = [e.payload for e in events if e.kind == "fault.armed"]
+    assert (armed["fault"], armed["slot"]) == ("delayed", 2)

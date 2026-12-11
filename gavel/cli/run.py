@@ -56,21 +56,28 @@ def _server_start_error(error: str) -> str | None:
     return f"server failed to start: {escape_text(error.removeprefix(_SERVER_START))}"
 
 
-def _servers(impl: str | None, scenario: str | None, seed: int | None) -> list[ServerSpec]:
+def _servers(
+    impl: str | None, scenario: str | None, seed: int | None, fault: str | None = None, fault_slot: int | None = None,
+) -> list[ServerSpec]:
     if impl is None:
         return []
     _, factory = IMPLS[impl]
-    return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, 7 if seed is None else seed)]
+    extra = {} if fault is None else {"fault": fault, "fault_slot": 1 if fault_slot is None else fault_slot}
+    return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, 7 if seed is None else seed, **extra)]
 
 
 def cmd_run(
     profile_name: str, task: str, runs_dir: str, cache: bool, *, impl: str | None = None,
-    scenario: str | None = None, seed: int | None = None,
+    scenario: str | None = None, seed: int | None = None, fault: str | None = None, fault_slot: int | None = None,
+    toy: bool = False,
 ) -> int:
     """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child."""
     profile = load_profile(profile_name)
-    servers = _servers(impl, scenario, seed)  # a missing scenario fails here, before a log exists
+    servers = _servers(impl, scenario, seed, fault, fault_slot)  # a missing scenario fails here, before a log exists
     registry = local_registry(servers)  # manifests and pin files: a bad one fails here, before a log exists
+    toy_on = impl is None or toy  # the toy server is off under --impl winsim unless --toy is given
+    if not toy_on:
+        registry.set_definitions("toy", [], impl="local")
     run_id = new_ulid()
     run_dir = Path(runs_dir) / run_id
     log = EventLog.create(run_dir, run_id)
@@ -86,7 +93,8 @@ def cmd_run(
         log,
         Principal(user=principal, host=socket.gethostname(), elevation="standard", session_id=run_id),
         CLIApprovalPort(Console()),
-        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        run_mode="bench" if fault is not None else "live",
+        tools={name: fn for name, (_, fn) in TOOLS.items()} if toy_on else {},
         registry=registry,
         servers=servers,
         adapter=make_adapter(profile),
