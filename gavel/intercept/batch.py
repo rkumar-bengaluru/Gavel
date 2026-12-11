@@ -270,6 +270,10 @@ class BatchMixin:
                     continue
                 post_seen[post_key] = n
             keep.append(k)
+        for n, src in list(dup_of.items()):  # a duplicate of a duplicate points at the call that really runs
+            while src in dup_of:
+                src = dup_of[src]
+            dup_of[n] = src
         work_all = work
         work = [work_all[k] for k in keep]
         decided = [decided[k] for k in keep]
@@ -310,7 +314,9 @@ class BatchMixin:
                 results[n], failed = await self._execute_flagged(d, ctx)
 
         for n, first in dup_of.items():
-            if (src := results[first]) is not None:
+            if (src := results[first]) is None:  # fail closed: a source without a result never crashes the batch
+                results[n] = _harness(calls[n].id, calls[n].name, "error: duplicate of a call that produced no result")
+            else:
                 text = f"duplicate of call {src.call_id}; not executed again. Result of that call: {src.text}"
                 results[n] = src.model_copy(update={"call_id": calls[n].id, "text": text})
         missing = [calls[n].id for n, r in enumerate(results) if r is None]

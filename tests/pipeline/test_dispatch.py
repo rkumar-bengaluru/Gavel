@@ -605,3 +605,16 @@ async def test_approved_duplicate_after_transform_not_executed_again(tmp_path):
     # Pinned: both calls were escalated and approved before dedupe, so the log holds both approvals, one dispatch.
     granted = [e for e in log.events if e.kind == "approval.resolved"]
     assert len(granted) == 2
+
+
+async def test_duplicate_of_post_transform_duplicate_gets_a_result(tmp_path):
+    def trim(call):
+        text = call.args["text"]
+        return Transform([{"op": "replace", "path": "/text", "value": text.strip()}], "trim") if text != text.strip() else None
+
+    p, _, _, t = make(tmp_path, [G("trim", trim)])
+    calls = [req("c1", "r1", text="a b"), req("c2", "r1", text=" a b"), req("c3", "r1", text=" a b")]
+    results = await p.tool_batch(calls, step_id="st")
+    assert len(t.calls) == 1
+    assert [r.call_id for r in results] == ["c1", "c2", "c3"]
+    assert all("duplicate of call c1" in r.text for r in results[1:])
