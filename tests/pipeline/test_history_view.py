@@ -101,3 +101,16 @@ async def test_append_has_no_actor_overrides_and_append_as_is_server_only(tmp_pa
     assert kinds.TOOL_RESULT in obs.seen
     ev = await p.append(kinds.INPUT_RECEIVED, {"text": "x"})
     assert (ev.actor, ev.on_behalf_of, ev.mode) == ("harness", "u", "replay")
+
+
+async def test_append_as_rejects_on_behalf_of_and_mode_overrides(tmp_path):
+    """Task 3 review: _append_as is the Dispatcher's general writer; no caller overrides the principal or mode."""
+    import pytest
+
+    log = EventLog.create(tmp_path / "out")
+    p = Pipeline([], log, PRINCIPAL, None, "replay")
+    for actor in (None, "server:toy"):
+        for kw in ({"on_behalf_of": "y"}, {"mode": "live"}):
+            with pytest.raises(TypeError):
+                await p._append_as(kinds.TOOL_RESULT, {}, actor=actor, **kw)
+    assert log.events == []

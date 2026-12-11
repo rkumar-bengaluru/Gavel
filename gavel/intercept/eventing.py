@@ -66,6 +66,8 @@ class EventingMixin:
         self, kind: str, payload: dict[str, Any], actor: str, *, notify: bool = True, **kw: Any
     ) -> Event | None:
         """on_behalf_of and mode are always the principal's and this run's: no caller overrides them."""
+        if overrides := sorted(kw.keys() & {"actor", "on_behalf_of", "mode"}):
+            raise TypeError(f"_write got overriding keywords {overrides}")
         kw = {"actor": actor, "on_behalf_of": self.principal.user, "mode": self._event_mode, **kw}
         buf = eventbuf.current()
         if kind == kinds.TOOL_DISPATCHED:
