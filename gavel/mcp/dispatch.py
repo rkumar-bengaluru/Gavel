@@ -598,6 +598,8 @@ class Dispatcher:
             await ledger.advance("dispatched")  # before the record: nothing awaits between record and send
         deadline = call_deadline_s(call.manifest, math.inf if timeout_s is None else timeout_s)
         sub_timeout = deadline if math.isfinite(deadline) else None
+        if ledger is not None:
+            ledger.mark_sent()  # from the first record on, a failure is never pre_dispatch (it may be on the wire)
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
         dispatched = await self._dispatched(
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,

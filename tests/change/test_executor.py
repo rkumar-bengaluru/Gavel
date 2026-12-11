@@ -307,7 +307,8 @@ def test_change_package_imports_no_mcp():
 async def test_replay_pipeline_without_executor_fails_closed(tmp_path):
     """A replay Pipeline built without executor= must not settle on MonotonicClock (it would really sleep): its
     default executor's clock refuses every reading, so verify fails before any probe or sleep."""
-    from gavel.intercept.contract import Principal
+    from gavel.change.types import DispatchResult
+    from gavel.intercept.contract import Principal, TransportResult
     from gavel.intercept.pipeline import Pipeline
 
     log = EventLog.create(tmp_path / "r")
@@ -322,5 +323,6 @@ async def test_replay_pipeline_without_executor_fails_closed(tmp_path):
                        inverse=(), reversible=True, recovery={}, triggers=[])
     before = len(log.events)
     with pytest.raises(RuntimeError, match="ReplayChangeExecutor"):
-        await p.executor.verify(c, None, snap, step_id="s")  # type: ignore[arg-type]
+        await p.executor.verify(c, DispatchResult(TransportResult("ok", False, {}), 1, "ik", "dispatched"), snap,
+                                step_id="s")
     assert len(log.events) == before

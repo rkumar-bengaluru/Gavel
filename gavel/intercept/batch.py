@@ -210,22 +210,26 @@ class BatchMixin:
         approval_id = token.approval_id if token is not None else None
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
-        except (DispatchRefused, WrapFailed) as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure goes back to the model
+            refused = isinstance(exc, DispatchRefused | WrapFailed)
+            reason = exc.reason if refused else f"{type(exc).__name__}: {exc}"  # type: ignore[union-attr]
             produced = self._produced.pop((ctx.step_id, call.id), None)
-            if isinstance(exc, WrapFailed) and produced is not None:  # the call ran: never report it as not sent
-                return await self._ran_unknown(call, exc.reason, produced, approval_id, ctx.step_id), True
-            return _harness(call.id, call.name, f"error: {exc.reason}"), True
-        except Exception as exc:  # noqa: BLE001 - any other failure goes back to the model
-            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}"), False
+            if produced is None and (key := self.executor.sent_intent(ctx.step_id, call.id)) is not None:
+                seq = next((e.seq for e in reversed(self.log.events) if e.kind == kinds.TOOL_DISPATCHED
+                            and e.payload.get("intent_key") == key and e.payload.get("purpose") == "model_call"), None)
+                produced = (seq, None)  # the inner layer raised after the send began: it may have run
+            if produced is not None:  # the call ran: never report it as not sent
+                return await self._ran_unknown(call, reason, produced, approval_id, ctx.step_id), True
+            return _harness(call.id, call.name, f"error: {reason}"), refused
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
         return _from_outcome(call, outcome, produced, approval_id), False
 
     async def _ran_unknown(
-        self, call: ToolCall, reason: str, produced: tuple[int, TransportResult], approval_id: str | None,
+        self, call: ToolCall, reason: str, produced: tuple[int | None, TransportResult | None], approval_id: str | None,
         step_id: str | None,
     ) -> ToolResult:
-        """An enforce wrap failed after the innermost layer dispatched the call: its outcome is unknown. The
+        """An enforce wrap (or the inner layer) failed after the call was sent: its outcome is unknown. The
         ledger entry becomes unknown, and a destructive call halts for the human (6.7 ledger_escalate, B10;
         Task 13a moves this onto the response policy)."""
         seq, tr = produced
@@ -234,7 +238,8 @@ class BatchMixin:
             self.halted = f"escalated:{call.name}:unknown"
         return ToolResult(
             call_id=call.id, name=call.name, text=f"error: {reason} (the call was dispatched; its outcome is unknown)",
-            is_error=True, origin="harness", dispatched_seq=seq, approval_id=approval_id, transport_outcome=tr.outcome,
+            is_error=True, origin="harness", dispatched_seq=seq, approval_id=approval_id,
+            transport_outcome=tr.outcome if tr is not None else None,
         )
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:

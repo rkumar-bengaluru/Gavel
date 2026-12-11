@@ -251,10 +251,13 @@ async def _run(scenario: dict, run_dir: Path):
             call = ToolCall.from_req(r, p._manifest(r.name))
             floor = floor_refusal(call, registry)  # the floor sits before the ticket check in the closure
             expected.append(floor[0] if floor is not None else "ticket_invalid")
-            if floor is None:  # a mutating call whose identical intent is still open is refused before any ticket check
+            if call.manifest.risk != "read":  # the executor's backstop runs before any ticket check
                 open_entry = p.executor.ledger.entry(intent_key(log.run_id, call.name, call.args, None))
+                target = call.args.get("name")
                 if open_entry is not None and open_entry.state in OPEN:
                     expected[-1] = "unknown_outcome_open"
+                elif isinstance(target, str) and p.executor.ledger.open_for_target(call.server, target) is not None:
+                    expected[-1] = "open_ledger_same_resource"  # an open entry of this step on the same resource
             forged = TicketMint(scenario["forger_key"]).mint(call, None, log.run_id, "st")
             try:
                 await p.run_wrap_tool(p._tool_ctx("st"), call, forged, None)

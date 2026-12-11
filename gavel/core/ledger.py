@@ -88,6 +88,11 @@ class LedgerHook(Protocol):
 
     async def advance(self, to: LedgerState, *, failure_phase: FailurePhase | None = None) -> None: ...
 
+    def mark_sent(self) -> None:
+        """The Dispatcher is about to write the entry's first tool.dispatched: from here something may be on the
+        wire, so a failure can no longer be called pre_dispatch (whatever the entry's state)."""
+        ...
+
 
 class _Hook:
     def __init__(self, ledger: Ledger, key: str) -> None:
@@ -101,6 +106,9 @@ class _Hook:
     async def advance(self, to: LedgerState, *, failure_phase: FailurePhase | None = None) -> None:
         await self._ledger.advance(self._intent, to, failure_phase=failure_phase)
 
+    def mark_sent(self) -> None:
+        self._ledger.mark_sent(self._intent)
+
 
 class Ledger:
     def __init__(self, append: Callable[[str, dict], Awaitable[Any]]) -> None:
@@ -109,6 +117,7 @@ class Ledger:
         self._entries: list[LedgerEntry] = []  # every entry ever opened, in order (the report's order)
         self._by_key: dict[str, LedgerEntry] = {}  # the latest entry per intent key
         self._rerequested: set[int] = set()  # ids of entries that used their one expired -> requested
+        self._sent: set[int] = set()  # ids of entries whose first tool.dispatched the Dispatcher began to write
 
     def _get(self, key: str) -> LedgerEntry:
         entry = self._by_key.get(key)
@@ -119,6 +128,15 @@ class Ledger:
     def entry(self, key: str) -> LedgerEntry | None:
         """The latest entry of `key`, if any (read-only use: change it only through advance and close)."""
         return self._by_key.get(key)
+
+    def mark_sent(self, key: str) -> None:
+        self._sent.add(id(self._get(key)))
+
+    def was_sent(self, key: str) -> bool:
+        """Whether a tool.dispatched was (or was being) written for the entry of `key`: past that, nothing about
+        the entry is pre_dispatch."""
+        entry = self._by_key.get(key)
+        return entry is not None and id(entry) in self._sent
 
     def __len__(self) -> int:
         """How many entries were ever opened (cancelled and expired ones included)."""

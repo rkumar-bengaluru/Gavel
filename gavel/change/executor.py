@@ -30,7 +30,7 @@ from gavel.change.types import (
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN, Ledger, intent_key
-from gavel.intercept.contract import DispatchRefused
+from gavel.intercept.contract import DispatchRefused, Hook
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -229,31 +229,30 @@ class InProcessChangeExecutor:
     ) -> DispatchResult:
         """Open the call's ledger entry (requested) and send it through `send(hook)` (the Pipeline's closure over
         the Dispatcher, which advances the entry). Every exit closes or keeps the entry honestly (C8): a raise
-        while still requested (nothing sent: a refusal, a re-check) cancels it pre_dispatch; a raise in another
-        open state leaves it unknown (mid_mutation); a CancelledError re-raises with no transition (the final
-        report lists the entry as unknown). snap may be None (a shadowed SnapshotWrap)."""
+        before the Dispatcher began its first tool.dispatched (a refusal, a re-check: nothing sent) cancels it
+        pre_dispatch; a raise after that (something may be on the wire, whatever the entry's state) leaves it
+        unknown (mid_mutation); a CancelledError re-raises with no transition (the final report lists the entry as
+        unknown). snap may be None (a shadowed SnapshotWrap)."""
         del snap  # the snapshot is verify's and rollback's; dispatch only drops it once the call has gone
         if shadow:
             raise ShadowWrite("dispatch")
         ports, _ = self._bound()
         ledger, slot = self.ledger, (step_id, call.id)
         key = intent_key(ports.origin_run_id, call.name, call.args, token.approval_id if token is not None else None)
-        old = ledger.entry(key)
-        if old is not None and old.state in OPEN:  # never send an identical intent again (the gate's backstop)
-            self._snaps.pop(slot, None)
-            raise DispatchRefused("unknown_outcome_open")
-        self._step_of[key] = step_id
         try:
+            await self._backstop(call, key, step_id)
+            self._step_of[key] = step_id
             await ledger.open(key, call)
             self._keys[slot] = key
             try:
                 tr, seq = await send(ledger.hook(key))
             except Exception:
                 entry = ledger.entry(key)
-                if entry is not None and entry.state == "requested":
-                    await ledger.advance(key, "cancelled", failure_phase="pre_dispatch")
-                elif entry is not None and entry.state in OPEN and entry.state != "unknown":
-                    await ledger.advance(key, "unknown", failure_phase="mid_mutation")
+                if entry is not None and entry.state in OPEN:
+                    if not ledger.was_sent(key) and entry.state == "requested":
+                        await ledger.advance(key, "cancelled", failure_phase="pre_dispatch")
+                    elif entry.state != "unknown":
+                        await ledger.advance(key, "unknown", failure_phase="mid_mutation")
                 raise
         finally:
             self._snaps.pop(slot, None)
@@ -261,6 +260,37 @@ class InProcessChangeExecutor:
         result = DispatchResult(tr, seq, key, entry.state if entry is not None else "unknown")
         self._dispatched[slot] = result
         return result
+
+    async def _backstop(self, call: ToolCall, key: str, step_id: str | None) -> None:
+        """LedgerGate's backstop, before anything is opened or sent, logged as a ledger@1 decision.made:
+        - an identical intent still open is never sent again (unknown_outcome_open);
+        - another open entry on the same resource opened in this same step is a sibling of this batch, which
+          the gate could not see (a batch gates every call before it dispatches any; 9.5): refused
+          (open_ledger_same_resource). Across steps the gate saw it and escalated, so the human decided."""
+        ports, _ = self._bound()
+        old = self.ledger.entry(key)
+        reason = "unknown_outcome_open" if old is not None and old.state in OPEN else None
+        target = call.args.get("name")
+        if reason is None and isinstance(target, str):
+            other = self.ledger.open_for_target(call.server, target)
+            if other is not None and self._step_of.get(other.intent_key) == step_id:
+                reason = "open_ledger_same_resource"
+        if reason is None:
+            return
+        await ports.append(kinds.DECISION_MADE, {
+            "interceptor": "ledger@1", "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,
+            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": call.args_hash, "tool": call.name,
+            "call_id": call.id,
+        }, step_id=step_id)
+        raise DispatchRefused(reason)
+
+    def sent_intent(self, step_id: str | None, call_id: str) -> str | None:
+        """The intent key of this call's entry if it is open and its tool.dispatched was begun (it may have run)."""
+        key = self._keys.get((step_id, call_id))
+        entry = self.ledger.entry(key) if key is not None else None
+        if key is None or entry is None or entry.state not in OPEN or not self.ledger.was_sent(key):
+            return None
+        return key
 
     def dispatched_for(self, step_id: str | None, call_id: str) -> DispatchResult | None:
         return self._dispatched.get((step_id, call_id))
@@ -306,6 +336,8 @@ class InProcessChangeExecutor:
         """Settle then verify (design 6.5), whatever the transport result said: an error result can hide a slow
         success or a late commit. Reads the snapshot scope (plus the expected resources) with the verifier's
         probes and the snapshot's; with no snapshot (Task 13a), the expected effects only, without collateral."""
+        if dispatched.ledger_state in ("cancelled", "expired"):  # nothing executed: never verify (or roll back) it
+            raise ValueError(f"the call was not executed (ledger {dispatched.ledger_state}): nothing to verify")
         ports, probes = self._bound()
         m = call.manifest
         if m.settle is None:

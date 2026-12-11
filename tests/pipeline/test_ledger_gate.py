@@ -267,6 +267,8 @@ async def test_cancelled_confirm_not_verified(tmp_path):
     assert res.text == "error: pending_action_mismatch" and res.origin == "harness"
     d = r.executor.dispatched_for(STEP, "c1")
     assert d is not None and d.ledger_state == "cancelled"
+    with pytest.raises(ValueError, match="not executed"):  # never verified (a mismatch would roll back a no-op)
+        await r.executor.verify(r.call(), d, None, step_id=STEP)
     assert not r.events(kinds.SETTLE_POLLED)
     assert r.scenario.state.get("Spooler").status == "Running"
     assert r.executor.ledger.report() == {"verified": [], "unverified": [], "unknown": []}
@@ -574,3 +576,85 @@ async def test_post_dispatch_wrap_failure_recorded_as_ran(tmp_path):
     (entry,) = r.executor.ledger.report()["unknown"]
     assert entry["state"] == "unknown"
     assert r.pipeline.halted == "escalated:services_stop:unknown"
+
+
+# --- fix round 1: "sent" is a fact, not a state; same-step siblings on one resource ------------------------------
+
+
+def _fail_advance(r: Rig, to: str) -> None:
+    real = r.executor.ledger.advance
+
+    async def advance(key, target, *, failure_phase=None):
+        if target == to:
+            raise RuntimeError(f"ledger write failed at {to}")
+        await real(key, target, failure_phase=failure_phase)
+
+    r.executor.ledger.advance = advance  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("case", ["confirmation", "not_a_confirmation"])
+async def test_exception_after_first_send_is_unknown(tmp_path, case):
+    """The entry is still `requested` while the first request (and pending_actions) are on the wire: a failure
+    there is never pre_dispatch. It ends unknown (mid_mutation), stays in the report, and the destructive call
+    halts for the human. not_a_confirmation: WAM answered with something else, so the call may have executed."""
+    r = await _rig(tmp_path)
+    if case == "not_a_confirmation":
+        real = r.pipeline._mcp.call
+
+        async def edited(server, name, args, **kw):
+            if name == STOP:
+                return TransportResult("Service Spooler stopped.", False, {})
+            return await real(server, name, args, **kw)
+
+        r.pipeline._mcp.call = edited
+    _fail_advance(r, "wam_pending" if case == "confirmation" else "dispatched")
+    try:
+        res = await r.batch()
+    finally:
+        await r.pipeline.aclose()
+    (dispatched,) = r.model_dispatches()
+    assert res.origin == "harness" and res.dispatched_seq == dispatched.seq
+    assert res.text.endswith("(the call was dispatched; its outcome is unknown)")
+    assert _ledger_trail(r.log)[-1] == ("advanced", "requested", "unknown", "mid_mutation")
+    (entry,) = r.executor.ledger.report()["unknown"]
+    assert entry["state"] == "unknown" and r.pipeline.halted == "escalated:services_stop:unknown"
+
+
+async def test_exception_before_any_send_still_cancels(tmp_path, monkeypatch):
+    from gavel.mcp import dispatch as dispatch_mod
+    from gavel.mcp.confirm import ConfirmFlowBuffered
+
+    def buffered() -> None:
+        raise ConfirmFlowBuffered("confirm flow inside a call buffer")
+
+    monkeypatch.setattr(dispatch_mod, "check_unbuffered", buffered)
+    r = await _rig(tmp_path)
+    try:
+        res = await r.batch()
+    finally:
+        await r.pipeline.aclose()
+    assert r.model_dispatches() == [] and res.origin == "harness" and res.dispatched_seq is None
+    assert res.text.startswith("error: ConfirmFlowBuffered")
+    assert _ledger_trail(r.log) == [("opened", "requested"), ("advanced", "requested", "cancelled", "pre_dispatch")]
+    assert r.executor.ledger.report()["unknown"] == [] and r.pipeline.halted is None
+
+
+async def test_same_batch_same_resource_refused(tmp_path):
+    """[services_stop Spooler, services_start Spooler] in one turn: the gates ran before either was sent, so
+    LedgerGate never saw the stop's entry. The stop's confirm times out (open, mid_mutation); the executor's
+    backstop refuses the start before opening anything, logs it, and later siblings are cancelled (9.5)."""
+    r = await _rig(tmp_path, fault="late_commit")
+    reqs = [ToolCallReq(id="c1", name=STOP, args=dict(ARGS)),
+            ToolCallReq(id="c2", name="services_start", args={"name": "Spooler"}),
+            ToolCallReq(id="c3", name="services_get", args={"name": "W32Time"})]
+    try:
+        stop, start, get = await r.pipeline.tool_batch(reqs, step_id=STEP)
+    finally:
+        await r.pipeline.aclose()
+    assert stop.transport_outcome == "timeout"
+    assert [e.payload["tool"] for e in r.model_dispatches()] == [STOP]  # the start was never sent
+    assert start.is_error and start.text == "error: open_ledger_same_resource"
+    assert get.text == "cancelled: sibling dispatch failed"
+    (deny,) = [d for d in _ledger_decisions(r.log, "gavel.wrap_tool")]
+    assert (deny["reason"], deny["tool"], deny["call_id"]) == ("open_ledger_same_resource", "services_start", "c2")
+    assert [e.payload["tool"] for e in r.events(kinds.LEDGER_OPENED)] == [STOP]
