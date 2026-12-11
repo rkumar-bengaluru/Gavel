@@ -253,8 +253,7 @@ async def test_unpinned_visible_tool_denied_by_tool_pin(tmp_path):
     [res] = await p.tool_batch([ToolCallReq(id="a", name="t", args={})], step_id="st")
     assert t.calls == [] and res.is_error
     denies = [e.payload for e in log.events if e.kind == "decision.made" and e.payload["verdict"] == "Deny"]
-    assert [(d["interceptor"], d["reason"]) for d in denies] == [("tool_pin@1", "tool_definition_changed")]
-    assert not any(e.payload.get("interceptor") == "pipeline_floor@1" for e in log.events if e.kind == "decision.made")
+    assert [(d["interceptor"], d["reason"]) for d in denies] == [("pipeline_floor@1", "tool_definition_changed")]
 
 
 def test_token_manifest_hash_uses_model_dump(tmp_path):

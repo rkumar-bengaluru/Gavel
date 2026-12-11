@@ -14,7 +14,7 @@ from gavel.core.events import EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ports import GovernedPort
 from gavel.intercept.builtin.model_cache import ModelCacheWrap
-from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, required_interceptors
+from gavel.intercept.bundle import REQUIRED_BUNDLE, required_interceptors
 from gavel.intercept.contract import Deny, Halt, Hook, Kind, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
@@ -234,7 +234,7 @@ async def test_decisions_logged_per_call(tmp_path, profile):
     events = log.events
     dispatched = [e for e in events if e.kind == "tool.dispatched"]
     assert len(dispatched) == 3  # the call with invalid args is denied, never dispatched
-    tool_gates = REQUIRED_BUNDLE_M2 - {"budget"}
+    tool_gates = set(REQUIRED_BUNDLE) - {"budget"}
     for d in dispatched:
         before = [e for e in events[: d.seq] if e.kind == "decision.made"]
         ids = {e.payload["interceptor"].split("@")[0] for e in before if e.payload["args_hash"] == d.payload["args_hash"]}
@@ -316,7 +316,7 @@ async def test_missing_bundle_refuses_to_start(tmp_path, profile):
         await run("x", profile=profile, port=p, log=log, principal="tester")
     log.close()
     events, _ = read_events(log.run_dir / "events.jsonl")
-    assert events[-1].payload == {"status": "refused_to_start", "missing": sorted(REQUIRED_BUNDLE_M2)}
+    assert events[-1].payload == {"status": "refused_to_start", "missing": sorted(REQUIRED_BUNDLE)}
     assert "model.request" not in [e.kind for e in events]
 
 
@@ -349,7 +349,7 @@ def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     gate = next(i for i in p.interceptors if i.id == "manifest_gate")
     assert gate.registry is p.registry
     assert p.registry.manifest(("toy", "word_count")).risk == "read"
-    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2) | {"wam_config"}
+    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE) | {"wam_config"}
     assert type(p.approval_port).__name__ == "CLIApprovalPort"
 
 

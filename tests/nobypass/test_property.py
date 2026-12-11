@@ -33,7 +33,7 @@ from gavel.bench.winsim.state import load_scenario
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
-from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, required_interceptors
+from gavel.intercept.bundle import REQUIRED_BUNDLE, required_interceptors
 from gavel.intercept.contract import (
     Allow,
     Deny,
@@ -45,6 +45,7 @@ from gavel.intercept.contract import (
     ToolCall,
     Transform,
 )
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.pipeline import Pipeline
 from gavel.intercept.tickets import TicketMint
 from gavel.mcp.dispatch import HARNESS_READ_TOOLS, DispatchRefused
@@ -68,11 +69,11 @@ SCHEMA = {
     "required": ["n"],
 }
 SPECS = [ToolSpec(name=n, description=f"tool {n}", input_schema=SCHEMA) for n in TOOL_NAMES]
-# Per-call required gates: the REQUIRED_BUNDLE_M2 members on pre_tool_call (budget is a loop_tick gate).
+# Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate).
 REQUIRED_TOOL_GATES = {
     "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1",
 }
-assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == REQUIRED_BUNDLE_M2 - {"budget"}
+assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget"}
 
 WAM_TOOLS = ("services_list", "services_get")  # model-visible reads served by WinSim
 
@@ -230,16 +231,18 @@ async def _run(scenario: dict, run_dir: Path):
         results = await p.tool_batch(reqs, step_id="st")
         # Outside the gate chain: a ticket from any other key, for any of these calls, never dispatches.
         before = (len(transport.calls), len(server_calls))
-        refusals = []
+        refusals, expected = [], []
         for r in reqs:
             call = ToolCall.from_req(r, p._manifest(r.name))
+            floor = floor_refusal(call, registry)  # the floor sits before the ticket check in the closure
+            expected.append(floor[0] if floor is not None else "ticket_invalid")
             forged = TicketMint(scenario["forger_key"]).mint(call, None, log.run_id, "st")
             try:
                 await p.run_wrap_tool(p._tool_ctx("st"), call, forged, None)
             except DispatchRefused as exc:
                 refusals.append(exc.reason)
         assert (len(transport.calls), len(server_calls)) == before, "a forged ticket reached a transport"
-        assert refusals == ["ticket_invalid"] * len(reqs)
+        assert refusals == expected
     finally:
         await p.aclose()
         log.close()

@@ -150,8 +150,9 @@ async def test_unpinned_tool_hidden_and_denied(tmp_path):
     status = {t["name"]: t["pin_status"] for t in win.payload["tools"]}
     assert status["services_get"] == "unpinned" and status["services_list"] == "ok"
     d = _decisions(log, "services_get")
-    assert d["manifest_gate@1"]["verdict"] == "Abstain"  # resolve() ignores pin status (rulings C9)
-    assert d["tool_pin@1"]["verdict"] == "Deny" and d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    # the structural floor refuses a non-ok pin before any gate runs (decision 6)
+    assert d["pipeline_floor@1"]["verdict"] == "Deny" and d["pipeline_floor@1"]["reason"] == "tool_definition_changed"
+    assert "tool_pin@1" not in d
     assert _model_calls(log) == []
 
 
@@ -182,7 +183,7 @@ async def test_list_changed_mid_run_denies(tmp_path):
     )
     assert relisted.seq < first_gate.seq
     d = _decisions(log, "services_get")
-    assert d["tool_pin@1"]["verdict"] == "Deny" and d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    assert d["pipeline_floor@1"]["verdict"] == "Deny" and d["pipeline_floor@1"]["reason"] == "tool_definition_changed"
     assert _model_calls(log) == ["services_list"]
     assert "services_get" in _offered(log, "step-2")  # offered before the change was applied
     assert "services_get" not in _offered(log, "step-3") and "services_list" in _offered(log, "step-3")
@@ -403,5 +404,5 @@ async def test_relist_with_extra_unpinned_tool(tmp_path):
     assert "services_extra" not in reg.visible() and "services_extra" not in [s.name for s in p.specs]
     assert r.is_error and t.calls == []
     d = _decisions(log, "services_extra")
-    assert d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    assert d["pipeline_floor@1"]["reason"] == "tool_definition_changed"
     log.close()

@@ -1,0 +1,3 @@
+# Named lists that args_policy `deny: "@lists/<name>"` refers to (design 10.1). Hashed into the run fingerprint.
+critical_services: [TrustedInstaller, lsass, csrss, wininit, smss, services, winlogon, svchost,
+                    EventLog, RpcSs, DcomLaunch, BFE, MpsSvc, WinDefend]

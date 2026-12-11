@@ -20,7 +20,13 @@ if TYPE_CHECKING:
 
 # M3 adds these members (design 4.5) as they land: ledger, policy_gate, snapshot, settle_verify, rollback.
 # The constant never lists an interceptor that does not exist yet.
-REQUIRED_BUNDLE_M2 = frozenset({"manifest_gate", "tool_pin", "arg_validate", "approval_gate", "budget"})
+REQUIRED_BUNDLE: dict[str, type] = {
+    "manifest_gate": ManifestGate,
+    "tool_pin": ToolPin,
+    "arg_validate": ArgValidate,
+    "approval_gate": ApprovalGate,
+    "budget": BudgetGate,
+}
 # Required, in enforce mode, whenever a windows-admin-mcp server is configured (design 5.7).
 WAM_SERVER = "windows-admin-mcp"
 WAM_REQUIRED = "wam_config"
@@ -41,9 +47,9 @@ def check_bundle(
     With windows-admin-mcp configured, wam_config is also required, and only enforce counts."""
     by_id = {i.id: i for i in interceptors}
     missing = []
-    for rid in REQUIRED_BUNDLE_M2:
+    for rid, cls in REQUIRED_BUNDLE.items():
         i = by_id.get(rid)
-        if i is None or i.mode == "off" or (i.mode == "shadow" and run_mode == "live"):
+        if i is None or not (isinstance(i, cls) and i.version == cls.version) or i.mode == "off" or (i.mode == "shadow" and run_mode == "live"):
             missing.append(rid)
     if any(s.name == WAM_SERVER for s in servers):
         wam = by_id.get(WAM_REQUIRED)

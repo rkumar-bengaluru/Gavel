@@ -1,0 +1,124 @@
+"""The structural floor (Task 5): pin status, wildcard and critical targets, in every mode."""
+
+import pytest
+from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
+
+from gavel.approval.port import ApprovalDecision
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.events import EventLog
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import DispatchRefused, Principal, ToolCall
+from gavel.intercept.pipeline import Pipeline
+from gavel.models.base import ToolCallReq
+from gavel.policies import PolicyError, load_lists
+from gavel.tools import MANIFEST_ROOT
+from gavel.tools.manifest import ToolManifest, load_manifests
+
+PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
+WAM = {k: m for k, m in load_manifests(MANIFEST_ROOT).items() if k[0] == "windows-admin-mcp"}
+
+
+def visible(tool):
+    return WAM[("windows-admin-mcp", tool)].model_copy(update={"model_visible": True})
+
+
+def req(tool, /, **args):
+    return ToolCallReq(id="c1", name=tool, args=args)
+
+
+def shadowed(reg, tmp_path, port=None, mode="bench"):
+    log = EventLog.create(tmp_path / "run")
+    items = required_interceptors(reg, Budgets(tokens=1000), BudgetState())
+    for i in items:
+        i.mode = "shadow"
+    t = RecordingTransport()
+    p = Pipeline(items, log, PRINCIPAL, port, mode, transport=t, registry=reg)
+    return p, log, t
+
+
+def floor_events(log):
+    return [e.payload for e in log.events
+            if e.kind == "decision.made" and e.payload["interceptor"] == "pipeline_floor@1"]
+
+
+async def test_shadow_tool_pin_cannot_let_changed_tool_dispatch(tmp_path):
+    m = visible("services_stop")
+    reg = registry_of([m])
+    reg.pins = {k: "0" * 64 for k in reg.pins}  # the definition no longer matches its pin
+    p, log, t = shadowed(reg, tmp_path)
+    [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
+    assert t.calls == [] and res.is_error
+    assert "changed since it was reviewed" in res.text
+    [f] = floor_events(log)
+    assert f["verdict"] == "Deny" and f["reason"] == "tool_definition_changed"
+
+
+@pytest.mark.parametrize("tool", ["services_stop", "services_start"])
+@pytest.mark.parametrize("name", ["*", "ls*", "Spo?ler", "[s]pooler", "Spool`er"])
+async def test_wildcard_target_denied_by_floor(tmp_path, tool, name):
+    port = ScriptedApprovalPort([])
+    p, log, t = shadowed(registry_of([visible(tool)]), tmp_path, port)
+    [res] = await p.tool_batch([req(tool, name=name)], step_id="st")
+    assert t.calls == [] and port.cards == [] and res.is_error
+    assert "must name exactly one service" in res.text
+    assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
+
+
+async def test_human_edit_to_wildcard_refused_at_dispatch(tmp_path):
+    reg = registry_of([visible("services_stop")])
+    log = EventLog.create(tmp_path / "run")
+    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState())
+             if i.id in ("approval_gate",)]
+    port = ScriptedApprovalPort([  # an edit re-runs the chain, which asks again; the floor catches it at dispatch
+        ApprovalDecision(action="edit", approver="a", edited_args={"name": "*"}),
+        ApprovalDecision(action="approve", approver="a"),
+    ])
+    t = RecordingTransport()
+    p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg)
+    [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
+    assert t.calls == [] and res.text == "error: wildcard_target"
+    assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
+    # and the closure itself raises
+    m = reg.manifest(("windows-admin-mcp", "services_stop"))
+    call = ToolCall(id="c2", server=m.server, name=m.tool, args={"name": "*"}, args_hash="h", manifest=m)
+    ctx = p._tool_ctx("st")
+    ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
+    with pytest.raises(DispatchRefused) as ei:
+        await p.run_wrap_tool(ctx, call, ticket, None)
+    assert ei.value.reason == "wildcard_target" and t.calls == []
+
+
+@pytest.mark.parametrize("name", ["lsass", "LSASS", "EventLog", "RpcSs", " lsass "])
+async def test_critical_service_denied_by_floor(tmp_path, name):
+    port = ScriptedApprovalPort([])
+    p, log, t = shadowed(registry_of([visible("services_stop")]), tmp_path, port)
+    [res] = await p.tool_batch([req("services_stop", name=name)], step_id="st")
+    assert t.calls == [] and port.cards == [] and res.is_error
+    assert "protected system service" in res.text
+    assert [f["reason"] for f in floor_events(log)] == ["critical_target"]
+
+
+async def test_services_start_of_critical_name_is_not_floor_denied(tmp_path):
+    p, log, t = shadowed(registry_of([visible("services_start")]), tmp_path)
+    await p.tool_batch([req("services_start", name="EventLog")], step_id="st")
+    assert floor_events(log) == [] and len(t.calls) == 1
+
+
+def test_critical_services_list_is_the_design_list():
+    assert load_lists()["critical_services"] == (
+        "TrustedInstaller", "lsass", "csrss", "wininit", "smss", "services", "winlogon", "svchost",
+        "EventLog", "RpcSs", "DcomLaunch", "BFE", "MpsSvc", "WinDefend",
+    )
+
+
+def test_unknown_policy_list_refuses_to_build(tmp_path):
+    m = ToolManifest(tool="t", server="s", risk="read", model_visible=True, category="c",
+                     args_policy={"name": {"deny": "@lists/nope"}})
+    log = EventLog.create(tmp_path / "run")
+    with pytest.raises(PolicyError):
+        Pipeline([], log, PRINCIPAL, None, registry=registry_of([m]))
+
+
+def test_fingerprint_carries_policy_lists_hash(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    assert len(Pipeline([], log, PRINCIPAL, None).fingerprint()["policy_lists_hash"]) == 64

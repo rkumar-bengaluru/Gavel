@@ -7,6 +7,7 @@ risk: write
 reversibility: inverse_op
 idempotent: true                      # starting a Running service changes nothing
 retry_safe: verify_first
+args_policy: {name: {required: true, pattern: '^[A-Za-z0-9_.\-]{1,256}$', no_wildcards: true}}
 settle:                               # the mirror of services_stop
   consistency: eventual
   poll: {initial_ms: 500, backoff: 1.5, max_ms: 2000}

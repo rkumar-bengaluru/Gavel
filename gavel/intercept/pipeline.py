@@ -26,6 +26,7 @@ from gavel.intercept.contract import (
     result_text,
 )
 from gavel.intercept.eventing import EventingMixin
+from gavel.intercept.floor import floor_refusal, validate_policy_refs
 from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
@@ -92,6 +93,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self.escalations_requested = 0
         # Kept by reference: every gate and the calls this pipeline resolves must share one registry.
         self.registry = registry if registry is not None else ToolRegistry({}, {})
+        validate_policy_refs(self.registry)  # a deny naming an unknown list refuses to build (PolicyError)
         self.adapter = adapter
         self._new_approval_id = id_source  # replay serves the recorded approval ids
         self.origin_run_id = origin_run_id
@@ -192,8 +194,12 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
                 # list_changed heard after this batch was gated: never send a call gated on the old list
                 await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name, call.id)
                 raise DispatchRefused(REFUSAL_REASON)
+            final = c.tool or call  # a transform or a human edit may have changed it since the batch floor
+            if (refusal := floor_refusal(final, self.registry)) is not None:
+                await self._append_deny("pipeline_floor@1", refusal[0], final.args_hash, ctx, final.name, call.id)
+                raise DispatchRefused(refusal[0])
             # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
-            tr, seq = await self._dispatcher.call(ticket, c.tool or call, token)
+            tr, seq = await self._dispatcher.call(ticket, final, token)
             self._produced[(ctx.step_id, call.id)] = (seq, tr)  # only this outcome counts as dispatched
             return ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq)
 

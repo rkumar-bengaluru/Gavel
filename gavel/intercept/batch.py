@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 from gavel.core import kinds
 from gavel.core.ports import ToolResult
 from gavel.intercept import eventbuf
-from gavel.intercept.builtin.manifest_gate import unavailable_text
 from gavel.intercept.contract import (
     ACTOR,
     Allow,
@@ -32,6 +31,7 @@ from gavel.intercept.contract import (
     Warn,
     result_text,
 )
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.wraps import WrapFailed
 from gavel.tools.manifest import ToolManifest
 
@@ -229,10 +229,10 @@ class BatchMixin:
                 await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name, req.id)
                 results[n] = _harness(req.id, req.name, f"error: invalid arguments: {exc}")
                 continue
-            if not call.manifest.model_visible or call.manifest.server == "unknown":
-                # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
-                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name, call.id)
-                results[n] = _harness(req.id, req.name, unavailable_text(self.registry, req.name))
+            if (refusal := floor_refusal(call, self.registry)) is not None:
+                # Structural floor, independent of any gate and of every mode (4.10, floor.py).
+                await self._append_deny("pipeline_floor@1", refusal[0], call.args_hash, ctx, call.name, call.id)
+                results[n] = _harness(req.id, req.name, refusal[1])
                 continue
             key = (call.name, call.intent_key, call.args_hash)
             if key in seen:

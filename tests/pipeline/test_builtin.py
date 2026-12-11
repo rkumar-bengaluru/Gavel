@@ -9,7 +9,7 @@ from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
 from gavel.intercept.builtin.tool_pin import ToolPin
-from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, BundleMissing, check_bundle
+from gavel.intercept.bundle import REQUIRED_BUNDLE, BundleMissing, check_bundle
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
     Deny,
@@ -127,7 +127,7 @@ def test_builtin_attributes():
     for g in all_five():
         ids.add(g.id)
         assert g.version == "1" and g.mode == "enforce" and g.timeout_s == DEFAULT_TIMEOUT_S
-    assert ids == REQUIRED_BUNDLE_M2
+    assert ids == set(REQUIRED_BUNDLE)
     assert ArgValidate(ToolRegistry({}, {})).kind == Kind.TRANSFORM
     assert [g.priority for g in all_five()[:4]] == [10, 20, 30, 90]
 
@@ -172,3 +172,15 @@ def test_required_in_shadow_replay_ok():
     items[3].mode = "shadow"
     check_bundle(items, "replay")
     check_bundle(items, "bench")
+
+
+def test_bundle_rejects_impostor_with_required_id():
+    class Impostor:
+        id = "approval_gate"
+        version = "1"
+        mode = "enforce"
+
+    items = [g for g in all_five() if g.id != "approval_gate"] + [Impostor()]
+    with pytest.raises(BundleMissing) as ei:
+        check_bundle(items, "live")
+    assert ei.value.missing == ["approval_gate"]
