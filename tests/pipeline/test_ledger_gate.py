@@ -1,8 +1,8 @@
 """The executor's dispatch, the Ledger gate and the final report (Task 12b; design 4.11, 6.8, 6.9, 9.5).
 
 In-process WinSim on a ManualClock shared with the executor (call_timeout_s=0.5: the only real waits). These tests
-drive the ledger by hand: the Rig makes Task 13a's SnapshotWrap and SettleVerifyWrap inert (safe_change=False: present
-for the bundle check, applying to no call), so a test takes the snapshot and calls executor.verify itself after the
+drive the ledger by hand: the Rig makes Task 13a's SnapshotWrap and SettleVerifyWrap inert (present for the bundle
+check, applying to no call), so a test takes the snapshot and calls executor.verify itself after the
 dispatch (second review C5). The wraps' own
 ledger behaviour is tested in test_safe_change.py.
 """
@@ -82,8 +82,7 @@ class Rig:
     """A live Pipeline (required bundle, the executor on the shared ManualClock) over an in-process WinSim."""
 
     def __init__(self, tmp_path, *, fault: str | None = None, decisions=None, extra=(), script=None,
-                 name: str = "run", run_mode: str = "live", shadow_ledger: bool = False,
-                 safe_change: bool = False) -> None:
+                 name: str = "run", run_mode: str = "live", shadow_ledger: bool = False) -> None:
         self.clock = ManualClock()
         self.scenario = load_scenario(WINSIM_SCENARIO, clock=self.clock, seed=7)
         server = build_server(self.scenario, fault=FaultSpec(fault) if fault else None)
@@ -96,8 +95,7 @@ class Rig:
         self.executor = InProcessChangeExecutor(self.registry, clock=self.clock)
         self.approvals = ScriptedApprovalPort([APPROVE] * 10 if decisions is None else decisions)
         items = required_interceptors(self.registry, self.budgets, self.state, self.executor)
-        if not safe_change:
-            items = [_Inert[i.id](self.executor) if i.id in _Inert else i for i in items]
+        items = [_Inert[i.id](self.executor) if i.id in _Inert else i for i in items]
         for i in items:
             if shadow_ledger and i.id == "ledger":
                 i.mode = "shadow"

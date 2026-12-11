@@ -255,10 +255,11 @@ async def test_relist_failure_hides_the_server_tools(tmp_path):
 
 
 def _write_first_registry(spec: ServerSpec) -> ToolRegistry:
-    """services_list as risk write (in memory), so the batch is sequential and its order deterministic."""
+    """services_list as a reversible risk write (in memory), so the batch is sequential and its order deterministic.
+    It has no settle spec: its entry stays open with response ledger_receipt (no halt; Task 13a)."""
     reg = local_registry([spec])
     k = (SERVER, "services_list")
-    reg.manifests[k] = reg.manifests[k].model_copy(update={"risk": "write"})
+    reg.manifests[k] = reg.manifests[k].model_copy(update={"risk": "write", "reversibility": "inverse_op"})
     return reg
 
 
@@ -279,8 +280,8 @@ async def _mid_batch_run(run_dir: Path, scenario: Path):
 async def test_change_heard_mid_batch_refuses_later_call(tmp_path):
     """Call 1 makes WinSim announce list_changed; call 2 of the same (sequential) batch never reaches it."""
     result, log, _ = await _mid_batch_run(tmp_path / "r1", _changing_scenario(tmp_path))
-    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
-    # stops the "done" claim (Task 12b, design 6.8).
+    # The reversible write has no settle spec: its entry stays open (ledger_receipt, no halt) and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8; Task 13a).
     assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
     assert _model_calls(log) == ["services_list"]
     refusal = [e for e in log.events if e.kind == kinds.DECISION_MADE and e.payload["interceptor"] == "tool_list@1"]
@@ -324,8 +325,8 @@ async def test_mid_batch_refusal_run_replays_equal(tmp_path, monkeypatch):
     from gavel.replay.exact import replay_exact
 
     result, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000B", _changing_scenario(tmp_path))
-    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
-    # stops the "done" claim (Task 12b, design 6.8).
+    # The reversible write has no settle spec: its entry stays open (ledger_receipt, no halt) and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8; Task 13a).
     assert result.status == "halted" and rec.events[-1].payload["reason"] == "unknown_outcomes_open"
     # Recorded with services_list as risk write (an in-memory bundle): the replay loads that same bundle.
     monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))

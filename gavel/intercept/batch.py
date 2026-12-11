@@ -82,7 +82,7 @@ def _from_outcome(
         text, is_error = f"error: {outcome.error or outcome.status}", True
     else:  # a wrap may still answer with a bare raw_result
         shown = tr if tr is not None else result_text(outcome.raw_result)
-        text, is_error = shown.text, shown.is_error
+        text, is_error = shown.text, shown.is_error or outcome.status == "not_executed"
     shown_outcome = tr.outcome if tr is not None else None
     inner = produced[1] if produced is not None else None
     # What the server answered, kept only when the model was shown something else (a wrap or a failure).
@@ -365,7 +365,9 @@ class BatchMixin:
                 results[n] = _harness(calls[n].id, calls[n].name, "error: duplicate of a call that produced no result")
             else:
                 text = f"duplicate of call {src.call_id}; not executed again. Result of that call: {src.text}"
-                results[n] = src.model_copy(update={"call_id": calls[n].id, "text": text})
+                # A duplicate ran nothing: it never carries the source's verification or response (6.7, 6.9).
+                results[n] = src.model_copy(update={"call_id": calls[n].id, "text": text, "verification": None,
+                                                    "response": None})
         missing = [calls[n].id for n, r in enumerate(results) if r is None]
         if missing:
             raise RuntimeError(f"tool_batch produced no result for calls {missing}")

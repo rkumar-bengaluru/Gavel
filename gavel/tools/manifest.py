@@ -206,6 +206,14 @@ class ToolManifest(BaseModel):
             raise ValueError("harness_read is only for a hidden read (risk: read, model_visible: false)")
         return self
 
+    @model_validator(mode="after")
+    def _verified_change_has_snapshot(self) -> ToolManifest:
+        """A mutating tool that is verified must also be snapshotted: without the capture there is no collateral
+        or invariant check, so the 6.7 "mismatch, heuristic" row could never fire (fail at load, not at run)."""
+        if self.risk != "read" and (self.settle is not None or self.verifier is not None) and self.snapshot is None:
+            raise ValueError(f"{self.tool}: a mutating tool that declares settle or verifier must declare snapshot")
+        return self
+
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
 

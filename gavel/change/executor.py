@@ -8,7 +8,6 @@ step_id (a ledger event, the step of the call that opened its entry).
 
 from __future__ import annotations
 
-import functools
 from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change.probes import McpProbes, Probes
@@ -360,9 +359,13 @@ class InProcessChangeExecutor:
         async def read_scope() -> dict[str, dict]:
             return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in resources}
 
+        async def append(kind: str, payload: dict, **kw: Any) -> Any:
+            if shadow and kind == kinds.VERIFICATION_COMPLETED:  # an observation only: it closes nothing
+                payload = {**payload, "shadow": True}
+            return await ports.append(kind, payload, step_id=step_id, **kw)
+
         finding = await settle_and_verify(
-            call, m.settle, effects, invariants, snap, read_scope, self.clock,
-            functools.partial(ports.append, step_id=step_id), stability,
+            call, m.settle, effects, invariants, snap, read_scope, self.clock, append, stability,
         )
         if not shadow:
             await self._close(dispatched, finding)

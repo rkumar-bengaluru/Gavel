@@ -429,8 +429,8 @@ def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pip
     ran = any(e.kind == "tool.dispatched" for e in log.events)
     if registry.manifest(("toy", "word_count")).risk == "read" or not ran:
         assert result.status == "completed"
-    else:  # a mutating call is never verified before Task 13a: its open ledger entry stops "done" (Task 12b)
-        assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
+    else:  # no settle spec: the entry stays open and 6.7 plans unknown (ledger_escalate): a halt (Task 13a)
+        assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
     return log
 
 

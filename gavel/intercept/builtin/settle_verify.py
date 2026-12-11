@@ -8,8 +8,8 @@ unknown outcome (the post-dispatch WrapFailed path) and the entry is abandoned t
 
 In shadow it observes only: the verify's probes and settle events are logged, the ledger entry is not closed, and
 the pipeline returns the inner outcome (no finding: the call's response is None and its entry stays open).
-A risk: read call is passed straight through and logs nothing (applies_to); a mutating call whose manifest has no
-settle spec is passed through with no finding (its entry stays open, fail closed).
+A risk: read call is passed straight through and logs nothing (applies_to). A dispatched mutating call whose manifest
+has no settle spec gets no finding and its entry stays open; in enforce its response is planned as unknown (6.7).
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
+from gavel.change.response import plan_response
 from gavel.intercept.contract import DEFAULT_TIMEOUT_S, Hook, InterceptContext, Kind, Mode, ToolOutcome
 
 if TYPE_CHECKING:
@@ -46,15 +47,19 @@ class SettleVerifyWrap:
         self, ctx: InterceptContext, call_next: Callable[[InterceptContext], Awaitable[ToolOutcome]]
     ) -> ToolOutcome:
         call = ctx.tool
-        if call is None or call.manifest.risk == "read" or call.manifest.settle is None:
-            # No settle spec: the manifest declares no verification, so there is no finding and the call's ledger
-            # entry stays open (LedgerGate blocks a "done" claim; the final report lists it as unknown).
+        if call is None or call.manifest.risk == "read":
             return await call_next(ctx)
         out = await call_next(ctx)
         d = self.executor.dispatched_for(ctx.step_id, call.id)
         if d is None or d.ledger_state in NOT_EXECUTED_STATES:
             return dataclasses.replace(out, status="not_executed")
         shadow = ctx.attrs.get("interceptor_mode") == "shadow"
+        m = call.manifest
+        if m.settle is None:
+            # No settle spec: no finding, and the entry stays open. In enforce the call's outcome is unknown, so 6.7
+            # applies as for any unknown (a destructive or irreversible call escalates); shadow leaves it None.
+            return out if shadow else dataclasses.replace(
+                out, response=plan_response(m.risk, m.reversibility, "unknown", "exact"))
         # Without a snapshot (a shadowed SnapshotWrap) verify checks the expected effects only, skips collateral,
         # and the finding has rollback_available False.
         finding = await self.executor.verify(call, d, d.snapshot, step_id=ctx.step_id, shadow=shadow)

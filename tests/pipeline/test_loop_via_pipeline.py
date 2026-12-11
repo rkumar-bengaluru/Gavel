@@ -394,18 +394,16 @@ def _destructive_registry(servers=()):
 
 
 def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
-    """A destructive tool: approve; then edit, whose re-run chain escalates again and is approved. Replay
-    serves all three decisions and the same approval ids."""
+    """A destructive tool: edit, whose re-run chain escalates again and is approved. Replay serves both decisions
+    and the same approval ids. (One call: since Task 13a the unverifiable destructive call halts the run.)"""
     registry = _destructive_registry()
     monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
     script = [
-        make_response(tool_calls=[call(1, args={"text": "a b"})]),
         make_response(tool_calls=[call(2, args={"text": "x"})]),
         make_response("done"),
     ]
     port = ScriptedApprovalPort(
         [
-            ApprovalDecision("approve", "human:a"),
             ApprovalDecision("edit", "human:a", {"text": "p q r"}),
             ApprovalDecision("approve", "human:a"),
         ]
@@ -425,15 +423,15 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
         )
     )
     log.close()
-    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
-    # stops the "done" claim (Task 12b, design 6.8).
-    assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
+    # The destructive call has no settle spec: no finding, its entry stays open and 6.7 plans unknown for it
+    # (ledger_escalate), so the run halts for the human (Task 13a fix round 1).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
     texts = [e.payload["text"] for e in log.events if e.kind == "tool.result"]
-    assert texts == ['{"words": 2}', '{"words": 3}']
+    assert texts == ['{"words": 3}']
     resolved = [e.payload for e in log.events if e.kind == "approval.resolved"]
-    assert [r["action"] for r in resolved] == ["approve", "edit", "approve"]
-    assert resolved[1]["edited_args"] == {"text": "p q r"}
-    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 2
+    assert [r["action"] for r in resolved] == ["edit", "approve"]
+    assert resolved[0]["edited_args"] == {"text": "p q r"}
+    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
 
     monkeypatch.setitem(TOOLS, "word_count", (TOOLS["word_count"][0], _boom))
     report = replay_exact(tmp_path / "RUN1", tmp_path / "out")

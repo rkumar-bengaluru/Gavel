@@ -148,13 +148,18 @@ async def run_wraps(
         return call
 
     async def _one(w: Interceptor, c: InterceptContext, inner: _Once) -> Any:
+        start = time.perf_counter()
         applies = getattr(w, "applies_to", None)
-        if applies is not None and not applies(c):
-            return await inner(c)
+        if applies is not None:
+            try:
+                applied = applies(c)
+            except Exception as exc:  # noqa: BLE001 - the wrap's own code: a host_error like a raising around()
+                return await _failed(w, c, inner, f"host_error:{type(exc).__name__}", start, exc)
+            if not applied:
+                return await inner(c)
         shadow = w.mode == "shadow"
         wctx = dataclasses.replace(c, hook=hook, attrs={**c.attrs, "interceptor_mode": w.mode})
         call_next = (lambda _c: inner(c)) if shadow else inner  # shadow: the pipeline's ctx, never the wrap's
-        start = time.perf_counter()
         try:
             out = await w.around(wctx, call_next)  # type: ignore[attr-defined]
         except Exception as exc:

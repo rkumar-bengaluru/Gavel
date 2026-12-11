@@ -132,9 +132,9 @@ def test_approved_result_carries_approval_id(tmp_path, profile, monkeypatch):
     destructive_toy(monkeypatch)
     script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
     result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")])
-    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
-    # stops the "done" claim (Task 12b, design 6.8).
-    assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
+    # The destructive call has no settle spec: no finding, its entry stays open and 6.7 plans unknown for it
+    # (ledger_escalate), so the run halts for the human (Task 13a fix round 1).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
     [resolved] = of(log, kinds.APPROVAL_RESOLVED)
     [d] = of(log, kinds.TOOL_DISPATCHED)
     [r] = of(log, kinds.TOOL_RESULT)

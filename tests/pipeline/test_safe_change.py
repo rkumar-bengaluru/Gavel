@@ -32,7 +32,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.tools import MANIFEST_ROOT, local_registry
-from gavel.tools.manifest import load_manifests
+from gavel.tools.manifest import ToolManifest, load_manifests
 from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec
 
 WAM = "windows-admin-mcp"
@@ -417,3 +417,123 @@ async def test_snapshot_checks_the_approved_target_set(tmp_path, changed):
         assert (res.verification, res.response) == (None, None)
     else:
         assert (res.verification, res.response) == ("verified", "allow")
+
+
+# --- fix round 1 -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["settle", "verifier"])
+def test_verified_mutating_manifest_needs_snapshot(field):
+    from pydantic import ValidationError
+
+    shipped = load_manifests(MANIFEST_ROOT)[(WAM, STOP)].model_dump()
+    shipped["snapshot"] = None
+    if field == "settle":
+        shipped["verifier"] = None
+    else:
+        shipped["settle"] = None
+    with pytest.raises(ValidationError, match="must declare snapshot"):
+        ToolManifest.model_validate(shipped)
+    shipped["settle"] = shipped["verifier"] = None  # neither: allowed (the both-absent pass-through)
+    ToolManifest.model_validate(shipped)
+    shipped["risk"] = "read"
+    shipped.update(settle=load_manifests(MANIFEST_ROOT)[(WAM, STOP)].settle.model_dump())
+    ToolManifest.model_validate(shipped)  # a read is never snapshotted
+
+
+def _no_plans(r: Rig, tool: str, **update: Any) -> None:
+    m = r.registry.manifests[(WAM, tool)]
+    r.registry.manifests[(WAM, tool)] = m.model_copy(update={"snapshot": None, "settle": None, "verifier": None,
+                                                             **update})
+
+
+@pytest.mark.parametrize(("tool", "rev", "response", "halted"), [
+    (STOP, "inverse_op", "ledger_escalate", "escalated:services_stop:unknown"),
+    (START, "inverse_op", "ledger_receipt", None),
+    (START, "irreversible", "ledger_escalate", "escalated:services_start:unknown"),
+])
+async def test_no_settle_spec_plans_unknown(tmp_path, tool, rev, response, halted):
+    """No settle spec: no finding and the entry stays open, but in enforce 6.7 applies as for unknown."""
+    r = Rig(tmp_path)
+    _no_plans(r, tool, reversibility=rev)
+    await r.start()
+    args = STOP_SPOOLER[1] if tool == STOP else {"name": "wuauserv"}
+    try:
+        (res,) = await r.batch((tool, args))
+    finally:
+        await r.pipeline.aclose()
+    assert res.origin == "dispatched" and (res.verification, res.response) == (None, response)
+    (entry,) = r.executor.ledger.report()["unknown"]
+    assert entry["state"] == "dispatched" and r.pipeline.halted == halted
+    assert r.events(kinds.SNAPSHOT_TAKEN) == [] and r.events(kinds.SETTLE_POLLED) == []
+
+
+async def test_no_settle_spec_shadow_keeps_none(tmp_path):
+    r = Rig(tmp_path, run_mode="bench", shadow=("snapshot", "settle_verify"))
+    _no_plans(r, STOP)
+    await r.start()
+    try:
+        (res,) = await r.batch(STOP_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    assert (res.verification, res.response) == (None, None) and r.pipeline.halted is None
+
+
+async def test_duplicate_does_not_copy_verification(tmp_path):
+    r = await _rig(tmp_path)
+    try:
+        first, dup = await r.batch(STOP_SPOOLER, STOP_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    assert (first.verification, first.response) == ("verified", "allow")
+    assert dup.text.startswith("duplicate of call c1") and (dup.verification, dup.response) == (None, None)
+    assert len(r.model_dispatches()) == 1
+
+
+async def test_shadow_verification_is_marked(tmp_path):
+    r = await _rig(tmp_path, run_mode="bench", shadow=("settle_verify",))
+    try:
+        await r.batch(STOP_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    (done,) = r.events(kinds.VERIFICATION_COMPLETED)
+    assert done.payload["shadow"] is True
+    r2 = await _rig(tmp_path / "enforce")
+    try:
+        await r2.batch(STOP_SPOOLER)
+    finally:
+        await r2.pipeline.aclose()
+    (done,) = r2.events(kinds.VERIFICATION_COMPLETED)
+    assert "shadow" not in done.payload
+
+
+def test_not_executed_over_kept_result_is_an_error():
+    from gavel.intercept.batch import _from_outcome
+    from gavel.intercept.contract import ToolOutcome, TransportResult
+
+    reg = local_registry([])
+    call = ToolCall.from_req(ToolCallReq(id="c1", name="word_count", args={"text": "a"}),
+                             reg.manifest(("toy", "word_count")))
+    tr = TransportResult("fine", False, {})
+    res = _from_outcome(call, ToolOutcome(status="not_executed", transport=tr, dispatched_seq=3), (3, tr), None)
+    assert res.is_error and res.text == "fine" and res.dispatched_seq == 3
+
+
+class _RaisingApplies(SnapshotWrap):
+    id = "raising_applies"
+
+    def applies_to(self, ctx) -> bool:
+        raise RuntimeError("applies_to broke")
+
+
+async def test_applies_to_exception_is_a_host_error(tmp_path):
+    r = Rig(tmp_path)
+    r.pipeline.interceptors = (*r.pipeline.interceptors, _RaisingApplies(r.executor))
+    await r.start()
+    try:
+        (res,) = await r.batch(("services_get", {"name": "Spooler"}))
+    finally:
+        await r.pipeline.aclose()
+    assert res.is_error and res.text == "error: host_error:RuntimeError" and r.model_dispatches() == []
+    (dec,) = [e.payload for e in r.events(kinds.DECISION_MADE) if e.payload["interceptor"] == "raising_applies@1"]
+    assert (dec["verdict"], dec["reason"], dec["effective"]) == ("Deny", "host_error:RuntimeError", "Deny")

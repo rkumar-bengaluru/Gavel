@@ -277,7 +277,29 @@ async def _run(scenario: dict, run_dir: Path):
         await p.aclose()
         log.close()
     schemas = {name: d.input_schema for (server, name), d in registry.definitions.items() if server == WAM}
-    return log, transport, results, server_calls, schemas
+    return log, transport, results, server_calls, schemas, p
+
+
+def _check_safe_change(log: EventLog, pipeline: Pipeline, results: list) -> None:
+    """Task 13a: every mutating model call that was dispatched (the bundle enforces) was snapshotted before it when
+    its manifest declares a snapshot plan, and afterwards its ledger entry is closed, or still open and the run is
+    halted for the human (6.7 escalation) or the call's response was planned as unknown."""
+    events = log.events
+    by_call = {r.call_id: r for r in results}
+    for ev in (e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"):
+        manifest = pipeline.registry.resolve(ev.payload["tool"])
+        if manifest is None or manifest[1].risk == "read":
+            continue
+        if manifest[1].snapshot is not None:
+            assert any(s.kind == "snapshot.taken" and s.payload["call_id"] == ev.payload["call_id"]
+                       and s.seq < ev.seq for s in events), ev.payload
+        entry = pipeline.executor.ledger.entry(ev.payload["intent_key"])
+        assert entry is not None, ev.payload
+        if entry.state in OPEN:
+            r = by_call.get(ev.payload["call_id"])
+            response = r.response if r is not None else None
+            assert pipeline.halted is not None or response in ("ledger_receipt", "ledger_escalate"), (
+                ev.payload, entry.state, response)
 
 
 VALID = Draft202012Validator(SCHEMA)
@@ -449,8 +471,9 @@ def _check(
 )
 def test_every_dispatch_passed_every_required_gate(scenario):
     with tempfile.TemporaryDirectory() as tmp:
-        log, transport, results, server_calls, schemas = asyncio.run(_run(scenario, Path(tmp) / "run"))
+        log, transport, results, server_calls, schemas, pipeline = asyncio.run(_run(scenario, Path(tmp) / "run"))
         _check(scenario, log, transport, server_calls, results, schemas)
+        _check_safe_change(log, pipeline, results)
         kinds = {e.kind for e in log.events}
         event(f"dispatched={bool(transport.calls)}")
         event(f"wam={scenario['wam']}")
