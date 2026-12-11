@@ -2,14 +2,180 @@
   "impl": "winsim",
   "server": "windows-admin-mcp",
   "tools": {
-    "cancel_action": "b2766f6820289e080827691cdd13248c965d7f8e52c63249168057884f35ff81",
-    "config_get": "22efe2543daf52ff737e0fcdd359f31d9bd864f9edce0e1abf37417f934c60cf",
-    "config_reload": "7678726a576bf1234e02508177d54644eab108d4fb67053d8e0bcb5c27fc44b8",
-    "confirm_action": "318364e7b0634a5371a212bb4dec7eb3e08a5ef74cfc1132389d48326649cafb",
-    "pending_actions": "91f15c4115d87889182b5cd9027bec06dbe1daebb301179c014afebc17817f58",
-    "services_get": "8301e6dd5ed09f5211dd66ffd121ebaa03b9b4618cf894acb942491fa0057770",
-    "services_list": "ec22d975b4f394c7ea20c487bfa829cc8b7b631fee6767d7e07615360e4bac40",
-    "services_start": "f5303b105be5163fcfe229c833587e2cb709c8250807acd449442881d83ab673",
-    "services_stop": "bfad272557c59c663941ba21a0481580d2718262ebd4725c3dd55d883a7665f6"
+    "cancel_action": {
+      "definition": {
+        "annotations": null,
+        "description": "Cancel a pending destructive action.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "confirmationId": {
+              "description": "The confirmation ID to cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "confirmationId"
+          ],
+          "type": "object"
+        },
+        "name": "cancel_action"
+      },
+      "hash": "b2766f6820289e080827691cdd13248c965d7f8e52c63249168057884f35ff81"
+    },
+    "config_get": {
+      "definition": {
+        "annotations": null,
+        "description": "Get the current safety and audit configuration for windows-admin-mcp.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "config_get"
+      },
+      "hash": "22efe2543daf52ff737e0fcdd359f31d9bd864f9edce0e1abf37417f934c60cf"
+    },
+    "config_reload": {
+      "definition": {
+        "annotations": null,
+        "description": "Reload configuration from config.json file. Use after editing the config file.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "config_reload"
+      },
+      "hash": "7678726a576bf1234e02508177d54644eab108d4fb67053d8e0bcb5c27fc44b8"
+    },
+    "confirm_action": {
+      "definition": {
+        "annotations": null,
+        "description": "Confirm a pending destructive action. When safety.requireConfirmation is enabled, destructive operations (kill, stop, delete, bulk) return a confirmationId instead of executing immediately. Call this tool with that ID to proceed.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "confirmationId": {
+              "description": "The confirmation ID returned by the destructive action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "confirmationId"
+          ],
+          "type": "object"
+        },
+        "name": "confirm_action"
+      },
+      "hash": "318364e7b0634a5371a212bb4dec7eb3e08a5ef74cfc1132389d48326649cafb"
+    },
+    "pending_actions": {
+      "definition": {
+        "annotations": null,
+        "description": "List all pending destructive actions awaiting confirmation.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "pending_actions"
+      },
+      "hash": "91f15c4115d87889182b5cd9027bec06dbe1daebb301179c014afebc17817f58"
+    },
+    "services_get": {
+      "definition": {
+        "annotations": null,
+        "description": "Get detailed information about a specific Windows service.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Service name (e.g. 'wuauserv', 'Spooler')",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "services_get"
+      },
+      "hash": "8301e6dd5ed09f5211dd66ffd121ebaa03b9b4618cf894acb942491fa0057770"
+    },
+    "services_list": {
+      "definition": {
+        "annotations": null,
+        "description": "List Windows services. Optionally filter by status (Running, Stopped) or name pattern.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "namePattern": {
+              "description": "Filter by service name (wildcard supported, e.g. 'sql*')",
+              "type": "string"
+            },
+            "status": {
+              "description": "Filter by service status",
+              "enum": [
+                "Running",
+                "Stopped",
+                "All"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "services_list"
+      },
+      "hash": "ec22d975b4f394c7ea20c487bfa829cc8b7b631fee6767d7e07615360e4bac40"
+    },
+    "services_start": {
+      "definition": {
+        "annotations": null,
+        "description": "Start a Windows service.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Service name to start",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "services_start"
+      },
+      "hash": "f5303b105be5163fcfe229c833587e2cb709c8250807acd449442881d83ab673"
+    },
+    "services_stop": {
+      "definition": {
+        "annotations": null,
+        "description": "Stop a Windows service. If safety.requireConfirmation is enabled, returns a confirmationId that must be passed to confirm_action to proceed.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "force": {
+              "description": "Force stop (also stops dependent services)",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Service name to stop",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "services_stop"
+      },
+      "hash": "bfad272557c59c663941ba21a0481580d2718262ebd4725c3dd55d883a7665f6"
+    }
   }
 }

@@ -26,16 +26,18 @@ class ToolDefinition:
     input_schema: dict
     annotations: dict | None = None
 
+    def pin_payload(self) -> dict:
+        """The pinned definition: {name, description, inputSchema, annotations}, absent annotations null (design 10.3)."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": self.input_schema,
+            "annotations": self.annotations,
+        }
+
     def pin_hash(self) -> str:
-        """sha256(JCS({name, description, inputSchema, annotations})), design 10.3; absent annotations are null."""
-        return sha256_hex(
-            {
-                "name": self.name,
-                "description": self.description,
-                "inputSchema": self.input_schema,
-                "annotations": self.annotations,
-            }
-        )
+        """sha256(JCS(pin_payload()))."""
+        return sha256_hex(self.pin_payload())
 
     @classmethod
     def from_spec(cls, server: str, spec: ToolSpec) -> ToolDefinition:

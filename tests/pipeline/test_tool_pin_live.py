@@ -19,7 +19,7 @@ from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.tools import MANIFEST_ROOT, TOOLS, local_registry
 from gavel.tools.manifest import ServerPin, load_manifests
-from gavel.tools.pins import load_pins
+from gavel.tools.pins import load_pinned_definitions, load_pins
 from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
 from gavel.tools.servers import ServerSpec, winsim_spec
 
@@ -104,6 +104,8 @@ async def test_committed_pins_match_winsim():
     assert len(live) == 9
     toy = [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()]
     assert load_pins("toy", "local") == pins_from_definitions(toy)
+    assert load_pinned_definitions(SERVER, "winsim") == {(d.server, d.name): d for d in live}  # the stored definitions too
+    assert load_pinned_definitions("toy", "local") == {(d.server, d.name): d for d in toy}
 
 
 def test_registry_pins_come_from_files():
