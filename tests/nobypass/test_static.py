@@ -10,6 +10,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "gavel"
 DISPATCH = "gavel/mcp/dispatch.py"
@@ -29,6 +31,9 @@ GUARDED = {
     "Pipeline": PIPELINE,
     "ModelPathMixin": "gavel/intercept/model_path.py",
     "BatchMixin": BATCH,
+    "GateChainMixin": "gavel/intercept/gates.py",
+    "ApprovalMixin": "gavel/intercept/approvals.py",
+    "EventingMixin": "gavel/intercept/eventing.py",
     "Dispatcher": DISPATCH,
     "McpTransport": DISPATCH,
     "RoutingTransport": DISPATCH,
@@ -218,15 +223,40 @@ def test_no_tool_runner_outside_the_pipeline():
     assert tests == ["tests/conftest.py"]  # DirectPort only; test files define no other runner
 
 
-def test_batch_has_no_dispatcher_or_key():
-    """The batch barrier reaches the dispatch path only through self.run_wrap_tool and self._ticket_mint."""
-    assert (ROOT / BATCH).is_file()
-    tree = dict(_sources())[BATCH]
+def _assert_no_dispatcher_or_key(rel: str) -> None:
+    assert (ROOT / rel).is_file()
+    tree = dict(_sources())[rel]
     names = {name for _, name, _ in _accesses(tree)}
     assert not names & {"_dispatcher", "_key", "_transport", "call_tool", "harness_read"}
-    assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
     assert not any(isinstance(n, ast.Name) and n.id == "Dispatcher" for n in ast.walk(tree))
     assert not any(isinstance(n, ast.ImportFrom) and (n.module or "").startswith("gavel.mcp") for n in ast.walk(tree))
+
+
+def test_batch_has_no_dispatcher_or_key():
+    """The batch barrier reaches the dispatch path only through self.run_wrap_tool and self._ticket_mint."""
+    _assert_no_dispatcher_or_key(BATCH)
+    tree = dict(_sources())[BATCH]
+    assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
+
+
+@pytest.mark.parametrize(
+    "rel", ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py"]
+)
+def test_mixins_have_no_dispatcher_or_key(rel):
+    _assert_no_dispatcher_or_key(rel)
+
+
+CAPS = {
+    "gavel/intercept/pipeline.py": 300, "gavel/intercept/gates.py": 230, "gavel/intercept/approvals.py": 330,
+    "gavel/intercept/batch.py": 400, "gavel/intercept/model_path.py": 260, "gavel/intercept/eventing.py": 150,
+    "gavel/mcp/dispatch.py": 650, "gavel/core/loop.py": 299,
+}
+
+
+def test_module_line_caps():
+    for rel, cap in CAPS.items():
+        n = len((ROOT / rel).read_text(encoding="utf-8").splitlines())
+        assert n <= cap, f"{rel} has {n} lines (cap {cap})"
 
 
 def test_dispatch_refused_lives_in_contract():

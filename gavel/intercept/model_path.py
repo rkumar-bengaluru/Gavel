@@ -13,7 +13,7 @@ from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.bundle import BundleMissing, check_bundle
-from gavel.intercept.contract import ACTOR, Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 from gavel.tools.registry import DuplicateVisibleTool
@@ -21,7 +21,7 @@ from gavel.tools.registry import DuplicateVisibleTool
 if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
     from gavel.intercept.contract import Interceptor
-    from gavel.intercept.pipeline import GateResult
+    from gavel.intercept.gates import GateResult
     from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ModelAdapter, ToolCallReq
     from gavel.tools.registry import ToolRegistry
@@ -83,8 +83,8 @@ class ModelPathMixin:
     async def agent_startup(self) -> None:
         """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
         bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
-        gates with their results as attrs["harness_reads"]. tools.listed goes straight to the log, as the
-        loop's own events do. A replay opens no server: the recording's definitions fill the registry, and the
+        gates with their results as attrs["harness_reads"]. tools.listed goes through self.append, so
+        observers see it. A replay opens no server: the recording's definitions fill the registry, and the
         harness reads are served from the recording (RecordedTransport)."""
         if self.run_mode == "replay":
             self._load_recorded_servers()
@@ -94,9 +94,7 @@ class ModelPathMixin:
         for payload, defs in self.registry.listed():
             events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
         for kind, payload, blobs in events:
-            self.log.append(
-                kind, payload, actor=ACTOR, on_behalf_of=self.principal.user, mode=self._event_mode, blobs=blobs
-            )
+            await self.append(kind, payload, blobs=blobs)
         try:
             self.registry.check_unique()
         except DuplicateVisibleTool as exc:

@@ -12,7 +12,8 @@ from gavel.intercept.contract import (
     ToolCall,
     Transform,
 )
-from gavel.intercept.pipeline import CallDecision, Pipeline
+from gavel.intercept.gates import CallDecision
+from gavel.intercept.pipeline import Pipeline
 from gavel.tools.manifest import ToolManifest
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")

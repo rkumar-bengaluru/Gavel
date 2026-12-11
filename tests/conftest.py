@@ -113,7 +113,7 @@ class DirectPort:
         self.adapter = adapter
         self.tools = dict(tools)
         self.log = log
-        self.budgets = budgets or Budgets(tokens=10**9)
+        self.budgets = budgets or Budgets(tokens=adapter.profile.token_budget)
         self.principal = principal
         self.halted: str | None = None
         self.closed = 0

@@ -13,7 +13,8 @@ from gavel.intercept.contract import (
     Kind,
     Principal,
 )
-from gavel.intercept.pipeline import GateResult, Pipeline
+from gavel.intercept.gates import GateResult
+from gavel.intercept.pipeline import Pipeline
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 
@@ -290,3 +291,53 @@ async def test_observer_cancelled_error_fails_open(tmp_path):
     res = await p.run_gates(Hook.PRE_TOOL_CALL, make_ctx())
     assert isinstance(res.verdict, Allow)
     assert any(e.kind == "observer.failed" for e in log.events)
+
+
+async def test_mid_run_tools_listed_reaches_observers(tmp_path):
+    """Carryover M10: the startup and the mid-run tools.listed both go through Pipeline.append."""
+    from pathlib import Path
+
+    import yaml
+    from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+
+    from gavel.core.budgets import Budgets, BudgetState
+    from gavel.core.loop import run
+    from gavel.intercept.bundle import required_interceptors
+    from gavel.models.base import ToolCallReq
+    from gavel.models.profiles import load_profile
+    from gavel.tools import TOOLS, local_registry
+    from gavel.tools.servers import winsim_spec
+
+    basic = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
+    doc = yaml.safe_load(basic.read_text(encoding="utf-8"))
+    doc["definition_changes"] = [{"after_calls": 2, "tool": "services_get", "description": "changed"}]
+    scenario = tmp_path / "changing.yaml"
+    scenario.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    spec = winsim_spec(scenario, 7, time_scale=0)
+    profile = load_profile("qwen3-8b")
+    reg = local_registry([spec])
+    state = BudgetState()
+    log = EventLog.create(tmp_path / "run", "run")
+    script = [
+        make_response(tool_calls=[ToolCallReq(id="c1", name="services_list", args={"status": "Running"})]),
+        make_response(tool_calls=[ToolCallReq(id="c2", name="services_get", args={"name": "Spooler"})]),
+        make_response("done"),
+    ]
+    seen = []
+
+    class Rec(Obs):
+        async def on_event(self, event):
+            seen.append((event.kind, event.step_id))
+
+    p = Pipeline(
+        [*required_interceptors(reg, Budgets(tokens=profile.token_budget), state), Rec("rec")], log, PRINCIPAL,
+        ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
+        adapter=FakeAdapter(profile, script),
+    )
+    try:
+        await asyncio.wait_for(run("services", profile=profile, port=p, log=log, principal="u", budget_state=state), 30)
+    finally:
+        log.close()
+    listed = [s for k, s in seen if k == "tools.listed"]
+    assert None in listed and "step-2" in listed
+    assert len(listed) == len([e for e in log.events if e.kind == "tools.listed"])

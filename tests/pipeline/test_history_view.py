@@ -94,12 +94,12 @@ async def test_replay_rerecord_goes_through_pipeline_append(tmp_path):
     rec_log.append(
         kinds.TOOL_DISPATCHED,
         {"tool": "word_count", "args_hash": sha256_hex(args)},
-        actor="dispatcher", on_behalf_of="u", step_id="step-1",
+        actor="harness", on_behalf_of="u", step_id="step-1",
     )
     rec_log.append(
         kinds.TOOL_RESULT,
         {"call_id": "c1", "text": '{"words": 1}', "is_error": False},
-        actor="dispatcher", on_behalf_of="u", step_id="step-1",
+        actor="harness", on_behalf_of="u", step_id="step-1",
     )
     wrap = ReplayWrap(rec_log.events, rec_log.blobs)
     obs = Obs()
@@ -116,4 +116,4 @@ async def test_replay_rerecord_goes_through_pipeline_append(tmp_path):
     assert kinds.TOOL_DISPATCHED in obs.seen
     assert [e.kind for e in log.events] == [kinds.TOOL_DISPATCHED]
     assert log.events[0].mode == "replay"
-    assert log.events[0].actor == "dispatcher"
+    assert log.events[0].actor == "harness"

@@ -1,0 +1,208 @@
+"""The gate chain (design 4.4): run the gates of a hook, resolve transforms, restart on a Transform.
+
+A mixin of Pipeline. It holds no ticket key and no Dispatcher; it only logs through self.append.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import dataclasses
+import time
+import traceback
+from dataclasses import dataclass
+from typing import Any
+
+import jsonpatch
+
+from gavel.core import kinds
+from gavel.core.canon import sha256_hex
+from gavel.intercept.contract import (
+    APPROVAL_LABEL,
+    DEFAULT_TIMEOUT_S,
+    SEVERITY,
+    Allow,
+    ApprovalCard,
+    Deny,
+    Escalate,
+    Halt,
+    Hook,
+    InterceptContext,
+    Interceptor,
+    Kind,
+    ToolCall,
+    Transform,
+    Verdict,
+    merge,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GateResult:
+    verdict: Verdict
+    escalations: tuple[Escalate, ...] = ()
+    source: str = ""  # "<id>@<version>" of the interceptor that produced a stopping Transform
+
+
+@dataclass(frozen=True, slots=True)
+class CallDecision:
+    verdict: Verdict
+    call: ToolCall
+    escalations: tuple[Escalate, ...]
+    restarts: int
+
+
+MAX_TRANSFORM_RESTARTS = 3
+
+
+def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
+    """Apply an RFC 6902 patch to a copy of args; None if it does not apply."""
+    try:
+        out = jsonpatch.apply_patch(copy.deepcopy(args), patch)
+    except Exception:  # noqa: BLE001 - any patch failure is a host error
+        return None
+    return out if isinstance(out, dict) else None
+
+
+def _outer_cancelled() -> bool:
+    """True if the current task is being cancelled from outside (not raised by the callee)."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+def _timeout(i: Any) -> float:
+    return getattr(i, "timeout_s", DEFAULT_TIMEOUT_S)
+
+
+class GateChainMixin:
+    # Provided by Pipeline.
+    interceptors: tuple[Interceptor, ...]
+    log: Any
+    append: Any
+
+    def _chain(self, hook: Hook) -> list[Interceptor]:
+        picked = [
+            (i.priority, n, i)
+            for n, i in enumerate(self.interceptors)
+            if i.kind in (Kind.GATE, Kind.TRANSFORM) and hook in i.hooks and i.mode != "off"
+        ]
+        picked.sort(key=lambda t: (t[0], t[1]), reverse=hook.value.startswith("post_"))
+        return [i for _, _, i in picked]
+
+    async def run_gates(self, hook: Hook, ctx: InterceptContext) -> GateResult:
+        if ctx.hook != hook:
+            ctx = dataclasses.replace(ctx, hook=hook)
+        effective: list[Verdict] = []
+        escalations: list[Escalate] = []
+        for i in self._chain(hook):
+            verdict, latency_ms, tb = await self._evaluate(i, ctx)
+            applied: Verdict | None = Allow() if (i.mode == "shadow" and verdict is not None) else verdict
+            applied = self._resolve_transform(i, applied, ctx)
+            blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else None
+            await self.append(
+                kinds.DECISION_MADE,
+                {
+                    "interceptor": f"{i.id}@{i.version}",
+                    "hook": hook.value,
+                    "verdict": "Abstain" if verdict is None else type(verdict).__name__,
+                    "reason": getattr(verdict, "reason", "") or "",
+                    "latency_ms": latency_ms,
+                    "mode": i.mode,
+                    "effective": "Abstain" if applied is None else type(applied).__name__,
+                    "args_hash": ctx.tool.args_hash if ctx.tool else None,
+                    "tool": ctx.tool.name if ctx.tool else None,
+                },
+                ctx=ctx,
+                blobs=blobs,
+            )
+            if applied is None:
+                continue
+            if isinstance(applied, (Halt, Deny)):
+                return GateResult(applied, tuple(escalations))
+            if isinstance(applied, Transform):
+                return GateResult(applied, tuple(escalations), f"{i.id}@{i.version}")
+            if isinstance(applied, Escalate):
+                escalations.append(applied)
+            effective.append(applied)
+        return GateResult(merge(effective), tuple(escalations))
+
+    def _resolve_transform(self, i: Interceptor, applied: Verdict | None, ctx: InterceptContext) -> Verdict | None:
+        """Decide what a Transform actually becomes, so decision.made logs the applied verdict."""
+        if not isinstance(applied, Transform):
+            return applied
+        if ctx.tool is None or (applied.target == "result" and ctx.hook == Hook.PRE_TOOL_CALL):
+            return None  # no tool: nothing to change, the chain goes on; result transforms are post_tool_call's
+        if not applied.semantic or ctx.tool.manifest.risk == "read":
+            return applied
+        new_args = _apply_patch(ctx.tool.args, applied.patch)
+        if new_args is None:
+            return Deny("host_error:transform_patch")
+        return Escalate(
+            f"semantic_transform:{i.id}",
+            ApprovalCard(
+                tool=ctx.tool.name,
+                args=copy.deepcopy(ctx.tool.args),
+                args_hash=ctx.tool.args_hash,
+                reasons=(applied.reason,),
+                label=APPROVAL_LABEL,
+                preview={"transformed_args": new_args},
+            ),
+        )
+
+    async def evaluate_tool_call(self, call: ToolCall, ctx: InterceptContext) -> CallDecision:
+        """Run pre_tool_call, applying transforms and restarting the chain (design 4.4)."""
+        restarts = 0
+        while True:
+            res = await self.run_gates(Hook.PRE_TOOL_CALL, dataclasses.replace(ctx, tool=call))
+            if not isinstance(res.verdict, Transform):
+                return CallDecision(res.verdict, call, res.escalations, restarts)
+            if restarts >= MAX_TRANSFORM_RESTARTS:
+                return CallDecision(Deny("transform_loop"), call, res.escalations, restarts)
+            new_args = _apply_patch(call.args, res.verdict.patch)
+            if new_args is None:
+                return CallDecision(Deny("host_error:transform_patch"), call, res.escalations, restarts)
+            await self.append(
+                kinds.ARGS_TRANSFORMED,
+                {
+                    "before": call.args,
+                    "after": new_args,
+                    "interceptor": res.source,
+                    "reason": res.verdict.reason,
+                    "semantic": res.verdict.semantic,
+                },
+                ctx=ctx,
+            )
+            call = dataclasses.replace(call, args=new_args, args_hash=sha256_hex(new_args))
+            restarts += 1
+
+    async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
+        timeout = _timeout(i)
+        start = time.perf_counter()
+        tb: str | None = None
+        host_error = False
+        try:
+            verdict = await asyncio.wait_for(i.evaluate(ctx), timeout)  # type: ignore[attr-defined]
+        except TimeoutError as exc:
+            if time.perf_counter() - start >= timeout - 0.01:
+                verdict = Deny("host_error:timeout")
+            else:  # the gate raised its own TimeoutError
+                verdict = Deny(f"host_error:{type(exc).__name__}")
+                tb = traceback.format_exc()
+            host_error = True
+        except asyncio.CancelledError:
+            if _outer_cancelled():
+                raise
+            verdict = Deny("host_error:CancelledError")
+            tb = traceback.format_exc()
+            host_error = True
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            verdict = Deny(f"host_error:{type(exc).__name__}")
+            tb = traceback.format_exc()
+            host_error = True
+        elapsed = time.perf_counter() - start
+        if not host_error:
+            if verdict is not None and type(verdict) not in SEVERITY:
+                verdict = Deny("host_error:invalid_verdict")
+            elif elapsed >= timeout:  # overran: a late verdict is never honoured
+                verdict = Deny("host_error:timeout")
+        return verdict, int(elapsed * 1000), tb

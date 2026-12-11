@@ -36,8 +36,8 @@ from gavel.intercept.wraps import WrapFailed
 from gavel.tools.manifest import ToolManifest
 
 if TYPE_CHECKING:
+    from gavel.intercept.gates import CallDecision
     from gavel.intercept.history import HistoryView
-    from gavel.intercept.pipeline import CallDecision
     from gavel.intercept.tickets import DispatchTicket, TicketMint
     from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ToolCallReq
@@ -120,9 +120,9 @@ class BatchMixin:
             impl = change.impl if change.impl is not None else self.registry.impls[change.server]
             self.registry.set_definitions(change.server, change.definitions, impl=impl)
             payload, defs = self.registry.listed_server(change.server)
-            self.log.append(
-                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id, actor=ACTOR,
-                on_behalf_of=self.principal.user, mode=self._event_mode, blobs={"definitions": self.log.blobs.put_json(defs)},
+            await self.append(
+                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id,
+                blobs={"definitions": self.log.blobs.put_json(defs)},
             )
 
     def _manifest(self, name: str) -> ToolManifest:
