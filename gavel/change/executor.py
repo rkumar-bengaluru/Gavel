@@ -430,8 +430,9 @@ class InProcessChangeExecutor:
         """Restore the snapshot (design 6.7): rollback.started with only the inverse actions whose resource now
         differs, each sent as a harness action (ports.act: a rollback ticket, its own ledger entry), then
         settle-and-verify the whole scope against the snapshot's statuses and rollback.completed. Each action's
-        entry closes with the restore finding (B6); a verified restore closes the original entry rolled_back. Any
-        failure after rollback.started still writes rollback.completed (verified false) before it raises."""
+        entry closes with the restore finding (B6); a verified restore closes the original entry rolled_back; then
+        rollback.completed. Any failure after rollback.started (a close included) writes rollback.completed
+        (verified false, error) instead, before it raises."""
         if shadow:
             raise ShadowWrite("rollback")
         if snap is None or not snap.reversible:
@@ -442,21 +443,22 @@ class InProcessChangeExecutor:
                            step_id=step_id)
         try:
             restore = await self._restore(call, actions, snap, ports, probes, step_id)
+            verified = restore.outcome == "verified"
+            # The entries first, rollback.completed last: a close that fails never follows a "verified" record.
+            for n in range(len(actions)):  # B6: never leave a successful rollback's own entries open
+                d = self._dispatched.get((step_id, f"{call.id}:rollback:{n}"))
+                if d is not None:
+                    await self._close(d, restore)
+            original = self.dispatched_for(step_id, call.id)
+            entry = self.ledger.entry(original.intent_key) if original is not None else None
+            if verified and original is not None and entry is not None and entry.state == "mismatch":
+                await self.ledger.close(original.intent_key, "rolled_back")
         except Exception as exc:
             await ports.append(kinds.ROLLBACK_COMPLETED, {"call_id": call.id, "verified": False, "diff": [],
                                                           "error": f"{type(exc).__name__}: {exc}"}, step_id=step_id)
             raise
-        verified = restore.outcome == "verified"
         await ports.append(kinds.ROLLBACK_COMPLETED,
                            {"call_id": call.id, "verified": verified, "diff": restore.diff}, step_id=step_id)
-        for n in range(len(actions)):  # B6: never leave a successful rollback's own entries open
-            d = self._dispatched.get((step_id, f"{call.id}:rollback:{n}"))
-            if d is not None:
-                await self._close(d, restore)
-        original = self.dispatched_for(step_id, call.id)
-        entry = self.ledger.entry(original.intent_key) if original is not None else None
-        if verified and original is not None and entry is not None and entry.state == "mismatch":
-            await self.ledger.close(original.intent_key, "rolled_back")
         return RollbackResult(actions=tuple(actions), verified=verified, finding=restore)
 
     async def _restore(self, call: ToolCall, actions: list[InverseAction], snap: SnapshotRef, ports: ExecutorPorts,

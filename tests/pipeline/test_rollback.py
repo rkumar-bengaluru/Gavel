@@ -117,6 +117,7 @@ async def _replay(tmp_path, live: Rig, task: str, *, patch=None) -> Any:
               mode="replay")
     log.close()
     assert p.replay_divergence is None, p.replay_divergence
+    assert executor.clock.divergence is None, executor.clock.divergence  # settle and the restore's clock reads
     return compare_events(recorded, log.events)
 
 
@@ -207,14 +208,7 @@ async def test_rollback_verification_failure_halts(tmp_path):
     so halt_escalate (6.7's last row); the original entry stays mismatch, each action's entry closes mismatch."""
     r = Rig(tmp_path)
     _restart_fax_after_stop(r)
-    hooked = r.pipeline._mcp.call
-
-    async def call(server, name, args, **kw):
-        if name == START:
-            return TransportResult("started", False, {}, "returned")  # never reaches WinSim
-        return await hooked(server, name, args, **kw)
-
-    r.pipeline._mcp.call = call
+    _drop_starts(r)
     await _start(r)
     try:
         (res,) = await r.batch(STOP_SPOOLER)
@@ -488,3 +482,137 @@ async def test_hidden_inverse_tool_still_rolls_back(tmp_path):
     assert (res.verification, res.response) == ("mismatch", "rollback_receipt")
     assert [d.payload["tool"] for d in _rollback_dispatches(r)] == [STOP]
     assert r.scenario.state.get("wuauserv").status == "Stopped"
+
+
+# --- fix round 1 ----------------------------------------------------------------------------------------------------
+
+
+def _drop_starts(r: Rig) -> None:
+    hooked = r.pipeline._mcp.call
+
+    async def call(server, name, args, **kw):
+        if name == START:
+            return TransportResult("started", False, {}, "returned")  # never reaches WinSim
+        return await hooked(server, name, args, **kw)
+
+    r.pipeline._mcp.call = call
+
+
+@pytest.mark.parametrize("case", ["unverified_restore", "verified_write"])
+async def test_receipt_failure_never_weakens_response(tmp_path, case):
+    """A receipt that cannot be written after a rollback (verified or not) never yields a weaker response than the
+    planned one: an escalating one is kept, a non-escalating one (rollback_receipt) becomes halt_escalate."""
+    r = Rig(tmp_path)
+    if case == "unverified_restore":
+        _restart_fax_after_stop(r)
+        _drop_starts(r)
+        req, planned = STOP_SPOOLER, "halt_escalate"
+    else:
+        _force_mismatch(r.executor, r.clock)
+        req, planned = START_WUAUSERV, "halt_escalate"  # rollback_receipt, raised to an escalation
+
+    async def broken(*a: Any, **kw: Any):
+        raise RuntimeError("append failed")
+
+    r.executor.receipt = broken
+    await _start(r)
+    try:
+        (res,) = await r.batch(req)
+    finally:
+        await r.pipeline.aclose()
+    assert r.events(kinds.ROLLBACK_COMPLETED) and r.events(kinds.RECEIPT_EMITTED) == []
+    assert (res.verification, res.response) == ("mismatch", planned)
+    assert r.pipeline.halted == f"escalated:{req[0]}:mismatch"
+
+
+class _FakeExecutor:
+    def __init__(self, *, rollback_exc: Exception | None = None, receipt_exc: Exception | None = None) -> None:
+        self.rollback_exc, self.receipt_exc = rollback_exc, receipt_exc
+
+    def dispatched_for(self, step_id, call_id):
+        return None
+
+    async def rollback(self, *a: Any, **kw: Any) -> RollbackResult:
+        if self.rollback_exc is not None:
+            raise self.rollback_exc
+        return RollbackResult((), True, None)
+
+    async def receipt(self, *a: Any, **kw: Any):
+        if self.receipt_exc is not None:
+            raise self.receipt_exc
+        from gavel.change.types import Receipt
+
+        return Receipt("c", "mismatch", "exact", "s", "a", (), "y")
+
+
+async def _around(executor: Any, rev: str = "inverse_op") -> Any:
+    from gavel.intercept.contract import InterceptContext, Principal, ToolOutcome
+
+    m = local_registry([]).manifest(("toy", "word_count")).model_copy(update={"risk": "write", "reversibility": rev})
+    call = ToolCall.from_req(ToolCallReq(id="c1", name="word_count", args={"text": "a"}), m)
+    finding = Finding(detector="t", certainty="exact", severity="error", expected={}, observed={}, diff=[],
+                      settle_attempts=1, outcome="mismatch", recovery_tools=[], rollback_available=True)
+    ctx = InterceptContext(hook=Hook.WRAP_TOOL, run_id="r", step_id=STEP, seq=0, mode="live",
+                           principal=Principal("u", "h", "standard", "s"), actor="harness", on_behalf_of="u",
+                           tool=call, attrs={"interceptor_mode": "enforce"})
+    inner = ToolOutcome(status="mismatch", finding=finding, transport=TransportResult("ok", False, {}))
+
+    async def call_next(_c):
+        return inner
+
+    return await RollbackWrap(executor).around(ctx, call_next)
+
+
+async def test_rollback_raised_is_not_rolled_back():
+    out = await _around(_FakeExecutor(rollback_exc=RuntimeError("probe broke")))
+    assert (out.rolled_back, out.rollback_verified, out.response) == (False, False, "halt_escalate")
+    assert out.receipt is not None
+    ok = await _around(_FakeExecutor())
+    assert (ok.rolled_back, ok.rollback_verified, ok.response) == (True, True, "rollback_receipt")
+
+
+async def test_receipt_raise_after_rollback_halts_unit():
+    out = await _around(_FakeExecutor(receipt_exc=RuntimeError("x")))
+    assert (out.rolled_back, out.response, out.receipt) == (True, "halt_escalate", None)
+    assert out.error == "receipt_failed:RuntimeError"
+    kept = await _around(_FakeExecutor(rollback_exc=RuntimeError("y"), receipt_exc=RuntimeError("x")))
+    assert kept.response == "halt_escalate"
+
+
+async def test_floor_refuses_rollback_action_pin_not_ok(tmp_path):
+    """An inverse tool whose pin is not ok is refused by the floor (pipeline_floor@1 Deny), never sent: the restore
+    is not verified and the run halts."""
+    r = Rig(tmp_path)
+    _restart_fax_after_stop(r)
+    await _start(r)
+    r.registry.pins = {**r.registry.pins, (WAM, START): "0" * 64}
+    try:
+        (res,) = await r.batch(STOP_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    denies = [e.payload for e in r.events(kinds.DECISION_MADE) if e.payload["interceptor"] == "pipeline_floor@1"]
+    assert [(d["reason"], d["call_id"]) for d in denies] == [("tool_definition_changed", "c1:rollback:0"),
+                                                            ("tool_definition_changed", "c1:rollback:1")]
+    assert _rollback_dispatches(r) == []
+    assert r.events(kinds.ROLLBACK_COMPLETED)[0].payload["verified"] is False
+    assert (res.verification, res.response) == ("mismatch", "halt_escalate")
+    assert r.pipeline.halted == "escalated:services_stop:mismatch"
+
+
+async def test_floor_refuses_rollback_action_on_critical_service(tmp_path):
+    """The inverse of a start of EventLog is services_stop EventLog, a critical_services target: refused by the
+    floor (critical_target), never sent; the restore is not verified and the run halts."""
+    r = Rig(tmp_path)
+    r.scenario.state.get("EventLog").status = "Stopped"
+    _force_mismatch(r.executor, r.clock)
+    await _start(r)
+    try:
+        (res,) = await r.batch((START, {"name": "EventLog"}))
+    finally:
+        await r.pipeline.aclose()
+    (deny,) = [e.payload for e in r.events(kinds.DECISION_MADE) if e.payload["interceptor"] == "pipeline_floor@1"]
+    assert (deny["reason"], deny["tool"], deny["call_id"]) == ("critical_target", STOP, "c1:rollback:0")
+    assert _rollback_dispatches(r) == []
+    assert r.scenario.state.get("EventLog").status == "Running"
+    assert (res.verification, res.response) == ("mismatch", "halt_escalate")
+    assert r.pipeline.halted == "escalated:services_start:mismatch"

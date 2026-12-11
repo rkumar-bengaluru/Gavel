@@ -215,3 +215,19 @@ def test_replay_note_escaped(recorded, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "note: environment differs: os_build x\\x1b[31m -> " in out
     assert "\x1b" not in out
+
+
+def test_replay_raises_executor_clock_divergence(recorded, tmp_path, monkeypatch):
+    """Task 13b fix: a settle (or restore) clock read the recording cannot serve is a divergence replay_exact
+    raises, never only a host_error inside a wrap and a "different" report."""
+    from gavel.change.replay import ReplayChangeExecutor
+    from gavel.replay import exact
+
+    class Diverged(ReplayChangeExecutor):
+        def __init__(self, *a, **kw) -> None:
+            super().__init__(*a, **kw)
+            self.clock.divergence = ReplayDivergence(1, "a recorded clock read", "none left")
+
+    monkeypatch.setattr(exact, "ReplayChangeExecutor", Diverged)
+    with pytest.raises(ReplayDivergence, match="a recorded clock read"):
+        replay_exact(recorded, tmp_path / "replay")

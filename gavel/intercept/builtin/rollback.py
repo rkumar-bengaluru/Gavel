@@ -7,7 +7,9 @@ as a new user turn. No finding (nothing dispatched, a shadowed SettleVerify, a m
 response of its own and no receipt: the inner outcome is returned as it is, with SettleVerify's response if any.
 
 A rollback that raises is a rollback that was not verified: halt_escalate (fail closed), never the post-dispatch
-unknown path, whose 6.7 response would let a half-restored write go on. In shadow it observes only: a rollback is
+unknown path, whose 6.7 response would let a half-restored write go on. Likewise a receipt that cannot be written
+never weakens the planned response: a non-escalating one becomes halt_escalate. Once a finding exists, nothing in
+this wrap raises but a shadow refusal or a replay divergence. In shadow it observes only: a rollback is
 refused by the executor before any I/O (host_error:ShadowWrite), and no receipt is written.
 """
 
@@ -17,7 +19,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-from gavel.change.response import after_rollback, response_for
+from gavel.change.response import ESCALATING, after_rollback, response_for
 from gavel.change.types import RollbackResult, ShadowWrite
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
@@ -63,13 +65,15 @@ class RollbackWrap:
         m = call.manifest
         response = response_for(m.risk, m.reversibility, finding)
         rb: RollbackResult | None = None
+        acted = False  # the rollback returned: it ran its actions (verified or not)
         if response.startswith("rollback_"):
             d = self.executor.dispatched_for(ctx.step_id, call.id)
             try:
                 rb = await self.executor.rollback(call, finding, d.snapshot if d is not None else None,
                                                   step_id=ctx.step_id, shadow=shadow)
+                acted = True
             except (ShadowWrite, ReplayDivergence):
-                raise  # shadow: logged as host_error, nothing written; replay could not follow: never a failed rollback
+                raise  # shadow: logged as host_error, nothing written; replay could not follow: no failed rollback
             except Exception:  # noqa: BLE001 - a rollback that failed is not verified: halt and escalate (6.7)
                 rb = RollbackResult(actions=(), verified=False, finding=None)
             response = after_rollback(response, rb.verified)
@@ -77,8 +81,14 @@ class RollbackWrap:
             return out  # observe only: no receipt reaches the model
         receipt = None
         if response != "allow":
-            receipt = (await self.executor.receipt(call, finding, rb, step_id=ctx.step_id)).to_json()
+            try:
+                receipt = (await self.executor.receipt(call, finding, rb, step_id=ctx.step_id)).to_json()
+            except Exception as exc:  # noqa: BLE001 - never a weaker response than the planned one (fail closed)
+                # The model would not be told, and the post-dispatch unknown path could plan a non-escalating
+                # response over a half-restored state: escalate instead, whatever was planned.
+                response = response if response in ESCALATING else "halt_escalate"
+                out = dataclasses.replace(out, error=f"receipt_failed:{type(exc).__name__}")
         return dataclasses.replace(
-            out, rolled_back=rb is not None, rollback_verified=rb.verified if rb is not None else None,
+            out, rolled_back=acted, rollback_verified=rb.verified if rb is not None else None,
             response=response, receipt=receipt,
         )

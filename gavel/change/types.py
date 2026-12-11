@@ -96,6 +96,14 @@ class Receipt:
         }
 
 
+class HarnessAction(Protocol):
+    """Pipeline._harness_action: one rollback action of rollback_of, under a rollback ticket (Task 13b)."""
+
+    async def __call__(
+        self, call: ToolCall, *, step_id: str | None, rollback_of: ToolCall
+    ) -> tuple[TransportResult, int]: ...
+
+
 @dataclass(frozen=True)
 class ExecutorPorts:
     """What the Pipeline lends an executor at bind time.
@@ -106,7 +114,7 @@ class ExecutorPorts:
     origin_run_id: the run id intent keys use (the recorded one in replay, D9)."""
 
     read: Callable[[ToolKey, dict], Awaitable[TransportResult]]
-    act: Callable[..., Awaitable[tuple[TransportResult, int]]]
+    act: HarnessAction
     append: Callable[..., Awaitable[Event | None]]
     put_blob: Callable[[Any], str]
     origin_run_id: str
