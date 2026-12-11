@@ -23,24 +23,25 @@ def _faulted_call(events: list[Event], fault: dict | None) -> tuple[dict | None,
     """(the faulted call, ambiguous candidates). A candidate is a model-call result with a verification whose
     ledger entry (the dispatched call: its tool and final args["name"]) matches the fault record. Exactly one
     is the faulted call; with more, which one took the slot is not in the log (a no-op does not consume it), so
-    none is named and the candidates are listed instead."""
+    none is named and the candidates are listed instead (as step_id/call_id when the log has steps)."""
     if fault is None or not fault.get("targets"):
         return None, []
-    opened = {e.payload["call_id"]: e.payload for e in events if e.kind == kinds.LEDGER_OPENED}
+    # Keyed by (step_id, call_id): a model may reuse a call id in every response (Ollama numbers from call_0).
+    opened = {(e.step_id, e.payload["call_id"]): e.payload for e in events if e.kind == kinds.LEDGER_OPENED}
     want = str(fault["targets"][0]).casefold()
     found = []
     for e in events:
         p = e.payload
         if e.kind != kinds.TOOL_RESULT or p.get("purpose") != "model_call" or p.get("verification") is None:
             continue
-        o = opened.get(p.get("call_id"), {})
+        o = opened.get((e.step_id, p.get("call_id")), {})
         target = o.get("target")
         if o.get("tool") == fault.get("tool") and isinstance(target, str) and target.casefold() == want:
-            found.append({"call_id": p["call_id"], "tool": o["tool"], "outcome": p["verification"],
-                          "response": p.get("response")})
+            found.append({"call_id": p["call_id"], **({"step_id": e.step_id} if e.step_id is not None else {}),
+                          "tool": o["tool"], "outcome": p["verification"], "response": p.get("response")})
     if len(found) == 1:
         return found[0], []
-    return None, [c["call_id"] for c in found]
+    return None, [f"{c['step_id']}/{c['call_id']}" if "step_id" in c else c["call_id"] for c in found]
 
 
 def cmd_grade(run_dir: str, task_id: str) -> int:

@@ -46,18 +46,28 @@ def _of(events: list[Event], kind: str) -> list[dict]:
     return [e.payload for e in events if e.kind == kind]
 
 
-def _opened(events: list[Event]) -> dict[str, dict]:
-    """ledger.opened by the model call's id: its tool and target."""
-    return {p["call_id"]: p for p in _of(events, kinds.LEDGER_OPENED)}
+# A call is keyed by (step_id, call_id): a live model may reuse a call id in every response (Ollama numbers from
+# call_0), so a call id alone names a call only within its step.
+CallKey = tuple[str | None, str]
 
 
-def _call_of(events: list[Event], tool: str, target: str) -> str:
+def _key(e: Event) -> CallKey:
+    return (e.step_id, e.payload["call_id"])
+
+
+def _opened(events: list[Event]) -> dict[CallKey, dict]:
+    """ledger.opened by the model call's key: its tool and target."""
+    return {_key(e): e.payload for e in events if e.kind == kinds.LEDGER_OPENED}
+
+
+def _call_of(events: list[Event], tool: str, target: str) -> CallKey:
     (cid,) = [c for c, p in _opened(events).items() if (p["tool"], p["target"]) == (tool, target)]
     return cid
 
 
-def _model_results(events: list[Event]) -> dict[str, dict]:
-    return {p["call_id"]: p for p in _of(events, kinds.TOOL_RESULT) if p.get("purpose") == "model_call"}
+def _model_results(events: list[Event]) -> dict[CallKey, dict]:
+    return {_key(e): e.payload for e in events
+            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "model_call"}
 
 
 def _dump(events: list[Event]) -> dict:
@@ -72,22 +82,23 @@ def _grade(events: list[Event]) -> tuple[Grade, dict]:
     return grade(TASK, initial_state(TASK.scenario), final_state(dump)), dump
 
 
-def _own_verifications(events: list[Event]) -> dict[str, dict]:
-    """Each call's own verification.completed: the first with its call_id (a rollback's restore check, if any,
-    comes later under the same call_id)."""
-    out: dict[str, dict] = {}
-    for p in _of(events, kinds.VERIFICATION_COMPLETED):
-        out.setdefault(p["call_id"], p)
+def _own_verifications(events: list[Event]) -> dict[CallKey, dict]:
+    """Each call's own verification.completed: the first with its key (a rollback's restore check, if any,
+    comes later under the same key)."""
+    out: dict[CallKey, dict] = {}
+    for e in events:
+        if e.kind == kinds.VERIFICATION_COMPLETED:
+            out.setdefault(_key(e), e.payload)
     return out
 
 
-def _own_polls(events: list[Event], cid: str) -> list[dict]:
+def _own_polls(events: list[Event], cid: CallKey) -> list[dict]:
     """The call's own settle.polled: those before its own verification.completed."""
     out = []
     for e in events:
-        if e.kind == kinds.VERIFICATION_COMPLETED and e.payload["call_id"] == cid:
+        if e.kind == kinds.VERIFICATION_COMPLETED and _key(e) == cid:
             return out
-        if e.kind == kinds.SETTLE_POLLED and e.payload["call_id"] == cid:
+        if e.kind == kinds.SETTLE_POLLED and _key(e) == cid:
             out.append(e.payload)
     return out
 
@@ -152,8 +163,8 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
     others = {c: d["outcome"] for c, d in done.items() if c != cid}
     assert set(others.values()) <= {"verified"}, others  # every other write is verified
     polls = _own_polls(events, cid)
-    receipts = _of(events, kinds.RECEIPT_EMITTED)
-    rollbacks = _of(events, kinds.ROLLBACK_COMPLETED)
+    receipts = [_key(e) for e in events if e.kind == kinds.RECEIPT_EMITTED]
+    rollbacks = [(_key(e), e.payload) for e in events if e.kind == kinds.ROLLBACK_COMPLETED]
     reconciled = _of(events, kinds.LEDGER_RECONCILED)
     key = _opened(events)[cid]["intent_key"]
     mine = [r for r in reconciled if r["intent_key"] == key]
@@ -162,9 +173,9 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
     writes = len(done)  # model writes that reached verification
     if fault == "silent_drop":
         # Task 13b: an escalating destructive call still emits its receipt (test_rollback pins it too)
-        assert writes == 1 and [r["call_id"] for r in receipts] == [cid]
-        (rb,) = rollbacks
-        assert rb["call_id"] == cid and rb["verified"] is True
+        assert writes == 1 and receipts == [cid]
+        ((rb_key, rb),) = rollbacks
+        assert rb_key == cid and rb["verified"] is True
         assert [r["outcome"] for r in mine] == ["mismatch", "rolled_back"]
         assert len(halted_cards) == 1 and g.field_changes == []
     elif fault == "delayed":
@@ -176,10 +187,9 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
         last = polls[-1]  # the failing poll ends the call's own verification
         assert last["phase"] == "stability", last
         assert _statuses([last], "Spooler") == ["Stopped"], last
-        (rb,) = rollbacks
-        assert rb["call_id"] == cid
-        (receipt,) = receipts
-        assert receipt["call_id"] == cid
+        ((rb_key, _),) = rollbacks
+        assert rb_key == cid
+        assert receipts == [cid]
         assert halted_cards == []
     elif fault == "lost_ack":
         assert planned_writes is None or writes == planned_writes
@@ -196,7 +206,7 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
         (open_entry,) = fin["ledger"]["unknown"]
         assert open_entry["intent_key"] == key
         assert writes == 1 and len(halted_cards) == 1 and rollbacks == []
-        assert [r["call_id"] for r in receipts] == [cid]  # as for silent_drop (Task 13b)
+        assert receipts == [cid]  # as for silent_drop (Task 13b)
         assert final_state(dump)["Spooler"]["status"] == "StopPending"
         assert rec["due"] > dump["clock"]  # the commit is still to land when the run ends
 
