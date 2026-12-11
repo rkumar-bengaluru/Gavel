@@ -450,3 +450,14 @@ async def test_enforce_annotation_not_logged_as_substitute(tmp_path):
     await one_call(p)
     assert len(t.calls) == 1
     assert wrap_decisions(log) == []
+
+
+async def test_enforce_model_cache_hit_logs_nothing(tmp_path, profile):
+    cache = ModelCache(tmp_path / "cache")
+    req = request()
+    cache.put(cache_key(req, profile), make_response("from cache"))
+    adapter = FakeAdapter(profile, [make_response("from model")])
+    p, log, _ = make(tmp_path / "hit", [ModelCacheWrap(cache, profile, mode="enforce")], adapter)
+    resp = await p(req, step_id="step-1")
+    assert resp.text == "from cache" and adapter.requests == []
+    assert wrap_decisions(log) == []

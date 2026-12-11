@@ -311,7 +311,8 @@ class BatchMixin:
 
         for n, first in dup_of.items():
             if (src := results[first]) is not None:
-                results[n] = src.model_copy(update={"call_id": calls[n].id})
+                text = f"duplicate of call {src.call_id}; not executed again. Result of that call: {src.text}"
+                results[n] = src.model_copy(update={"call_id": calls[n].id, "text": text})
         missing = [calls[n].id for n, r in enumerate(results) if r is None]
         if missing:
             raise RuntimeError(f"tool_batch produced no result for calls {missing}")

@@ -263,7 +263,8 @@ async def test_duplicates_run_once(tmp_path):
     results = await p.tool_batch([req("A", "w", x=1), req("B", "w", x=1)], step_id="st")
     assert len(t.calls) == 1
     assert [r.call_id for r in results] == ["A", "B"]
-    assert results[0].text == results[1].text and not results[1].is_error
+    assert results[1].text == f"duplicate of call A; not executed again. Result of that call: {results[0].text}"
+    assert not results[1].is_error
 
 
 async def test_parse_error_never_dispatched(tmp_path):
@@ -567,7 +568,8 @@ async def test_dedupe_after_transform(tmp_path):
     assert len(t.calls) == 1
     assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
     assert [r.call_id for r in results] == ["A", "B"]
-    assert results[0].text == results[1].text and not results[1].is_error
+    assert results[1].text == f"duplicate of call A; not executed again. Result of that call: {results[0].text}"
+    assert not results[1].is_error
 
 
 async def test_refusal_envelope_uses_pipeline_step(tmp_path):
@@ -584,3 +586,22 @@ async def test_refusal_envelope_uses_pipeline_step(tmp_path):
     assert ev.step_id == "st" and ev.approval_id is None
     assert ev.payload["ticket_step_id"] == "step-99" and ev.payload["ticket_approval_id"] == "X"
     assert t.calls == []
+
+
+async def test_approved_duplicate_after_transform_not_executed_again(tmp_path):
+    def trim(call):
+        text = call.args["text"]
+        return Transform([{"op": "replace", "path": "/text", "value": text.strip()}], "trim") if text != text.strip() else None
+
+    p, log, _port, t = make(
+        tmp_path, [G("trim", trim), G("approve", escalate_destructive)],
+        [ApprovalDecision("approve", "h"), ApprovalDecision("approve", "h")],
+    )
+    results = await p.tool_batch([req("A", "d", text="a b"), req("B", "d", text=" a b")], step_id="st")
+    assert len(t.calls) == 1
+    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
+    assert results[1].call_id == "B" and not results[1].is_error
+    assert results[1].text == f"duplicate of call A; not executed again. Result of that call: {results[0].text}"
+    # Pinned: both calls were escalated and approved before dedupe, so the log holds both approvals, one dispatch.
+    granted = [e for e in log.events if e.kind == "approval.resolved"]
+    assert len(granted) == 2

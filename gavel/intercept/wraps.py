@@ -129,7 +129,8 @@ async def run_wraps(
     ModelResponse or a ToolOutcome) and raises TypeError for anything else. error_of(result) is the error
     text of an error result (logged as a shadow Deny), else None. replaced(result, inner_result) says whether an
     enforce wrap's result replaces the inner one (inner_result is None when call_next never ran); it is logged as
-    an enforce Substitute, except for a POLICY_NEUTRAL wrap. Raises WrapFailed when an enforce wrap
+    an enforce Substitute, except for a POLICY_NEUTRAL wrap: a cache hit must log nothing, or a cached run
+    would record events that an uncached replay cannot reproduce (replay equality). Raises WrapFailed when an enforce wrap
     raised from its own code.
     """
     hook = ctx.hook
@@ -181,7 +182,9 @@ async def run_wraps(
             raise WrapFailed(reason) from exc
         return await inner(c)
 
-    async def _log(w: Interceptor, c: InterceptContext, verdict: str, reason: str, start: float, tb: str | None, *, effective: str | None = None
+    async def _log(
+        w: Interceptor, c: InterceptContext, verdict: str, reason: str, start: float, tb: str | None,
+        *, effective: str | None = None,
     ):
         await append(
             kinds.DECISION_MADE,
