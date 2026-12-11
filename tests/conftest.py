@@ -166,6 +166,9 @@ class DirectPort:
     def fingerprint(self) -> dict:
         return {"interceptors": []}
 
+    def final_report(self) -> dict:
+        return {}
+
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         return await self.adapter.complete(req)
 
@@ -187,6 +190,13 @@ class DirectPort:
             return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "toy")
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
             return res(f"error: {type(exc).__name__}: {exc}", True, "toy")
+
+
+async def reconcile_open(pipeline) -> None:
+    """Close every open ledger entry as verified: a stand-in for Task 13a's verification, so a test of the
+    Dispatcher's own single-use checks reaches the Dispatcher instead of the ledger's identical-intent refusal."""
+    for entry in pipeline.executor.ledger.report()["unknown"]:
+        await pipeline.executor.ledger.close(entry["intent_key"], "verified")
 
 
 def registry_of(manifests, specs=(), server=None):

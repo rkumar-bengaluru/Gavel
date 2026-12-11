@@ -9,9 +9,10 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
-from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
+from conftest import RecordingTransport, ScriptedApprovalPort, reconcile_open, registry_of
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -151,14 +152,16 @@ def make(tmp_path, decisions, extra=(), clock=None):
     transport = RecordingTransport()
     port = ScriptedApprovalPort(decisions)
     registry = registry_of(MANIFESTS, SPECS)
+    ex = InProcessChangeExecutor(registry)
     p = Pipeline(
-        [*required_interceptors(registry, Budgets(tokens=10**9), BudgetState()), *extra],
+        [*required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), ex), *extra],
         log,
         PRINCIPAL,
         port,
         clock=clock or (lambda: 1000.0),
         transport=transport,
         registry=registry,
+        executor=ex,
     )
     return p, log, port, transport
 
@@ -234,6 +237,7 @@ async def test_reused_token_is_refused(tmp_path):
     assert token is not None and token.args_hash == call.args_hash
     await p.run_wrap_tool(ctx, final, p._ticket_mint.mint(final, token, log.run_id, "st"), token)
     assert len(t.calls) == 1  # the legitimate use
+    await reconcile_open(p)  # else the open ledger entry refuses the repeat first (unknown_outcome_open)
 
     second = p._ticket_mint.mint(final, token, log.run_id, "st")  # valid MAC, unused ticket, spent token
     with pytest.raises(DispatchRefused) as exc:
@@ -285,6 +289,7 @@ async def test_replayed_ticket_is_refused(tmp_path):
     call = ToolCall.from_req(ToolCallReq(id="a", name="wtool", args={"n": 1}), MANIFESTS["wtool"])
     ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
     await p.run_wrap_tool(p._tool_ctx("st"), call, ticket, None)
+    await reconcile_open(p)  # else the open ledger entry refuses the repeat first (unknown_outcome_open)
     with pytest.raises(DispatchRefused) as exc:
         await p.run_wrap_tool(p._tool_ctx("st"), call, ticket, None)
     assert exc.value.reason == "ticket_reused"

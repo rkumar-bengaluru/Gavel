@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events
@@ -51,10 +52,12 @@ async def _loop(run_dir: Path, spec: ServerSpec, script: list, registry: ToolReg
     state = BudgetState()
     log = EventLog.create(run_dir, run_dir.name)
     adapter = FakeAdapter(profile, script)
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log, PRINCIPAL,
+        required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=adapter,
+        executor=ex,
     )
     try:
         result = await asyncio.wait_for(
@@ -233,8 +236,9 @@ async def test_relist_failure_hides_the_server_tools(tmp_path):
     assert "services_list" in reg.visible()
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), log, PRINCIPAL,
-                 ScriptedApprovalPort([]), transport=t, registry=reg)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState(), ex), log, PRINCIPAL,
+                 ScriptedApprovalPort([]), transport=t, registry=reg, executor=ex)
     p.tool_lists.mark(SERVER)  # heard list_changed, but this pipeline never opened the server
     (r,) = await p.tool_batch([ToolCallReq(id="c1", name="services_list", args={})], step_id="step-1")
     ev = log.events[0]
@@ -275,7 +279,9 @@ async def _mid_batch_run(run_dir: Path, scenario: Path):
 async def test_change_heard_mid_batch_refuses_later_call(tmp_path):
     """Call 1 makes WinSim announce list_changed; call 2 of the same (sequential) batch never reaches it."""
     result, log, _ = await _mid_batch_run(tmp_path / "r1", _changing_scenario(tmp_path))
-    assert result.status == "completed"
+    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
     assert _model_calls(log) == ["services_list"]
     refusal = [e for e in log.events if e.kind == kinds.DECISION_MADE and e.payload["interceptor"] == "tool_list@1"]
     assert len(refusal) == 1 and refusal[0].step_id == "step-1"
@@ -318,7 +324,9 @@ async def test_mid_batch_refusal_run_replays_equal(tmp_path, monkeypatch):
     from gavel.replay.exact import replay_exact
 
     result, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000B", _changing_scenario(tmp_path))
-    assert result.status == "completed"
+    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8).
+    assert result.status == "halted" and rec.events[-1].payload["reason"] == "unknown_outcomes_open"
     # Recorded with services_list as risk write (an in-memory bundle): the replay loads that same bundle.
     monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
     report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
@@ -394,8 +402,9 @@ async def test_relist_with_extra_unpinned_tool(tmp_path):
 
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), log, PRINCIPAL,
-                 ScriptedApprovalPort([]), transport=t, registry=reg)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState(), ex), log, PRINCIPAL,
+                 ScriptedApprovalPort([]), transport=t, registry=reg, executor=ex)
     p.tool_lists = ToolLists(lister)
     p.tool_lists.mark(SERVER)
     (r,) = await p.tool_batch([ToolCallReq(id="c1", name="services_extra", args={})], step_id="step-1")

@@ -231,7 +231,7 @@ def replay_exact(
     # every wrap and the real Dispatcher run as they did live; the RecordedAdapter serves the model responses
     # and one RecordedTransport every transport call, local and MCP. No server is launched and no tool runs.
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra_interceptors],
+        [*required_interceptors(registry, budgets, state, executor), *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
         approvals,

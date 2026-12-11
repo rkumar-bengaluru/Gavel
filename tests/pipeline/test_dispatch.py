@@ -4,7 +4,7 @@ import json
 import time
 
 import pytest
-from conftest import ScriptedApprovalPort, registry_of
+from conftest import ScriptedApprovalPort, reconcile_open, registry_of
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core.events import EventLog
@@ -164,6 +164,7 @@ async def test_ticket_single_use(tmp_path):
     out = await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert out.status == "unknown" and out.transport.text == '{"ok": "w"}' and not out.transport.is_error
     assert out.dispatched_seq == next(e.seq for e in log.events if e.kind == "tool.dispatched")
+    await reconcile_open(p)  # else the open ledger entry refuses the repeat first (unknown_outcome_open)
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert e.value.reason == "ticket_reused"
@@ -213,6 +214,7 @@ async def test_approval_ticket_requires_matching_token(tmp_path):
         await p.run_wrap_tool(make_ctx(), final, ticket, None)
     assert e.value.reason == "approval_mismatch"
     await p.run_wrap_tool(make_ctx(), final, ticket, token)  # the ticket was not consumed by the refusal
+    await reconcile_open(p)  # else the open ledger entry refuses the repeat first (unknown_outcome_open)
     ticket2 = p._ticket_mint.mint(final, token, log.run_id, "st")
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), final, ticket2, token)

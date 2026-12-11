@@ -11,6 +11,7 @@ from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 from pydantic import ValidationError
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
@@ -83,8 +84,9 @@ def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=Non
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = REGISTRY["make"]()
+    ex = InProcessChangeExecutor(registry)
     p = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state, ex), *extra],
         log,
         PRINCIPAL,
         ScriptedApprovalPort(list(approvals)),
@@ -93,6 +95,7 @@ def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=Non
         registry=registry,
         adapter=FakeAdapter(profile, script),
         **({"clock": clock} if clock is not None else {}),
+        executor=ex,
     )
     result = asyncio.run(
         run(
@@ -129,7 +132,9 @@ def test_approved_result_carries_approval_id(tmp_path, profile, monkeypatch):
     destructive_toy(monkeypatch)
     script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
     result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")])
-    assert result.status == "completed"
+    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
     [resolved] = of(log, kinds.APPROVAL_RESOLVED)
     [d] = of(log, kinds.TOOL_DISPATCHED)
     [r] = of(log, kinds.TOOL_RESULT)

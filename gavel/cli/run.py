@@ -12,6 +12,7 @@ from pathlib import Path
 from rich.console import Console
 
 from gavel.approval.cli import CLIApprovalPort
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.cli.escape import escape_lines, escape_text
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
@@ -76,7 +77,8 @@ def cmd_run(
     principal = "user:" + getpass.getuser()
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-    interceptors: list[Interceptor] = required_interceptors(registry, budgets, state)
+    executor = InProcessChangeExecutor(registry)  # one per run: the Pipeline and LedgerGate share it (C10)
+    interceptors: list[Interceptor] = required_interceptors(registry, budgets, state, executor)
     if cache:
         interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
     pipeline = Pipeline(
@@ -88,6 +90,7 @@ def cmd_run(
         registry=registry,
         servers=servers,
         adapter=make_adapter(profile),
+        executor=executor,
     )
     try:
         result = asyncio.run(

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import canonical, sha256_hex
@@ -46,10 +47,12 @@ def _record(root: Path) -> Path:
     state = BudgetState()
     run_dir = root / RUN_ID
     log = EventLog.create(run_dir, RUN_ID)
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log, PRINCIPAL,
+        required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=FakeAdapter(profile, _script()),
+        executor=ex,
     )
     try:
         result = asyncio.run(

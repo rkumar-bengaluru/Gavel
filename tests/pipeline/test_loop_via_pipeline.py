@@ -8,6 +8,7 @@ import pytest
 from conftest import DirectPort, FakeAdapter, ScriptedApprovalPort, make_response
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.cli.main import main
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events, verify_log
@@ -45,14 +46,16 @@ def call(i, name="word_count", args=None, parse_error=None):
 
 def make_pipeline(log, adapter, budgets, state, *, extra=(), port=None, principal="tester", registry=None):
     registry = registry or local_registry()
+    ex = InProcessChangeExecutor(registry)
     return Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state, ex), *extra],
         log,
         Principal(user=principal, host="h", elevation="standard", session_id="s"),
         port or ScriptedApprovalPort([]),
         tools=FNS,
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
 
 
@@ -326,7 +329,7 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     monkeypatch.setattr(cli_run, "required_interceptors", lambda *a, **k: [])
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
-    assert "refused to start: missing approval_gate, arg_validate, budget, manifest_gate, tool_pin" in (
+    assert "refused to start: missing approval_gate, arg_validate, budget, ledger, manifest_gate, tool_pin" in (
         capsys.readouterr().out
     )
 
@@ -423,7 +426,9 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
         )
     )
     log.close()
-    assert result.status == "completed"
+    # The mutating call is never verified before Task 13a, so its ledger entry stays open and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
     texts = [e.payload["text"] for e in log.events if e.kind == "tool.result"]
     assert texts == ['{"words": 2}', '{"words": 3}']
     resolved = [e.payload for e in log.events if e.kind == "approval.resolved"]
@@ -544,7 +549,8 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
             {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
-                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("wam_config", "gate", 10),
+                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("ledger", "gate", 40),
+                ("wam_config", "gate", 10),
             ]
         ),
         key=lambda d: (d["id"], d["version"]),

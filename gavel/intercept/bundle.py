@@ -8,17 +8,19 @@ from typing import TYPE_CHECKING, Literal
 from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
+from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
 from gavel.intercept.builtin.tool_pin import ToolPin
 from gavel.intercept.builtin.wam_config import WamConfigGate
 from gavel.intercept.contract import Interceptor
 
 if TYPE_CHECKING:
+    from gavel.change.types import ChangeExecutor
     from gavel.core.budgets import Budgets, BudgetState
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
-# M3 adds these members (design 4.5) as they land: ledger, policy_gate, snapshot, settle_verify, rollback.
+# M3 adds these members (design 4.5) as they land: policy_gate, snapshot, settle_verify, rollback.
 # The constant never lists an interceptor that does not exist yet.
 REQUIRED_BUNDLE: dict[str, type] = {
     "manifest_gate": ManifestGate,
@@ -26,6 +28,7 @@ REQUIRED_BUNDLE: dict[str, type] = {
     "arg_validate": ArgValidate,
     "approval_gate": ApprovalGate,
     "budget": BudgetGate,
+    "ledger": LedgerGate,
 }
 # Required, in enforce mode, whenever a windows-admin-mcp server is configured (design 5.7).
 WAM_SERVER = "windows-admin-mcp"
@@ -59,15 +62,19 @@ def check_bundle(
         raise BundleMissing(missing)
 
 
-def required_interceptors(registry: ToolRegistry, budgets: Budgets, state: BudgetState) -> list[Interceptor]:
-    """The five M2 built-ins and WamConfigGate (it abstains unless windows-admin-mcp is configured), enforcing.
-    Pass the Pipeline the same registry (every gate and the calls it resolves must agree) and the loop the same
-    BudgetState (the loop updates it)."""
+def required_interceptors(
+    registry: ToolRegistry, budgets: Budgets, state: BudgetState, executor: ChangeExecutor
+) -> list[Interceptor]:
+    """The required built-ins and WamConfigGate (it abstains unless windows-admin-mcp is configured), enforcing.
+    Pass the Pipeline the same registry (every gate and the calls it resolves must agree), the same executor
+    (LedgerGate reads its ledger; the Pipeline refuses another, C10) and the loop the same BudgetState (the loop
+    updates it)."""
     return [
         ManifestGate(registry),
         ToolPin(registry),
         ArgValidate(registry),
         ApprovalGate(registry),
         BudgetGate(budgets, state),
+        LedgerGate(executor),
         WamConfigGate(),
     ]

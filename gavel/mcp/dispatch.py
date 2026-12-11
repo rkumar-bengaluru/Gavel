@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import inspect
 import math
 import re
@@ -639,4 +640,4 @@ class Dispatcher:
         if not isinstance(result, TransportResult):
             return TransportResult(f"error: invalid transport result: {type(result).__name__}", True, {},
                                    "protocol_error")
-        return result
+        return dataclasses.replace(result, harness=False) if result.harness else result  # only confirm.py says so

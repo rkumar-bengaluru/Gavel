@@ -142,6 +142,9 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         # A replay without executor= gets a clock that refuses: it never settles on MonotonicClock (C12).
         self.executor = executor if executor is not None else InProcessChangeExecutor(
             self.registry, clock=ReplayNeedsRecordedClock() if run_mode == "replay" else None)
+        # One executor per run (C10): a LedgerGate over another executor's (empty) ledger would fail open.
+        if any(getattr(i, "executor", self.executor) is not self.executor for i in self.interceptors):
+            raise ValueError("an interceptor holds another executor: pass the Pipeline the same executor=")
         self.executor.bind(ExecutorPorts(
             read=self._probe_read, act=self._harness_action, append=self.append, put_blob=self.log.blobs.put_json,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,
@@ -183,6 +186,15 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
     async def _harness_action(self, call: ToolCall) -> tuple[TransportResult, int]:
         raise NotImplementedError("harness actions (rollback) land in M3b Task 13b")
 
+    def final_report(self) -> dict:
+        """The ledger's verified / unverified / unknown lists for run.finished (6.9, B9); {} with no entry.
+        Never raises: an unreadable ledger is reported as such, never as an empty one."""
+        try:
+            ledger = self.executor.ledger
+            return {"ledger": ledger.report()} if len(ledger) else {}
+        except Exception as exc:  # noqa: BLE001 - the run is being sealed: say what failed, fail closed
+            return {"ledger": {"error": f"{type(exc).__name__}: {exc}"}}
+
     @property
     def replay_divergence(self) -> ReplayDivergence | None:
         """Replay: the first transport call the recording could not serve (replay_exact raises it)."""
@@ -221,16 +233,28 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         changed since this batch was gated (checked here, after every wrap's own I/O: tool_list_changed)."""
 
         async def dispatch(c: InterceptContext) -> ToolOutcome:
-            if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
-                # list_changed heard after this batch was gated: never send a call gated on the old list
-                await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name, call.id)
-                raise DispatchRefused(REFUSAL_REASON)
             final = c.tool or call  # a transform or a human edit may have changed it since the batch floor
-            if (refusal := floor_refusal(final, self.registry)) is not None:
-                await self._append_deny("pipeline_floor@1", refusal[0], final.args_hash, ctx, final.name, call.id)
-                raise DispatchRefused(refusal[0])
-            # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
-            tr, seq = await self._dispatcher.call(ticket, final, token, step_id=ctx.step_id)
+            timeout_s = next((s.call_timeout_s for s in self.servers if s.name == final.server), None)
+
+            async def send(hook: Any) -> tuple[TransportResult, int]:
+                # The re-checks run inside send, so a refusal here cancels the executor's entry (C8).
+                if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
+                    # list_changed heard after this batch was gated: never send a call gated on the old list
+                    await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name, call.id)
+                    raise DispatchRefused(REFUSAL_REASON)
+                if (refusal := floor_refusal(final, self.registry)) is not None:
+                    await self._append_deny("pipeline_floor@1", refusal[0], final.args_hash, ctx, final.name, call.id)
+                    raise DispatchRefused(refusal[0])
+                # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
+                return await self._dispatcher.call(ticket, final, token, step_id=ctx.step_id, ledger=hook,
+                                                   timeout_s=timeout_s)
+
+            if call.manifest.risk == "read" and final.manifest.risk == "read":
+                tr, seq = await send(None)  # reads go straight to the Dispatcher, with no ledger
+            else:  # the executor opens the call's ledger entry and hands its hook to the Dispatcher (6.8)
+                d = await self.executor.dispatch(final, token, self.executor.snapshot_for(ctx.step_id, call.id),
+                                                 send, step_id=ctx.step_id)
+                tr, seq = d.transport, d.dispatched_seq
             self._produced[(ctx.step_id, call.id)] = (seq, tr)  # only this outcome counts as dispatched
             return ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq)
 

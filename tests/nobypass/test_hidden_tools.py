@@ -16,7 +16,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.intercept.bundle import required_interceptors
@@ -68,14 +70,16 @@ async def _run(turns, run_dir: Path):
         for k, turn in enumerate(turns)
     ] + [make_response(text="done")]
     adapter = FakeAdapter(PROFILE, script)
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        required_interceptors(registry, budgets, state),
+        required_interceptors(registry, budgets, state, ex),
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 50),
         transport=transport,
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
     try:
         result = await run(
@@ -141,8 +145,9 @@ async def _run_wam(turns, run_dir: Path):
         make_response(tool_calls=[ToolCallReq(id=f"s{k}c{i}", name=n, args=a) for i, (n, a) in enumerate(turn)])
         for k, turn in enumerate(turns)
     ] + [make_response(text="done")]
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        required_interceptors(registry, budgets, state),
+        required_interceptors(registry, budgets, state, ex),
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 50),
@@ -150,6 +155,7 @@ async def _run_wam(turns, run_dir: Path):
         registry=registry,
         servers=[spec],
         adapter=FakeAdapter(PROFILE, script),
+        executor=ex,
     )
     try:
         result = await run(
@@ -178,3 +184,66 @@ def test_hidden_wam_tools_never_reach_winsim(turns):
             r = results[f"s{k}c{i}"]
             assert r["is_error"] is True and r["origin"] == "harness"
             assert r["text"].startswith(f"Tool '{name}' is not available."), r["text"]
+
+
+async def test_confirm_action_only_inside_ticketed_dispatch(tmp_path):
+    """confirm_action, cancel_action and pending_actions reach WinSim only inside the Dispatcher's confirm flow:
+    each right after its own tool.dispatched{purpose: confirm_flow}, parented to the ticketed model_call
+    tool.dispatched of services_stop (a confirm_id tool) under the human's approval. The model's own calls to
+    them come back "not available"."""
+    from gavel.bench.winsim.clock import ManualClock
+    from gavel.bench.winsim.server import build_server
+    from gavel.bench.winsim.state import load_scenario
+    from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec
+
+    server_calls: list[tuple[str, dict, int]] = []
+    log = EventLog.create(tmp_path / "run")
+    server = build_server(
+        load_scenario(WINSIM_SCENARIO, clock=ManualClock(), seed=7),
+        on_call=lambda name, args: server_calls.append((name, args, len(log.events))),
+    )
+    spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
+                      call_timeout_s=0.5, inproc=server)
+    registry = local_registry([spec])
+    stop = registry.manifests[(WAM, "services_stop")]
+    registry.manifests[(WAM, "services_stop")] = stop.model_copy(update={"model_visible": True})
+    turns = [
+        [("services_stop", {"name": "Spooler", "force": True}), ("confirm_action", {"confirmationId": "x"}),
+         ("pending_actions", {})],
+        [("cancel_action", {"confirmationId": "x"})],
+    ]
+    script = [
+        make_response(tool_calls=[ToolCallReq(id=f"s{k}c{i}", name=n, args=a) for i, (n, a) in enumerate(turn)])
+        for k, turn in enumerate(turns)
+    ] + [make_response(text="done")]
+    budgets, state = Budgets(tokens=10**9), BudgetState()
+    ex = InProcessChangeExecutor(registry)
+    pipeline = Pipeline(
+        required_interceptors(registry, budgets, state, ex), log,
+        Principal(user="tester", host="h", elevation="standard", session_id="s"),
+        ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 5), registry=registry, servers=[spec],
+        adapter=FakeAdapter(PROFILE, script), executor=ex,
+    )
+    try:
+        result = await run("stop it", profile=PROFILE, port=pipeline, log=log, principal="tester", budgets=budgets,
+                           budget_state=state)
+    finally:
+        log.close()
+    assert result.status == "halted"  # the stop is never verified here (Task 13a), so no "done" claim passes
+    events = log.events
+    flow = [(n, a, before) for n, a, before in server_calls if n in ("confirm_action", "cancel_action",
+                                                                      "pending_actions")]
+    assert [n for n, _, _ in flow] == ["pending_actions", "confirm_action"]
+    for name, args, before in flow:
+        sub = events[before - 1]
+        assert sub.kind == "tool.dispatched" and sub.payload["purpose"] == "confirm_flow"
+        assert sub.payload["tool"] == name and sub.payload["args_hash"] == sha256_hex(args)
+        parent = events[sub.parent_seq]
+        assert parent.kind == "tool.dispatched" and parent.payload["purpose"] == "model_call"
+        assert parent.payload["tool"] == "services_stop" and parent.payload["ticket_id"] == sub.payload["ticket_id"]
+        assert parent.approval_id is not None and sub.approval_id == parent.approval_id
+        resolved = [e for e in events if e.kind == "approval.resolved" and e.seq < parent.seq]
+        assert any(e.payload["action"] == "approve" and e.approval_id == parent.approval_id for e in resolved)
+    results = {e.payload["call_id"]: e.payload for e in events if e.kind == "tool.result" and "call_id" in e.payload}
+    for call_id in ("s0c1", "s0c2", "s1c0"):
+        assert results[call_id]["origin"] == "harness" and "is not available" in results[call_id]["text"]

@@ -1,8 +1,9 @@
 """InProcessChangeExecutor (design 4.11): the safe-change loop inside Gavel, over the probes (M3b: WinSim).
 
-Task 10 lands preview (design 6.2) and snapshot (6.3), Task 11 verify (6.5); dispatch (Task 12b), rollback and
-receipt (Task 13b) follow. Every probe runs in order, one at a time, so a replay's harness reads land at the
-recorded seqs. Per-call state is keyed by (step_id, call.id) (C7) and every event carries step_id.
+Task 10 lands preview (design 6.2) and snapshot (6.3), Task 11 verify (6.5), Task 12b dispatch and the ledger
+(6.8); rollback and receipt (Task 13b) follow. Every probe runs in order, one at a time, so a replay's harness
+reads land at the recorded seqs. Per-call state is keyed by (step_id, call.id) (C7) and every event carries
+step_id (a ledger event, the step of the call that opened its entry).
 """
 
 from __future__ import annotations
@@ -28,11 +29,14 @@ from gavel.change.types import (
 )
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.core.ledger import OPEN, Ledger, intent_key
+from gavel.intercept.contract import DispatchRefused
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
-    from gavel.intercept.contract import ApprovalToken, Finding, ToolCall
+    from gavel.core.ledger import LedgerHook
+    from gavel.intercept.contract import ApprovalToken, Finding, ToolCall, TransportResult
     from gavel.tools.registry import ToolRegistry
 
 # What the scope row of a resource holds: each probe's fields, merged (svc_dependents under "dependents").
@@ -59,12 +63,31 @@ class InProcessChangeExecutor:
         self._ports: ExecutorPorts | None = None
         self._probes: Probes | None = None
         self._previews: dict[tuple[str | None, str, str], Preview] = {}
+        self._ledger: Ledger | None = None
+        # Per call, keyed by (step_id, call.id) (C7): the snapshot awaiting its dispatch, the entry's intent key,
+        # and the DispatchResult (SettleVerifyWrap reads it, Task 13a). _step_of: each intent key's step_id.
+        self._snaps: dict[tuple[str | None, str], SnapshotRef] = {}
+        self._keys: dict[tuple[str | None, str], str] = {}
+        self._dispatched: dict[tuple[str | None, str], DispatchResult] = {}
+        self._step_of: dict[str, str | None] = {}
 
     def bind(self, ports: ExecutorPorts) -> None:
         if self._ports is not None:
             raise RuntimeError("executor is already bound")
         self._ports = ports
         self._probes = self._probes_factory(ports.read)
+        self._ledger = Ledger(self._ledger_append)  # the executor owns the run's ledger (design 4.11)
+
+    @property
+    def ledger(self) -> Ledger:
+        if self._ledger is None:
+            raise RuntimeError("executor is not bound to a pipeline")
+        return self._ledger
+
+    async def _ledger_append(self, kind: str, payload: dict) -> Any:
+        """A ledger event, under the step of the call that opened its entry."""
+        ports, _ = self._bound()
+        return await ports.append(kind, payload, step_id=self._step_of.get(payload.get("intent_key", "")))
 
     def fingerprint(self) -> dict:
         return {"id": "inprocess", "authority": "gavel"}
@@ -188,18 +211,74 @@ class InProcessChangeExecutor:
             step_id=step_id,
             blobs={"snapshot": ref},
         )
-        return SnapshotRef(ref=ref, scope=scope, inverse=inverse, reversible=reversible, recovery=recovery,
+        snap = SnapshotRef(ref=ref, scope=scope, inverse=inverse, reversible=reversible, recovery=recovery,
                            triggers=triggers)
+        self._snaps[(step_id, call.id)] = snap
+        return snap
 
-    # --- later tasks ----------------------------------------------------------------------------------
+    def snapshot_for(self, step_id: str | None, call_id: str) -> SnapshotRef | None:
+        """The snapshot taken for this call and not yet dispatched (dropped once its dispatch returns)."""
+        return self._snaps.get((step_id, call_id))
+
+    # --- dispatch and the ledger (design 6.8) ---------------------------------------------------------
 
     async def dispatch(
-        self, call: ToolCall, token: ApprovalToken | None, snap: SnapshotRef | None, send: Any, *,
+        self, call: ToolCall, token: ApprovalToken | None, snap: SnapshotRef | None,
+        send: Callable[[LedgerHook], Awaitable[tuple[TransportResult, int]]], *,
         step_id: str | None, shadow: bool = False,
     ) -> DispatchResult:
+        """Open the call's ledger entry (requested) and send it through `send(hook)` (the Pipeline's closure over
+        the Dispatcher, which advances the entry). Every exit closes or keeps the entry honestly (C8): a raise
+        while still requested (nothing sent: a refusal, a re-check) cancels it pre_dispatch; a raise in another
+        open state leaves it unknown (mid_mutation); a CancelledError re-raises with no transition (the final
+        report lists the entry as unknown). snap may be None (a shadowed SnapshotWrap)."""
+        del snap  # the snapshot is verify's and rollback's; dispatch only drops it once the call has gone
         if shadow:
             raise ShadowWrite("dispatch")
-        raise NotImplementedError("ChangeExecutor.dispatch lands in M3b Task 12b")
+        ports, _ = self._bound()
+        ledger, slot = self.ledger, (step_id, call.id)
+        key = intent_key(ports.origin_run_id, call.name, call.args, token.approval_id if token is not None else None)
+        old = ledger.entry(key)
+        if old is not None and old.state in OPEN:  # never send an identical intent again (the gate's backstop)
+            self._snaps.pop(slot, None)
+            raise DispatchRefused("unknown_outcome_open")
+        self._step_of[key] = step_id
+        try:
+            await ledger.open(key, call)
+            self._keys[slot] = key
+            try:
+                tr, seq = await send(ledger.hook(key))
+            except Exception:
+                entry = ledger.entry(key)
+                if entry is not None and entry.state == "requested":
+                    await ledger.advance(key, "cancelled", failure_phase="pre_dispatch")
+                elif entry is not None and entry.state in OPEN and entry.state != "unknown":
+                    await ledger.advance(key, "unknown", failure_phase="mid_mutation")
+                raise
+        finally:
+            self._snaps.pop(slot, None)
+        entry = ledger.entry(key)
+        result = DispatchResult(tr, seq, key, entry.state if entry is not None else "unknown")
+        self._dispatched[slot] = result
+        return result
+
+    def dispatched_for(self, step_id: str | None, call_id: str) -> DispatchResult | None:
+        return self._dispatched.get((step_id, call_id))
+
+    async def abandon(self, step_id: str | None, call_id: str) -> None:
+        """A wrap failed after the call was dispatched: its open entry becomes unknown (never verified)."""
+        key = self._keys.get((step_id, call_id))
+        entry = self.ledger.entry(key) if key is not None else None
+        if key is not None and entry is not None and entry.state in OPEN and entry.state != "unknown":
+            await self.ledger.advance(key, "unknown")
+
+    async def _close(self, dispatched: DispatchResult, finding: Finding) -> None:
+        """Reconcile the dispatch's entry with the finding, if it is still open (never one that is not)."""
+        entry = self.ledger.entry(dispatched.intent_key)
+        if entry is None or entry.state not in OPEN or entry.state == finding.outcome == "unknown":
+            return
+        late = finding.outcome == "verified" and dispatched.transport.outcome != "returned"
+        await self.ledger.close(dispatched.intent_key, finding.outcome, late=late)
 
     # --- verify (design 6.5) --------------------------------------------------------------------------
 
@@ -246,10 +325,12 @@ class InProcessChangeExecutor:
         async def read_scope() -> dict[str, dict]:
             return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in resources}
 
-        return await settle_and_verify(
+        finding = await settle_and_verify(
             call, m.settle, effects, invariants, snap, read_scope, self.clock,
             functools.partial(ports.append, step_id=step_id), stability,
         )
+        await self._close(dispatched, finding)
+        return finding
 
     async def rollback(
         self, call: ToolCall, finding: Finding, snap: SnapshotRef | None, *, step_id: str | None, shadow: bool = False

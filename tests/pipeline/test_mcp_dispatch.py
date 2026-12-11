@@ -14,6 +14,7 @@ import pytest
 import yaml
 from conftest import ScriptedApprovalPort, _alive, _descendants, _direct_children
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.intercept.bundle import required_interceptors
@@ -65,9 +66,11 @@ async def _registry_with(spec: ServerSpec) -> ToolRegistry:
 
 def _pipeline(tmp_path: Path, spec: ServerSpec, registry: ToolRegistry) -> Pipeline:
     log = EventLog.create(tmp_path / "run")
+    ex = InProcessChangeExecutor(registry)
     return Pipeline(
-        required_interceptors(registry, Budgets(tokens=100_000), BudgetState()), log, PRINCIPAL, ScriptedApprovalPort([]),
+        required_interceptors(registry, Budgets(tokens=100_000), BudgetState(), ex), log, PRINCIPAL, ScriptedApprovalPort([]),
         tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=registry, servers=[spec],
+        executor=ex,
     )
 
 
@@ -234,10 +237,12 @@ async def _unrouted_call(tmp_path: Path, servers: list[ServerSpec]):
     reg = ToolRegistry({(SERVER, "word_count"): m}, pins_from_definitions([d]))
     reg.set_definitions(SERVER, [d], impl="winsim")  # e.g. pinned definitions, but no server launched
     log = EventLog.create(tmp_path / "run")
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=100_000), BudgetState()), log, PRINCIPAL,
+        required_interceptors(reg, Budgets(tokens=100_000), BudgetState(), ex), log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={"word_count": lambda a: ran.append(a) or {"words": 0}}, registry=reg,
         servers=servers,
+        executor=ex,
     )
     (r,) = await p.tool_batch([ToolCallReq(id="c1", name="word_count", args={"text": "a b"})], step_id="s1")
     return r, ran, log

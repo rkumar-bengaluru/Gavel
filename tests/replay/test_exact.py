@@ -6,6 +6,7 @@ import dataclasses
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
@@ -27,14 +28,16 @@ def record(run_dir, final=None, budgets=None, status="completed"):
     budgets = budgets or Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = local_registry()
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        required_interceptors(registry, budgets, state),
+        required_interceptors(registry, budgets, state, ex),
         log,
         Principal(user="user:t", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
     result = asyncio.run(
         run(
@@ -334,14 +337,16 @@ def test_shadow_wrap_run_replays_equal(tmp_path):
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = local_registry()
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), _ShadowPassWrap()],
+        [*required_interceptors(registry, budgets, state, ex), _ShadowPassWrap()],
         log,
         Principal(user="user:t", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
     asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
                     extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
@@ -406,8 +411,9 @@ def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pip
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = registry if registry is not None else local_registry()
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), *interceptors],
+        [*required_interceptors(registry, budgets, state, ex), *interceptors],
         log,
         Principal(user="user:t", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort(list(approvals)),
@@ -415,11 +421,16 @@ def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pip
         registry=registry,
         adapter=adapter,
         **pipeline_kw,
+        executor=ex,
     )
     result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
                              extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
     log.close()
-    assert result.status == "completed"
+    ran = any(e.kind == "tool.dispatched" for e in log.events)
+    if registry.manifest(("toy", "word_count")).risk == "read" or not ran:
+        assert result.status == "completed"
+    else:  # a mutating call is never verified before Task 13a: its open ledger entry stops "done" (Task 12b)
+        assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
     return log
 
 

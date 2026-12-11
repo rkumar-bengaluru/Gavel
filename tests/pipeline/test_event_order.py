@@ -8,6 +8,7 @@ import asyncio
 
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events
@@ -99,9 +100,11 @@ def _record(run_dir, calls, transport, interceptors=()):
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = local_registry()
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), *interceptors], log, PRINCIPAL, ScriptedApprovalPort([]),
+        [*required_interceptors(registry, budgets, state, ex), *interceptors], log, PRINCIPAL, ScriptedApprovalPort([]),
         transport=transport, registry=registry, adapter=adapter,
+        executor=ex,
     )
     result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
                              extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
@@ -150,8 +153,9 @@ def test_tool_dispatched_never_buffered(tmp_path):
     t = OrderedTransport(2, [1, 0], check)
     registry = local_registry()
     budgets, state = Budgets(tokens=10**6), BudgetState()
-    pipeline = Pipeline([*required_interceptors(registry, budgets, state), _shadow()], log, PRINCIPAL,
-                        ScriptedApprovalPort([]), transport=t, registry=registry)
+    ex = InProcessChangeExecutor(registry)
+    pipeline = Pipeline([*required_interceptors(registry, budgets, state, ex), _shadow()], log, PRINCIPAL,
+                        ScriptedApprovalPort([]), transport=t, registry=registry, executor=ex)
     results = asyncio.run(pipeline.tool_batch(_calls(2), step_id="step-1"))
     assert [r.origin for r in results] == ["dispatched", "dispatched"]
     assert len(seen) == 2
@@ -165,8 +169,9 @@ def test_sequential_batch_unbuffered(tmp_path):
     t = _SeqTransport()
     registry = local_registry()
     budgets, state = Budgets(tokens=10**6), BudgetState()
-    pipeline = Pipeline([*required_interceptors(registry, budgets, state), _shadow()], log, PRINCIPAL,
-                        ScriptedApprovalPort([]), transport=t, registry=registry)
+    ex = InProcessChangeExecutor(registry)
+    pipeline = Pipeline([*required_interceptors(registry, budgets, state, ex), _shadow()], log, PRINCIPAL,
+                        ScriptedApprovalPort([]), transport=t, registry=registry, executor=ex)
     bad = ToolCallReq(id="c0", name="word_count", args=None, raw_args="{", parse_error="bad json")
     results = asyncio.run(pipeline.tool_batch([bad, *_calls(2)], step_id="step-1"))
     assert [r.call_id for r in results] == ["c0", "c1", "c2"]
@@ -217,8 +222,9 @@ def test_list_changed_during_wrap_io_refused(tmp_path):
         await asyncio.sleep(0)
         return await call_next(ctx)
 
-    pipeline = Pipeline([*required_interceptors(registry, budgets, state), _Wrap("io", marks_then_continues)],
-                        log, PRINCIPAL, ScriptedApprovalPort([]), transport=t, registry=registry)
+    ex = InProcessChangeExecutor(registry)
+    pipeline = Pipeline([*required_interceptors(registry, budgets, state, ex), _Wrap("io", marks_then_continues)],
+                        log, PRINCIPAL, ScriptedApprovalPort([]), transport=t, registry=registry, executor=ex)
     box["p"] = pipeline
     [res] = asyncio.run(pipeline.tool_batch(_calls(1), step_id="step-1"))
     assert t.buffers == []  # nothing sent

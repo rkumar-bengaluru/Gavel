@@ -2,6 +2,7 @@
 import pytest
 from conftest import RecordingTransport
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -124,7 +125,8 @@ def test_specs_strip_dollar_schema_but_pin_keeps_it():
 
 def test_gates_share_registry():
     reg = build([man("t")], [defn("t")])
-    ics = required_interceptors(reg, Budgets(tokens=10**9), BudgetState())
+    ex = InProcessChangeExecutor(reg)
+    ics = required_interceptors(reg, Budgets(tokens=10**9), BudgetState(), ex)
     gates = {i.id: i for i in ics}
     for gid in ("manifest_gate", "tool_pin", "arg_validate", "approval_gate"):
         assert gates[gid].registry is reg
@@ -137,8 +139,9 @@ def test_gates_share_registry():
 def test_pipeline_holds_the_same_registry_as_the_gates(tmp_path):
     reg = build([man("t")], [defn("t")])
     log = EventLog.create(tmp_path / "run")
-    ics = required_interceptors(reg, Budgets(tokens=10**9), BudgetState())
-    p = Pipeline(ics, log, PRINCIPAL, None, registry=reg)
+    ex = InProcessChangeExecutor(reg)
+    ics = required_interceptors(reg, Budgets(tokens=10**9), BudgetState(), ex)
+    p = Pipeline(ics, log, PRINCIPAL, None, registry=reg, executor=ex)
     assert p.registry is reg and next(i for i in p.interceptors if i.id == "manifest_gate").registry is p.registry
     assert p.specs == tuple(reg.specs())
 
@@ -148,8 +151,9 @@ async def test_arg_validate_coerces_number_strings(tmp_path):
     reg = build([man("t")], [defn("t", schema=schema)])
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
-                 registry=reg, transport=t)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState(), ex), log, PRINCIPAL, None,
+                 registry=reg, transport=t, executor=ex)
     await p.tool_batch([ToolCallReq(id="a", name="t", args={"x": "2.5"})], step_id="st")
     assert t.calls == [("s", "t", {"x": 2.5})]
     [ev] = [e.payload for e in log.events if e.kind == "args.transformed"]
@@ -164,8 +168,9 @@ async def test_unsafe_or_malformed_number_strings_are_not_coerced(tmp_path, valu
     reg = build([man("t")], [defn("t", schema=schema)])
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
-                 registry=reg, transport=t)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState(), ex), log, PRINCIPAL, None,
+                 registry=reg, transport=t, executor=ex)
     for arg in ("x", "n"):
         [res] = await p.tool_batch([ToolCallReq(id=f"a{arg}", name="t", args={arg: value})], step_id="st")
         assert res.is_error
@@ -229,8 +234,9 @@ async def test_changed_visible_tool_denied_by_floor(tmp_path):
     reg.set_definitions("s", [defn("t", desc="rug pulled")], impl="local")
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
-                 registry=reg, transport=t)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState(), ex), log, PRINCIPAL, None,
+                 registry=reg, transport=t, executor=ex)
     [res] = await p.tool_batch([ToolCallReq(id="a", name="t", args={})], step_id="st")
     assert t.calls == [] and res.is_error
     denies = [e.payload for e in log.events if e.kind == "decision.made" and e.payload["verdict"] == "Deny"]
@@ -291,8 +297,9 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
 async def test_duplicate_visible_name_refused_at_startup(tmp_path):
     reg = build([man("x", "a"), man("x", "b")], [defn("x", "a"), defn("x", "b")])
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
-                 registry=reg)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState(), ex), log, PRINCIPAL, None,
+                 registry=reg, executor=ex)
     with pytest.raises(DuplicateVisibleTool):
         await p.agent_startup()
     last = log.events[-1]

@@ -18,6 +18,7 @@ from conftest import (
 )
 from test_mcp_dispatch import _alive, _descendants
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -262,7 +263,8 @@ def _spec(**kw) -> ServerSpec:
 
 def test_wam_config_gate_required_when_wam_configured(tmp_path):
     reg = local_registry()
-    base = required_interceptors(reg, Budgets(tokens=10), BudgetState())
+    ex = InProcessChangeExecutor(reg)
+    base = required_interceptors(reg, Budgets(tokens=10), BudgetState(), ex)
     assert "wam_config" in {i.id for i in base} and any(isinstance(i, WamConfigGate) for i in base)
     without = [i for i in base if i.id != "wam_config"]
     check_bundle(without, "live")  # no WAM server configured: not required
@@ -281,9 +283,10 @@ def test_wam_config_gate_required_when_wam_configured(tmp_path):
 async def test_pipeline_refuses_start_without_wam_config_gate(tmp_path):
     spec = _spec()
     reg = await _registry(spec)
-    ics = [i for i in required_interceptors(reg, Budgets(tokens=10**6), BudgetState()) if i.id != "wam_config"]
+    ex = InProcessChangeExecutor(reg)
+    ics = [i for i in required_interceptors(reg, Budgets(tokens=10**6), BudgetState(), ex) if i.id != "wam_config"]
     log = EventLog.create(tmp_path / "run")
-    p = Pipeline(ics, log, PRINCIPAL, ScriptedApprovalPort([]), registry=reg, servers=[spec])
+    p = Pipeline(ics, log, PRINCIPAL, ScriptedApprovalPort([]), registry=reg, servers=[spec], executor=ex)
     try:
         with pytest.raises(BundleMissing):
             await asyncio.wait_for(p.agent_startup(), NO_HANG_S)
@@ -310,10 +313,12 @@ async def _loop(tmp_path: Path, spec: ServerSpec, script: list, registry: ToolRe
     state = BudgetState()
     log = EventLog.create(tmp_path / "run")
     adapter = FakeAdapter(profile, script)
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        [*extra, *required_interceptors(reg, Budgets(tokens=profile.token_budget), state)], log, PRINCIPAL,
+        [*extra, *required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex)], log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=adapter,
+        executor=ex,
     )
     result = await asyncio.wait_for(
         run("count", profile=profile, port=p, log=log, principal="u", budget_state=state), NO_HANG_S

@@ -5,6 +5,7 @@ from __future__ import annotations
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response, registry_of
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.core.loop import run
@@ -147,8 +148,9 @@ async def test_transport_field_reaches_tool_result_payload(tmp_path):
         adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), make_response("done")])
         registry = registry_of(MANIFESTS)
         budgets = Budgets(tokens=profile.token_budget)
-        p = Pipeline([*required_interceptors(registry, budgets, BudgetState()), *wraps], log, PRINCIPAL, ScriptedApprovalPort([]), clock=lambda: 1000.0,
-                     transport=Transport(), registry=registry, adapter=adapter)
+        ex = InProcessChangeExecutor(registry)
+        p = Pipeline([*required_interceptors(registry, budgets, BudgetState(), ex), *wraps], log, PRINCIPAL, ScriptedApprovalPort([]), clock=lambda: 1000.0,
+                     transport=Transport(), registry=registry, adapter=adapter, executor=ex)
         await run("t", profile=profile, port=p, log=log, principal="u")
         [res] = of_kind(log, "tool.result")
         assert ("transport" in res.payload) is expect

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     from gavel.core.events import Event
+    from gavel.core.ledger import Ledger
     from gavel.intercept.contract import ApprovalToken, Finding, ToolCall, TransportResult
     from gavel.tools.manifest import ToolKey
 
@@ -175,10 +176,21 @@ class ChangeExecutor(Protocol):
         self, call: ToolCall, preview: Preview | None, *, step_id: str | None, shadow: bool = False
     ) -> SnapshotRef: ...
 
+    @property
+    def ledger(self) -> Ledger:
+        """The run's unknown-outcome ledger (design 6.8), created at bind."""
+        ...
+
+    def snapshot_for(self, step_id: str | None, call_id: str) -> SnapshotRef | None: ...
+
     async def dispatch(
         self, call: ToolCall, token: ApprovalToken | None, snap: SnapshotRef | None, send: Any, *,
         step_id: str | None, shadow: bool = False,
     ) -> DispatchResult: ...
+
+    def dispatched_for(self, step_id: str | None, call_id: str) -> DispatchResult | None: ...
+
+    async def abandon(self, step_id: str | None, call_id: str) -> None: ...
 
     async def verify(
         self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None

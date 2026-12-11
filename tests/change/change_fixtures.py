@@ -56,7 +56,7 @@ async def live(tmp_path: Path, name: str = "live") -> Live:
     log = EventLog.create(tmp_path / name)
     executor = InProcessChangeExecutor(registry, clock=clock)
     pipeline = Pipeline(
-        required_interceptors(registry, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
+        required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), executor), log, PRINCIPAL, None,
         registry=registry, servers=[spec], executor=executor,
     )
     await _start(pipeline)
@@ -68,7 +68,7 @@ async def replay(tmp_path: Path, rec: Live, name: str = "replay") -> tuple[Pipel
     log = EventLog.create(tmp_path / name)
     executor = ReplayChangeExecutor(registry, rec.log.events)
     pipeline = Pipeline(
-        required_interceptors(registry, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None, "replay",
+        required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), executor), log, PRINCIPAL, None, "replay",
         registry=registry, servers=[rec.spec], recorded=rec.log.events, recorded_blobs=rec.log.blobs,
         executor=executor,
     )

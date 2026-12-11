@@ -50,7 +50,8 @@ def render(
                     provider_blocks=blocks,
                 )
             )
-        elif e.kind == "tool.result" and p.get("purpose") != "harness_read":  # the harness's own reads
+        # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
+        elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             messages.append(
                 Message(role="tool", text=p["text"], tool_call_id=p["call_id"], is_error=p["is_error"])
             )

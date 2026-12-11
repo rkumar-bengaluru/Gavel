@@ -1,12 +1,14 @@
 import pytest
 from conftest import registry_of
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
+from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
 from gavel.intercept.builtin.tool_pin import ToolPin
 from gavel.intercept.bundle import REQUIRED_BUNDLE, BundleMissing, check_bundle
@@ -53,7 +55,8 @@ def ctx_for(name, args, manifest=M_READ, hook=Hook.PRE_TOOL_CALL):
     )
 
 
-def all_five():
+def all_five(executor=None):
+    """The required bundle by hand (five M2 gates and, since M3b Task 12b, LedgerGate over `executor`)."""
     reg = registry_of([M_READ], [WORD_COUNT])
     return [
         ManifestGate(reg),
@@ -61,6 +64,7 @@ def all_five():
         ArgValidate(reg),
         ApprovalGate(reg),
         BudgetGate(Budgets(tokens=100), BudgetState()),
+        LedgerGate(executor if executor is not None else InProcessChangeExecutor(reg)),
     ]
 
 
@@ -134,8 +138,9 @@ def test_builtin_attributes():
 
 async def test_missing_bundle_refuses_to_start(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    items = [g for g in all_five() if g.id != "tool_pin"]
-    p = Pipeline(items, log, PRINCIPAL, None)
+    ex = InProcessChangeExecutor(ToolRegistry({}, {}))
+    items = [g for g in all_five(ex) if g.id != "tool_pin"]
+    p = Pipeline(items, log, PRINCIPAL, None, executor=ex)
     with pytest.raises(BundleMissing) as ei:
         await p.agent_startup()
     assert ei.value.missing == ["tool_pin"]
@@ -147,7 +152,8 @@ async def test_missing_bundle_refuses_to_start(tmp_path):
 
 async def test_full_bundle_starts(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    await Pipeline(all_five(), log, PRINCIPAL, None).agent_startup()
+    ex = InProcessChangeExecutor(ToolRegistry({}, {}))
+    await Pipeline(all_five(ex), log, PRINCIPAL, None, executor=ex).agent_startup()
     assert log.last is None or log.last.kind != "run.finished"
 
 

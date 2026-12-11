@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.events import EventLog
 from gavel.intercept.contract import (
     Allow,
@@ -329,10 +330,12 @@ async def test_mid_run_tools_listed_reaches_observers(tmp_path):
         async def on_event(self, event):
             seen.append((event.kind, event.step_id))
 
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        [*required_interceptors(reg, Budgets(tokens=profile.token_budget), state), Rec("rec")], log, PRINCIPAL,
+        [*required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), Rec("rec")], log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=FakeAdapter(profile, script),
+        executor=ex,
     )
     try:
         await asyncio.wait_for(run("services", profile=profile, port=p, log=log, principal="u", budget_state=state), 30)

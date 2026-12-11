@@ -116,6 +116,14 @@ class Ledger:
             raise LedgerError(f"no ledger entry for intent {key}")
         return entry
 
+    def entry(self, key: str) -> LedgerEntry | None:
+        """The latest entry of `key`, if any (read-only use: change it only through advance and close)."""
+        return self._by_key.get(key)
+
+    def __len__(self) -> int:
+        """How many entries were ever opened (cancelled and expired ones included)."""
+        return len(self._entries)
+
     def hook(self, key: str) -> LedgerHook:
         """A LedgerHook bound to the entry of `key` (what Dispatcher.call is given)."""
         self._get(key)

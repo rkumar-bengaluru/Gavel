@@ -16,6 +16,7 @@ from gavel.bench.winsim.faults import FAULTS, FaultPlan, FaultSpec
 from gavel.bench.winsim.server import build_server
 from gavel.bench.winsim.state import load_scenario
 from gavel.bench.winsim.wam_text import dump
+from gavel.change.executor import InProcessChangeExecutor
 
 TIMEOUT_S = 0.5  # the only real waits allowed: transport timeouts of at most 0.5 s
 REQUEST_TIMEOUT = -32001
@@ -293,11 +294,13 @@ async def _record(run_dir, spec):
     reg = local_registry([spec])
     state = BudgetState()
     log = EventLog.create(run_dir, run_dir.name)
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log,
+        required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log,
         Principal(user="u", host="h", elevation="standard", session_id="s1"), ScriptedApprovalPort([]),
         tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=FakeAdapter(profile, [make_response("done")]),
+        executor=ex,
     )
     try:
         result = await asyncio.wait_for(

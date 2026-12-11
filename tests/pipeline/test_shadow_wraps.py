@@ -7,6 +7,7 @@ import json
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response, registry_of
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -309,7 +310,10 @@ async def test_wrong_result_type_is_invalid_result(tmp_path, profile):
 
     p, log, _ = make(tmp_path / "tool", [W("wrong", wrong)])
     res = await one_call(p)
-    assert (res.text, res.is_error) == ("error: host_error:invalid_result", True)
+    # The wrap failed after the call was dispatched: it is reported as ran, outcome unknown (Task 12b).
+    assert (res.text, res.is_error) == (
+        "error: host_error:invalid_result (the call was dispatched; its outcome is unknown)", True)
+    assert res.origin == "harness" and res.dispatched_seq is not None
     [d] = wrap_decisions(log)
     assert (d.payload["verdict"], d.payload["reason"], d.payload["effective"]) == (
         "Deny", "host_error:invalid_result", "Deny",
@@ -394,9 +398,11 @@ async def run_loop(path, profile, script, extra, adapter=None):
     adapter = adapter or FakeAdapter(profile, script)
     budgets, state = Budgets(tokens=10**9), BudgetState()
     registry = registry_of(MANIFESTS)
+    ex = InProcessChangeExecutor(registry)
     p = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),
+        [*required_interceptors(registry, budgets, state, ex), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),
         registry=registry, adapter=adapter,
+        executor=ex,
     )
     result = await run(
         "count", profile=profile, port=p, log=log, principal="u",

@@ -4,6 +4,7 @@ import pytest
 from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.intercept.bundle import required_interceptors
@@ -28,11 +29,12 @@ def req(tool, /, **args):
 
 def shadowed(reg, tmp_path, port=None, mode="bench"):
     log = EventLog.create(tmp_path / "run")
-    items = required_interceptors(reg, Budgets(tokens=1000), BudgetState())
+    ex = InProcessChangeExecutor(reg)
+    items = required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex)
     for i in items:
         i.mode = "shadow"
     t = RecordingTransport()
-    p = Pipeline(items, log, PRINCIPAL, port, mode, transport=t, registry=reg)
+    p = Pipeline(items, log, PRINCIPAL, port, mode, transport=t, registry=reg, executor=ex)
     return p, log, t
 
 
@@ -112,10 +114,11 @@ async def test_gate_transform_to_wildcard_refused_at_dispatch(tmp_path):
 async def test_human_edit_to_critical_refused_before_asking_again(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
-    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState()) if i.id == "approval_gate"]
+    ex = InProcessChangeExecutor(reg)
+    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex) if i.id == "approval_gate"]
     port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "lsass"})])
     t = RecordingTransport()
-    p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg)
+    p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg, executor=ex)
     [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
     assert t.calls == [] and len(port.cards) == 1  # asked once; the edit was not sent back to the human
     assert "protected system service" in res.text
@@ -125,11 +128,12 @@ async def test_human_edit_to_critical_refused_before_asking_again(tmp_path):
 async def test_human_edit_to_wildcard_refused_at_dispatch(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
-    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState())
+    ex = InProcessChangeExecutor(reg)
+    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex)
              if i.id in ("approval_gate",)]
     port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "*"})])
     t = RecordingTransport()
-    p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg)
+    p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg, executor=ex)
     [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
     assert t.calls == [] and "must name exactly one service" in res.text
     assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
