@@ -64,7 +64,7 @@ class Rig:
     """A live Pipeline (required bundle, the executor on the shared ManualClock) over an in-process WinSim."""
 
     def __init__(self, tmp_path, *, fault: str | None = None, decisions=None, extra=(), script=None,
-                 name: str = "run") -> None:
+                 name: str = "run", run_mode: str = "live", shadow_ledger: bool = False) -> None:
         self.clock = ManualClock()
         self.scenario = load_scenario(WINSIM_SCENARIO, clock=self.clock, seed=7)
         server = build_server(self.scenario, fault=FaultSpec(fault) if fault else None)
@@ -76,10 +76,13 @@ class Rig:
         self.budgets, self.state = Budgets(tokens=10**9), BudgetState()
         self.executor = InProcessChangeExecutor(self.registry, clock=self.clock)
         self.approvals = ScriptedApprovalPort([APPROVE] * 10 if decisions is None else decisions)
+        items = required_interceptors(self.registry, self.budgets, self.state, self.executor)
+        for i in items:
+            if shadow_ledger and i.id == "ledger":
+                i.mode = "shadow"
         self.pipeline = Pipeline(
-            [*required_interceptors(self.registry, self.budgets, self.state, self.executor), *extra], self.log,
-            PRINCIPAL, self.approvals, registry=self.registry, servers=[self.spec], executor=self.executor,
-            adapter=FakeAdapter(PROFILE, script or []),
+            [*items, *extra], self.log, PRINCIPAL, self.approvals, run_mode, registry=self.registry,
+            servers=[self.spec], executor=self.executor, adapter=FakeAdapter(PROFILE, script or []),
         )
 
     async def start(self) -> None:
@@ -658,3 +661,40 @@ async def test_same_batch_same_resource_refused(tmp_path):
     (deny,) = [d for d in _ledger_decisions(r.log, "gavel.wrap_tool")]
     assert (deny["reason"], deny["tool"], deny["call_id"]) == ("open_ledger_same_resource", "services_start", "c2")
     assert [e.payload["tool"] for e in r.events(kinds.LEDGER_OPENED)] == [STOP]
+
+
+# --- fix round 2: every open entry on the target counts; a shadowed gate's cross-step calls --------------------
+
+
+async def test_older_open_entry_does_not_hide_same_step_sibling(tmp_path):
+    """An earlier step left Spooler's stop open. This step's [services_start Spooler, services_stop Spooler] are
+    both escalated and approved by the gate; once the start is open, the stop's backstop must see that same-step
+    sibling, not only the oldest open entry on Spooler (from another step)."""
+    r = await _rig(tmp_path)
+    try:
+        await r.batch()  # step-1: the stop stays open (never verified here)
+        reqs = [ToolCallReq(id="c1", name="services_start", args={"name": "Spooler"}),
+                ToolCallReq(id="c2", name=STOP, args={"name": "Spooler"})]
+        start, stop = await r.pipeline.tool_batch(reqs, step_id="step-2")
+    finally:
+        await r.pipeline.aclose()
+    assert start.origin == "dispatched" and stop.text == "error: open_ledger_same_resource"
+    assert [e.payload["tool"] for e in r.model_dispatches()] == [STOP, "services_start"]
+    (deny,) = _ledger_decisions(r.log, "gavel.wrap_tool")
+    assert (deny["call_id"], deny["reason"]) == ("c2", "open_ledger_same_resource")
+    # step-1's stop, then step-2's start and stop (each escalated by the gate) were all approved
+    assert len(r.approvals.cards) == 3
+
+
+async def test_shadowed_gate_cross_step_without_token_refused(tmp_path):
+    """With LedgerGate shadowed (bench), nothing escalates a later step's call on a resource whose earlier change
+    is unconfirmed: the backstop refuses it when it carries no approval token, whatever the step."""
+    r = await _rig(tmp_path, run_mode="bench", shadow_ledger=True)
+    try:
+        await r.batch()  # step-1: approved (destructive), stays open
+        res = await r.batch({"name": "Spooler"}, call_id="c2", step="step-2", tool="services_start")
+    finally:
+        await r.pipeline.aclose()
+    assert res.text == "error: open_ledger_same_resource"
+    assert [e.payload["tool"] for e in r.model_dispatches()] == [STOP]
+    assert len(r.approvals.cards) == 1  # services_start (write) was never escalated: it has no token

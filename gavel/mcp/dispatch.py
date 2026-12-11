@@ -594,12 +594,12 @@ class Dispatcher:
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
-        if not confirm and ledger is not None:
-            await ledger.advance("dispatched")  # before the record: nothing awaits between record and send
+        if ledger is not None:  # from here on a failure is never pre_dispatch: the record and send may follow
+            if not confirm:
+                await ledger.advance("dispatched")  # before the record: nothing awaits between record and send
+            ledger.mark_sent()
         deadline = call_deadline_s(call.manifest, math.inf if timeout_s is None else timeout_s)
         sub_timeout = deadline if math.isfinite(deadline) else None
-        if ledger is not None:
-            ledger.mark_sent()  # from the first record on, a failure is never pre_dispatch (it may be on the wire)
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
         dispatched = await self._dispatched(
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,

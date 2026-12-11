@@ -240,7 +240,7 @@ class InProcessChangeExecutor:
         ledger, slot = self.ledger, (step_id, call.id)
         key = intent_key(ports.origin_run_id, call.name, call.args, token.approval_id if token is not None else None)
         try:
-            await self._backstop(call, key, step_id)
+            await self._backstop(call, key, step_id, approved=token is not None)
             self._step_of[key] = step_id
             await ledger.open(key, call)
             self._keys[slot] = key
@@ -261,19 +261,20 @@ class InProcessChangeExecutor:
         self._dispatched[slot] = result
         return result
 
-    async def _backstop(self, call: ToolCall, key: str, step_id: str | None) -> None:
+    async def _backstop(self, call: ToolCall, key: str, step_id: str | None, *, approved: bool) -> None:
         """LedgerGate's backstop, before anything is opened or sent, logged as a ledger@1 decision.made:
         - an identical intent still open is never sent again (unknown_outcome_open);
-        - another open entry on the same resource opened in this same step is a sibling of this batch, which
-          the gate could not see (a batch gates every call before it dispatches any; 9.5): refused
-          (open_ledger_same_resource). Across steps the gate saw it and escalated, so the human decided."""
+        - another open entry on the same resource is refused (open_ledger_same_resource) when any such entry
+          was opened in this same step (a sibling of this batch, which the gate could not see: a batch gates
+          every call before it dispatches any; 9.5), or when the call carries no approval. An enforcing gate
+          escalates every cross-step one, so only a call the human approved passes; a shadowed gate does not."""
         ports, _ = self._bound()
         old = self.ledger.entry(key)
         reason = "unknown_outcome_open" if old is not None and old.state in OPEN else None
         target = call.args.get("name")
         if reason is None and isinstance(target, str):
-            other = self.ledger.open_for_target(call.server, target)
-            if other is not None and self._step_of.get(other.intent_key) == step_id:
+            others = [e for e in self.ledger.open_on_target(call.server, target) if e.intent_key != key]
+            if others and (not approved or any(self._step_of.get(e.intent_key) == step_id for e in others)):
                 reason = "open_ledger_same_resource"
         if reason is None:
             return

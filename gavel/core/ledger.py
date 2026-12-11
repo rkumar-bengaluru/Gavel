@@ -209,6 +209,12 @@ class Ledger:
         return next((e for e in self._entries if e.state in OPEN and (e.server, e.tool, e.args_hash) ==
                      (server, tool, args_hash)), None)
 
+    def open_on_target(self, server: str, target: str) -> list[LedgerEntry]:
+        """Every open entry on the same resource (args["name"], case-insensitive), oldest first."""
+        want = target.casefold()
+        return [e for e in self._entries if e.state in OPEN and e.server == server and e.target is not None
+                and e.target.casefold() == want]
+
     def open_for_target(self, server: str, target: str) -> LedgerEntry | None:
         """An open entry on the same resource (args["name"], case-insensitive), if any."""
         want = target.casefold()
