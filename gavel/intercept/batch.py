@@ -78,6 +78,10 @@ def _from_outcome(
     else:  # a wrap may still answer with a bare raw_result
         shown = tr if tr is not None else result_text(outcome.raw_result)
         text, is_error = shown.text, shown.is_error
+    shown_outcome = tr.outcome if tr is not None else None
+    inner = produced[1] if produced is not None else None
+    # What the server answered, kept only when the model was shown something else (a wrap or a failure).
+    differs = inner is not None and (text, is_error, shown_outcome) != (inner.text, inner.is_error, inner.outcome)
     return ToolResult(
         call_id=call.id,
         name=call.name,
@@ -87,7 +91,8 @@ def _from_outcome(
         server=call.server if dispatched else None,
         dispatched_seq=outcome.dispatched_seq if seq_ok else None,
         approval_id=approval_id,  # the call ran under the token (dispatched or substituted)
-        transport_outcome=tr.outcome if tr is not None else None,
+        transport_outcome=shown_outcome,
+        transport={"text": inner.text, "is_error": inner.is_error, "outcome": inner.outcome} if differs else None,
     )
 
 
@@ -157,7 +162,8 @@ class BatchMixin:
         return dec.verdict, None, dec.call, False
 
     async def _append_deny(
-        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None
+        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None,
+        call_id: str,
     ) -> None:
         """decision.made for a Deny the harness itself makes (not a configured interceptor)."""
         await self.append(
@@ -172,6 +178,7 @@ class BatchMixin:
                 "effective": "Deny",
                 "args_hash": args_hash,
                 "tool": tool,
+                "call_id": call_id,
             },
             ctx=ctx,
         )
@@ -191,7 +198,7 @@ class BatchMixin:
             return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
         if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
             # list_changed heard after this batch was gated: never send it a call gated on the old list (fail closed)
-            await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name)
+            await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name, call.id)
             return _harness(call.id, call.name, f"error: {REFUSAL_REASON}")
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
         try:
@@ -216,18 +223,18 @@ class BatchMixin:
         seen: dict[tuple[str, str, str], int] = {}
         for n, req in enumerate(calls):
             if req.parse_error is not None:
-                await self._append_deny("parse@1", "parse_error", None, ctx, req.name)
+                await self._append_deny("parse@1", "parse_error", None, ctx, req.name, req.id)
                 results[n] = _harness(req.id, req.name, f"error: could not parse arguments: {req.parse_error}")
                 continue
             try:
                 call = ToolCall.from_req(req, self._manifest(req.name))
             except ValueError as exc:  # args that JCS cannot hash cannot be bound to a ticket
-                await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name)
+                await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name, req.id)
                 results[n] = _harness(req.id, req.name, f"error: invalid arguments: {exc}")
                 continue
             if not call.manifest.model_visible or call.manifest.server == "unknown":
                 # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
-                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name)
+                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name, call.id)
                 results[n] = _harness(req.id, req.name, unavailable_text(self.registry, req.name))
                 continue
             key = (call.name, call.intent_key, call.args_hash)

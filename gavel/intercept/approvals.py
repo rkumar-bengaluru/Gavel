@@ -63,7 +63,7 @@ class ApprovalMixin:
             if not isinstance(sem_args, dict):
                 return Deny("invalid_semantic_transform"), None, call
         if self.escalations_requested >= self.max_escalations:
-            await self._append_deny("escalation_budget@1", "escalation_budget", call.args_hash, ctx, call.name)
+            await self._append_deny("escalation_budget@1", "escalation_budget", call.args_hash, ctx, call.name, call.id)
             return Deny("escalation_budget"), None, call
         self.escalations_requested += 1
         card = build_card(call, escalations)

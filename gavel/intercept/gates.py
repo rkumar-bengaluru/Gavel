@@ -111,6 +111,7 @@ class GateChainMixin:
                     "effective": "Abstain" if applied is None else type(applied).__name__,
                     "args_hash": ctx.tool.args_hash if ctx.tool else None,
                     "tool": ctx.tool.name if ctx.tool else None,
+                    **({"call_id": ctx.tool.id} if ctx.tool else {}),
                 },
                 ctx=ctx,
                 blobs=blobs,

@@ -346,7 +346,7 @@ def test_replay_refusal_matches_the_call_id(tmp_path):
 
     log = EventLog.create(tmp_path / "rec")
     deny = {"interceptor": "tool_list@1", "hook": "pre_tool_call", "verdict": "Deny", "reason": "tool_list_changed",
-            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": "h", "tool": "services_get"}
+            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": "h", "tool": "services_get", "call_id": "c2"}
     log.append(kinds.DECISION_MADE, deny, actor="harness", on_behalf_of="u", step_id="step-1")
     for cid, text in (("c1", "{}"), ("c2", "error: tool_list_changed")):
         log.append(kinds.TOOL_RESULT, {"call_id": cid, "name": "services_get", "text": text, "is_error": cid == "c2",

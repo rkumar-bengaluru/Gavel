@@ -17,9 +17,9 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ulid import new_ulid
-from gavel.intercept.builtin.replay import ReplayDivergence, ReplayWrap
+from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import ApprovalCard, Interceptor, Principal
+from gavel.intercept.contract import ApprovalCard, Interceptor, Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
 from gavel.tools import TOOLS, local_registry

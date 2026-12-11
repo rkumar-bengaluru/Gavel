@@ -27,8 +27,14 @@ from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
-from gavel.intercept.builtin.replay import ReplayDivergence
-from gavel.intercept.contract import ACTOR, DispatchRefused, Hook, TransportResult, result_text
+from gavel.intercept.contract import (
+    ACTOR,
+    DispatchRefused,
+    Hook,
+    ReplayDivergence,
+    TransportResult,
+    result_text,
+)
 from gavel.intercept.tickets import verify_ticket
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
@@ -52,7 +58,7 @@ HARNESS_READ_TOOLS: frozenset[ToolKey] = frozenset({("windows-admin-mcp", "confi
 
 
 class ToolTransport(Protocol):
-    async def call(self, server: str, name: str, args: dict) -> TransportResult: ...
+    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult: ...
 
 
 class LocalToolTransport:
@@ -61,7 +67,7 @@ class LocalToolTransport:
     def __init__(self, tools: Mapping[str, Callable[[dict], Any]]) -> None:
         self._tools = dict(tools)
 
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
         try:
             fn = self._tools.get(name)
             if fn is None:
@@ -101,11 +107,11 @@ class RoutingTransport:
     def routes(self, server: str) -> bool:
         return self._route(server) is not None
 
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
         route = self._route(server)
         if route is None:  # the Dispatcher refuses before this; never run anything for an unrouted server
             raise LookupError(f"no transport for server '{server}'")
-        return await route.call(server, name, args)
+        return await route.call(server, name, args, dispatched_seq=dispatched_seq)
 
 
 class ServerError(Exception):
@@ -230,7 +236,7 @@ class McpTransport:
     def _open_timeout(self, server: str) -> float:
         return max(self._specs[server].call_timeout_s, OPEN_TIMEOUT_S)
 
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
         exited = TransportResult(f"error: server '{server}' exited", True, {}, "server_exited")
         session = self._session(server)
         if session is None:
@@ -310,7 +316,7 @@ class RecordedTransport:
     async def list(self, server: str) -> list[ToolDefinition]:
         raise ServerError(f"server '{server}': replay lists nothing (the recorded tools.listed are applied)")
 
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
         got = (server, name, args)
         if not self._reads:
             raise self._diverge("no recorded harness read", got)
@@ -373,7 +379,7 @@ class Dispatcher:
         transport: ToolTransport,
         key: bytes,
         log: EventLog,
-        clock: Callable[[], float],
+        clock: Callable[[], float],  # the approval-expiry check's clock (Pipeline's dispatch_clock)
         *,
         on_behalf_of: str = "",
         mode: str = "live",
@@ -440,7 +446,7 @@ class Dispatcher:
             ACTOR,
         )
         self._log.sync()  # durable before the call leaves the process (3.2)
-        result = await self._send(server, tool, args)
+        result = await self._send(server, tool, args, dispatched_seq=dispatched.seq)
         await self._append_read(
             kinds.TOOL_RESULT,
             {
@@ -456,7 +462,9 @@ class Dispatcher:
         )
         return result
 
-    async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None, tool: str) -> None:
+    async def _refuse(
+        self, reason: str, ticket: DispatchTicket, args_hash: str | None, call: ToolCall, checked_at: float | None
+    ) -> None:
         await self._append(
             kinds.DECISION_MADE,
             {
@@ -468,14 +476,18 @@ class Dispatcher:
                 "mode": "enforce",
                 "effective": "Deny",
                 "args_hash": args_hash,
-                "tool": tool,
+                "tool": call.name,
+                "call_id": call.id,
+                **({"token_checked_at": checked_at} if checked_at is not None else {}),
             },
             ticket,
         )
         raise DispatchRefused(reason)
 
-    def _check(self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, args_hash: str | None
-               ) -> str | None:
+    def _check(
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, args_hash: str | None,
+        checked_at: float | None,
+    ) -> str | None:
         try:
             valid = verify_ticket(self._key, ticket)
         except Exception:  # noqa: BLE001 - a ticket that cannot be canonicalised is not ours
@@ -500,7 +512,7 @@ class Dispatcher:
                 or token.tool != ticket.tool
             ):
                 return "approval_mismatch"
-            if not self._clock() < token.expires_at:
+            if checked_at is None or not checked_at < token.expires_at:
                 return "approval_expired"
             if token.approval_id in self._used_tokens:
                 return "approval_reused"
@@ -518,25 +530,28 @@ class Dispatcher:
             args_hash: str | None = sha256_hex(args)
         except Exception:  # noqa: BLE001 - unhashable args never match a ticket
             args_hash = None
-        reason = self._check(ticket, call, token, args_hash)
+        # One clock reading per call, whenever the ticket carries an approval, logged where it is used (B8, C14).
+        checked_at = self._clock() if isinstance(ticket.approval_id, str) else None
+        reason = self._check(ticket, call, token, args_hash, checked_at)
         if reason is not None:
-            await self._refuse(reason, ticket, args_hash, call.name)
+            await self._refuse(reason, ticket, args_hash, call, checked_at)
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
         dispatched = await self._append(
             kinds.TOOL_DISPATCHED,
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
-             "purpose": "model_call"},
+             "purpose": "model_call", "call_id": call.id,
+             **({"token_checked_at": checked_at} if checked_at is not None else {})},
             ticket,
         )
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
         self._log.sync()
-        return await self._send(call.server, call.name, args), dispatched.seq
+        return await self._send(call.server, call.name, args, dispatched_seq=dispatched.seq), dispatched.seq
 
-    async def _send(self, server: str, name: str, args: dict) -> TransportResult:
+    async def _send(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
         try:
-            result = await self._transport.call(server, name, args)
+            result = await self._transport.call(server, name, args, dispatched_seq=dispatched_seq)
         except ReplayDivergence:
             raise  # replay could not follow the recording: never turn that into a server's answer
         except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering

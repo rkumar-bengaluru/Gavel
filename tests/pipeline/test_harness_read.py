@@ -422,5 +422,5 @@ def test_recorded_transport_ignores_reads_outside_the_allowlist(tmp_path):
             actor="harness", on_behalf_of="u",
         )
     transport = RecordedTransport(rec.events)
-    result = asyncio.run(transport.call("windows-admin-mcp", "config_get", {}))
+    result = asyncio.run(transport.call("windows-admin-mcp", "config_get", {}, dispatched_seq=0))
     assert result.text == "{}"  # the read outside HARNESS_READ_TOOLS was never collected

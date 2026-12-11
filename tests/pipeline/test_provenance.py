@@ -165,7 +165,7 @@ def test_concurrent_distinct_reads_attributed_by_ticket(tmp_path, profile):
             self.second_done = asyncio.Event()
             self.started = 0
 
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None):
             self.started += 1
             if self.started == 1:
                 await self.second_done.wait()
@@ -264,7 +264,7 @@ def _deep(n):
 
 def test_local_transport_deep_result_is_error():
     t = LocalToolTransport({"deep": lambda a: _deep(10_000)})
-    tr = asyncio.run(t.call("toy", "deep", {}))
+    tr = asyncio.run(t.call("toy", "deep", {}, dispatched_seq=0))
     assert tr == TransportResult("error: result not serialisable: RecursionError", True, {})
     assert tr.outcome == "returned"
 
@@ -274,7 +274,7 @@ def test_local_transport_raising_tool_keeps_text():
         raise RuntimeError("tool broke")
 
     t = LocalToolTransport({"boom": boom})
-    tr = asyncio.run(t.call("toy", "boom", {}))
+    tr = asyncio.run(t.call("toy", "boom", {}, dispatched_seq=0))
     assert (tr.text, tr.is_error, tr.raw, tr.outcome) == ("error: RuntimeError: tool broke", True, {}, "returned")
 
 
@@ -286,7 +286,7 @@ def test_result_text_rules():
 
 def test_transport_answering_without_a_transport_result_is_an_error(tmp_path):
     class DictTransport:
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None):
             return {"words": 1}
 
     log = EventLog.create(tmp_path / "run")

@@ -29,6 +29,16 @@ DEFAULT_TIMEOUT_S = 5.0
 APPROVAL_LABEL = "local approval (development mode, VM only)"
 
 
+class ReplayDivergence(Exception):
+    """Replay could not follow the recording (re-exported by builtin.replay and gavel.replay.exact)."""
+
+    def __init__(self, step: int, expected: Any, got: Any) -> None:
+        super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")
+        self.step = step
+        self.expected = expected
+        self.got = got
+
+
 class Hook(StrEnum):
     AGENT_STARTUP = "agent_startup"
     INPUT = "input"
@@ -246,7 +256,7 @@ def result_text(x: Any) -> TransportResult:
         text = json.dumps(x, ensure_ascii=False)
     except _SERIALISE_ERRORS as exc:
         return TransportResult(f"error: result not serialisable: {type(exc).__name__}", True, {})
-    return TransportResult(text, False, x if isinstance(x, dict) else {})
+    return TransportResult(text, False, copy.deepcopy(x) if isinstance(x, dict) else {})
 
 
 @dataclass(frozen=True, slots=True)

@@ -254,5 +254,5 @@ async def test_escalation_budget(tmp_path):
     assert ev == [{
         "interceptor": "escalation_budget@1", "hook": "pre_tool_call", "verdict": "Deny",
         "reason": "escalation_budget", "latency_ms": 0, "mode": "enforce", "effective": "Deny",
-        "args_hash": sha256_hex({"n": 6}), "tool": "t",
+        "args_hash": sha256_hex({"n": 6}), "tool": "t", "call_id": call.id,
     }]

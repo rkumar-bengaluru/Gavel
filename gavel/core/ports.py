@@ -36,6 +36,8 @@ class ToolResult(BaseModel):
     dispatched_seq: int | None = None
     approval_id: str | None = None
     transport_outcome: TransportOutcome | None = None
+    # What the innermost transport answered {text, is_error, outcome}, only when the model was shown another.
+    transport: dict | None = None
 
     @model_validator(mode="after")
     def _dispatched_names_server(self) -> ToolResult:

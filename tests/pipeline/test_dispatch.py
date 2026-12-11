@@ -43,10 +43,12 @@ MANIFESTS = {
 class RecordingTransport:
     def __init__(self, delay=0.0):
         self.calls = []
+        self.seqs = []
         self.delay = delay
 
-    async def call(self, server, name, args):
+    async def call(self, server, name, args, *, dispatched_seq):
         self.calls.append((server, name, args))
+        self.seqs.append(dispatched_seq)
         if self.delay:
             await asyncio.sleep(self.delay)
         return result_text({"ok": name})
@@ -432,7 +434,7 @@ async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
     order = []
 
     class OrderTransport:
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None):
             order.append(("transport", log.last.kind))
             return result_text({"ok": name})
 
@@ -466,7 +468,7 @@ async def test_result_actor_is_server_only_when_dispatched(tmp_path):
 
 async def test_result_actor_server_when_transport_raises(tmp_path):
     class Boom:
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None):
             raise RuntimeError("tool broke")
 
     p, _, _, _ = make(tmp_path, transport=Boom())
@@ -528,3 +530,12 @@ async def test_too_deep_substitute_is_error(tmp_path):
     p, _, _, t = make(tmp_path, [W("sub", 10, substitute=_deep())])
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
     assert res.is_error and res.text == "error: result not serialisable: RecursionError" and t.calls == []
+
+
+async def test_transport_receives_its_dispatched_seq(tmp_path):
+    p, log, _, t = make(tmp_path)
+    await p.tool_batch([req("a", "r1", q=1), req("b", "r2", q=2)], step_id="st")
+    assert len(t.seqs) == 2
+    for (_, name, _), seq in zip(t.calls, t.seqs, strict=True):
+        event = log.events[seq]
+        assert event.kind == "tool.dispatched" and event.payload["tool"] == name

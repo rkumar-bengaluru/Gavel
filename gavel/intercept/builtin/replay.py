@@ -20,6 +20,7 @@ from gavel.intercept.contract import (
     Hook,
     InterceptContext,
     Kind,
+    ReplayDivergence,
     Substitute,
     ToolOutcome,
     TransportResult,
@@ -30,16 +31,10 @@ if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
     from gavel.core.events import Event
 
+__all__ = ["DISPATCH_REFUSAL", "HARNESS_READ", "ReplayDivergence", "ReplayWrap"]
+
 DISPATCH_REFUSAL = "dispatch@1"
 HARNESS_READ = "harness_read"
-
-
-class ReplayDivergence(Exception):
-    def __init__(self, step: int, expected: Any, got: Any) -> None:
-        super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")
-        self.step = step
-        self.expected = expected
-        self.got = got
 
 
 def _step(step_id: str | None) -> int:
@@ -177,15 +172,20 @@ class ReplayWrap:
         seq = rerecorded.seq if rerecorded is not None else None
         # Live kept the dispatched_seq iff the result hangs off this tool.dispatched (always when dispatched).
         keep = seq is not None and (origin == "dispatched" or result_event.parent_seq == b.seq)
+        # What the server answered, when the model was shown something else: the pipeline writes it back (C21).
+        rt = result.get("transport")
+        inner = TransportResult(rt["text"], rt["is_error"], {}, rt["outcome"]) if isinstance(rt, dict) else None
         if "transport_outcome" in result and result["transport_outcome"] is None:
             # A wrap answered with no transport result: rebuild that outcome so the text and null match.
             outcome = self._bare(step, result["text"], result["is_error"])
+            if inner is not None and seq is not None and self._note_dispatch is not None:
+                self._note_dispatch(ctx.step_id, call.id, seq, inner)
         else:  # the recorded text, byte for byte
             served = TransportResult(
                 result["text"], result["is_error"], {}, result.get("transport_outcome", "returned")
             )
             if seq is not None and self._note_dispatch is not None:
-                self._note_dispatch(ctx.step_id, call.id, seq, served)
+                self._note_dispatch(ctx.step_id, call.id, seq, inner if inner is not None else served)
             # A substituted result: an equal but distinct object, as a wrap's own result was live.
             outcome = ToolOutcome(
                 status="unknown", transport=served if origin == "dispatched" else dataclasses.replace(served)

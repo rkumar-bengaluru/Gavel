@@ -83,9 +83,11 @@ class RecordingTransport:
 
     def __init__(self):
         self.calls = []
+        self.seqs = []
 
-    async def call(self, server, name, args):
+    async def call(self, server, name, args, *, dispatched_seq):
         self.calls.append((server, name, args))
+        self.seqs.append(dispatched_seq)
         from gavel.intercept.contract import result_text
 
         return result_text({"ok": name, "n": len(self.calls)})

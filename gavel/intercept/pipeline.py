@@ -66,6 +66,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         run_mode: Literal["live", "replay", "bench"] = "live",
         *,
         clock: Callable[[], float] = time.time,
+        dispatch_clock: Callable[[], float] | None = None,  # the Dispatcher's expiry-check clock (default: clock)
         max_escalations: int = 5,
         tools: Mapping[str, Callable[[dict], Any]] | None = None,
         transport: ToolTransport | None = None,  # the local route only; MCP is reachable only via servers=
@@ -112,7 +113,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             ),
             self._key,
             log,
-            clock,
+            dispatch_clock if dispatch_clock is not None else clock,
             on_behalf_of=principal.user,
             mode=self._event_mode,
             emit=self.emit,

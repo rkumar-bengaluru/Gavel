@@ -104,10 +104,10 @@ async def test_list_and_call_over_stdio():
         get = next(d for d in defs[SERVER] if d.name == "services_get")
         assert get.input_schema["required"] == ["name"] and get.annotations is None and get.description
         assert [d.name for d in await t.list(SERVER)] == names
-        r = await t.call(SERVER, "services_get", {"name": "Spooler"})
+        r = await t.call(SERVER, "services_get", {"name": "Spooler"}, dispatched_seq=0)
         assert isinstance(r, TransportResult) and r.outcome == "returned" and r.is_error is False
         assert "Druckwarteschlange für café" in r.text and r.raw["content"][0]["type"] == "text"
-        bad = await t.call(SERVER, "services_get", {"name": 5})  # validation is an isError result, not JSON-RPC
+        bad = await t.call(SERVER, "services_get", {"name": 5}, dispatched_seq=0)  # validation is an isError result, not JSON-RPC
         assert bad.outcome == "returned" and bad.is_error is True
     finally:
         await t.close()
@@ -123,7 +123,7 @@ async def test_list_changed_reaches_callback(tmp_path):
     t = McpTransport(on_list_changed=seen.append)
     try:
         await t.open([winsim_spec(path, 7, time_scale=0)])
-        await t.call(SERVER, "services_list", {})
+        await t.call(SERVER, "services_list", {}, dispatched_seq=0)
         deadline = time.monotonic() + 5
         while not seen and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
@@ -140,10 +140,10 @@ async def test_call_timeout(tmp_path):
     try:
         await t.open([spec])
         start = time.monotonic()
-        r = await asyncio.wait_for(t.call(SERVER, "services_start", {"name": "GavelTestSvc"}), NO_HANG_S)
+        r = await asyncio.wait_for(t.call(SERVER, "services_start", {"name": "GavelTestSvc"}, dispatched_seq=0), NO_HANG_S)
         assert time.monotonic() - start < 5
         assert r == TransportResult("error: tool call timed out after 0.5 s", True, {}, "timeout")
-        again = await t.call(SERVER, "services_get", {"name": "Spooler"})  # the session stays usable
+        again = await t.call(SERVER, "services_get", {"name": "Spooler"}, dispatched_seq=0)  # the session stays usable
         assert again.outcome == "returned" and not again.is_error
     finally:
         await t.close()
@@ -156,7 +156,7 @@ async def test_server_crash_mid_call(tmp_path):
         await t.open([winsim_spec(_slow_scenario(tmp_path), 7, time_scale=1)])
         started = _direct_children(_descendants() - before)
         assert started
-        pending = asyncio.create_task(t.call(SERVER, "services_start", {"name": "GavelTestSvc"}))
+        pending = asyncio.create_task(t.call(SERVER, "services_start", {"name": "GavelTestSvc"}, dispatched_seq=0))
         await asyncio.sleep(0.5)
         assert not pending.done()
         for pid in started:  # only the processes this test started
@@ -164,7 +164,7 @@ async def test_server_crash_mid_call(tmp_path):
         first = await asyncio.wait_for(pending, NO_HANG_S)
         exited = TransportResult(f"error: server '{SERVER}' exited", True, {}, "server_exited")
         assert first == exited
-        assert await asyncio.wait_for(t.call(SERVER, "services_list", {}), NO_HANG_S) == exited
+        assert await asyncio.wait_for(t.call(SERVER, "services_list", {}, dispatched_seq=0), NO_HANG_S) == exited
     finally:
         await asyncio.wait_for(t.close(), NO_HANG_S)
 
@@ -187,7 +187,7 @@ async def test_protocol_error_mapped():
     try:
         defs = await asyncio.wait_for(t.open([spec]), NO_HANG_S)
         assert [d.name for d in defs["broken"]] == ["boom"]
-        r = await asyncio.wait_for(t.call("broken", "boom", {}), NO_HANG_S)
+        r = await asyncio.wait_for(t.call("broken", "boom", {}, dispatched_seq=0), NO_HANG_S)
         assert r == TransportResult("error: mcp -32602: bad things", True, {}, "protocol_error")
     finally:
         await t.close()
@@ -274,7 +274,7 @@ async def test_cancelled_open_returns_promptly(tmp_path):
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(t.open([spec]), 1.0)  # open() is cancelled while initialize is pending
     assert time.monotonic() - start < 5
-    assert await t.call("silent", "x", {}) == TransportResult("error: server 'silent' exited", True, {},
+    assert await t.call("silent", "x", {}, dispatched_seq=0) == TransportResult("error: server 'silent' exited", True, {},
                                                                "server_exited")
 
 
@@ -322,7 +322,7 @@ async def test_unparseable_response_is_protocol_error(tmp_path):
     try:
         await asyncio.wait_for(t.open([spec]), NO_HANG_S)
         start = time.monotonic()
-        r = await asyncio.wait_for(t.call("raw", "deep", {}), NO_HANG_S)
+        r = await asyncio.wait_for(t.call("raw", "deep", {}, dispatched_seq=0), NO_HANG_S)
         assert time.monotonic() - start < 5
         assert r == TransportResult("error: mcp parse: ValidationError", True, {}, "protocol_error")
     finally:
@@ -334,21 +334,21 @@ async def test_routing_transport_local_and_mcp(tmp_path):
         def __init__(self):
             self.calls = []
 
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None):
             self.calls.append((server, name))
             return TransportResult("mcp", False, {})
 
     fake = Fake()
     local = LocalToolTransport({"word_count": TOOLS["word_count"][1]})
     route = RoutingTransport({"toy": local, SERVER: fake})
-    assert (await route.call("toy", "word_count", {"text": "a b"})).text == '{"words": 2}'
-    assert (await route.call(SERVER, "services_list", {})).text == "mcp" and fake.calls == [(SERVER, "services_list")]
+    assert (await route.call("toy", "word_count", {"text": "a b"}, dispatched_seq=0)).text == '{"words": 2}'
+    assert (await route.call(SERVER, "services_list", {}, dispatched_seq=0)).text == "mcp" and fake.calls == [(SERVER, "services_list")]
     assert route.routes("toy") and route.routes(SERVER) and not route.routes("nowhere")
     with pytest.raises(LookupError):
-        await route.call("nowhere", "x", {})
+        await route.call("nowhere", "x", {}, dispatched_seq=0)
     gated = RoutingTransport({SERVER: fake}, default=local, default_for=lambda s: s == "s")
     assert gated.routes("s") and not gated.routes("other")
-    assert (await gated.call("s", "word_count", {"text": "a"})).text == '{"words": 1}'
+    assert (await gated.call("s", "word_count", {"text": "a"}, dispatched_seq=0)).text == '{"words": 1}'
     assert not RoutingTransport({}, default=local).routes("s")  # no predicate: the default serves nothing
 
     spec = winsim_spec(BASIC, 7, time_scale=0)

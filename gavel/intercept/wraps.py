@@ -189,6 +189,7 @@ async def run_wraps(
                 "effective": "Allow" if w.mode == "shadow" else "Deny",
                 "args_hash": c.tool.args_hash if c.tool else None,
                 "tool": c.tool.name if c.tool else None,
+                **({"call_id": c.tool.id} if c.tool else {}),
             },
             ctx=c,
             blobs={"traceback": blobs.put(tb.encode("utf-8"))} if tb else None,
