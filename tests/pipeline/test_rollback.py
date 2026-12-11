@@ -463,6 +463,9 @@ async def test_rollback_that_raises_halts(tmp_path, monkeypatch):
     finally:
         await r.pipeline.aclose()
     assert (res.verification, res.response) == ("mismatch", "halt_escalate")
+    assert r.events(kinds.ROLLBACK_STARTED) == []  # it failed before rollback.started: the record is its trace
+    (rec,) = _failure_records(r)
+    assert (rec.payload["stage"], rec.payload["reason"]) == ("rollback", "host_error:ProbeError")
     assert r.pipeline.halted == "escalated:services_stop:mismatch"
     (receipt,) = _receipts(r)
     assert receipt["harness_action"] == "rollback attempted; rollback NOT verified"
@@ -521,6 +524,11 @@ async def test_receipt_failure_never_weakens_response(tmp_path, case):
     finally:
         await r.pipeline.aclose()
     assert r.events(kinds.ROLLBACK_COMPLETED) and r.events(kinds.RECEIPT_EMITTED) == []
+    (rec,) = _failure_records(r)  # the absorbed failure is recorded, with its traceback
+    assert (rec.payload["stage"], rec.payload["reason"], rec.payload["verdict"]) == (
+        "receipt", "host_error:RuntimeError", "Deny")
+    assert rec.payload["error"] == "RuntimeError: append failed"
+    assert "append failed" in r.log.blobs.get_json(rec.blobs["traceback"])
     assert (res.verification, res.response) == ("mismatch", planned)
     assert r.pipeline.halted == f"escalated:{req[0]}:mismatch"
 
@@ -529,8 +537,15 @@ class _FakeExecutor:
     def __init__(self, *, rollback_exc: Exception | None = None, receipt_exc: Exception | None = None) -> None:
         self.rollback_exc, self.receipt_exc = rollback_exc, receipt_exc
 
+        self.failures: list[tuple[str, str]] = []
+
     def dispatched_for(self, step_id, call_id):
         return None
+
+    async def record_failure(self, call, stage, exc, *, step_id) -> None:
+        self.failures.append((stage, type(exc).__name__))
+        if stage == "receipt" and isinstance(exc, KeyError):
+            raise RuntimeError("the record's own append failed")  # best effort: never weakens the halt
 
     async def rollback(self, *a: Any, **kw: Any) -> RollbackResult:
         if self.rollback_exc is not None:
@@ -564,17 +579,20 @@ async def _around(executor: Any, rev: str = "inverse_op") -> Any:
 
 
 async def test_rollback_raised_is_not_rolled_back():
-    out = await _around(_FakeExecutor(rollback_exc=RuntimeError("probe broke")))
+    ex = _FakeExecutor(rollback_exc=RuntimeError("probe broke"))
+    out = await _around(ex)
     assert (out.rolled_back, out.rollback_verified, out.response) == (False, False, "halt_escalate")
+    assert ex.failures == [("rollback", "RuntimeError")]
     assert out.receipt is not None
     ok = await _around(_FakeExecutor())
     assert (ok.rolled_back, ok.rollback_verified, ok.response) == (True, True, "rollback_receipt")
 
 
 async def test_receipt_raise_after_rollback_halts_unit():
-    out = await _around(_FakeExecutor(receipt_exc=RuntimeError("x")))
+    ex = _FakeExecutor(receipt_exc=RuntimeError("x"))
+    out = await _around(ex)
     assert (out.rolled_back, out.response, out.receipt) == (True, "halt_escalate", None)
-    assert out.error == "receipt_failed:RuntimeError"
+    assert out.error == "receipt_failed:RuntimeError" and ex.failures == [("receipt", "RuntimeError")]
     kept = await _around(_FakeExecutor(rollback_exc=RuntimeError("y"), receipt_exc=RuntimeError("x")))
     assert kept.response == "halt_escalate"
 
@@ -616,3 +634,56 @@ async def test_floor_refuses_rollback_action_on_critical_service(tmp_path):
     assert r.scenario.state.get("EventLog").status == "Running"
     assert (res.verification, res.response) == ("mismatch", "halt_escalate")
     assert r.pipeline.halted == "escalated:services_start:mismatch"
+
+
+# --- fix round 2 ----------------------------------------------------------------------------------------------------
+
+
+def _failure_records(r: Rig) -> list:
+    return [e for e in r.events(kinds.DECISION_MADE) if e.payload["interceptor"] == "rollback@1"]
+
+
+async def test_receipt_record_failure_still_halts_unit():
+    """The record is best effort: if its own write fails, the halt stands."""
+    ex = _FakeExecutor(receipt_exc=KeyError("x"))
+    out = await _around(ex)
+    assert out.response == "halt_escalate" and ex.failures == [("receipt", "KeyError")]
+
+
+async def test_ledger_close_failure_writes_unverified_completion_and_halts(tmp_path, monkeypatch):
+    """A close that fails during the rollback (here the original entry's rolled_back) is never preceded by a
+    "verified" record: rollback.completed{verified: false, error}, recorded, and the run halts."""
+    r = await _start(Rig(tmp_path, fault="silent_drop"))
+    real = r.executor.ledger.close
+
+    async def close(key, outcome, **kw):
+        if outcome == "rolled_back":
+            raise RuntimeError("ledger broke")
+        return await real(key, outcome, **kw)
+
+    monkeypatch.setattr(r.executor.ledger, "close", close)
+    try:
+        (res,) = await r.batch(STOP_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    (done,) = r.events(kinds.ROLLBACK_COMPLETED)
+    assert done.payload["verified"] is False and done.payload["error"] == "RuntimeError: ledger broke"
+    assert (res.verification, res.response) == ("mismatch", "halt_escalate")
+    assert r.pipeline.halted == "escalated:services_stop:mismatch"
+    (rec,) = _failure_records(r)
+    assert rec.payload["stage"] == "rollback" and rec.seq > done.seq
+
+
+async def test_closes_precede_rollback_completed(tmp_path):
+    r = Rig(tmp_path)
+    _restart_fax_after_stop(r)
+    await _start(r)
+    try:
+        await r.batch(STOP_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    (started,) = r.events(kinds.ROLLBACK_STARTED)
+    (done,) = r.events(kinds.ROLLBACK_COMPLETED)
+    closes = [e for e in r.events(kinds.LEDGER_RECONCILED) if e.seq > started.seq]
+    assert [e.payload["outcome"] for e in closes] == ["verified", "verified", "rolled_back"]
+    assert all(e.seq < done.seq for e in closes) and done.payload["verified"] is True

@@ -15,6 +15,7 @@ refused by the executor before any I/O (host_error:ShadowWrite), and no receipt 
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
@@ -33,6 +34,7 @@ from gavel.intercept.contract import (
 
 if TYPE_CHECKING:
     from gavel.change.types import ChangeExecutor
+    from gavel.intercept.contract import ToolCall
 
 
 class RollbackWrap:
@@ -47,6 +49,11 @@ class RollbackWrap:
     def __init__(self, executor: ChangeExecutor, *, mode: Mode = "enforce") -> None:
         self.executor = executor
         self.mode: Mode = mode
+
+    async def _record(self, call: ToolCall, stage: str, exc: Exception, step_id: str | None) -> None:
+        """Best effort: a failure this wrap absorbed is recorded; a record that fails never undoes the escalation."""
+        with contextlib.suppress(Exception):
+            await self.executor.record_failure(call, stage, exc, step_id=step_id)
 
     def applies_to(self, ctx: InterceptContext) -> bool:
         return ctx.tool is not None and ctx.tool.manifest.risk != "read"
@@ -74,7 +81,9 @@ class RollbackWrap:
                 acted = True
             except (ShadowWrite, ReplayDivergence):
                 raise  # shadow: logged as host_error, nothing written; replay could not follow: no failed rollback
-            except Exception:  # noqa: BLE001 - a rollback that failed is not verified: halt and escalate (6.7)
+            except Exception as exc:  # noqa: BLE001 - a rollback that failed is not verified: halt and escalate (6.7)
+                # Recorded (before rollback.started too: a failed read of the current state leaves no other trace).
+                await self._record(call, "rollback", exc, ctx.step_id)
                 rb = RollbackResult(actions=(), verified=False, finding=None)
             response = after_rollback(response, rb.verified)
         if shadow:
@@ -88,6 +97,10 @@ class RollbackWrap:
                 # response over a half-restored state: escalate instead, whatever was planned.
                 response = response if response in ESCALATING else "halt_escalate"
                 out = dataclasses.replace(out, error=f"receipt_failed:{type(exc).__name__}")
+                await self._record(call, "receipt", exc, ctx.step_id)
+        # rolled_back means the rollback completed (returned), verified or not. A rollback that raised part-way is
+        # rolled_back False, while its receipt says "rollback attempted; rollback NOT verified": some actions may
+        # have run, and the halt_escalate response hands the half-restored state to the human.
         return dataclasses.replace(
             out, rolled_back=acted, rollback_verified=rb.verified if rb is not None else None,
             response=response, receipt=receipt,

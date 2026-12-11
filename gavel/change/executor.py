@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import traceback
 from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change.probes import McpProbes, Probes
@@ -486,6 +487,20 @@ class InProcessChangeExecutor:
 
         stability = derive_stability(tool, settle, snap.recovery, snap.triggers)
         return await settle_and_verify(call, settle, effects, [], None, read_scope, self.clock, append, stability)
+
+    async def record_failure(self, call: ToolCall, stage: str, exc: BaseException, *, step_id: str | None) -> None:
+        """Best effort: a rollback or receipt failure RollbackWrap absorbed (it escalates instead) as a rollback@1
+        decision.made host_error Deny with the traceback blob, as other wrap failures are logged. If this write
+        fails too, nothing more is tried: the escalation stands without it."""
+        with contextlib.suppress(Exception):
+            ports, _ = self._bound()
+            tb = "".join(traceback.format_exception(exc))
+            await ports.append(kinds.DECISION_MADE, {
+                "interceptor": "rollback@1", "hook": Hook.WRAP_TOOL.value, "verdict": "Deny",
+                "reason": f"host_error:{type(exc).__name__}", "latency_ms": 0, "mode": "enforce", "effective": "Deny",
+                "args_hash": call.args_hash, "tool": call.name, "call_id": call.id, "stage": stage,
+                "error": f"{type(exc).__name__}: {exc}",
+            }, step_id=step_id, blobs={"traceback": ports.put_blob(tb)})
 
     async def receipt(
         self, call: ToolCall, finding: Finding, rb: RollbackResult | None, *, step_id: str | None

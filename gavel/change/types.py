@@ -216,3 +216,6 @@ class ChangeExecutor(Protocol):
     async def receipt(
         self, call: ToolCall, finding: Finding, rb: RollbackResult | None, *, step_id: str | None
     ) -> Receipt: ...
+
+    async def record_failure(self, call: ToolCall, stage: str, exc: BaseException, *, step_id: str | None) -> None:
+        ...
