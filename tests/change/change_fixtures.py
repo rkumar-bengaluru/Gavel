@@ -33,12 +33,14 @@ class Live:
     log: EventLog
     clock: ManualClock
     spec: ServerSpec
+    state: Any  # the WinSim state behind the server, for tests that change it directly
 
 
-def _spec(clock: ManualClock) -> ServerSpec:
-    server = build_server(load_scenario(WINSIM_SCENARIO, clock=clock, seed=7))
-    return ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
-                      inproc=server)
+def _spec(clock: ManualClock) -> tuple[ServerSpec, Any]:
+    scenario = load_scenario(WINSIM_SCENARIO, clock=clock, seed=7)
+    spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
+                      inproc=build_server(scenario))
+    return spec, scenario.state
 
 
 async def _start(pipeline: Pipeline) -> None:
@@ -49,7 +51,7 @@ async def _start(pipeline: Pipeline) -> None:
 
 async def live(tmp_path: Path, name: str = "live") -> Live:
     clock = ManualClock()
-    spec = _spec(clock)
+    spec, state = _spec(clock)
     registry = local_registry([spec])
     log = EventLog.create(tmp_path / name)
     executor = InProcessChangeExecutor(registry, clock=clock)
@@ -58,7 +60,7 @@ async def live(tmp_path: Path, name: str = "live") -> Live:
         registry=registry, servers=[spec], executor=executor,
     )
     await _start(pipeline)
-    return Live(pipeline, executor, log, clock, spec)
+    return Live(pipeline, executor, log, clock, spec, state)
 
 
 async def replay(tmp_path: Path, rec: Live, name: str = "replay") -> tuple[Pipeline, ReplayChangeExecutor]:

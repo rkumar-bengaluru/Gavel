@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change.executor import InProcessChangeExecutor
-from gavel.change.types import ExecutorPorts
+from gavel.change.types import ExecutorPorts, ReplayNeedsRecordedClock
 from gavel.core.ulid import new_ulid
 from gavel.intercept.approvals import ApprovalMixin
 from gavel.intercept.batch import BatchMixin
@@ -138,7 +138,9 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
         # The safe-change seam (design 4.11): it reads and acts only through these ports (a second bind raises).
-        self.executor = executor if executor is not None else InProcessChangeExecutor(self.registry)
+        # A replay without executor= gets a clock that refuses: it never settles on MonotonicClock (C12).
+        self.executor = executor if executor is not None else InProcessChangeExecutor(
+            self.registry, clock=ReplayNeedsRecordedClock() if run_mode == "replay" else None)
         self.executor.bind(ExecutorPorts(
             read=self._probe_read, act=self._harness_action, append=self.append, put_blob=self.log.blobs.put_json,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,

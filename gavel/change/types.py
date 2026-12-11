@@ -114,13 +114,18 @@ class ShadowWrite(Exception):
 
 
 class ProbeError(Exception):
-    """A probe failed: an error or non-returned result, unparsable text, an unknown enum or a refused read."""
+    """A probe failed: an error or non-returned result, unparsable text, an unknown enum or a refused read.
 
-    def __init__(self, probe: str, name: str, text: str) -> None:
+    outcome is the read's transport outcome: "returned" when the server answered (an error text, bad JSON, an
+    unknown enum), else the transport's (timeout, server_exited, ...) or "refused". Settle treats anything but
+    "returned" as the probe being unavailable (design 6.5, Task 11)."""
+
+    def __init__(self, probe: str, name: str, text: str, *, outcome: str = "returned") -> None:
         super().__init__(f"probe {probe}({name!r}) failed: {text}")
         self.probe = probe
         self.name = name
         self.text = text
+        self.outcome = outcome
 
 
 class TemplateError(Exception):
@@ -141,6 +146,17 @@ class MonotonicClock:
 
     async def sleep(self, s: float) -> None:
         await asyncio.sleep(s)
+
+
+class ReplayNeedsRecordedClock:
+    """The default settle clock of a replay Pipeline built without executor=: it refuses every reading, so a
+    replay never settles on MonotonicClock (real sleeps, unrecorded readings). Pass ReplayChangeExecutor."""
+
+    def now(self) -> float:
+        raise RuntimeError("a replay settles only on the recorded clock: pass executor=ReplayChangeExecutor(...)")
+
+    async def sleep(self, s: float) -> None:
+        raise RuntimeError("a replay settles only on the recorded clock: pass executor=ReplayChangeExecutor(...)")
 
 
 class ChangeExecutor(Protocol):

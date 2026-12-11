@@ -20,6 +20,7 @@ from gavel.change.types import (
     ProbeError,
     Receipt,
     ShadowWrite,
+    SnapshotRef,
 )
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
@@ -301,3 +302,25 @@ def test_change_package_imports_no_mcp():
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["importlinter"]
     for contract in config["contracts"][:2]:
         assert {"gavel.change", "gavel.verify"} <= set(contract["source_modules"])
+
+
+async def test_replay_pipeline_without_executor_fails_closed(tmp_path):
+    """A replay Pipeline built without executor= must not settle on MonotonicClock (it would really sleep): its
+    default executor's clock refuses every reading, so verify fails before any probe or sleep."""
+    from gavel.intercept.contract import Principal
+    from gavel.intercept.pipeline import Pipeline
+
+    log = EventLog.create(tmp_path / "r")
+    p = Pipeline([], log, Principal(user="u", host="h", elevation="standard", session_id="s"), None, "replay",
+                 registry=local_registry())
+    with pytest.raises(RuntimeError, match="ReplayChangeExecutor"):
+        p.executor.clock.now()
+    with pytest.raises(RuntimeError, match="ReplayChangeExecutor"):
+        await p.executor.clock.sleep(5)
+    c = call(local_registry(), "services_stop", {"name": "Spooler"})
+    snap = SnapshotRef(ref="r", scope={"service:Spooler": {"name": "Spooler", "status": "Running", "dependents": []}},
+                       inverse=(), reversible=True, recovery={}, triggers=[])
+    before = len(log.events)
+    with pytest.raises(RuntimeError, match="ReplayChangeExecutor"):
+        await p.executor.verify(c, None, snap, step_id="s")  # type: ignore[arg-type]
+    assert len(log.events) == before

@@ -1,16 +1,18 @@
 """InProcessChangeExecutor (design 4.11): the safe-change loop inside Gavel, over the probes (M3b: WinSim).
 
-Task 10 lands preview (design 6.2) and snapshot (6.3); dispatch (Task 12b), verify (Task 11), rollback and
+Task 10 lands preview (design 6.2) and snapshot (6.3), Task 11 verify (6.5); dispatch (Task 12b), rollback and
 receipt (Task 13b) follow. Every probe runs in order, one at a time, so a replay's harness reads land at the
 recorded seqs. Per-call state is keyed by (step_id, call.id) (C7) and every event carries step_id.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change.probes import McpProbes, Probes
-from gavel.change.templates import derive_inverse, expand_resources, render_preview
+from gavel.change.settle import derive_stability, settle_and_verify
+from gavel.change.templates import derive_inverse, expand_effects, expand_resources, render_preview
 from gavel.change.types import (
     DispatchResult,
     ExecutorPorts,
@@ -199,10 +201,51 @@ class InProcessChangeExecutor:
             raise ShadowWrite("dispatch")
         raise NotImplementedError("ChangeExecutor.dispatch lands in M3b Task 12b")
 
+    # --- verify (design 6.5) --------------------------------------------------------------------------
+
+    async def _effect_facts(self, call: ToolCall, snap: SnapshotRef | None, probes: Probes, plan: list[str],
+                            step_id: str | None) -> dict[str, Any]:
+        """What the effect templates expand from: the target's pre-change row (the snapshot's, else the cached
+        preview's facts, else a read now), with running_dependents."""
+        name = call.args.get("name")
+        if not isinstance(name, str):
+            raise TemplateError("the call has no service name")
+        key = f"service:{name}".lower()
+        if snap is not None:
+            row = next((r for k, r in snap.scope.items() if k.lower() == key), None)
+            if row is None:
+                raise TemplateError(f"the snapshot scope does not include service:{name}")
+        else:
+            pv = self.cached_preview(step_id, call.id, call.args_hash)
+            row = dict(pv.facts) if pv is not None else await self._row(probes, plan, name)
+        deps = row.get("dependents", [])
+        return {**row, "running_dependents": [d["name"] for d in deps if d.get("status") == "Running"]}
+
     async def verify(
         self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None
     ) -> Finding:
-        raise NotImplementedError("ChangeExecutor.verify lands in M3b Task 11")
+        """Settle then verify (design 6.5), whatever the transport result said: an error result can hide a slow
+        success or a late commit. Reads the snapshot scope (plus the expected resources) with the verifier's
+        probes and the snapshot's; with no snapshot (Task 13a), the expected effects only, without collateral."""
+        ports, probes = self._bound()
+        m = call.manifest
+        if m.settle is None:
+            raise TemplateError(f"{call.name} has no settle spec")
+        plan = list(dict.fromkeys([*(m.verifier.probes if m.verifier else []), *(m.snapshot.probes if m.snapshot
+                                                                                   else [])]))
+        stability = derive_stability(call.name, m.settle, snap.recovery if snap else {}, snap.triggers if snap else [])
+        facts = await self._effect_facts(call, snap, probes, plan, step_id)
+        effects = expand_effects(list(m.expected_effect), call.args, facts)
+        invariants = expand_effects(list(m.invariants), call.args, facts) if snap is not None else []
+        resources = list(dict.fromkeys([*(snap.scope if snap else []), *(r for r, _ in effects)]))
+
+        async def read_scope() -> dict[str, dict]:
+            return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in resources}
+
+        return await settle_and_verify(
+            call, m.settle, effects, invariants, snap, read_scope, self.clock,
+            functools.partial(ports.append, step_id=step_id), stability,
+        )
 
     async def rollback(
         self, call: ToolCall, finding: Finding, snap: SnapshotRef | None, *, step_id: str | None, shadow: bool = False

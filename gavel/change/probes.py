@@ -79,9 +79,9 @@ class McpProbes:
         try:
             tr = await self._read((PROBE_SERVER, f"sim_probe_{probe}"), {"name": name})
         except DispatchRefused as exc:
-            raise ProbeError(probe, name, f"refused:{exc.reason}") from exc
+            raise ProbeError(probe, name, f"refused:{exc.reason}", outcome="refused") from exc
         if tr.is_error or tr.outcome != "returned":
-            raise ProbeError(probe, name, tr.text)
+            raise ProbeError(probe, name, tr.text, outcome=tr.outcome)
         try:
             value = _normalise(json.loads(tr.text))
         except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError; so is an unknown enum

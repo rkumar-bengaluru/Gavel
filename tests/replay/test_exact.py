@@ -649,3 +649,12 @@ def test_malformed_recording_is_a_clean_divergence(tmp_path, monkeypatch, edit, 
     with pytest.raises(ReplayDivergence) as div:
         replay_exact(tmp_path / "RUN1", tmp_path / "out")
     assert div.value.expected == expected
+
+
+def test_replay_refuses_recording_without_executor(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"]["port"].pop("executor"))
+    with pytest.raises(ReplayRefused, match=r"config\.port\.executor.*re-record the run"):
+        replay_exact(run_dir, tmp_path / "out")

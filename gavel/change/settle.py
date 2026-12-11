@@ -1,0 +1,189 @@
+"""Settle-then-verify (design 6.5) with the stability window derived per call (5.4; plan D15).
+
+Every clock reading that decides anything is taken from the SettleClock and logged in the `clock_reads` of the
+event that follows it (t0 and one per poll, nothing else), so a RecordedClock replays settle exactly. `elapsed_s`
+and every deadline or window comparison use those readings only.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from gavel.change.types import ProbeError
+from gavel.core import kinds
+from gavel.intercept.contract import Finding
+from gavel.verify.effects import collateral, diff_expected, observe
+
+if TYPE_CHECKING:
+    from gavel.change.types import SettleClock, SnapshotRef
+    from gavel.intercept.contract import ToolCall
+    from gavel.tools.manifest import Effect, Settle
+
+MARGIN_S = 10.0  # design 5.4: margin 10 s + 20% of the longest restart delay
+MARGIN_RATIO = 0.2
+BASE_S = 5.0
+UNAVAILABLE = [{"path": "probe", "observed": "probe_unavailable"}]
+PROBE_ERROR = [{"path": "probe", "observed": "probe_error"}]
+_SEVERITY = {"verified": "info", "mismatch": "error", "unknown": "warn"}
+
+
+@dataclass(frozen=True)
+class Stability:
+    seconds: float
+    rule: str
+    inputs: dict
+
+    def to_json(self) -> dict:
+        return {"seconds": self.seconds, "rule": self.rule, "inputs": copy.deepcopy(self.inputs)}
+
+
+def _restart_delays(recovery: dict) -> list[float]:
+    """The delay (s) of every restart action; a restart action without a readable delay raises (fail closed)."""
+    actions = recovery.get("actions", []) if isinstance(recovery, dict) else None
+    if not isinstance(actions, list):
+        raise TypeError(f"svc_recovery has no action list: {recovery!r}")
+    out = []
+    for a in actions:
+        if isinstance(a, dict) and a.get("type") == "restart":
+            d = a.get("delay_ms")
+            if isinstance(d, bool) or not isinstance(d, int | float) or not math.isfinite(d) or d < 0:
+                raise ValueError(f"a restart action without a readable delay: {a!r}")
+            out.append(d / 1000)
+    return out
+
+
+def derive_stability(tool: str, settle: Settle, recovery: dict, triggers: list) -> Stability:
+    """The window (design 5.4): the first rule that applies, except that trigger_start takes the maximum with the
+    recovery rule."""
+    if not isinstance(settle.stability, str):
+        return Stability(float(settle.stability), "fixed", {"stability": settle.stability})
+    delays = _restart_delays(recovery)
+    non_crash = isinstance(recovery, dict) and recovery.get("non_crash_failures") is True
+    starts = sum(1 for t in triggers if isinstance(t, dict) and t.get("action") == "start")
+    inputs = {
+        "tool": tool, "restart_delays_s": delays, "non_crash_failures": non_crash, "start_triggers": starts,
+        "trigger_window_s": settle.trigger_window_s, "margin_s": MARGIN_S, "margin_ratio": MARGIN_RATIO,
+    }
+    seconds, rule = BASE_S, "base"
+    if delays and ((tool == "services_stop" and non_crash) or tool == "services_start"):
+        longest = max(delays)
+        seconds = longest + MARGIN_S + MARGIN_RATIO * longest
+        rule = "scm_recovery" if tool == "services_stop" else "scm_recovery_after_crash"
+    if tool == "services_stop" and starts:
+        seconds, rule = max(seconds, float(settle.trigger_window_s)), "trigger_start"
+    return Stability(float(seconds), rule, inputs)
+
+
+class _Settle:
+    """One settle_and_verify run: its clock readings not yet logged, its attempts and its last observation."""
+
+    def __init__(self, call: ToolCall, effects: list[tuple[str, Effect]], read_scope: Any, clock: SettleClock,
+                 append: Any, settle: Settle) -> None:
+        self.call, self.effects, self.read_scope, self.clock, self.append = call, effects, read_scope, clock, append
+        self.settle = settle
+        self.resources = list(dict.fromkeys(res for res, _ in effects))
+        self.reads: list[float] = []
+        self.attempts = 0
+        self.t0 = self.tick()
+        self.last_t = self.t0
+        self.obs: dict = {}
+
+    def tick(self) -> float:
+        t = self.clock.now()
+        self.reads.append(t)
+        self.last_t = t
+        return t
+
+    def _taken(self) -> list[float]:
+        reads, self.reads = self.reads, []
+        return reads
+
+    async def poll(self, phase: str, extra: dict) -> tuple[str, list[dict], float]:
+        """One poll: (kind, diff, t). kind is match, pending, terminal, other, error or unavailable."""
+        t = self.tick()
+        try:
+            obs = observe(await self.read_scope())
+        except ProbeError as exc:
+            kind = "error" if exc.outcome == "returned" else "unavailable"
+            observed: dict = {"probe_error": {"probe": exc.probe, "name": exc.name, "text": exc.text}}
+            diff = PROBE_ERROR if kind == "error" else UNAVAILABLE
+        else:
+            self.obs = observed = obs
+            diff = diff_expected(obs, self.effects)
+            statuses = [obs.get(r, {}).get("status") for r in self.resources]
+            if any(s in self.settle.pending for s in statuses):
+                kind = "pending"
+            elif not diff:
+                kind = "match"
+            else:
+                kind = "terminal" if all(s in self.settle.terminal for s in statuses) else "other"
+        self.attempts += 1
+        await self.append(kinds.SETTLE_POLLED, {
+            "call_id": self.call.id, "attempt": self.attempts, "phase": phase, "observed": observed,
+            "clock_reads": self._taken(), **extra,
+        })
+        return kind, diff, t
+
+    async def finish(self, outcome: str, certainty: str, diff: list[dict], snap: SnapshotRef | None) -> Finding:
+        await self.append(kinds.VERIFICATION_COMPLETED, {
+            "call_id": self.call.id, "outcome": outcome, "certainty": certainty, "attempts": self.attempts,
+            "diff": diff, "elapsed_s": self.last_t - self.t0, "clock_reads": self._taken(),
+        })
+        expected = {f"{r}.{e.field}": e.equals if e.equals is not None else "absent" for r, e in self.effects}
+        return Finding(
+            detector="settle_verify", certainty=certainty, severity=_SEVERITY[outcome],  # type: ignore[arg-type]
+            expected=expected, observed=copy.deepcopy(self.obs), diff=copy.deepcopy(diff),
+            settle_attempts=self.attempts, outcome=outcome,  # type: ignore[arg-type]
+            recovery_tools=list(self.call.manifest.recovery_tools),
+            rollback_available=snap is not None and snap.reversible,
+        )
+
+
+async def settle_and_verify(
+    call: ToolCall, settle: Settle, effects: list[tuple[str, Effect]], invariants: list[tuple[str, Effect]],
+    snap: SnapshotRef | None, read_scope: Callable[[], Awaitable[dict[str, dict]]], clock: SettleClock,
+    append: Callable[[str, dict], Awaitable[Any]], stability: Stability,
+) -> Finding:
+    """Design 6.5. Pending means not yet; a settled wrong state is mismatch (exact); past the deadline, unknown
+    (never mismatch). On a match, re-read every poll.max_ms for the whole window (D15): any non-match is mismatch
+    (exact). Then collateral over the snapshot scope: mismatch (heuristic). A probe that cannot be reached is
+    unknown at once; a probe the server answered with an error is a non-pending poll."""
+    run = _Settle(call, effects, read_scope, clock, append, settle)
+    delay = settle.poll.initial_ms / 1000
+    deadline = run.t0 + settle.deadline_s
+    while True:
+        kind, diff, t = await run.poll("settle", {})
+        if kind == "unavailable":
+            return await run.finish("unknown", "exact", diff, snap)
+        if kind == "match":
+            break
+        if kind == "terminal":
+            return await run.finish("mismatch", "exact", diff, snap)
+        if t >= deadline:
+            return await run.finish("unknown", "exact", diff, snap)
+        await clock.sleep(delay)
+        delay *= settle.poll.backoff
+        if settle.poll.max_ms is not None:
+            delay = min(delay, settle.poll.max_ms / 1000)
+
+    interval = (settle.poll.max_ms if settle.poll.max_ms is not None else settle.poll.initial_ms) / 1000
+    end = t + stability.seconds
+    extra = {"stability": stability.to_json()}
+    while t < end:
+        await clock.sleep(min(interval, end - t))
+        kind, diff, t = await run.poll("stability", extra)
+        extra = {}
+        if kind == "unavailable" or (kind == "error" and t >= end):
+            return await run.finish("unknown", "exact", diff, snap)
+        if kind not in ("match", "error"):
+            return await run.finish("mismatch", "exact", diff, snap)
+
+    if snap is not None:
+        found = collateral(observe(snap.scope), run.obs, effects, invariants)
+        if found:
+            return await run.finish("mismatch", "heuristic", found, snap)
+    return await run.finish("verified", "exact", [], snap)
