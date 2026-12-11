@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
@@ -21,10 +21,15 @@ LedgerState = Literal[
 ]
 Outcome = Literal["verified", "mismatch", "rolled_back", "unknown"]
 OPEN: frozenset[str] = frozenset({"requested", "wam_pending", "dispatched", "unknown"})
+# 6.8's phases, plus confirm_expired: the evidence (WAM answered the confirm "not found or expired") that is the
+# only thing that may move a dispatched entry to expired.
+FailurePhase = Literal["pre_dispatch", "mid_mutation", "post_commit_pre_ack", "confirm_expired"]
+PHASES: frozenset[str] = frozenset(get_args(FailurePhase))
 
 # Second review C8. requested/wam_pending -> unknown exist only for abandon and the exception path of the
-# executor's dispatch (Task 12b). dispatched -> expired: WAM answered the confirm "not found or expired", so
-# nothing executed (Task 12a). expired -> requested is legal once per entry (the re-request).
+# executor's dispatch (Task 12b). dispatched -> expired only with failure_phase confirm_expired: WAM answered the
+# confirm "not found or expired", so nothing executed (Task 12a); no other path (a WAM restart included) may expire
+# an entry that may have executed. expired -> requested is legal once per entry (the re-request).
 TRANSITIONS: dict[str, frozenset[str]] = {
     "requested": frozenset({"wam_pending", "dispatched", "cancelled", "expired", "unknown"}),
     "wam_pending": frozenset({"dispatched", "cancelled", "expired", "unknown"}),
@@ -57,7 +62,7 @@ class LedgerEntry:
     args_hash: str
     target: str | None
     state: str
-    failure_phase: str | None = None
+    failure_phase: FailurePhase | None = None
     late: bool = False
 
     def to_json(self) -> dict[str, Any]:
@@ -75,9 +80,13 @@ class CallLike(Protocol):
 
 
 class LedgerHook(Protocol):
-    """One entry's ledger, as the Dispatcher sees it: it can only advance that entry."""
+    """One entry's ledger, as the Dispatcher sees it: it can only advance that entry. key is the entry's intent
+    key, which the Dispatcher checks against the one it computes for the call's tool.dispatched."""
 
-    async def advance(self, to: LedgerState, *, failure_phase: str | None = None) -> None: ...
+    @property
+    def key(self) -> str: ...
+
+    async def advance(self, to: LedgerState, *, failure_phase: FailurePhase | None = None) -> None: ...
 
 
 class _Hook:
@@ -85,7 +94,11 @@ class _Hook:
         self._ledger = ledger
         self._intent = key
 
-    async def advance(self, to: LedgerState, *, failure_phase: str | None = None) -> None:
+    @property
+    def key(self) -> str:
+        return self._intent
+
+    async def advance(self, to: LedgerState, *, failure_phase: FailurePhase | None = None) -> None:
         await self._ledger.advance(self._intent, to, failure_phase=failure_phase)
 
 
@@ -125,23 +138,28 @@ class Ledger:
         return entry
 
     def _check(self, entry: LedgerEntry, to: str, failure_phase: str | None) -> None:
-        if to == entry.state == "dispatched" and failure_phase is not None:
+        if failure_phase is not None and failure_phase not in PHASES:
+            raise LedgerError(f"unknown failure phase {failure_phase!r}")
+        if to == entry.state == "dispatched" and failure_phase == "mid_mutation":
             return  # the confirm got no answer: the entry stays dispatched and records its failure phase
         if to not in TRANSITIONS.get(entry.state, frozenset()):
             raise LedgerError(f"illegal ledger transition {entry.state} -> {to}")
+        if entry.state == "dispatched" and to == "expired" and failure_phase != "confirm_expired":
+            raise LedgerError("a dispatched entry expires only on WAM's confirm_expired answer")
         if entry.state == "expired" and to == "requested" and id(entry) in self._rerequested:
             raise LedgerError("an expired entry is re-requested only once")
 
-    async def advance(self, key: str, to: LedgerState, *, failure_phase: str | None = None) -> None:
+    async def advance(self, key: str, to: LedgerState, *, failure_phase: FailurePhase | None = None) -> None:
         """Move the entry along TRANSITIONS and write ledger.advanced{intent_key, from, to, failure_phase}."""
         entry = self._get(key)
         self._check(entry, to, failure_phase)
         frm = entry.state
         await self._append(kinds.LEDGER_ADVANCED, {"intent_key": key, "from": frm, "to": to,
                                                    "failure_phase": failure_phase})
+        entry.state = to
         if frm == "expired" and to == "requested":
             self._rerequested.add(id(entry))
-        entry.state = to
+            entry.failure_phase = None  # a fresh request: the expiry is history, in the log
         if failure_phase is not None:
             entry.failure_phase = failure_phase
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from gavel.core.canon import canonical
+from gavel.intercept import eventbuf
 from gavel.intercept.contract import TransportResult
 
 if TYPE_CHECKING:
@@ -111,6 +112,18 @@ def is_expired(text: str) -> bool:
     return _EXPIRED.match(text) is not None
 
 
+class ConfirmFlowBuffered(RuntimeError):
+    """The confirm flow was asked to run inside a concurrent read batch's CallBuffer (owner decision 3)."""
+
+
+def check_unbuffered() -> None:
+    """Refuse (before tool.dispatched is written) to run the flow under a CallBuffer: its ledger and sub-call
+    events would be queued behind the batch instead of written as each phase happens."""
+    buf = eventbuf.current()
+    if buf is not None:
+        raise ConfirmFlowBuffered(f"confirm flow inside a call buffer (armed={buf.armed})")
+
+
 async def _advance(ledger: LedgerHook | None, to: str, failure_phase: str | None = None) -> None:
     if ledger is not None:
         await ledger.advance(to, failure_phase=failure_phase)  # type: ignore[arg-type]
@@ -167,7 +180,7 @@ async def run_confirm_flow(
         if matched is not True:  # WAM holds something else under this id, or the list is unreadable: never confirm
             await send_sub("cancel_action", {"confirmationId": conf.cid}, step="cancel_action")
             await _advance(ledger, "cancelled")
-            return TransportResult(PENDING_MISMATCH, True, {})
+            return TransportResult(PENDING_MISMATCH, True, {}, harness=True)  # Gavel's words, not WAM's
         await _advance(ledger, "wam_pending")
         await _advance(ledger, "dispatched")  # before the send: from here the confirm may have executed
         res = await send_sub("confirm_action", {"confirmationId": conf.cid}, step="confirm_action")
@@ -175,7 +188,7 @@ async def run_confirm_flow(
             await _advance(ledger, "dispatched", "mid_mutation")
             return res
         if res.is_error and is_expired(res.text):  # WAM's TTL ran out: nothing executed
-            await _advance(ledger, "expired")
+            await _advance(ledger, "expired", "confirm_expired")
             if not first:
                 return res  # re-requested once already
             await _advance(ledger, "requested")

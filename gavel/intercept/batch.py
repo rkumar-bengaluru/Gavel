@@ -88,8 +88,9 @@ def _from_outcome(
         name=call.name,
         text=text,
         is_error=is_error,
-        origin="dispatched" if dispatched else "substituted",
-        server=call.server if dispatched else None,
+        # A harness-made result of a dispatched call (tr.harness) keeps its seq but names no server.
+        origin=("harness" if tr.harness else "dispatched") if dispatched and tr is not None else "substituted",
+        server=call.server if dispatched and tr is not None and not tr.harness else None,
         dispatched_seq=outcome.dispatched_seq if seq_ok else None,
         approval_id=approval_id,  # the call ran under the token (dispatched or substituted)
         transport_outcome=shown_outcome,

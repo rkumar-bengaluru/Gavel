@@ -244,6 +244,9 @@ class TransportResult:
     is_error: bool
     raw: dict
     outcome: TransportOutcome = "returned"
+    # True when the harness wrote this result for the call (no server said it), e.g. the confirm flow's
+    # pending_action_mismatch: the model's tool.result then has origin "harness", never server:<name>.
+    harness: bool = False
 
 
 # A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.

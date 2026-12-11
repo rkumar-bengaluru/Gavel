@@ -39,7 +39,7 @@ from gavel.intercept.contract import (
     result_text,
 )
 from gavel.intercept.tickets import verify_ticket
-from gavel.mcp.confirm import run_confirm_flow
+from gavel.mcp.confirm import check_unbuffered, run_confirm_flow
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
@@ -563,7 +563,7 @@ class Dispatcher:
         """Run the call; returns the result the model's call gets and the seq of its tool.dispatched.
 
         ledger is the call's entry (Task 12b's executor opens it at requested): a refusal cancels it, a plain
-        call is dispatched immediately before the send, and a confirm_id tool runs WAM's confirm flow
+        call is dispatched just before its record and send, and a confirm_id tool runs WAM's confirm flow
         (gavel/mcp/confirm.py), which advances it phase by phase. timeout_s is the server's call timeout as the
         caller knows it; every transport call gets call_deadline_s of it (5.8)."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
@@ -581,25 +581,31 @@ class Dispatcher:
                     await ledger.advance("cancelled", failure_phase="pre_dispatch")
             finally:
                 await self._refuse(reason, ticket, args_hash, call, checked_at, step_id)
+        envelope = {"step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
+                    "approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None}
+        # The intent key is the harness's (6.8), over the args the transport gets; the hook must be its entry's.
+        key = intent_key(self._origin_run_id, call.name, args, envelope["approval_id"])
+        if ledger is not None and ledger.key != key:  # another call's entry: refuse, and leave it untouched
+            await self._refuse("intent_key_mismatch", ticket, args_hash, call, checked_at, step_id)
+        confirm = call.manifest.native_gate == "confirm_id"
+        if confirm:
+            check_unbuffered()  # before anything is written or sent
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
+        if not confirm and ledger is not None:
+            await ledger.advance("dispatched")  # before the record: nothing awaits between record and send
         deadline = call_deadline_s(call.manifest, math.inf if timeout_s is None else timeout_s)
         sub_timeout = deadline if math.isfinite(deadline) else None
-        envelope = {"step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
-                    "approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None}
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
-        # The intent key is the harness's (6.8), over the args the transport gets.
         dispatched = await self._dispatched(
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
              "purpose": ticket.purpose if isinstance(ticket.purpose, str) else "model_call", "call_id": call.id,
-             "intent_key": intent_key(self._origin_run_id, call.name, args, envelope["approval_id"]),
+             "intent_key": key,
              **({"token_checked_at": checked_at} if checked_at is not None else {})},
             **envelope,
         )
-        if call.manifest.native_gate != "confirm_id":
-            if ledger is not None:
-                await ledger.advance("dispatched")
+        if not confirm:
             return await self._send_then_notify(dispatched, call.server, call.name, args, sub_timeout), dispatched.seq
 
         async def send_sub(name: str, sub_args: dict, *, step: str, first: bool = False) -> TransportResult:

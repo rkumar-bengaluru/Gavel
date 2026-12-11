@@ -418,7 +418,7 @@ async def test_expired_confirmation_rerequested_once(tmp_path):
         assert [d.payload.get("step") for d in r.events(kinds.TOOL_DISPATCHED)] == [
             None, "pending_actions", "confirm_action", "rerequest", "pending_actions", "confirm_action"]
         assert r.ledger_path() == [
-            ("requested", "wam_pending", None), ("wam_pending", "dispatched", None), ("dispatched", "expired", None),
+            ("requested", "wam_pending", None), ("wam_pending", "dispatched", None), ("dispatched", "expired", "confirm_expired"),
             ("expired", "requested", None), ("requested", "wam_pending", None), ("wam_pending", "dispatched", None)]
         first, second = (json.loads(e.payload["text"])["confirmationId"] for e in r.events(kinds.TOOL_RESULT)
                          if e.payload["step"] in ("request", "rerequest"))
@@ -434,7 +434,7 @@ async def test_expired_twice_ends_expired(tmp_path):
         _, tr, _ = await r.run()
         assert tr.is_error and tr.text.startswith("Confirmation ID '")
         assert [n for n, _, _ in r.sent].count("confirm_action") == 2  # re-requested once, never twice
-        assert r.ledger_path()[-1] == ("dispatched", "expired", None)
+        assert r.ledger_path()[-1] == ("dispatched", "expired", "confirm_expired")
         assert r.state.get("Spooler").status == "Running"
 
 
@@ -443,6 +443,83 @@ async def test_subcalls_get_the_call_deadline(tmp_path):
         await r.run()
         m = r.registry.manifest((WAM, STOP))
         assert {t for _, _, t in r.sent} == {m.settle.deadline_s + 10}  # the transport takes min(spec, this)
+
+
+async def test_plain_call_hook_failure_leaves_no_record(tmp_path):
+    """The plain call's hook moves to dispatched before tool.dispatched is written: a hook that raises leaves no
+    durable record of a send that never happened, and nothing is sent."""
+    async with rig(tmp_path) as r:
+        call = ToolCall.from_req(ToolCallReq(id="c2", name="services_start", args={"name": "W32Time"}),
+                                 r.registry.manifest((WAM, "services_start")))
+        key = intent_key(ORIGIN, call.name, call.args, None)
+        await r.ledger.open(key, call)
+
+        class Raising:
+            def __init__(self, inner):
+                self.inner = inner
+                self.key = inner.key
+
+            async def advance(self, to, *, failure_phase=None):
+                if to == "dispatched":
+                    raise RuntimeError("hook down")
+                await self.inner.advance(to, failure_phase=failure_phase)
+
+        ticket = r.mint.mint(call, None, r.log.run_id, STEP)
+        with pytest.raises(RuntimeError, match="hook down"):
+            await r.dispatcher.call(ticket, call, None, step_id=STEP, ledger=Raising(r.ledger.hook(key)))
+        assert not r.events(kinds.TOOL_DISPATCHED) and r.sent == []
+
+
+async def test_hook_for_another_intent_is_refused(tmp_path):
+    async with rig(tmp_path) as r:
+        call, other = r.tool_call(), r.tool_call({"name": "W32Time"}, call_id="c9")
+        other_key = intent_key(ORIGIN, other.name, other.args, None)
+        await r.ledger.open(other_key, other)
+        ticket = r.mint.mint(call, None, r.log.run_id, STEP)
+        with pytest.raises(DispatchRefused, match="intent_key_mismatch"):
+            await r.dispatcher.call(ticket, call, None, step_id=STEP, ledger=r.ledger.hook(other_key))
+        assert r.sent == [] and not r.events(kinds.TOOL_DISPATCHED)
+        assert not r.events(kinds.LEDGER_ADVANCED)  # the other call's entry is left untouched
+        (refusal,) = r.events(kinds.DECISION_MADE)
+        assert refusal.payload["reason"] == "intent_key_mismatch"
+
+
+async def test_confirm_flow_refuses_to_run_buffered(tmp_path):
+    from gavel.intercept import eventbuf
+    from gavel.mcp.confirm import ConfirmFlowBuffered
+
+    async with rig(tmp_path) as r:
+        call = r.tool_call()
+        key = intent_key(ORIGIN, call.name, call.args, None)
+        await r.ledger.open(key, call)
+        ticket = r.mint.mint(call, None, r.log.run_id, STEP)
+        with pytest.raises(ConfirmFlowBuffered):
+            await eventbuf.run_buffered(
+                r.dispatcher.call(ticket, call, None, step_id=STEP, ledger=r.ledger.hook(key)))
+        assert r.sent == [] and not r.events(kinds.TOOL_DISPATCHED)
+
+
+async def test_pending_mismatch_result_is_the_harness_s(tmp_path):
+    """The synthetic pending_action_mismatch is Gavel's text: the model's tool.result names no server."""
+    from gavel.intercept.batch import _from_outcome
+    from gavel.intercept.contract import ToolOutcome
+
+    async def edit(name, args, rig_):
+        if name == "pending_actions":
+            return TransportResult("No pending actions.", False, {})
+        return None
+
+    async with rig(tmp_path, edit=edit) as r:
+        call = r.tool_call()
+        _, tr, seq = await r.run(call)
+        assert tr.harness and tr.text == "error: pending_action_mismatch"
+        res = _from_outcome(call, ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq), (seq, tr), None)
+        assert (res.origin, res.server, res.actor, res.dispatched_seq) == ("harness", None, "harness", seq)
+        assert all(not e.payload["text"].startswith("error: pending_action")
+                   for e in r.events(kinds.TOOL_RESULT))  # never logged as something WAM said
+        plain = TransportResult("ok", False, {})
+        res = _from_outcome(call, ToolOutcome(status="unknown", transport=plain, dispatched_seq=seq), (seq, plain), None)
+        assert (res.origin, res.server) == ("dispatched", WAM)
 
 
 # --- the ledger itself ----------------------------------------------------------------------------------------
@@ -482,10 +559,9 @@ LEGAL = {
     ("wam_pending", "expired"), ("wam_pending", "unknown"), ("expired", "requested"), ("dispatched", "verified"),
     ("dispatched", "mismatch"), ("dispatched", "unknown"), ("unknown", "verified"), ("unknown", "mismatch"),
     ("mismatch", "rolled_back"),
-    # Task 12a additions (see the report): WAM answered the confirm "expired" (nothing ran), and a failure phase
-    # recorded on a dispatched entry whose confirm got no answer.
-    ("dispatched", "expired"),
 }
+# Legal only with the evidence marker (Task 12a fix round 1): WAM answered the confirm "not found or expired".
+EVIDENCED = {("dispatched", "expired"): "confirm_expired"}
 
 
 async def test_ledger_transition_table():
@@ -495,9 +571,19 @@ async def test_ledger_transition_table():
             await ledger.advance(key, b)  # type: ignore[arg-type]
             assert log.events[-1] == (kinds.LEDGER_ADVANCED,
                                       {"intent_key": key, "from": a, "to": b, "failure_phase": None})
+        elif (a, b) in EVIDENCED:
+            with pytest.raises(LedgerError):  # a bare expire of an entry that may have executed
+                await ledger.advance(key, b)  # type: ignore[arg-type]
+            for phase in ("pre_dispatch", "mid_mutation", "post_commit_pre_ack"):
+                with pytest.raises(LedgerError):
+                    await ledger.advance(key, b, failure_phase=phase)  # type: ignore[arg-type]
+            await ledger.advance(key, b, failure_phase=EVIDENCED[(a, b)])  # type: ignore[arg-type]
+            assert log.events[-1][1] == {"intent_key": key, "from": a, "to": b, "failure_phase": EVIDENCED[(a, b)]}
         else:
             with pytest.raises(LedgerError):
                 await ledger.advance(key, b)  # type: ignore[arg-type]
+            with pytest.raises(LedgerError):
+                await ledger.advance(key, b, failure_phase="confirm_expired")  # type: ignore[arg-type]
     ledger, key, _ = await _entry_in("mismatch")
     await ledger.advance(key, "rolled_back")
     assert ledger.report()["unverified"][0]["state"] == "rolled_back"
@@ -515,9 +601,27 @@ async def test_ledger_dispatched_phase_annotation_only():
         if state != "dispatched":
             with pytest.raises(LedgerError):
                 await ledger.advance(key, state, failure_phase="mid_mutation")  # type: ignore[arg-type]
+    for phase in ("pre_dispatch", "post_commit_pre_ack", "confirm_expired"):  # only the lost answer annotates
+        ledger, key, _ = await _entry_in("dispatched")
+        with pytest.raises(LedgerError):
+            await ledger.advance(key, "dispatched", failure_phase=phase)  # type: ignore[arg-type]
+
+
+async def test_failure_phase_is_a_known_phase():
+    ledger, key, _ = await _entry_in("requested")
+    with pytest.raises(LedgerError, match="failure phase"):
+        await ledger.advance(key, "cancelled", failure_phase="whenever")  # type: ignore[arg-type]
+    assert ledger.hook(key).key == key  # the hook names its entry (the Dispatcher checks it)
 
 
 async def test_expired_rerequest_only_once():
+    ledger, key, _ = await _entry_in("dispatched")
+    await ledger.advance(key, "expired", failure_phase="confirm_expired")
+    await ledger.advance(key, "requested")
+    assert ledger.open_for(WAM, STOP, _call().args_hash).failure_phase is None  # a fresh request
+    await ledger.advance(key, "expired")
+    with pytest.raises(LedgerError):
+        await ledger.advance(key, "requested")
     ledger, key, _ = await _entry_in("expired")
     await ledger.advance(key, "requested")
     await ledger.advance(key, "expired")
