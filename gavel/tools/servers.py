@@ -27,7 +27,7 @@ class ServerSpec:
     launch: tuple[tuple[str, object], ...]  # the portable launch facts
     env: tuple[tuple[str, str], ...] = (("PYTHONUTF8", "1"),)  # stdio_client does not inherit the parent's env
     call_timeout_s: float = 60.0
-    inproc: object | None = field(default=None, compare=False)  # test-only: an in-process mcp Server
+    inproc: object | None = field(default=None, compare=False, kw_only=True)  # test-only: an in-process mcp Server
 
     def fingerprint(self) -> dict:
         """What run.started records about this server: no executable, argv or other absolute path."""

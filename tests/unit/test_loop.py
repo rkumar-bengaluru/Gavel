@@ -168,3 +168,29 @@ async def test_aclose_failure_is_visible_and_keeps_result(tmp_path, profile, cap
     log.close()
     assert result.status == "completed"
     assert "warning: port release failed: RuntimeError: pipe stuck" in capsys.readouterr().err
+
+
+class _HaltThenBadShutdown(DirectPort):
+    async def loop_tick(self, state):
+        from gavel.core.ports import Stop
+
+        return Stop("stuck")
+
+    async def agent_shutdown(self):
+        raise RuntimeError("shutdown broke")
+
+
+async def test_shutdown_failure_keeps_halt_reason(tmp_path, profile):
+    """Carryover: a failing agent_shutdown no longer overwrites the halt; it is added as shutdown_error."""
+    log = EventLog.create(tmp_path / "run")
+    port = _HaltThenBadShutdown(FakeAdapter(profile, []), TOY, log)
+    result = await run("t", profile=profile, port=port, log=log, principal="tester")
+    log.close()
+    assert result.status == "halted"
+    finished = log.events[-1]
+    assert finished.kind == "run.finished"
+    assert finished.payload["status"] == "halted"
+    assert finished.payload["reason"] == "stuck"
+    assert finished.payload["shutdown_error"] == "RuntimeError: shutdown broke"
+    assert "error" not in finished.payload
+    assert port.closed == 1

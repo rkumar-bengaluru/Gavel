@@ -76,7 +76,8 @@ async def _run(
             try:
                 await port.agent_shutdown()
             except Exception as exc:  # noqa: BLE001 - the log is always sealed with run.finished
-                return finish("errored", error=f"{type(exc).__name__}: {exc}")
+                # The run's own status and reason stand; the shutdown failure is added beside them.
+                extra["shutdown_error"] = f"{type(exc).__name__}: {exc}"
         return finish(status, final, **extra)
 
     def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:

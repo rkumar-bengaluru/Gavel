@@ -514,3 +514,79 @@ def test_server_errlog_is_chosen_at_launch(monkeypatch):
     assert dispatch._errlog() is real
     monkeypatch.setattr(sys, "__stderr__", None)
     assert dispatch._errlog() is subprocess.DEVNULL
+
+
+MUTE_SERVER = r'''
+import json, os, sys, time
+CLOSE_AT = sys.argv[1]  # "listed": after tools/list; "call": on receiving tools/call (that call in flight)
+
+
+def mute():
+    sys.stdout.flush()
+    os.close(1)  # stdout ends (EOF for the client) while the process lives on
+    time.sleep(30)
+    sys.exit(0)
+
+
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "mute", "version": "1"}}
+    elif m["method"] == "tools/list":
+        res = {"tools": [{"name": "noop", "inputSchema": {"type": "object"}}]}
+    elif CLOSE_AT == "call":
+        mute()
+    else:
+        res = {"content": [{"type": "text", "text": "ok"}]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+    if m["method"] == "tools/list" and CLOSE_AT == "listed":
+        mute()
+'''
+
+
+@pytest.mark.parametrize("close_at", ["listed", "call"])
+async def test_stdout_closed_server_marked_exited(tmp_path, close_at):
+    """Carryover (server liveness): a server whose stdout ends while its process lives is exited. The transport
+    marks it so when the read stream ends, before any call sees it; a call in flight at that moment, and every
+    later call, returns server_exited at once, never after the call timeout.
+
+    The base interpreter, not the venv's: on Windows the venv python.exe is a launcher that keeps its own copy
+    of the child's stdout open, so a child closing its stdout never ends the pipe (no EOF reaches Gavel)."""
+    script = tmp_path / "mute_server.py"
+    script.write_text(MUTE_SERVER, encoding="utf-8")
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    spec = ServerSpec(name="mute", impl="test", executable=python, argv=(str(script), close_at),
+                      package="t", commit=None, launch=(), call_timeout_s=30)
+    t = McpTransport()
+    try:
+        await asyncio.wait_for(t.open([spec]), NO_HANG_S)
+        exited = TransportResult("error: server 'mute' exited", True, {}, "server_exited")
+        start = time.monotonic()
+        if close_at == "listed":  # nobody calls: the supervisor alone sees the read stream end
+            while not t.exited("mute"):
+                assert time.monotonic() - start < 5, "the closed stdout was never noticed"
+                await asyncio.sleep(0.05)
+        else:
+            assert not t.exited("mute")
+        r = await asyncio.wait_for(t.call("mute", "noop", {}, dispatched_seq=0), NO_HANG_S)
+        assert time.monotonic() - start < 5
+        assert r == exited and t.exited("mute")
+        r2 = await asyncio.wait_for(t.call("mute", "noop", {}, dispatched_seq=1), NO_HANG_S)
+        assert r2 == exited
+        with pytest.raises(ServerError):
+            await t.list("mute")
+    finally:
+        await t.close()
+
+
+def test_inproc_is_keyword_only():
+    """Carryover: ServerSpec.inproc is keyword-only, so no positional argument can set the test seam."""
+    import dataclasses
+
+    field = next(f for f in dataclasses.fields(ServerSpec) if f.name == "inproc")
+    assert field.kw_only is True and field.compare is False and field.default is None
+    with pytest.raises(TypeError):
+        ServerSpec("n", "i", "", (), "p", None, (), (("PYTHONUTF8", "1"),), 60.0, object())  # type: ignore[misc]

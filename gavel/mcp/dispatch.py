@@ -139,7 +139,7 @@ class McpTransport:
         try:
             async with AsyncExitStack() as stack:
                 for spec in specs:
-                    read, write = await stack.enter_async_context(_streams(spec))
+                    read, write = await stack.enter_async_context(_watched(_streams(spec), self._exited.add, spec.name))
                     session = await stack.enter_async_context(
                         ClientSession(read, write, message_handler=self._message_handler(spec.name))
                     )
@@ -165,6 +165,10 @@ class McpTransport:
                 self.on_list_changed(server)
 
         return handle
+
+    def exited(self, server: str) -> bool:
+        """Whether the server is gone: its process ended, its stdout closed, or the transport was closed."""
+        return self._session(server) is None
 
     def _session(self, server: str) -> ClientSession | None:
         if server in self._exited or self._supervisor is None or self._supervisor.done():
@@ -285,6 +289,34 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
     async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams
+
+
+@asynccontextmanager
+async def _watched(
+    streams: Any, on_eof: Callable[[str], None], server: str
+) -> AsyncIterator[tuple[Any, Any]]:
+    """The supervisor's watch on a session's receive loop: every message the server sends passes through a
+    relay, and when its read stream ends (EOF on stdout, whether or not the process lives) the server is
+    marked exited at once. The session then sees the end too, and fails every call in flight."""
+    async with streams as (read, write):
+        send, relayed = anyio.create_memory_object_stream[Any](0)
+
+        async def relay() -> None:
+            async with send:
+                try:
+                    async for item in read:
+                        await send.send(item)
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream):
+                    pass  # either end closed under the relay: the stream has ended all the same
+                finally:
+                    on_eof(server)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(relay)
+            try:
+                yield relayed, write
+            finally:
+                tg.cancel_scope.cancel()
 
 
 def _harness_read_allowed(

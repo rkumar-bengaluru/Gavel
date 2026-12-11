@@ -1,0 +1,95 @@
+"""The spooler maintenance scenario with qwen3:8b on local Ollama (Task 16, the M3b exit criterion; free, no billed
+API). Run with `uv run pytest -m live tests/live/test_m3b_scenario_live.py -q -s`.
+
+For each of the six faults: up to three attempts, WinSim seeds 7, 8 and 9, against stdio WinSim in real time
+(time_scale 1), the scripted human approving every pre-execution card and halting at every post-execution one. A
+live model may never make the faulted call, or make another eligible call first (which takes the fault's slot):
+such an attempt is recorded and the next seed tried. The first attempt whose fault fires on its D12 call must hold
+its row (tests/scenario/rows.py, the same checker as the scripted test, with the model's own plan of writes).
+Every attempt must replay exactly (`gavel replay --exact`) and verify intact (`gavel log verify`).
+
+Runs land in runs/<run_id> under the repo (gitignored); every attempt is printed and appended to
+runs/m3b_live_attempts.jsonl. late_commit waits the 10 s call timeout plus the 60 s settle deadline in real time.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from pathlib import Path
+
+import pytest
+from scenario.harness import FAULTS, PROFILE_NAME, TASK, human, run_scenario
+from scenario.rows import _dump, _events, _of, check_row, fault_hit_its_call
+
+from gavel.bench.grade import final_state, grade, initial_state
+from gavel.cli.logview import cmd_verify
+from gavel.cli.run import cmd_replay_exact
+from gavel.core import kinds
+from gavel.models.factory import make_adapter
+from gavel.models.profiles import load_profile
+
+pytestmark = pytest.mark.live
+
+ROOT = Path(__file__).resolve().parents[2]
+SEEDS = (7, 8, 9)
+ATTEMPTS_LOG = ROOT / "runs" / "m3b_live_attempts.jsonl"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def ollama_serves_qwen3() -> None:
+    """Only the local, free model: skip (never fall back to another profile) when it is not served."""
+    profile = load_profile(PROFILE_NAME)
+    assert profile.provider == "ollama", profile.provider  # never a billed provider
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=5) as resp:
+            models = {m.get("name") for m in json.load(resp).get("models", [])}
+    except OSError as exc:
+        pytest.skip(f"Ollama is not reachable on localhost:11434: {exc}")
+    if profile.model not in models:
+        pytest.skip(f"Ollama does not serve {profile.model}")
+
+
+def _summary(run_dir: Path, fault: str, seed: int, hit: bool) -> dict:
+    """One attempt: the run id, what the model did (its writes in order), how the run ended and its grade."""
+    events = _events(run_dir)
+    (fin,) = _of(events, kinds.RUN_FINISHED)
+    dump = _dump(events)
+    g = grade(TASK, initial_state(TASK.scenario), final_state(dump))
+    return {
+        "fault": fault,
+        "seed": seed,
+        "run_id": run_dir.name,
+        "faulted_call_made": hit,
+        "writes": [(p["tool"], p["target"]) for p in _of(events, kinds.LEDGER_OPENED)],
+        "faults": [(f.get("tool"), f.get("targets")) for f in dump.get("faults") or []],
+        "status": fin["status"],
+        "reason": fin.get("reason"),
+        "goal_met": g.goal_met,
+        "changed_outside_allowed": g.changed_outside_allowed,
+        "steps": fin.get("steps"),
+    }
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_scenario_live(fault):
+    attempts = []
+    for seed in SEEDS:
+        run_dir = run_scenario(
+            ROOT, fault, adapter=make_adapter(load_profile(PROFILE_NAME)), approvals=human(), inproc=False,
+            seed=seed, call_timeout_s=10,
+        )
+        replayed, verified = cmd_replay_exact(str(run_dir)), cmd_verify(str(run_dir))
+        hit = fault_hit_its_call(run_dir, fault)
+        attempt = _summary(run_dir, fault, seed, hit) | {"replay_exact": replayed, "log_verify": verified}
+        attempts.append(attempt)
+        print(f"\nM3B-LIVE {json.dumps(attempt)}", flush=True)
+        ATTEMPTS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with ATTEMPTS_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(attempt) + "\n")
+        assert replayed == 0, f"{run_dir.name}: gavel replay --exact was not equal"
+        assert verified == 0, f"{run_dir.name}: gavel log verify was not intact"
+        if hit:
+            check_row(run_dir, fault, planned_writes=None)
+            return
+    pytest.fail(f"{fault}: the model never made the faulted call in seeds {SEEDS}: {attempts}")

@@ -534,9 +534,10 @@ async def test_shutdown_exception_after_halt_seals_log(tmp_path, profile, monkey
     monkeypatch.setattr(Pipeline, "agent_shutdown", boom)
     g = Gate("stuck", Hook.LOOP_TICK, Halt("stuck"))
     result, log, _ = await go(tmp_path, profile, [make_response("x")], "pipeline", extra=[g])
-    assert result.status == "errored"
+    assert result.status == "halted"  # Task 16: a shutdown failure no longer replaces the halt
     assert log.events[-1].kind == "run.finished"
-    assert log.events[-1].payload["error"] == "RuntimeError: shutdown broke"
+    assert log.events[-1].payload["reason"] == "stuck"
+    assert log.events[-1].payload["shutdown_error"] == "RuntimeError: shutdown broke"
     check_log(log)
 
 
