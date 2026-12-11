@@ -140,7 +140,11 @@ def test_manifest_typed_safe_change_fields():
     )
     cfg = ms[("windows-admin-mcp", "config_get")]
     assert cfg.harness_read is not None and (cfg.harness_read.at, cfg.harness_read.args) == ("startup", {})
-    assert [k for k, m in ms.items() if m.harness_read is not None] == [("windows-admin-mcp", "config_get")]
+    assert [k for k, m in ms.items() if m.harness_read is not None and not k[1].startswith("sim_")] == [
+        ("windows-admin-mcp", "config_get")
+    ]
+    dump = ms[("windows-admin-mcp", "sim_state_dump")]
+    assert dump.harness_read is not None and (dump.harness_read.at, dump.harness_read.args) == ("shutdown", {})
 
 
 def test_typed_fields_reject_unknown_keys_and_bad_values():

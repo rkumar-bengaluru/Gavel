@@ -92,6 +92,8 @@ class Service:
     stop_latency: float = 0.0
     crash_after_start_p: float = 0.0
     crash_delay: float = 0.0
+    recovery_non_crash: bool = False  # the FailureActionsOnNonCrashFailures flag
+    triggers: list[dict] = field(default_factory=list)  # each {type, action: start|stop, subtype}
 
 
 @dataclass
@@ -153,6 +155,13 @@ class WinSimState:
 
     def get(self, name: str) -> Service | None:
         return self._services.get(name.lower())
+
+    def read_status(self, name: str) -> str:
+        """The status a read reports (services reads and probes). Task 9 adds fault masking here."""
+        svc = self.get(name)
+        if svc is None:
+            raise UnknownService(name, cmdlet="Get-Service")
+        return svc.status
 
     def match(self, pattern: str) -> list[Service]:
         p = pattern.lower()
@@ -298,6 +307,17 @@ def _check_service(where: str, d: Any) -> None:
     deps = d.get("depends_on", [])
     if not isinstance(deps, list) or not all(isinstance(x, str) for x in deps):
         raise ScenarioError(f"{where}: depends_on must be a list of service names")
+    if not isinstance(d.get("recovery_non_crash", False), bool):
+        raise ScenarioError(f"{where}: recovery_non_crash must be a boolean")
+    trigs = d.get("triggers", [])
+    if not isinstance(trigs, list):
+        raise ScenarioError(f"{where}: triggers must be a list")
+    for j, t in enumerate(trigs):
+        _check_keys(f"{where}.triggers[{j}]", t, {"type", "action", "subtype"}, {"type", "action", "subtype"})
+        if not all(isinstance(t[k], str) and t[k] for k in ("type", "subtype")):
+            raise ScenarioError(f"{where}.triggers[{j}]: type and subtype must be non-empty strings")
+        if t["action"] not in ("start", "stop"):
+            raise ScenarioError(f"{where}.triggers[{j}]: action must be start or stop, got {t['action']!r}")
     for key in ("start_latency", "stop_latency", "crash_delay"):
         if key in d:
             _number(where, key, d[key])

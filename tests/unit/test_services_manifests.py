@@ -18,7 +18,11 @@ DESIGN = ROOT / "docs" / "design" / "gavel-design.md"
 SERVER = "windows-admin-mcp"
 PIN = ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
 HIDDEN = {"confirm_action", "cancel_action", "config_get", "pending_actions", "audit_query", "config_reload"}
-ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN
+SIM = {
+    "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery",
+    "sim_probe_svc_triggers", "sim_state_dump",
+}
+ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN | SIM
 
 
 def _manifests() -> dict[str, ToolManifest]:

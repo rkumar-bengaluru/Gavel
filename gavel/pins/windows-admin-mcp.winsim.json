@@ -176,6 +176,124 @@
         "name": "services_stop"
       },
       "hash": "bfad272557c59c663941ba21a0481580d2718262ebd4725c3dd55d883a7665f6"
+    },
+    "sim_probe_svc_config": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: a service's start configuration and the services it depends on.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Exact service name (no wildcards)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "sim_probe_svc_config"
+      },
+      "hash": "fb4464b7347d04af3ee55a6f255c0510dcdd3692da7fbd57605ea6ccb0ae2e20"
+    },
+    "sim_probe_svc_dependents": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: the services that directly depend on a service, with their status.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Exact service name (no wildcards)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "sim_probe_svc_dependents"
+      },
+      "hash": "dcc05eb6493dcd4162d6359f76142ad472d2727437950ff7b8c3d8dc2858d01f"
+    },
+    "sim_probe_svc_recovery": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: a service's failure (recovery) actions.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Exact service name (no wildcards)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "sim_probe_svc_recovery"
+      },
+      "hash": "9ded3aecaad2d611fbab294e4fb49faebca7a70c8208da665ca3231ae0b926cf"
+    },
+    "sim_probe_svc_state": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: a service's current status, as a string.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Exact service name (no wildcards)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "sim_probe_svc_state"
+      },
+      "hash": "53432ed91c378168016b039d30c220b35c6488ec6dceb32d470ae6b5277d69e7"
+    },
+    "sim_probe_svc_triggers": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: a service's start and stop triggers.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Exact service name (no wildcards)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "sim_probe_svc_triggers"
+      },
+      "hash": "bd3447de7e926a0d2915dff81153592b1dbcbe773eb8749088bccea6eca0547b"
+    },
+    "sim_state_dump": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: the whole simulated state (clock, services, transitions, faults).",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "sim_state_dump"
+      },
+      "hash": "47b17e6bd47f0c58a8be7c6210abcfbb8ad5b1a7f6446b123635ff1e4ec5af49"
     }
   }
 }

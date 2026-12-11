@@ -109,7 +109,13 @@ def test_hidden_tools_never_reach_the_transport(turns):
 # --- over MCP (Task 15): WinSim as windows-admin-mcp, with the shipped manifests and pins -----------------
 
 WAM = "windows-admin-mcp"
-WAM_HIDDEN = ("confirm_action", "cancel_action", "config_reload", "config_get", "pending_actions", "audit_query")
+SIM_HIDDEN = (
+    "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery",
+    "sim_probe_svc_triggers", "sim_state_dump",
+)
+WAM_HIDDEN = (
+    "confirm_action", "cancel_action", "config_reload", "config_get", "pending_actions", "audit_query", *SIM_HIDDEN
+)
 wam_call_st = st.tuples(st.sampled_from(WAM_HIDDEN), st.dictionaries(st.text(max_size=8), json_value, max_size=4))
 wam_turns_st = st.lists(st.lists(wam_call_st, min_size=1, max_size=3), min_size=1, max_size=3)
 
@@ -160,9 +166,12 @@ def test_hidden_wam_tools_never_reach_winsim(turns):
     with tempfile.TemporaryDirectory() as tmp:
         result, log, server_calls = asyncio.run(_run_wam(turns, Path(tmp) / "run"))
     assert result.status == "completed", log.events[-1].payload
-    assert server_calls == [("config_get", {})]  # Gavel's own startup read, and nothing the model asked for
+    # Gavel's own startup read and shutdown state dump, and nothing the model asked for
+    assert server_calls == [("config_get", {}), ("sim_state_dump", {})]
     dispatched = [e.payload for e in log.events if e.kind == "tool.dispatched"]
-    assert [(d["purpose"], d["tool"]) for d in dispatched] == [("harness_read", "config_get")]
+    assert [(d["purpose"], d["tool"]) for d in dispatched] == [
+        ("harness_read", "config_get"), ("harness_read", "sim_state_dump"),
+    ]
     results = {e.payload["call_id"]: e.payload for e in log.events if e.kind == "tool.result" and "call_id" in e.payload}
     for k, turn in enumerate(turns):
         for i, (name, _) in enumerate(turn):

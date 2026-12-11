@@ -99,7 +99,7 @@ async def test_tool_names_descriptions_schemas_match_fork():
     async with _connect(server) as s:
         listed = await s.list_tools()
     served = [t.model_dump(by_alias=True, exclude_none=True, mode="json") for t in listed.tools]
-    assert served == expected  # JSON key order is not compared: the SDK's outbound shaping reorders keys
+    assert served[: len(SERVED)] == expected  # the sim_* probes follow (test_probes). JSON key order is not compared: the SDK's outbound shaping reorders keys
 
 
 async def test_list_shapes():
@@ -629,6 +629,8 @@ async def test_main_serves_over_stdio():
             assert [t.name for t in (await s.list_tools()).tools] == [
                 "services_list", "services_get", "services_start", "services_stop",
                 "config_get", "config_reload", "confirm_action", "pending_actions", "cancel_action",
+                "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents",
+                "sim_probe_svc_recovery", "sim_probe_svc_triggers", "sim_state_dump",
             ]  # fmt: skip
             text, _ = await _call(s, "services_get", {"name": "Spooler"})
             assert json.loads(text)["DisplayName"] == "Druckwarteschlange für café"

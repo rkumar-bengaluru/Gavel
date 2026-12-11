@@ -120,6 +120,7 @@ def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
     dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
         ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+        ("harness_read", "sim_state_dump"),
     ]
     results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
     assert [r.payload["name"] for r in results] == ["services_list", "services_get"]

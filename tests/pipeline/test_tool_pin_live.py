@@ -101,7 +101,7 @@ async def test_committed_pins_match_winsim():
     """The guard that keeps gavel/pins/ in sync with WinSim's tools/list and the toy tools."""
     live = await Pipeline.list_definitions(_spec())
     assert load_pins(SERVER, "winsim") == pins_from_definitions(live)
-    assert len(live) == 9
+    assert len(live) == 15
     toy = [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()]
     assert load_pins("toy", "local") == pins_from_definitions(toy)
     assert load_pinned_definitions(SERVER, "winsim") == {(d.server, d.name): d for d in live}  # the stored definitions too

@@ -117,6 +117,7 @@ def test_replay_equal_over_mcp(recorded, tmp_path):
     events, _ = read_events(tmp_path / "replay" / "events.jsonl")
     assert [(e.payload["purpose"], e.payload["tool"]) for e in events if e.kind == kinds.TOOL_DISPATCHED] == [
         ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+        ("harness_read", "sim_state_dump"),  # agent_shutdown's state dump
     ]
     assert events[-1].payload["status"] == "completed"
 
@@ -134,7 +135,7 @@ def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
     run_dir = _copy(recorded, tmp_path / "copy")
 
     def edit(d):
-        if _is_harness_read(d):
+        if _is_harness_read(d) and d["payload"].get("tool") == "config_get":
             d["payload"]["tool"] = "pending_actions"
 
     _rewrite(run_dir, edit)
@@ -153,14 +154,19 @@ def test_replay_edited_harness_text_differs(recorded, tmp_path):
     def edit(d):
         if _is_harness_read(d) and d["kind"] == kinds.TOOL_RESULT:
             doc = json.loads(d["payload"]["text"])
+            if "safety" not in doc:  # the shutdown state dump is a harness read too
+                return
             doc["safety"]["requireConfirmation"] = False
             d["payload"]["text"] = json.dumps(doc, indent=2)
 
     _rewrite(run_dir, edit)
-    report = replay_exact(run_dir, tmp_path / "replay")
-    assert not report.equal
+    # The halted run still makes its shutdown state dump, which the recording (a completed run) has no call for
+    # at that seq: the replay is reported as diverged, after the halt it is being tested for.
+    with pytest.raises(ReplayDivergence):
+        replay_exact(run_dir, tmp_path / "replay")
     events, _ = read_events(tmp_path / "replay" / "events.jsonl")
-    assert events[-1].payload == {"status": "halted", "steps": 0, "reason": "wam_confirmation_off"}
+    halt = [e for e in events if e.kind == kinds.DECISION_MADE and e.payload.get("verdict") not in ("Abstain", "Allow")]
+    assert halt and "wam_confirmation_off" in str(halt[0].payload), [(e.kind, e.payload) for e in events]
 
 
 def test_replay_refuses_unknown_server_impl(recorded, tmp_path):

@@ -166,7 +166,7 @@ def test_pin_review_writes_only_on_yes(pin_root, monkeypatch, capsys):
     asked = _answer(monkeypatch, "y")
     assert main(ARGV) == 0 and asked == ["write pins? [y/N] "]
     written = load_pins(SERVER, "winsim")
-    assert len(written) == 9
+    assert len(written) == 15
 
     _answer(monkeypatch, None)  # unchanged: nothing to review, no question
     assert main(ARGV) == 0
@@ -246,4 +246,4 @@ def test_pin_review_repins_a_hash_only_file(pin_root, monkeypatch, capsys):
     _answer(monkeypatch, None)
     assert main([*ARGV, "--yes"]) == 0
     assert "re-pin with gavel tools pin --review" in capsys.readouterr().out
-    assert len(load_pinned_definitions(SERVER, "winsim")) == 9
+    assert len(load_pinned_definitions(SERVER, "winsim")) == 15

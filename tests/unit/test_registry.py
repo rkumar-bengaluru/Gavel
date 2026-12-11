@@ -269,6 +269,8 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     wam = [
         "audit_query", "cancel_action", "config_get", "config_reload", "confirm_action", "pending_actions",
         "services_get", "services_list", "services_start", "services_stop",
+        "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_state",
+        "sim_probe_svc_triggers", "sim_state_dump",
     ]
     assert loaded["tools"] == [["toy", "word_count"], *(["windows-admin-mcp", t] for t in wam)]
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
