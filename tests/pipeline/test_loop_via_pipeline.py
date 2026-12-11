@@ -406,6 +406,7 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
         [
             ApprovalDecision("edit", "human:a", {"text": "p q r"}),
             ApprovalDecision("approve", "human:a"),
+            ApprovalDecision("reject", "human:a"),  # [h]alt on the post-execution card (Task 14)
         ]
     )
     log = EventLog.create(tmp_path / "RUN1", "RUN1")
@@ -429,7 +430,9 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     texts = [e.payload["text"] for e in log.events if e.kind == "tool.result"]
     assert texts == ['{"words": 3}']
     resolved = [e.payload for e in log.events if e.kind == "approval.resolved"]
-    assert [r["action"] for r in resolved] == ["edit", "approve"]
+    assert [r["action"] for r in resolved] == ["edit", "approve", "reject"]
+    post = [e.payload for e in log.events if e.kind == "approval.requested" and e.payload.get("kind")]
+    assert [(p["kind"], p["response"]) for p in post] == [("post_execution", "ledger_escalate")]
     assert resolved[0]["edited_args"] == {"text": "p q r"}
     assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
 

@@ -131,11 +131,13 @@ def test_dispatched_result_parent_is_tool_dispatched(tmp_path, profile):
 def test_approved_result_carries_approval_id(tmp_path, profile, monkeypatch):
     destructive_toy(monkeypatch)
     script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
-    result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")])
+    result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a"),
+                                                                ApprovalDecision("reject", "human:a")])
     # The destructive call has no settle spec: no finding, its entry stays open and 6.7 plans unknown for it
     # (ledger_escalate), so the run halts for the human (Task 13a fix round 1).
     assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
-    [resolved] = of(log, kinds.APPROVAL_RESOLVED)
+    resolved, post = of(log, kinds.APPROVAL_RESOLVED)  # the approval, then [h]alt on the post-execution card
+    assert post.payload["action"] == "reject" and "token" not in post.payload
     [d] = of(log, kinds.TOOL_DISPATCHED)
     [r] = of(log, kinds.TOOL_RESULT)
     approval_id = resolved.payload["approval_id"]

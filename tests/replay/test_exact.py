@@ -620,7 +620,9 @@ def test_replay_mints_the_recorded_expiry(tmp_path, monkeypatch):
     replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
 
     def expiry(events):
-        return [e.payload["token"]["expires_at"] for e in events if e.kind == "approval.resolved"]
+        # A post-execution card's approval.resolved carries no token (Task 14): it reads no clock.
+        return [e.payload["token"]["expires_at"] for e in events if e.kind == "approval.resolved"
+                and "token" in e.payload]
 
     assert expiry(replayed) == expiry(rec.events) == [1000.1 + 300]
 

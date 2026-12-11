@@ -57,6 +57,7 @@ ARGS = {"name": "Spooler", "force": True}
 STEP = "step-1"
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 APPROVE = ApprovalDecision("approve", "human:p")
+HALT = ApprovalDecision("reject", "human:p")  # [h]alt on the post-execution escalation card (Task 14)
 PROFILE = load_profile("qwen3-8b")
 
 
@@ -585,7 +586,7 @@ class _FailAfter:
 
 
 async def test_post_dispatch_wrap_failure_recorded_as_ran(tmp_path):
-    r = await _rig(tmp_path, extra=[_FailAfter()])
+    r = await _rig(tmp_path, extra=[_FailAfter()], decisions=[APPROVE, HALT])
     try:
         res = await r.batch()
     finally:
@@ -598,6 +599,10 @@ async def test_post_dispatch_wrap_failure_recorded_as_ran(tmp_path):
     (entry,) = r.executor.ledger.report()["unknown"]
     assert entry["state"] == "unknown"
     assert r.pipeline.halted == "escalated:services_stop:unknown"
+    post = r.approvals.cards[1]  # the unknown outcome went to the human on a post-execution card
+    assert post.kind == "post_execution" and post.finding["outcome"] == "unknown"
+    assert post.finding["certainty"] == "no finding" and post.finding["response"] == "ledger_escalate"
+    assert [e["state"] for e in post.finding["open_ledger"]] == ["unknown"]
 
 
 # --- fix round 1: "sent" is a fact, not a state; same-step siblings on one resource ------------------------------
@@ -619,7 +624,7 @@ async def test_exception_after_first_send_is_unknown(tmp_path, case):
     """The entry is still `requested` while the first request (and pending_actions) are on the wire: a failure
     there is never pre_dispatch. It ends unknown (mid_mutation), stays in the report, and the destructive call
     halts for the human. not_a_confirmation: WAM answered with something else, so the call may have executed."""
-    r = await _rig(tmp_path)
+    r = await _rig(tmp_path, decisions=[APPROVE, HALT])
     if case == "not_a_confirmation":
         real = r.pipeline._mcp.call
 

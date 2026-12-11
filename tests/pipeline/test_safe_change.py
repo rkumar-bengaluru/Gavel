@@ -41,6 +41,7 @@ START = "services_start"
 STEP = "step-1"
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 APPROVE = ApprovalDecision("approve", "human:p")
+HALT = ApprovalDecision("reject", "human:p")  # [h]alt on a post-execution escalation card (Task 14)
 PROFILE = load_profile("qwen3-8b")
 SAFE_CHANGE = ("snapshot@1", "settle_verify@1")
 
@@ -97,6 +98,23 @@ class Rig:
             elif e.kind == kinds.LEDGER_RECONCILED:
                 out.append(("reconciled", e.payload["outcome"], e.payload["late"]))
         return out
+
+
+class KindPort(ScriptedApprovalPort):
+    """Approves every pre-execution card and answers every post-execution card with `post` ([h]alt by default)."""
+
+    def __init__(self, post: ApprovalDecision = HALT) -> None:
+        super().__init__([])
+        self.post = post
+
+    async def request(self, card):
+        self.cards.append(card)
+        return APPROVE if card.kind == "pre_execution" else self.post
+
+
+def halt_on_escalation(r: Rig) -> Rig:
+    r.approvals = r.pipeline.approval_port = KindPort()
+    return r
 
 
 async def _rig(tmp_path, **kw) -> Rig:
@@ -184,6 +202,7 @@ async def test_verify_exception_ends_unknown(tmp_path, monkeypatch, failure):
     the entry is abandoned to unknown (never verified), the response is ledger_escalate (destructive) and the
     run halts for the human."""
     r = await _rig(tmp_path)
+    halt_on_escalation(r)
 
     if failure == "settle_mid_poll":
         async def broken_sleep(s: float) -> None:
@@ -244,7 +263,7 @@ async def test_expired_confirmation_not_executed(tmp_path):
 async def test_mismatch_escalates_and_cancels_later_siblings(tmp_path):
     """silent_drop: the stop is reported done but Spooler keeps running: mismatch (exact), destructive and
     reversible, so rollback_escalate (rolled back, Task 13b); the run halts and a later sibling is cancelled."""
-    r = await _rig(tmp_path, fault="silent_drop")
+    r = halt_on_escalation(await _rig(tmp_path, fault="silent_drop"))
     try:
         stop, get = await r.batch(STOP_SPOOLER, ("services_get", {"name": "W32Time"}))
     finally:
@@ -252,6 +271,7 @@ async def test_mismatch_escalates_and_cancels_later_siblings(tmp_path):
     assert (stop.verification, stop.response) == ("mismatch", "rollback_escalate")
     assert get.text == "cancelled: run halted"
     assert r.pipeline.halted == "escalated:services_stop:mismatch"
+    assert [c.kind for c in r.approvals.cards] == ["pre_execution", "post_execution"]
 
 
 # --- the response policy (design 6.7) ---------------------------------------------------------------------------
@@ -395,30 +415,6 @@ async def test_shadow_wraps_in_bench_never_write(tmp_path):
     assert r.pipeline.halted is None
 
 
-@pytest.mark.parametrize("changed", [False, True])
-async def test_snapshot_checks_the_approved_target_set(tmp_path, changed):
-    """The full refusal test (approval-time preview) is Task 14's; here the cached preview stands in for it: a
-    running-dependents set that changed since the preview is refused target_set_changed, never dispatched."""
-    r = await _rig(tmp_path)
-    tc = ToolCall.from_req(ToolCallReq(id="c1", name=STOP, args=dict(STOP_SPOOLER[1])),
-                           r.registry.manifest((WAM, STOP)))
-    try:
-        pv = await r.executor.preview(tc, step_id=STEP)
-        assert sorted(pv.facts["running_dependents"]) == ["Fax", "PrintNotify"]
-        if changed:
-            r.scenario.state.get("Fax").status = "Stopped"
-        (res,) = await r.batch(STOP_SPOOLER)
-    finally:
-        await r.pipeline.aclose()
-    if changed:
-        assert res.is_error and res.text == "error: target_set_changed" and r.model_dispatches() == []
-        (dec,) = r.wrap_decisions()
-        assert (dec["interceptor"], dec["verdict"], dec["reason"]) == ("snapshot@1", "Substitute", "target_set_changed")
-        assert (res.verification, res.response) == (None, None)
-    else:
-        assert (res.verification, res.response) == ("verified", "allow")
-
-
 # --- fix round 1 -------------------------------------------------------------------------------------------------
 
 
@@ -443,8 +439,10 @@ def test_verified_mutating_manifest_needs_snapshot(field):
 
 def _no_plans(r: Rig, tool: str, **update: Any) -> None:
     m = r.registry.manifests[(WAM, tool)]
+    # No preview either: a call approved against a preview but without a snapshot to re-check it is refused
+    # target_set_changed (SnapshotWrap), which these tests are not about.
     r.registry.manifests[(WAM, tool)] = m.model_copy(update={"snapshot": None, "settle": None, "verifier": None,
-                                                             **update})
+                                                             "preview": None, **update})
 
 
 @pytest.mark.parametrize(("tool", "rev", "response", "halted"), [
@@ -454,7 +452,7 @@ def _no_plans(r: Rig, tool: str, **update: Any) -> None:
 ])
 async def test_no_settle_spec_plans_unknown(tmp_path, tool, rev, response, halted):
     """No settle spec: no finding and the entry stays open, but in enforce 6.7 applies as for unknown."""
-    r = Rig(tmp_path)
+    r = halt_on_escalation(Rig(tmp_path))
     _no_plans(r, tool, reversibility=rev)
     await r.start()
     args = STOP_SPOOLER[1] if tool == STOP else {"name": "wuauserv"}

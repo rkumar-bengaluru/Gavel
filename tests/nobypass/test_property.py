@@ -390,15 +390,16 @@ def _check(
     _check_provenance(log, results, received)
 
     decisions = [e for e in events if e.kind == "decision.made" and e.payload["hook"] == "pre_tool_call"]
-    tokens = [
-        (e.seq, e.payload["token"]) for e in events
-        if e.kind == "approval.resolved" and e.payload["action"] == "approve"
-    ]
+    # Post-execution escalation cards (Task 14) are asked after a dispatch: they mint no token and are no barrier.
+    post = {e.payload["approval_id"] for e in events
+            if e.kind == "approval.requested" and e.payload.get("kind") == "post_execution"}
+    resolved = [e for e in events if e.kind == "approval.resolved" and e.payload["approval_id"] not in post]
+    tokens = [(e.seq, e.payload["token"]) for e in resolved if e.payload["action"] == "approve"]
 
     # 4.8 barrier, from the log: a human rejection (or a failed port), a Halt, or an escalation refused for
     # budget stops the whole batch before anything is dispatched.
     stopped = (
-        any(e.kind == "approval.resolved" and e.payload["action"] not in ("approve", "edit") for e in events)
+        any(e.payload["action"] not in ("approve", "edit") for e in resolved)
         or any(d.payload["effective"] == "Halt" for d in decisions)
         or any(d.payload["interceptor"] == "escalation_budget@1" for d in decisions)
     )

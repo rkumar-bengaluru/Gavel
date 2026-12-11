@@ -85,7 +85,16 @@ class ApprovalCard:
     args_hash: str
     reasons: tuple[str, ...]
     label: str
-    preview: dict | None = None
+    preview: dict | None = None  # a semantic transform's preview ({"transformed_args": ...}), shown as Preview
+    # Evidence-first (design 6.2, 9.6): built from probed facts and the manifest, never from model prose.
+    kind: Literal["pre_execution", "post_execution"] = "pre_execution"
+    risk: str = ""
+    reversibility: str | None = None
+    evidence: dict | None = None  # target, now, change, collateral, undo, provenance
+    agent_says: str | None = None  # the model's last text, shown as unverified
+    escalations: tuple[int, int] = (0, 0)  # (this card's number, the run's budget)
+    finding: dict | None = None  # post_execution: expected, observed, diff, settle, rollback, open_ledger, ...
+    options: tuple[str, ...] = ("approve", "edit", "reject")
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,6 +5,7 @@ from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
 
 from gavel.approval.port import ApprovalDecision
 from gavel.change.executor import InProcessChangeExecutor
+from gavel.change.types import Preview
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.intercept.bundle import required_interceptors
@@ -21,6 +22,16 @@ WAM = {k: m for k, m in load_manifests(MANIFEST_ROOT).items() if k[0] == "window
 
 def visible(tool):
     return WAM[("windows-admin-mcp", tool)].model_copy(update={"model_visible": True})
+
+
+def stub_preview(ex):
+    """No WinSim here: the approval card's state-derived preview (Task 14) is a fixed one."""
+
+    async def preview(call, *, step_id):
+        return Preview(facts={"name": call.args["name"], "running_dependents": []}, text="", undo=(), hash="h")
+
+    ex.preview = preview
+    return ex
 
 
 def req(tool, /, **args):
@@ -114,7 +125,7 @@ async def test_gate_transform_to_wildcard_refused_at_dispatch(tmp_path):
 async def test_human_edit_to_critical_refused_before_asking_again(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
-    ex = InProcessChangeExecutor(reg)
+    ex = stub_preview(InProcessChangeExecutor(reg))
     items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex) if i.id == "approval_gate"]
     port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "lsass"})])
     t = RecordingTransport()
@@ -128,7 +139,7 @@ async def test_human_edit_to_critical_refused_before_asking_again(tmp_path):
 async def test_human_edit_to_wildcard_refused_at_dispatch(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
-    ex = InProcessChangeExecutor(reg)
+    ex = stub_preview(InProcessChangeExecutor(reg))
     items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex)
              if i.id in ("approval_gate",)]
     port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "*"})])

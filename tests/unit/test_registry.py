@@ -253,7 +253,7 @@ def test_token_manifest_hash_uses_model_dump(tmp_path):
     p = Pipeline([], log, PRINCIPAL, None, registry=reg)
     call = ToolCall.from_req(ToolCallReq(id="c", name="t", args={"a": 1}), m)
     card = build_card(call, [Escalate("destructive tool")])
-    token = p._mint_token(call, card, "human:a", "ap1", p._tool_ctx("st"))
+    token = p._mint_token(call, card, None, "human:a", "ap1", p._tool_ctx("st"))
     assert token.manifest_hash == sha256_hex(m.model_dump(mode="json")) == m.hash()
 
 

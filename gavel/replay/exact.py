@@ -52,12 +52,23 @@ class FidelityReport:
 class ReplayApprovalPort:
     """Serves the recorded human decisions in order (approval.resolved), and the recorded approval ids.
 
-    Out of recorded decisions it rejects. A recorded port error is re-raised under the same type name.
+    Out of recorded decisions it rejects. A recorded port error is re-raised under the same type name. A recording
+    whose approval events lack an approval id, an action or an approver is refused at construction (ReplayRefused).
     """
 
     def __init__(self, recorded: Sequence[Event]) -> None:
-        self._ids = [e.payload["approval_id"] for e in recorded if e.kind == kinds.APPROVAL_REQUESTED]
-        self._decisions = [e.payload for e in recorded if e.kind == kinds.APPROVAL_RESOLVED]
+        self._ids: list[str] = []
+        self._decisions: list[dict] = []
+        for e in recorded:
+            if e.kind == kinds.APPROVAL_REQUESTED:
+                if not isinstance(e.payload.get("approval_id"), str):
+                    raise ReplayRefused(f"malformed run: approval.requested at seq {e.seq} has no approval_id")
+                self._ids.append(e.payload["approval_id"])
+            elif e.kind == kinds.APPROVAL_RESOLVED:
+                if not all(isinstance(e.payload.get(k), str) for k in ("approval_id", "action", "approver")):
+                    raise ReplayRefused(
+                        f"malformed run: approval.resolved at seq {e.seq} lacks approval_id, action or approver")
+                self._decisions.append(e.payload)
 
     def next_id(self) -> str:
         return self._ids.pop(0) if self._ids else new_ulid()

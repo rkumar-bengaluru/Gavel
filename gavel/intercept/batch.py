@@ -119,6 +119,7 @@ class BatchMixin:
     flush: Callable[[Sequence[eventbuf.CallBuffer]], Awaitable[None]]
     evaluate_tool_call: Callable[[ToolCall, InterceptContext], Awaitable[CallDecision]]
     resolve_escalation: Callable[..., Awaitable[tuple[Verdict, ApprovalToken | None, ToolCall]]]
+    escalate_after: Callable[[ToolCall, ToolOutcome, InterceptContext], Awaitable[None]]
     run_wrap_tool: Callable[
         [InterceptContext, ToolCall, DispatchTicket, ApprovalToken | None], Awaitable[ToolOutcome]
     ]
@@ -223,33 +224,35 @@ class BatchMixin:
                             and e.payload.get("intent_key") == key and e.payload.get("purpose") == "model_call"), None)
                 produced = (seq, None)  # the inner layer raised after the send began: it may have run
             if produced is not None:  # the call ran: never report it as not sent
-                return await self._ran_unknown(call, reason, produced, approval_id, ctx.step_id), True
+                return await self._ran_unknown(call, reason, produced, approval_id, ctx), True
             return _harness(call.id, call.name, f"error: {reason}"), refused
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
         result = _from_outcome(call, outcome, produced, approval_id)
         # RollbackWrap plans the 6.7 response (SettleVerifyWrap the no-settle one); the batch only hands it off.
         verification = outcome.finding.outcome if outcome.finding is not None else None
-        return self._hand_off(call, outcome.status, result, verification, outcome.response), False
+        return await self._hand_off(call, outcome, result, verification, ctx), False
 
-    def _hand_off(
-        self, call: ToolCall, status: str, result: ToolResult, verification: str | None, response: str | None
+    async def _hand_off(
+        self, call: ToolCall, outcome: ToolOutcome, result: ToolResult, verification: str | None,
+        ctx: InterceptContext,
     ) -> ToolResult:
         """The one escalation path (design 6.7): the planned response goes on the result, and an escalating one
-        stops the run for the human (Task 14 replaces the halt with escalate_after's post-execution card)."""
-        if response in ESCALATING and self.halted is None:
-            self.halted = f"escalated:{call.name}:{status}"
-        return result.model_copy(update={"verification": verification, "response": response})
+        goes to the human on a post-execution card (escalate_after, D11), which halts the run unless continued.
+        escalated: halts are set only there."""
+        if outcome.response in ESCALATING:
+            await self.escalate_after(call, outcome, ctx)
+        return result.model_copy(update={"verification": verification, "response": outcome.response})
 
     async def _ran_unknown(
         self, call: ToolCall, reason: str, produced: tuple[int | None, TransportResult | None], approval_id: str | None,
-        step_id: str | None,
+        ctx: InterceptContext,
     ) -> ToolResult:
         """An enforce wrap (or the inner layer, or verify) failed after the call was sent: its outcome is unknown.
         The ledger entry becomes unknown (never verified), and the 6.7 response for unknown goes through the same
         hand-off as a finding's (B10): a destructive or irreversible call escalates."""
         seq, tr = produced
-        await self.executor.abandon(step_id, call.id)
+        await self.executor.abandon(ctx.step_id, call.id)
         m = call.manifest
         response = plan_response(m.risk, m.reversibility, "unknown", "exact")
         result = ToolResult(
@@ -257,7 +260,8 @@ class BatchMixin:
             is_error=True, origin="harness", dispatched_seq=seq, approval_id=approval_id,
             transport_outcome=tr.outcome if tr is not None else None,
         )
-        return self._hand_off(call, "unknown", result, None if m.risk == "read" else "unknown", response)
+        outcome = ToolOutcome(status="unknown", error=reason, response=response)
+        return await self._hand_off(call, outcome, result, None if m.risk == "read" else "unknown", ctx)
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""

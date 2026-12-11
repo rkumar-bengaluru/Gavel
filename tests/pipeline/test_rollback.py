@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from conftest import make_response
-from test_safe_change import PRINCIPAL, PROFILE, START, STEP, STOP, STOP_SPOOLER, WAM, Rig
+from test_safe_change import PRINCIPAL, PROFILE, START, STEP, STOP, STOP_SPOOLER, WAM, Rig, halt_on_escalation
 
 from gavel.change.replay import ReplayChangeExecutor
 from gavel.change.types import RollbackResult
@@ -127,7 +127,7 @@ async def _replay(tmp_path, live: Rig, task: str, *, patch=None) -> Any:
 async def test_mismatch_destructive_rolls_back_then_escalates(tmp_path):
     """silent_drop: Spooler keeps running, so nothing needs restoring (zero actions); the restore is verified, the
     entry closes rolled_back, and a destructive call still escalates (6.7) with a receipt."""
-    r = await _start(Rig(tmp_path, fault="silent_drop"))
+    r = halt_on_escalation(await _start(Rig(tmp_path, fault="silent_drop")))
     try:
         (res,) = await r.batch(STOP_SPOOLER)
     finally:
@@ -174,7 +174,7 @@ async def test_mismatch_write_rolls_back_then_receipt(tmp_path):
 async def test_rollback_only_restores_changed_resources(tmp_path):
     """Spooler stopped with force, Fax restarted by a test hook: the stop is a mismatch, and only the resources
     that differ from the snapshot (Spooler, PrintNotify) are started back; Fax already is Running."""
-    r = Rig(tmp_path)
+    r = halt_on_escalation(Rig(tmp_path))
     _restart_fax_after_stop(r)
     await _start(r)
     try:
