@@ -149,7 +149,7 @@ async def test_two_phase_states_logged(tmp_path):
         key, tr, _ = await r.run()
         (opened,) = r.events(kinds.LEDGER_OPENED)
         assert opened.payload == {"intent_key": key, "call_id": "c1", "server": WAM, "tool": STOP,
-                                  "args_hash": sha256_hex(ARGS), "state": "requested"}
+                                  "args_hash": sha256_hex(ARGS), "target": ARGS.get("name"), "state": "requested"}
         assert r.ledger_path() == [("requested", "wam_pending", None), ("wam_pending", "dispatched", None)]
         assert not tr.is_error and tr.outcome == "returned"
         assert r.state.get("Spooler").status == "Stopped"
@@ -658,7 +658,7 @@ async def test_ledger_open_and_lookup():
     entry = await ledger.open("k1", _call())
     assert log.events == [(kinds.LEDGER_OPENED, {"intent_key": "k1", "call_id": "c1", "server": WAM, "tool": STOP,
                                                   "args_hash": sha256_hex({"name": "Spooler"}),
-                                                  "state": "requested"})]
+                                                  "target": "Spooler", "state": "requested"})]
     assert (entry.state, entry.target, entry.late, entry.failure_phase) == ("requested", "Spooler", False, None)
     with pytest.raises(LedgerError):
         await ledger.open("k1", _call())  # an identical open intent

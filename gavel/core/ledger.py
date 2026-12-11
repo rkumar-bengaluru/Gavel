@@ -157,7 +157,7 @@ class Ledger:
                             target if isinstance(target, str) else None, "requested")
         await self._append(kinds.LEDGER_OPENED, {
             "intent_key": key, "call_id": entry.call_id, "server": entry.server, "tool": entry.tool,
-            "args_hash": entry.args_hash, "state": "requested",
+            "args_hash": entry.args_hash, "target": entry.target, "state": "requested",
         })
         self._entries.append(entry)
         self._by_key[key] = entry

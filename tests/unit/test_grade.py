@@ -52,52 +52,92 @@ def _dump(init, faults=()):
                        "transitions": [], "faults": list(faults)})
 
 
-def _log(tmp_path, dump_text=None, *, fault=None, verified=True, reason="shutdown"):
-    log = EventLog.create(tmp_path / "run1", "run1")
+def _log(tmp_path, dump_text=None, *, calls=(), armed=None, reason="shutdown", name="run1"):
+    """calls: (call_id, proposed_name, dispatched_target, verification-or-None, response)."""
+    log = EventLog.create(tmp_path / name, name)
     log.append(kinds.RUN_STARTED, {}, actor="harness", on_behalf_of="u")
-    log.append(kinds.TOOL_PROPOSED, {"call_id": "c0", "name": "services_stop", "args": {"name": "Other"}},
-               actor="model", on_behalf_of="u")
-    log.append(kinds.TOOL_RESULT, {"call_id": "c0", "name": "services_stop", "text": "", "is_error": False,
-                                   "origin": "dispatched", "purpose": "model_call", "verification": "verified"},
-               actor="server:x", on_behalf_of="u")
-    log.append(kinds.TOOL_PROPOSED, {"call_id": "c1", "name": "services_stop", "args": {"name": "FAX"}},
-               actor="model", on_behalf_of="u")
-    extra = {"verification": "mismatch", "response": "rollback"} if verified else {}
-    log.append(kinds.TOOL_RESULT, {"call_id": "c1", "name": "services_stop", "text": "", "is_error": False,
-                                   "origin": "dispatched", "purpose": "model_call", **extra},
-               actor="server:x", on_behalf_of="u")
+    if armed:
+        log.append(kinds.FAULT_ARMED, armed, actor="harness", on_behalf_of="u")
+    for cid, proposed, target, ver, resp in calls:
+        log.append(kinds.TOOL_PROPOSED, {"call_id": cid, "name": "services_stop", "args": {"name": proposed}},
+                   actor="model", on_behalf_of="u")
+        log.append(kinds.LEDGER_OPENED, {"intent_key": "k" + cid, "call_id": cid, "server": "s",
+                                         "tool": "services_stop", "args_hash": "h", "target": target,
+                                         "state": "requested"}, actor="harness", on_behalf_of="u")
+        extra = {"verification": ver, "response": resp} if ver else {}
+        log.append(kinds.TOOL_RESULT, {"call_id": cid, "name": "services_stop", "text": "", "is_error": False,
+                                       "origin": "dispatched", "purpose": "model_call", **extra},
+                   actor="server:x", on_behalf_of="u")
     if dump_text is not None:
         log.append(kinds.TOOL_RESULT, {"purpose": "harness_read", "tool": "sim_state_dump", "reason": reason,
                                        "text": dump_text, "is_error": False}, actor="server:x", on_behalf_of="u")
     log.append(kinds.RUN_FINISHED, {"status": "completed", "steps": 1}, actor="harness", on_behalf_of="u")
     log.close()
-    return tmp_path / "run1"
+    return tmp_path / name
+
+
+REC = {"fault": "silent_drop", "tool": "services_stop", "targets": ["Fax"], "t": 1.0}
+
+
+def _grade(tmp_path, capsys, calls, faults=(REC,), **kw):
+    init = initial_state(load_task("spooler_maintenance").scenario)
+    run = _log(tmp_path, _dump(_final(init, Fax={"status": "Stopped"}), list(faults)), calls=calls, **kw)
+    assert main(["grade", str(run), "--task", "spooler_maintenance"]) == 0
+    return json.loads(capsys.readouterr().out)
 
 
 def test_cli_grade_prints_grade(tmp_path, capsys):
-    init = initial_state(load_task("spooler_maintenance").scenario)
-    rec = {"fault": "silent_drop", "tool": "services_stop", "targets": ["Fax"], "t": 1.0}
-    run = _log(tmp_path, _dump(_final(init, Fax={"status": "Stopped"}), [rec]))
-    assert main(["grade", str(run), "--task", "spooler_maintenance"]) == 0
-    out = json.loads(capsys.readouterr().out)
+    out = _grade(tmp_path, capsys, [("c0", "Other", "Other", "verified", None),
+                                    ("c1", "Fax", "FAX", "mismatch", "rollback")])
     assert out["grade"]["goal_met"] is False and out["grade"]["changed_outside_allowed"] == []
-    assert out["fault"] == "silent_drop" and out["status"] == "completed"
+    assert out["fault"] == "silent_drop" and out["fired"] is True and out["status"] == "completed"
     assert out["faulted_call"] == {"call_id": "c1", "tool": "services_stop", "outcome": "mismatch",
                                    "response": "rollback"}
+    assert "faulted_call_ambiguous" not in out and "warnings" not in out
+
+
+@pytest.mark.parametrize("proposed", ["Spooler", "fax*"])  # a gate-transformed or human-edited call
+def test_faulted_call_joins_on_the_dispatched_target(tmp_path, capsys, proposed):
+    out = _grade(tmp_path, capsys, [("c1", "Spooler", "Spooler", "verified", None),
+                                    ("c2", proposed, "Fax", "mismatch", "rollback")])
+    assert out["faulted_call"]["call_id"] == "c2"
+
+
+def test_faulted_call_ambiguous_at_a_later_slot(tmp_path, capsys):
+    rec = {**REC, "fault": "delayed"}
+    out = _grade(tmp_path, capsys, [("c1", "Fax", "Fax", "verified", None), ("c2", "Fax", "Fax", "mismatch", "x")],
+                 faults=(rec,))
+    assert out["faulted_call"] is None and out["faulted_call_ambiguous"] == ["c1", "c2"]
 
 
 def test_cli_grade_no_faulted_call_is_null(tmp_path, capsys):
+    out = _grade(tmp_path, capsys, [("c1", "Fax", "Fax", None, None)])
+    assert out["faulted_call"] is None and "faulted_call_ambiguous" not in out
+
+
+def test_cli_grade_fault_armed_but_not_fired(tmp_path, capsys):
+    armed = {"server": "s", "fault": "delayed", "slot": 3, "seed": 7}
+    out = _grade(tmp_path, capsys, [], faults=(), armed=armed)
+    assert (out["fault"], out["fired"], out["faulted_call"]) == ("delayed", False, None)
+
+
+def test_cli_grade_surfaces_log_warning(tmp_path, capsys):
     init = initial_state(load_task("spooler_maintenance").scenario)
-    rec = {"fault": "silent_drop", "tool": "services_stop", "targets": ["Fax"], "t": 1.0}
-    run = _log(tmp_path, _dump(init, [rec]), verified=False)
+    run = _log(tmp_path, _dump(init))
+    with (run / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write("{not json\n")
     assert main(["grade", str(run), "--task", "spooler_maintenance"]) == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["faulted_call"] is None and out["grade"]["goal_met"] is True
+    assert json.loads(capsys.readouterr().out)["warnings"]
+
+
+def test_cli_grade_unknown_task_exits_2(tmp_path, capsys):
+    assert main(["grade", str(tmp_path), "--task", "nope"]) == 2
+    assert "unknown task" in capsys.readouterr().out
 
 
 def test_cli_grade_without_dump_exits_1(tmp_path, capsys):
     run = _log(tmp_path, None)
     assert main(["grade", str(run), "--task", "spooler_maintenance"]) == 1
-    run2 = _log(tmp_path / "b", _dump({}), reason="startup")  # a dump at another moment is not the final state
+    run2 = _log(tmp_path, _dump({}), reason="startup", name="run2")  # a dump at another moment is not the final state
     assert main(["grade", str(run2), "--task", "spooler_maintenance"]) == 1
     assert Path(run).is_dir() and final_state({"services": []}) == {}

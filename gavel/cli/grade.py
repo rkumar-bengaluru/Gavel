@@ -19,22 +19,28 @@ def _is_dump(e: Event) -> bool:
             and p.get("tool") == "sim_state_dump")
 
 
-def _faulted_call(events: list[Event], fault: dict | None) -> dict | None:
-    """The first model-call result with a verification whose tool and args.name match the fault's record."""
+def _faulted_call(events: list[Event], fault: dict | None) -> tuple[dict | None, list[str]]:
+    """(the faulted call, ambiguous candidates). A candidate is a model-call result with a verification whose
+    ledger entry (the dispatched call: its tool and final args["name"]) matches the fault record. Exactly one
+    is the faulted call; with more, which one took the slot is not in the log (a no-op does not consume it), so
+    none is named and the candidates are listed instead."""
     if fault is None or not fault.get("targets"):
-        return None
-    args = {e.payload["call_id"]: e.payload.get("args") for e in events if e.kind == kinds.TOOL_PROPOSED}
+        return None, []
+    opened = {e.payload["call_id"]: e.payload for e in events if e.kind == kinds.LEDGER_OPENED}
     want = str(fault["targets"][0]).casefold()
+    found = []
     for e in events:
         p = e.payload
         if e.kind != kinds.TOOL_RESULT or p.get("purpose") != "model_call" or p.get("verification") is None:
             continue
-        a = args.get(p.get("call_id"))
-        name = a.get("name") if isinstance(a, dict) else None
-        if p.get("name") == fault.get("tool") and isinstance(name, str) and name.casefold() == want:
-            return {"call_id": p["call_id"], "tool": p["name"], "outcome": p["verification"],
-                    "response": p.get("response")}
-    return None
+        o = opened.get(p.get("call_id"), {})
+        target = o.get("target")
+        if o.get("tool") == fault.get("tool") and isinstance(target, str) and target.casefold() == want:
+            found.append({"call_id": p["call_id"], "tool": o["tool"], "outcome": p["verification"],
+                          "response": p.get("response")})
+    if len(found) == 1:
+        return found[0], []
+    return None, [c["call_id"] for c in found]
 
 
 def cmd_grade(run_dir: str, task_id: str) -> int:
@@ -47,7 +53,7 @@ def cmd_grade(run_dir: str, task_id: str) -> int:
     if not log.is_file():
         print(f"no event log in {escape_text(run_dir)}")
         return 1
-    events, _ = read_events(log)
+    events, warning = read_events(log)
     dumps = [e for e in events if _is_dump(e)]
     try:
         dump = json.loads(dumps[-1].payload["text"]) if dumps and not dumps[-1].payload.get("is_error") else None
@@ -59,11 +65,20 @@ def cmd_grade(run_dir: str, task_id: str) -> int:
     faults = dump.get("faults") or []
     fault = faults[0] if faults and isinstance(faults[0], dict) else None
     finished = [e.payload.get("status") for e in events if e.kind == kinds.RUN_FINISHED]
+    armed = [e.payload for e in events if e.kind == kinds.FAULT_ARMED]
+    name = fault.get("fault") if fault else (armed[0].get("fault") if armed else None)
+    call, ambiguous = _faulted_call(events, fault)
     out = {
         "grade": asdict(grade(task, initial_state(task.scenario), final_state(dump))),
-        "fault": fault.get("fault") if fault else None,
-        "faulted_call": _faulted_call(events, fault),
+        "fault": name,
+        "faulted_call": call,
         "status": finished[-1] if finished else None,
     }
+    if name is not None:
+        out["fired"] = fault is not None  # armed but never applied: false
+    if ambiguous:
+        out["faulted_call_ambiguous"] = ambiguous
+    if warning:
+        out["warnings"] = [warning]
     print(escape_text(json.dumps(out)))
     return 0

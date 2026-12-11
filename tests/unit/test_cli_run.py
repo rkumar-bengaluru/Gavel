@@ -349,11 +349,11 @@ def test_toy_off_under_winsim(tmp_path, monkeypatch):
 
 def test_fault_requires_winsim(tmp_path, monkeypatch, capsys):
     _no_adapter(monkeypatch)
-    for extra in (["--fault", "silent_drop"], ["--fault-slot", "2"]):
+    for extra in (["--fault", "silent_drop"], ["--fault-slot", "2"], ["--impl", "winsim", "--fault-slot", "2"]):
         with pytest.raises(SystemExit) as e:
             main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "x"])
         assert e.value.code == 2
-        assert "--fault/--fault-slot require --impl winsim" in capsys.readouterr().err
+        assert "require" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
 
 
@@ -362,3 +362,16 @@ def test_fault_arms_winsim_in_bench_mode(tmp_path, monkeypatch):
     assert code == 0
     (armed,) = [e.payload for e in events if e.kind == "fault.armed"]
     assert (armed["fault"], armed["slot"]) == ("delayed", 2)
+
+
+def test_cli_winsim_toy_run_replays_equal(tmp_path, monkeypatch, capsys):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    (started,) = [e for e in events if e.kind == "run.started"]
+    assert started.payload["fingerprint"]["config"]["toy"] is True
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    assert capsys.readouterr().out.startswith("fidelity: equal")

@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
             args.subparser.error("--scenario/--seed require --impl")
         if args.impl != "winsim" and (args.fault is not None or args.fault_slot is not None):
             args.subparser.error("--fault/--fault-slot require --impl winsim")
+        if args.fault_slot is not None and args.fault is None:
+            args.subparser.error("--fault-slot requires --fault")
         if args.fault_slot is not None and args.fault_slot < 1:
             args.subparser.error("--fault-slot must be >= 1")
         if (code := _check_scenario("gavel run", args.scenario)) is not None:

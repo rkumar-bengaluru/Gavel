@@ -224,8 +224,11 @@ def replay_exact(
 
     servers = _servers(config)
     registry = local_registry(servers)
-    if not any(e.kind == kinds.TOOLS_LISTED and e.payload.get("server") == "toy" for e in recorded):
-        registry.set_definitions("toy", [], impl="local")  # recorded with the toy server off (--impl winsim)
+    toy_on = config.get("toy", True)  # a launch fact (gavel run: off under --impl winsim unless --toy)
+    if not isinstance(toy_on, bool):
+        raise ReplayRefused("malformed run: the fingerprint's toy is not a boolean")
+    if not toy_on:
+        registry.set_definitions("toy", [], impl="local")
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12). Built first: a recording without one is refused here.
     port = config.get("port")
@@ -270,7 +273,7 @@ def replay_exact(
                 principal=principal,
                 budgets=budgets,
                 budget_state=state,
-                extra_fingerprint={"profile_name": profile_name},
+                extra_fingerprint={"profile_name": profile_name, **({"toy": toy_on} if "toy" in config else {})},
                 mode="replay",
             )
         )

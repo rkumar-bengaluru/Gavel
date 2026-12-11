@@ -110,7 +110,7 @@ def cmd_run(
                 principal=principal,
                 budgets=budgets,
                 budget_state=state,
-                extra_fingerprint={"profile_name": profile_name},
+                extra_fingerprint={"profile_name": profile_name, "toy": toy_on},
             )
         )
     except BundleMissing as exc:
