@@ -287,6 +287,16 @@ def _check_safe_change(log: EventLog, pipeline: Pipeline, results: list) -> None
     halted for the human (6.7 escalation) or the call's response was planned as unknown."""
     events = log.events
     by_call = {r.call_id: r for r in results}
+    # Task 14: a post-execution card answered anything but approve, or a halt_escalate one whatever the answer,
+    # halts the run: no model call is dispatched after it.
+    post = {e.payload["approval_id"]: e.payload["response"] for e in events
+            if e.kind == "approval.requested" and e.payload.get("kind") == "post_execution"}
+    for res in (e for e in events if e.kind == "approval.resolved" and e.payload["approval_id"] in post):
+        if res.payload["action"] != "approve" or post[res.payload["approval_id"]] == "halt_escalate":
+            assert pipeline.halted is not None, res.payload
+            later = [e for e in events if e.seq > res.seq and e.kind == "tool.dispatched"
+                     and e.payload["purpose"] == "model_call"]
+            assert later == [], (res.payload, [e.payload for e in later])
     for ev in (e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"):
         manifest = pipeline.registry.resolve(ev.payload["tool"])
         if manifest is None or manifest[1].risk == "read":

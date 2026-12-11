@@ -187,6 +187,10 @@ class InProcessChangeExecutor:
     def cached_preview(self, step_id: str | None, call_id: str, args_hash: str) -> Preview | None:
         return self._previews.get((step_id, call_id, args_hash))
 
+    def settle_elapsed(self, step_id: str | None, call_id: str) -> float | None:
+        """The call's own verification elapsed_s (the receipt's "over <s> s"); None when it was not verified."""
+        return self._elapsed.get((step_id, call_id))
+
     # --- snapshot (design 6.3) ------------------------------------------------------------------------
 
     async def snapshot(

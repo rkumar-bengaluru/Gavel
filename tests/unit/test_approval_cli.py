@@ -129,3 +129,28 @@ async def test_cancel_during_prompt_returns_promptly():
         assert task.cancelled()
     finally:
         release.set()
+
+
+def test_reversibility_unknown_when_manifest_is_silent():
+    args = {"name": "Spooler"}
+    lines = _render(_card(args, reversibility=None))
+    assert "[destructive, reversibility unknown]" in lines[1]
+
+
+def test_collateral_without_force_arg_and_settle_seconds_format():
+    from gavel.approval.cards import build_escalation_card, evidence
+    from gavel.change.types import Preview
+    from gavel.intercept.contract import Finding, ToolCall, ToolOutcome
+    from gavel.tools.manifest import ToolManifest
+
+    m = ToolManifest(tool="svc_x", server="s", risk="write", model_visible=True, category="c")
+    call = ToolCall(id="c1", server="s", name="svc_x", args={"name": "Fax"}, args_hash=sha256_hex({"name": "Fax"}),
+                    manifest=m)
+    pv = Preview(facts={"name": "Fax", "running_dependents": []}, text="", undo=(), hash="h")
+    assert evidence(call, pv)["collateral"] == "running dependents: none"
+    f = Finding(detector="d", certainty="exact", severity="error", expected={"service:Fax.status": "Running"},
+                observed={"service:Fax": {"status": "Stopped"}}, diff=[], settle_attempts=3, outcome="mismatch",
+                recovery_tools=[], rollback_available=False)
+    card = build_escalation_card(call, ToolOutcome(status="mismatch", finding=f, response="escalate"), [], 1, 5,
+                                 elapsed_s=41.0)
+    assert card.finding["settle"] == "3 polls over 41.0 s; last Stopped"

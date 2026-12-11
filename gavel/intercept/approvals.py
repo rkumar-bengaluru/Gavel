@@ -200,13 +200,19 @@ class ApprovalMixin:
             return  # the run is already stopping: nothing more to ask
         halt = f"escalated:{call.name}:{outcome.status}"
         if self.approval_port is None or self.escalations_requested >= self.max_escalations:
-            self.halted = halt
+            # Nobody can be asked: halt, recorded as the pre-execution path records it, with a reason that is not a
+            # human's [h]alt.
+            no_port = self.approval_port is None
+            interceptor, reason = ("no_approval_port@1", "no_approval_port") if no_port else (
+                "escalation_budget@1", "escalation_budget")
+            await self._append_deny(interceptor, reason, call.args_hash, ctx, call.name, call.id)
+            self.halted = f"{halt}:{'no_port' if no_port else 'budget_exhausted'}"
             return
         self.escalations_requested += 1
         approval_id = self._new_approval_id()  # replay serves it from the recorded approval.requested
         card = build_escalation_card(
             call, outcome, self.executor.ledger.report()["unknown"], self.escalations_requested,
-            self.max_escalations, elapsed_s=self._settle_elapsed(call, ctx.step_id),
+            self.max_escalations, elapsed_s=self.executor.settle_elapsed(ctx.step_id, call.id),
         )
         await self.append(
             kinds.APPROVAL_REQUESTED,
@@ -221,14 +227,6 @@ class ApprovalMixin:
             await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
         if decision is None or decision.action != "approve" or outcome.response == "halt_escalate":
             self.halted = halt
-
-    def _settle_elapsed(self, call: ToolCall, step_id: str | None) -> float | None:
-        """elapsed_s of the call's own settle (its verification.completed; a restore's carries rollback: true)."""
-        done = next((e.payload for e in reversed(self.log.events) if e.kind == kinds.VERIFICATION_COMPLETED
-                     and e.step_id == step_id and e.payload.get("call_id") == call.id
-                     and not e.payload.get("rollback")), None)
-        value = done.get("elapsed_s") if done is not None else None
-        return float(value) if isinstance(value, int | float) else None
 
     def _mint_token(
         self, call: ToolCall, card: ApprovalCard, preview: Preview | None, approver: str, approval_id: str,

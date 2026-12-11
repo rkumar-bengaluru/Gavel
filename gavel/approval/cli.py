@@ -35,6 +35,8 @@ def _reversibility(value: str | None) -> str:
         return "reversible by inverse"
     if value in REVERSIBLE:
         return "reversible by " + value.replace("_", " ")
+    if value is None:  # the manifest does not say (the validator allows None): never claim either way
+        return "reversibility unknown"
     return "irreversible"
 
 

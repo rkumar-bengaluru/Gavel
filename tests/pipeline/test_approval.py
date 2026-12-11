@@ -1,4 +1,5 @@
 import dataclasses
+import json
 
 import pytest
 from conftest import RecordingTransport, ScriptedApprovalPort, make_response, registry_of
@@ -462,6 +463,11 @@ async def test_post_execution_card_halt(tmp_path):
     assert f["expected"]["service:Spooler.status"] == "Stopped"
     assert f["observed"]["service:Spooler.status"] == "Running"
     assert f["diff"] and f["settle"].endswith("; last Running") and f["open_ledger"] == []
+    # "over <s> s" is the executor's own elapsed, formatted as the receipt formats it (6.6)
+    secs = r.executor.settle_elapsed(STEP, "c1")
+    assert secs is not None and f"over {secs:.1f} s; " in f["settle"]
+    (receipt,) = [e.payload["receipt"]["gavel_receipt"] for e in _of(r, kinds.RECEIPT_EMITTED)]
+    assert f"over {secs:.1f} s" in json.dumps(receipt)
     assert len(_of(r, kinds.APPROVAL_REQUESTED)) == 2
 
 
@@ -507,7 +513,9 @@ async def test_escalation_budget_counts_post_exec_cards(tmp_path, limit):
     assert r.pipeline.escalations_requested == limit
     assert len(_post(r)) == limit - 1 and len(r.approvals.cards) == limit
     if limit == 1:  # no budget left for the post-execution card: halted without asking (fail closed)
-        assert r.pipeline.halted == "escalated:services_stop:mismatch"
+        assert r.pipeline.halted == "escalated:services_stop:mismatch:budget_exhausted"
+        deny = [e.payload for e in _of(r, kinds.DECISION_MADE) if e.payload["interceptor"] == "escalation_budget@1"]
+        assert [(d["reason"], d["call_id"], d["effective"]) for d in deny] == [("escalation_budget", "c1", "Deny")]
     else:
         assert r.approvals.cards[1].escalations == (2, 2) and r.pipeline.halted is None
 
@@ -574,3 +582,47 @@ def test_replay_approval_port_refuses_malformed_recording(tmp_path):
     log2.append(kinds.APPROVAL_RESOLVED, {"approval_id": "a"}, actor="harness", on_behalf_of="u", mode="live")
     with pytest.raises(ReplayRefused, match="approval.resolved"):
         ReplayApprovalPort(log2.events)
+
+
+class _PostPort:
+    """Approves the pre-execution card; answers the post-execution one with `post` (a decision, an exception, or
+    "drop": the port disappears before the post-execution card)."""
+
+    def __init__(self, r, post):
+        self.r, self.post, self.cards = r, post, []
+
+    async def request(self, card):
+        self.cards.append(card)
+        if card.kind == "pre_execution":
+            if self.post == "drop":
+                self.r.pipeline.approval_port = None
+            return APPROVE_P
+        if isinstance(self.post, Exception):
+            raise self.post
+        return self.post
+
+
+@pytest.mark.parametrize("post", ["drop", "raise", "edit"])
+async def test_post_execution_fail_closed_branches(tmp_path, post):
+    """No port, a port that raises, and an answer other than approve each halt the run (fail closed)."""
+    r = await _start(Rig(tmp_path, fault="silent_drop"))
+    answer = {"drop": "drop", "raise": RuntimeError("tty gone"),
+              "edit": ApprovalDecision("edit", "human:p", {"name": "Fax"})}[post]
+    r.pipeline.approval_port = _PostPort(r, answer)
+    try:
+        stop, sibling = await r.batch(STOP_SPOOLER, GET_SPOOLER)
+    finally:
+        await r.pipeline.aclose()
+    assert stop.response == "rollback_escalate" and sibling.text == "cancelled: run halted"
+    assert len(r.model_dispatches()) == 1
+    resolved = [e.payload for e in _of(r, kinds.APPROVAL_RESOLVED)]
+    if post == "drop":
+        assert r.pipeline.halted == "escalated:services_stop:mismatch:no_port" and _post(r) == []
+        deny = [e.payload for e in _of(r, kinds.DECISION_MADE) if e.payload["interceptor"] == "no_approval_port@1"]
+        assert [d["reason"] for d in deny] == ["no_approval_port"]
+    else:
+        assert r.pipeline.halted == "escalated:services_stop:mismatch" and len(_post(r)) == 1
+        if post == "raise":
+            assert (resolved[-1]["action"], resolved[-1]["error"]) == ("error", "RuntimeError")
+        else:
+            assert resolved[-1]["action"] == "edit" and "token" not in resolved[-1]

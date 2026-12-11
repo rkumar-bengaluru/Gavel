@@ -42,7 +42,9 @@ def evidence(call: ToolCall, preview: Preview) -> dict[str, str]:
     target = f'service "{name}"' + (f" ({f['display_name']})" if f.get("display_name") else "")
     running = [str(d) for d in f.get("running_dependents") or []]
     force = f.get("force") is True
-    collateral = f"-Force={'true' if force else 'false'}{DOT}running dependents: {', '.join(running) or 'none'}"
+    collateral = f"running dependents: {', '.join(running) or 'none'}"
+    if "force" in call.manifest.args_policy or "force" in call.args:  # only a tool that has a force argument
+        collateral = f"-Force={'true' if force else 'false'}{DOT}{collateral}"
     if force and running:
         collateral += " (will also stop)"
     undo = "; ".join(preview.undo) + " (derived before execution)" if preview.undo else "none derived"
@@ -103,7 +105,7 @@ def build_escalation_card(
         settle = "no settle (no finding)"
     else:
         polls = f"{f.settle_attempts} poll{'' if f.settle_attempts == 1 else 's'}"
-        span = f" over {elapsed_s:g} s" if elapsed_s is not None else ""
+        span = f" over {elapsed_s:.1f} s" if elapsed_s is not None else ""  # as the receipt (6.6)
         settle = f"{polls}{span}; last {next(iter(observed.values()), None)}"
     finding = {
         "outcome": outcome.status,
