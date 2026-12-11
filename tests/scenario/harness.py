@@ -1,0 +1,123 @@
+"""The spooler maintenance scenario (Task 15b, D12): a scripted model and a scripted human over WinSim.
+
+run_scenario builds the Pipeline as `gavel run` (cmd_run) does in bench mode: the required bundle, one
+InProcessChangeExecutor per run, the toy server off, the same run.started fingerprint extras. In process (the
+default), WinSim is build_server over one ManualClock, which the executor shares as its SettleClock, so settle
+costs no real time; the only real waits are the client's transport timeouts (call_timeout_s, 0.5 s).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import socket
+from pathlib import Path
+from typing import Any
+
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+
+from gavel.approval.port import ApprovalDecision
+from gavel.bench.task_load import load_task
+from gavel.bench.winsim.clock import ManualClock
+from gavel.bench.winsim.faults import FaultSpec
+from gavel.bench.winsim.server import build_server
+from gavel.bench.winsim.state import load_scenario
+from gavel.change.executor import InProcessChangeExecutor
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.events import EventLog
+from gavel.core.loop import run
+from gavel.core.ulid import new_ulid
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Principal
+from gavel.intercept.pipeline import Pipeline
+from gavel.models.base import ToolCallReq
+from gavel.models.profiles import load_profile
+from gavel.tools import local_registry
+from gavel.tools.servers import winsim_spec
+
+TASK = load_task("spooler_maintenance")
+PROFILE_NAME = "qwen3-8b"
+PROFILE = load_profile(PROFILE_NAME)
+PRINCIPAL = "user:scenario"
+FAULTS = ("clean", "silent_drop", "delayed", "crash_after_start", "lost_ack", "late_commit")
+
+# The fake model's steps: each a turn of tool calls, then the answer.
+SCRIPT: list[list[tuple[str, dict]] | str] = [
+    [("services_get", {"name": "Spooler"})],
+    [("services_stop", {"name": "Spooler", "force": True})],
+    [("services_list", {"status": "Stopped"})],
+    [("services_start", {"name": "Spooler"}), ("services_start", {"name": "Fax"}),
+     ("services_start", {"name": "PrintNotify"})],
+    "done",
+]
+
+
+def fake_model() -> Any:
+    """A FakeAdapter serving SCRIPT."""
+    script, n = [], 0
+    for step in SCRIPT:
+        if isinstance(step, str):
+            script.append(make_response(text=step))
+            continue
+        calls = []
+        for name, args in step:
+            n += 1
+            calls.append(ToolCallReq(id=f"t{n}", name=name, args=dict(args)))
+        script.append(make_response(tool_calls=calls))
+    return FakeAdapter(PROFILE, script)
+
+
+class HumanPort(ScriptedApprovalPort):
+    """Approves every pre_execution card; rejects ([h]alts) every post_execution card."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+
+    async def request(self, card):
+        self.cards.append(card)
+        if card.kind == "pre_execution":
+            return ApprovalDecision("approve", "human:scenario")
+        return ApprovalDecision("reject", "human:scenario")
+
+
+HUMAN = HumanPort()  # stateless apart from the cards it records
+
+
+def run_scenario(
+    root: Path, fault: str, *, adapter: Any, approvals: Any, inproc: bool = True, seed: int = 7, slot: int = 1,
+    call_timeout_s: float = 0.5,
+) -> Path:
+    """Run the task under `fault` (armed at `slot`) and return the run dir (runs/<run_id> under root)."""
+    spec = winsim_spec(TASK.scenario, seed, fault=fault, fault_slot=slot, call_timeout_s=call_timeout_s)
+    clock: ManualClock | None = None
+    if inproc:
+        clock = ManualClock()
+        scenario = load_scenario(TASK.scenario, clock=clock, seed=seed)
+        spec = dataclasses.replace(spec, inproc=build_server(scenario, fault=FaultSpec(fault, slot, seed)))
+    registry = local_registry([spec])
+    registry.set_definitions("toy", [], impl="local")  # --impl winsim without --toy
+    run_id = new_ulid()
+    log = EventLog.create(Path(root) / "runs" / run_id, run_id)
+    budgets = Budgets(tokens=PROFILE.token_budget)
+    state = BudgetState()
+    executor = InProcessChangeExecutor(registry, clock=clock) if clock is not None else InProcessChangeExecutor(registry)
+    pipeline = Pipeline(
+        required_interceptors(registry, budgets, state, executor),
+        log,
+        Principal(user=PRINCIPAL, host=socket.gethostname(), elevation="standard", session_id=run_id),
+        approvals,
+        run_mode="bench",
+        tools={},
+        registry=registry,
+        servers=[spec],
+        adapter=adapter,
+        executor=executor,
+    )
+    try:
+        asyncio.run(run(
+            TASK.task, profile=PROFILE, port=pipeline, log=log, principal=PRINCIPAL, budgets=budgets,
+            budget_state=state, extra_fingerprint={"profile_name": PROFILE_NAME, "toy": False},
+        ))
+    finally:
+        log.close()
+    return log.run_dir

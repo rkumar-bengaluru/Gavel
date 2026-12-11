@@ -353,10 +353,15 @@ async def test_harness_read_not_rendered(tmp_path):
     rendered = render(log.events, profile, p.specs, log.blobs)
     assert [m.role for m in rendered.request.messages] == ["user", "assistant"]  # no tool message
     dumped = json.dumps(rendered.request.model_dump(mode="json"), ensure_ascii=False)
-    assert "requireConfirmation" not in dumped and read.payload["text"] not in dumped
+    assert read.payload["text"] not in dumped
+    # services_stop is model-visible since Task 15b and WAM's own description of it names requireConfirmation,
+    # so the read's key is looked for everywhere but the tool definitions.
+    no_tools = json.dumps(rendered.request.model_dump(mode="json", exclude={"tools"}), ensure_ascii=False)
+    assert "requireConfirmation" not in no_tools
     (sent,) = adapter.requests  # what the model actually received
     sent_dump = json.dumps(sent.model_dump(mode="json"), ensure_ascii=False)
-    assert "requireConfirmation" not in sent_dump and "config_get" not in sent_dump
+    assert read.payload["text"] not in sent_dump and "config_get" not in sent_dump
+    assert "requireConfirmation" not in json.dumps(sent.model_dump(mode="json", exclude={"tools"}), ensure_ascii=False)
 
 
 async def test_refuses_start_when_confirmation_off(tmp_path):

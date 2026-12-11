@@ -2,7 +2,7 @@ tool: services_start
 server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
 category: services
-model_visible: false  # visible in M3b once the safe-change loop exists
+model_visible: true  # visible in M3b: the safe-change loop exists (Task 15b)
 risk: write
 reversibility: inverse_op
 idempotent: true                      # starting a Running service changes nothing
