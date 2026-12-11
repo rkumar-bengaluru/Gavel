@@ -107,9 +107,10 @@ class DefinitionChange:
 class _Event:
     due: float
     seq: int
-    kind: str  # "crash" | "recovery"
+    kind: str  # "crash" | "recovery" | "commit"
     service: str
     generation: int
+    to: str = ""  # a commit's terminal status
 
 
 class WinSimState:
@@ -126,6 +127,7 @@ class WinSimState:
         self._generation = {k: 0 for k in self._services}
         self._events: list[_Event] = []
         self._seq = 0
+        self._masks: dict[str, list] = {}  # service key -> [masked status, reads left] (the delayed fault)
         self.transitions: list[dict] = []
 
     def _check_dependencies(self) -> None:
@@ -157,11 +159,36 @@ class WinSimState:
         return self._services.get(name.lower())
 
     def read_status(self, name: str) -> str:
-        """The status a read reports (services reads and probes). Task 9 adds fault masking here."""
+        """The status a read reports (services reads and probes): a masked read (the delayed fault) reports the
+        masked status and uses up one of that service's masked reads."""
         svc = self.get(name)
         if svc is None:
             raise UnknownService(name, cmdlet="Get-Service")
-        return svc.status
+        mask = self._masks.get(svc.name.lower())
+        if mask is None:
+            return svc.status
+        mask[1] -= 1
+        if mask[1] <= 0:
+            del self._masks[svc.name.lower()]
+        return mask[0]
+
+    def mask_reads(self, names: list[str], status: str, n: int) -> None:
+        """The next n reads of each named service report status instead of the truth."""
+        for name in names:
+            if n > 0:
+                self._masks[self._require(name, "Get-Service").name.lower()] = [status, n]
+
+    def schedule_crash(self, name: str, delay: float) -> None:
+        """Crash the service at now + delay, unless something starts or stops it first (its recovery applies)."""
+        self._schedule(self._clock.now() + delay, "crash", self._require(name, "Start-Service"))
+
+    def begin_late(self, names: list[str], pending: str, to: str, due: float) -> None:
+        """Move each service to its pending status now, and commit it to `to` at `due` (the late_commit fault)."""
+        for name in names:
+            svc = self._require(name, "Get-Service")
+            self._generation[svc.name.lower()] += 1  # cancels a pending crash or recovery
+            self._move(svc, pending, "stop" if pending == "StopPending" else "start")
+            self._schedule(due, "commit", svc, to)
 
     def match(self, pattern: str) -> list[Service]:
         p = pattern.lower()
@@ -181,10 +208,11 @@ class WinSimState:
             {"t": self._clock.now() if t is None else t, "service": svc.name, "from": svc.status, "to": to, "cause": cause}
         )
         svc.status = to
+        self._masks.pop(svc.name.lower(), None)  # a real change ends a masked read
 
-    def _schedule(self, due: float, kind: str, svc: Service) -> None:
+    def _schedule(self, due: float, kind: str, svc: Service, to: str = "") -> None:
         self._seq += 1
-        self._events.append(_Event(due, self._seq, kind, svc.name, self._generation[svc.name.lower()]))
+        self._events.append(_Event(due, self._seq, kind, svc.name, self._generation[svc.name.lower()], to))
 
     async def start(self, name: str, *, _cause: str = "start") -> None:
         svc = self._require(name, "Start-Service")
@@ -242,7 +270,7 @@ class WinSimState:
         self._move(svc, "Stopped", "stop")
 
     def advance(self) -> None:
-        """Apply scheduled crashes and recovery restarts that are due at clock.now(), in due order."""
+        """Apply scheduled crashes, recovery restarts and late commits that are due at clock.now(), in due order."""
         now = self._clock.now()
         while True:
             due = sorted((e for e in self._events if e.due <= now), key=lambda e: (e.due, e.seq))
@@ -257,6 +285,8 @@ class WinSimState:
                 self._move(svc, "Stopped", "crash", ev.due)
                 if svc.recovery_restart is not None:
                     self._schedule(ev.due + svc.recovery_restart, "recovery", svc)
+            elif ev.kind == "commit":
+                self._move(svc, ev.to, "late_commit", ev.due)
             elif ev.kind == "recovery" and svc.status == "Stopped":
                 self._move(svc, "Running", "recovery", ev.due)  # fidelity: unconfirmed (M4 traces): a recovered service never re-crashes
 

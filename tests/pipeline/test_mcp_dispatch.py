@@ -79,14 +79,15 @@ def test_winsim_spec_values():
     assert spec.name == SERVER and spec.impl == "winsim" and spec.executable == sys.executable
     assert spec.argv == (
         "-m", "gavel.bench.winsim", "--scenario", str(BASIC), "--seed", "7", "--time-scale", "0",
-        "--require-confirmation", "true",
+        "--require-confirmation", "true", "--fault", "clean", "--fault-slot", "1",
     )
     assert spec.env == (("PYTHONUTF8", "1"),) and spec.package == "gavel.bench.winsim" and spec.commit is None
     launch = dict(spec.launch)
-    assert set(launch) == {"module", "seed", "time_scale", "require_confirmation", "scenario_sha256"}
+    assert set(launch) == {"module", "seed", "time_scale", "require_confirmation", "scenario_sha256", "fault", "fault_slot"}
+    assert launch["fault"] == "clean" and launch["fault_slot"] == 1
     assert launch["module"] == "gavel.bench.winsim" and launch["seed"] == 7 and launch["require_confirmation"] is True
     assert len(launch["scenario_sha256"]) == 64 and spec.call_timeout_s == 60.0 and spec.inproc is None
-    assert winsim_spec(BASIC, 7, require_confirmation=False).argv[-1] == "false"
+    assert winsim_spec(BASIC, 7, require_confirmation=False).argv[-5] == "false"
     assert IMPLS["winsim"] == (SERVER, winsim_spec)
 
 

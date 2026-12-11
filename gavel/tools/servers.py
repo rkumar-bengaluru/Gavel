@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
+
 WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "scenarios" / "basic.yaml"  # packaged
 
 
@@ -38,8 +40,22 @@ class ServerSpec:
         }
 
 
-def winsim_spec(scenario: Path, seed: int, time_scale: float = 1.0, require_confirmation: bool = True) -> ServerSpec:
-    """WinSim standing in for windows-admin-mcp, launched as `python -m gavel.bench.winsim`."""
+def winsim_spec(
+    scenario: Path,
+    seed: int,
+    time_scale: float = 1.0,
+    require_confirmation: bool = True,
+    *,
+    fault: str = "clean",
+    fault_slot: int = 1,
+    call_timeout_s: float = 60.0,
+) -> ServerSpec:
+    """WinSim standing in for windows-admin-mcp, launched as `python -m gavel.bench.winsim`. The fault and its
+    slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters."""
+    if fault not in WINSIM_FAULTS:
+        raise ValueError(f"unknown WinSim fault {fault!r}; expected one of {list(WINSIM_FAULTS)}")
+    if isinstance(fault_slot, bool) or not isinstance(fault_slot, int) or fault_slot < 1:
+        raise ValueError(f"fault_slot must be an integer >= 1, got {fault_slot!r}")
     module = "gavel.bench.winsim"
     confirm = "true" if require_confirmation else "false"
     return ServerSpec(
@@ -48,7 +64,7 @@ def winsim_spec(scenario: Path, seed: int, time_scale: float = 1.0, require_conf
         executable=sys.executable,
         argv=(
             "-m", module, "--scenario", str(scenario), "--seed", str(seed), "--time-scale", str(time_scale),
-            "--require-confirmation", confirm,
+            "--require-confirmation", confirm, "--fault", fault, "--fault-slot", str(fault_slot),
         ),
         package=module,
         commit=None,
@@ -58,7 +74,10 @@ def winsim_spec(scenario: Path, seed: int, time_scale: float = 1.0, require_conf
             ("time_scale", time_scale),
             ("require_confirmation", require_confirmation),
             ("scenario_sha256", hashlib.sha256(Path(scenario).read_bytes()).hexdigest()),  # as WinSim hashes it
+            ("fault", fault),
+            ("fault_slot", fault_slot),
         ),
+        call_timeout_s=call_timeout_s,
     )
 
 

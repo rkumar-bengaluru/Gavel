@@ -26,6 +26,7 @@ from mcp.types import (
     Tool,
 )
 
+from gavel.bench.winsim.faults import FaultPlan, FaultSpec, inject, would_start, would_stop
 from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService, glob_match
 from gavel.bench.winsim.wam_text import (
     JSON_SUFFIX,
@@ -129,8 +130,11 @@ def _zod_issues(schema: dict[str, Any], args: dict[str, Any]) -> list[str]:
 
 
 class _WinSim:
-    def __init__(self, scenario: Scenario, ttl_s: float, require_confirmation: bool, blocklist: list[str]) -> None:
+    def __init__(
+        self, scenario: Scenario, ttl_s: float, require_confirmation: bool, blocklist: list[str], fault: FaultSpec
+    ) -> None:
         self.state = scenario.state
+        self.faults = FaultPlan(fault, scenario.sha256)
         self.clock = scenario.state.clock
         self.ttl_s = ttl_s
         self.require_confirmation = require_confirmation
@@ -200,11 +204,11 @@ class _WinSim:
 
     # ---- output shapes ---------------------------------------------------------------------------------------
 
-    def _row(self, s: Service) -> dict[str, Any]:
+    def _row(self, s: Service, status: str | None = None) -> dict[str, Any]:
         return {
             "Name": s.name,
             "DisplayName": s.display_name,
-            "Status": STATUS_INT[self.state.read_status(s.name)],
+            "Status": STATUS_INT[self.state.read_status(s.name) if status is None else status],
             "StartType": START_TYPE_INT[s.start_mode],
         }
 
@@ -221,14 +225,31 @@ class _WinSim:
             "ServicesDependedOn": [self._brief(d) for d in s.depends_on],
         }
 
-    def _name_status(self, targets: list[Service]) -> str:
+    def _name_status(self, targets: list[Service], statuses: dict[str, str] | None = None) -> str:
         """Get-Service -Name '<name>' | Select-Object Name, Status, after a start or stop (object, array or null).
 
         The services matched before the action are the ones matched after: start and stop never rename or add.
+        statuses overrides what a target reports (the silent_drop fault's echo).
         """
-        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[self.state.read_status(s.name)]} for s in targets]))
+        def status(s: Service) -> str:
+            return statuses[s.name] if statuses is not None else self.state.read_status(s.name)
 
-    async def _each(self, name: str, cmdlet: str, command: str, act: Callable[[str], Awaitable[None]]) -> str:
+        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[status(s)]} for s in targets]))
+
+    def _take_fault(self, tool: str, targets: list[Service], force: bool) -> str | None:
+        """The armed fault, if this action takes its slot. Only an action WinSim has checked would succeed counts
+        (second review C15): an invalid stop must fail as WAM fails it, never be "committed late"."""
+        if not targets:
+            return None
+        if tool == "services_stop":
+            ok = all(would_stop(self.state, s.name, force=force) for s in targets)
+        else:
+            ok = all(would_start(self.state, s.name) for s in targets)
+        return self.faults.take(tool) if ok else None
+
+    async def _each(
+        self, name: str, cmdlet: str, command: str, act: Callable[[str], Awaitable[None]], *, tool: str, force: bool = False
+    ) -> str:
         """Run Start-/Stop-Service -Name '<name>' over every service the name matches (-Name takes wildcards).
 
         Each match follows the normal rules; a failing match does not stop the others, and the error records
@@ -238,6 +259,15 @@ class _WinSim:
         targets = self.state.match(name)
         if not targets and not _is_wildcard(name):
             raise _ExecutionError(_record(UnknownService(name, cmdlet=cmdlet), command))
+        fault = self._take_fault(tool, targets, force)
+        if fault is not None:
+            try:
+                return await inject(
+                    self.faults, self.state, fault, tool, [s.name for s in targets], act=act,
+                    echo=lambda statuses: self._name_status(targets, statuses),
+                )
+            except SimError as e:  # the precheck makes this unreachable; still reported as the error it would be
+                raise _ExecutionError(_record(e, command)) from e
         errors = []
         for svc in targets:
             try:
@@ -262,9 +292,10 @@ class _WinSim:
         if pattern and not found and not _is_wildcard(pattern):
             # Get-Service writes an error and no output, so runPowerShellJson throws stderr. fidelity: unconfirmed (M4 traces)
             return _text(_record(UnknownService(pattern, cmdlet="Get-Service"), cmd + JSON_SUFFIX), error=True)
+        rows = [(s, self.state.read_status(s.name)) for s in found]  # Where-Object filters what Get-Service read
         if status and status != "All":
-            found = [s for s in found if s.status == status]
-        return _text(dump(_ps_json([self._row(s) for s in found])))
+            rows = [(s, st) for s, st in rows if st == status]
+        return _text(dump(_ps_json([self._row(s, st) for s, st in rows])))
 
     async def services_get(self, args: dict[str, Any]) -> CallToolResult:
         name = args["name"]  # an empty name likely fails PS parameter validation. fidelity: unconfirmed (M4 traces)
@@ -283,7 +314,8 @@ class _WinSim:
     async def services_start(self, args: dict[str, Any]) -> CallToolResult:
         name = args["name"]
         try:
-            return _text(await self._each(name, "Start-Service", f"Start-Service -Name '{escape_ps(name)}'", self.state.start))
+            cmd = f"Start-Service -Name '{escape_ps(name)}'"
+            return _text(await self._each(name, "Start-Service", cmd, self.state.start, tool="services_start"))
         except _ExecutionError as e:  # runPowerShellChecked throws stderr; the TS SDK returns its message
             return _text(e.text, error=True)
 
@@ -302,7 +334,7 @@ class _WinSim:
             await self.state.stop(svc, force=bool(force))
 
         async def execute() -> str:
-            return await self._each(name, "Stop-Service", cmd, stop_one)
+            return await self._each(name, "Stop-Service", cmd, stop_one, tool="services_stop", force=bool(force))
 
         if not self.require_confirmation:
             try:
@@ -472,12 +504,10 @@ class _WinSim:
             dump(
                 {
                     "clock": float(self.clock.now()),
-                    "services": [
-                        {"name": s.name, "status": self.state.read_status(s.name), "start_mode": s.start_mode}
-                        for s in self.state.match("*")
-                    ],
+                    # The true state, for grading: the dump never reports or uses up a masked read.
+                    "services": [{"name": s.name, "status": s.status, "start_mode": s.start_mode} for s in self.state.match("*")],
                     "transitions": copy.deepcopy(self.state.transitions),
-                    "faults": [],  # Task 9
+                    "faults": copy.deepcopy(self.faults.applied),
                 }
             )
         )
@@ -501,9 +531,11 @@ def build_server(
     require_confirmation: bool = True,
     blocklist: list[str] | None = None,
     on_call: Callable[[str, dict], None] | None = None,
+    fault: FaultSpec | None = None,
 ) -> Server:
     sim = _WinSim(
-        scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist
+        scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist,
+        FaultSpec() if fault is None else fault,
     )
 
     async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:

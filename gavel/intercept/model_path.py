@@ -79,8 +79,8 @@ class ModelPathMixin:
     # --- lifecycle ----------------------------------------------------------------------
 
     async def agent_startup(self) -> None:
-        """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
-        bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
+        """Open the MCP servers, write manifest.loaded, tools.listed and (for a server launched with a WinSim fault)
+        fault.armed, refuse to start unless the required bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
         gates with their results as attrs["harness_reads"]. tools.listed goes through self.append, so
         observers see it. A replay opens no server: the recording's definitions fill the registry, and the
         harness reads are served from the recording (RecordedTransport)."""
@@ -91,6 +91,11 @@ class ModelPathMixin:
         events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
         for payload, defs in self.registry.listed():
             events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
+        for s in self.servers:  # D10: from the launch facts, so a replay writes the same from the recorded ones
+            launch = dict(s.launch)
+            if launch.get("fault", "clean") != "clean":
+                armed = {"server": s.name, "fault": launch["fault"], "slot": launch.get("fault_slot"), "seed": launch.get("seed")}
+                events.append((kinds.FAULT_ARMED, armed, None))
         for kind, payload, blobs in events:
             await self.append(kind, payload, blobs=blobs)
         try:
