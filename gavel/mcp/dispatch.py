@@ -147,8 +147,8 @@ class McpTransport:
         run_mode: str,
         on_list_changed: Callable[[str], None],
         recorded: Sequence[Event] | None,
-        blobs: BlobStore | None = None,
-        replayed: Sequence[Event] | None = None,
+        blobs: BlobStore | None,
+        replayed: Sequence[Event],
     ) -> McpTransport | RecordedTransport:
         """The Pipeline's transport side: live and bench runs talk to the servers; a replay talks to none, and
         gets the RecordedTransport (gavel/mcp/recorded.py), which serves every transport call, MCP and local,

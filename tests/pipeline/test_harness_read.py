@@ -344,7 +344,7 @@ async def test_recorded_transport_serves_each_call_by_its_seq(tmp_path):
     read, model = [e for e in log.events if e.kind == "tool.dispatched"]
     assert (read.payload["purpose"], model.payload["purpose"]) == ("harness_read", "model_call")
     [read_result] = [e for e in log.events if e.kind == "tool.result" and e.parent_seq == read.seq]
-    t = RecordedTransport(log.events, log.blobs)  # a harness-read tool.result has no call_id: must not raise
+    t = RecordedTransport(log.events, log.blobs, replayed=log.events)  # a harness-read tool.result has no call_id: must not raise
     out = await t.call("toy", "word_count", {"text": "a b"}, dispatched_seq=model.seq)
     assert out.text == '{"words": 2}'
     out = await t.call(read.payload["server"], read.payload["tool"], {}, dispatched_seq=read.seq)
@@ -421,7 +421,7 @@ def test_recorded_transport_serves_only_the_read_recorded_at_its_seq(tmp_path):
              "transport_outcome": "returned"},
             actor=f"server:{server}", on_behalf_of="u", parent_seq=d.seq,
         )
-    transport = RecordedTransport(rec.events, rec.blobs)
+    transport = RecordedTransport(rec.events, rec.blobs, replayed=rec.events)
     with pytest.raises(ReplayDivergence):  # seq 0 recorded a read of another tool: its text is never served
         asyncio.run(transport.call("windows-admin-mcp", "config_get", {}, dispatched_seq=0))
     result = asyncio.run(transport.call("windows-admin-mcp", "config_get", {}, dispatched_seq=2))

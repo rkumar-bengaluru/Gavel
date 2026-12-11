@@ -7,7 +7,8 @@ logged, so token minting and the Dispatcher's expiry check decide in replay as t
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import math
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from gavel.core import kinds
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
     from gavel.core.events import Event
     from gavel.models.profiles import ModelProfile
 
-__all__ = ["RecordedAdapter", "recorded_token_clocks"]
+__all__ = ["RecordedAdapter", "RecordedClock", "recorded_token_clocks"]
 
 TOKEN_TTL_S = 300  # approvals._mint_token: expires_at = clock() + 300
 
@@ -33,8 +34,9 @@ class RecordedAdapter:
     def __init__(self, recorded: Sequence[Event], blobs: BlobStore, profile: ModelProfile) -> None:
         self.profile = profile
         self._blobs = blobs
-        self._hashes = [e.payload["request_hash"] for e in recorded if e.kind == kinds.CONTEXT_RENDERED]
-        self._responses = [e.blobs["response"] for e in recorded if e.kind == kinds.MODEL_RESPONSE]
+        # A malformed entry is kept as None and diverges when it is reached (never a KeyError at build time).
+        self._hashes = [_str(e.payload.get("request_hash")) for e in recorded if e.kind == kinds.CONTEXT_RENDERED]
+        self._responses = [_str(e.blobs.get("response")) for e in recorded if e.kind == kinds.MODEL_RESPONSE]
         self._finished = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), None)
         self._k = 0
         self.divergence: ReplayDivergence | None = None
@@ -53,11 +55,17 @@ class RecordedAdapter:
         self._k += 1
         got = request_hash(req)
         if k >= len(self._hashes) or got != self._hashes[k]:
-            expected = self._hashes[k] if k < len(self._hashes) else "no recorded request"
+            expected = "no recorded request" if k >= len(self._hashes) else self._hashes[k] or "a recorded request_hash"
             raise self._diverge(k + 1, expected, got)
         if k >= len(self._responses):
             self._reproduce_outcome(k, got)
-        return ModelResponse.model_validate(self._blobs.get_json(self._responses[k]))
+        blob = self._responses[k]
+        try:
+            if blob is None:
+                raise ValueError("no response blob")
+            return ModelResponse.model_validate(self._blobs.get_json(blob))
+        except Exception as exc:  # a missing or malformed recorded response
+            raise self._diverge(k + 1, "a well-formed recorded response", f"{type(exc).__name__}: {exc}") from exc
 
     def _reproduce_outcome(self, k: int, got: str) -> None:
         """The recorded run ended inside this model call: raise what the live call raised (R17)."""
@@ -74,31 +82,60 @@ class RecordedAdapter:
         raise self._diverge(k + 1, "no recorded response", got)
 
 
-def recorded_token_clocks(recorded: Sequence[Event]) -> tuple[Callable[[], float], Callable[[], float]]:
-    """(mint clock, check clock): the mint clock serves each recorded approval.resolved token's
-    expires_at - 300, the check clock each recorded token_checked_at (tool.dispatched or a dispatch@1
-    refusal), in log order. Either raises ReplayDivergence once exhausted (replay read a clock the live run
-    did not)."""
-    mints = [
-        float(e.payload["token"]["expires_at"]) - TOKEN_TTL_S
-        for e in recorded
-        if e.kind == kinds.APPROVAL_RESOLVED and isinstance(e.payload.get("token"), dict)
-    ]
+def _str(v: object) -> str | None:
+    return v if isinstance(v, str) else None
+
+
+def _reading(v: object) -> float | None:
+    """A recorded clock reading: a finite int or float (bool is not one), else None (malformed)."""
+    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v):
+        return None
+    return float(v)
+
+
+def _mint_reading(expires_at: float) -> float:
+    """The mint reading for a recorded expires_at: minting adds TOKEN_TTL_S back. For any expires_at >= 300
+    (every real clock) the difference round-trips exactly, so the replayed token carries the recorded
+    expires_at itself; below 300 no reading can mint it, and compare_events ignores expires_at anyway."""
+    return expires_at - TOKEN_TTL_S
+
+
+class RecordedClock:
+    """Serves recorded readings in log order. Exhausted, or at a malformed reading, it raises ReplayDivergence
+    (replay read a clock the live run did not, or cannot serve it); the first is kept in `divergence`."""
+
+    def __init__(self, readings: Sequence[float | None], what: str) -> None:
+        self._readings = list(readings)
+        self._what = what
+        self._n = 0
+        self.divergence: ReplayDivergence | None = None
+
+    def __call__(self) -> float:
+        n = self._n
+        self._n += 1
+        value = self._readings[n] if n < len(self._readings) else None
+        if value is None:
+            got = "no more recorded readings" if n >= len(self._readings) else "a malformed recorded reading"
+            div = ReplayDivergence(0, f"a recorded {self._what} reading (#{n + 1})", got)
+            if self.divergence is None:
+                self.divergence = div
+            raise div
+        return value
+
+
+def recorded_token_clocks(recorded: Sequence[Event]) -> tuple[RecordedClock, RecordedClock]:
+    """(mint clock, check clock): the mint clock serves, for each recorded approval.resolved token, the reading
+    that mints exactly its recorded expires_at (expires_at - 300, D9); the check clock each recorded
+    token_checked_at (tool.dispatched or a dispatch@1 refusal), in log order. See RecordedClock."""
+    mints: list[float | None] = []
+    for e in recorded:
+        if e.kind == kinds.APPROVAL_RESOLVED and "token" in e.payload:
+            token = e.payload["token"]
+            at = _reading(token.get("expires_at")) if isinstance(token, dict) else None
+            mints.append(_mint_reading(at) if at is not None else None)
     checks = [
-        float(e.payload["token_checked_at"])
+        _reading(e.payload["token_checked_at"])
         for e in recorded
         if e.kind in (kinds.TOOL_DISPATCHED, kinds.DECISION_MADE) and "token_checked_at" in e.payload
     ]
-
-    def serve(readings: list[float], what: str) -> Callable[[], float]:
-        it = iter(readings)
-
-        def clock() -> float:
-            try:
-                return next(it)
-            except StopIteration:
-                raise ReplayDivergence(0, f"a recorded {what} reading", "no more recorded readings") from None
-
-        return clock
-
-    return serve(mints, "token mint clock"), serve(checks, "token check clock")
+    return RecordedClock(mints, "token mint clock"), RecordedClock(checks, "token check clock")

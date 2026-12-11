@@ -532,12 +532,14 @@ def test_replay_runs_dispatcher_and_wraps(tmp_path):
 
 
 def test_replay_serves_local_tool_from_recording(tmp_path, monkeypatch):
+    from gavel.mcp.dispatch import LocalToolTransport
+
     run_dir = record(tmp_path / "RUN1")
 
-    def boom(args):
-        raise AssertionError("local tool ran during replay")
+    async def boom(self, *a, **k):
+        raise AssertionError("the local transport was reached during replay")
 
-    monkeypatch.setitem(TOOLS, "word_count", (TOOLS["word_count"][0], boom))
+    monkeypatch.setattr(LocalToolTransport, "call", boom)  # a raise here would be an error result: unequal
     report = replay_exact(run_dir, tmp_path / "out")
     assert report.equal, report.first_diff
 
@@ -576,3 +578,74 @@ def test_replay_refuses_pre_m3b_recording(tmp_path):
     _rechain(run_dir, strip)
     with pytest.raises(ReplayRefused, match=r"recorded before M3b \(tool.dispatched has no call_id\); re-record"):
         replay_exact(run_dir, tmp_path / "out")
+
+
+def _approved_run(run_dir, monkeypatch):
+    """A destructive word_count, approved and dispatched: one minted token, one token_checked_at."""
+    from gavel.approval.port import ApprovalDecision
+
+    monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
+    return _record_with(run_dir, approvals=[ApprovalDecision("approve", "human:a")],
+                        registry=_destructive_registry(), clock=lambda: 1000.1, dispatch_clock=lambda: 1100.0)
+
+
+def test_token_clock_exhaustion_surfaces_as_its_divergence(tmp_path, monkeypatch):
+    _approved_run(tmp_path / "RUN1", monkeypatch)
+
+    def strip(d):
+        if d["kind"] == "tool.dispatched":
+            d["payload"].pop("token_checked_at", None)
+
+    _rechain(tmp_path / "RUN1", strip)
+    with pytest.raises(ReplayDivergence) as div:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert div.value.expected == "a recorded token check clock reading (#1)"
+    assert div.value.got == "no more recorded readings"
+
+
+def test_replay_mints_the_recorded_expiry(tmp_path, monkeypatch):
+    rec = _approved_run(tmp_path / "RUN1", monkeypatch)
+    replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
+
+    def expiry(events):
+        return [e.payload["token"]["expires_at"] for e in events if e.kind == "approval.resolved"]
+
+    assert expiry(replayed) == expiry(rec.events) == [1000.1 + 300]
+
+
+def _set_token_expiry(d):
+    if d["kind"] == "approval.resolved" and "token" in d["payload"]:
+        d["payload"]["token"]["expires_at"] = "soon"
+
+
+def _set_checked_at(d):
+    if d["kind"] == "tool.dispatched" and "token_checked_at" in d["payload"]:
+        d["payload"]["token_checked_at"] = None
+
+
+def _drop_request_hash(d):
+    if d["kind"] == "context.rendered":
+        d["payload"].pop("request_hash")
+
+
+def _drop_response_blob(d):
+    if d["kind"] == "model.response":
+        d["blobs"].pop("response")
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        (_set_token_expiry, "a recorded token mint clock reading (#1)"),
+        (_set_checked_at, "a recorded token check clock reading (#1)"),
+        (_drop_request_hash, "a recorded request_hash"),
+        (_drop_response_blob, "a well-formed recorded response"),
+    ],
+)
+def test_malformed_recording_is_a_clean_divergence(tmp_path, monkeypatch, edit, expected):
+    _approved_run(tmp_path / "RUN1", monkeypatch)
+    _rechain(tmp_path / "RUN1", edit)
+    with pytest.raises(ReplayDivergence) as div:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert div.value.expected == expected

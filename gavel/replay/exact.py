@@ -255,8 +255,12 @@ def replay_exact(
         )
     finally:
         log.close()
-    # The transport's first: a transport divergence lets the run go on (the call gets an error result), so
-    # the adapter's, if any, came after it; an adapter divergence ends the run.
+    # The clocks' first (a clock that cannot be served makes every later boundary differ), then the
+    # transport's: a transport divergence lets the run go on (the call gets an error result), so the
+    # adapter's, if any, came after it; an adapter divergence ends the run.
+    for clock in (mint_clock, check_clock):
+        if clock.divergence is not None:
+            raise clock.divergence
     if pipeline.replay_divergence is not None:
         raise pipeline.replay_divergence
     if adapter.divergence is not None:

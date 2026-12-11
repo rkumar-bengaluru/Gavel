@@ -8,10 +8,11 @@ tool.dispatched, which a replay that follows the recording writes at the recorde
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.core.ports import TransportOutcome
 from gavel.intercept.contract import ReplayDivergence, TransportResult
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 # hang off the same seq: a confirm_id rollback action logs the first request's raw result (confirm_flow) and
 # the action's final result (rollback); the transport answered the first request (second review C9).
 DISPATCHER_PURPOSES = ("confirm_flow", "harness_read", "rollback")
-OUTCOMES = frozenset({"returned", "timeout", "server_exited", "protocol_error"})
+OUTCOMES = frozenset(get_args(TransportOutcome))
 
 
 def _step(step_id: Any) -> int:
@@ -44,14 +45,13 @@ class RecordedTransport:
     4. else ReplayDivergence.
 
     The recorded event at dispatched_seq must be a tool.dispatched for the same server, tool, purpose and
-    args hash; `replayed` (the replay's own log events) supplies the purpose of the call being made. Anything
+    args hash; `replayed` (the replay's own log events, required) supplies the purpose of the call being made,
+    so the purpose check is never vacuous. Anything
     else raises ReplayDivergence, which the Dispatcher lets through; the first is kept in `divergence`."""
 
-    def __init__(
-        self, recorded: Sequence[Event], blobs: BlobStore | None, *, replayed: Sequence[Event] | None = None
-    ) -> None:
+    def __init__(self, recorded: Sequence[Event], blobs: BlobStore | None, *, replayed: Sequence[Event]) -> None:
+        # blobs: every served field is in the event payloads, so none is read (kept for the M3b interface).
         self._recorded = list(recorded)
-        self._blobs = blobs
         self._replayed = replayed
         self._own_results: dict[int, list[dict]] = {}
         self._by_parent: dict[int, dict] = {}
@@ -88,8 +88,8 @@ class RecordedTransport:
     async def close(self) -> None:
         return None
 
-    def _event(self, events: Sequence[Event] | None, seq: int) -> Event | None:
-        if events is None or not 0 <= seq < len(events):
+    def _event(self, events: Sequence[Event], seq: int) -> Event | None:
+        if not 0 <= seq < len(events):
             return None
         e = events[seq]
         return e if e.seq == seq and e.kind == kinds.TOOL_DISPATCHED else None
@@ -102,11 +102,7 @@ class RecordedTransport:
             args_hash: str | None = sha256_hex(args)
         except Exception:  # noqa: BLE001 - unhashable args match nothing
             args_hash = None
-        if self._replayed is not None:
-            purpose = mine.payload.get("purpose") if mine is not None else None
-        else:  # no replay log to read (a unit test): the purpose is taken as recorded
-            purpose = rec.payload.get("purpose") if rec is not None else None
-        got = (server, name, purpose, args_hash)
+        got = (server, name, mine.payload.get("purpose") if mine is not None else None, args_hash)
         if rec is None:
             raise self._diverge(step, f"a recorded tool.dispatched at seq {dispatched_seq}", got)
         p = rec.payload

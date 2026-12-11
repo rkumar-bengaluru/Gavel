@@ -198,7 +198,7 @@ def test_recorded_transport_diverges_on_changed_args(tmp_path):
     from gavel.mcp.recorded import RecordedTransport
 
     rec = _recording(tmp_path, [(_model_result('{"words": 1}'), 1)])
-    t = RecordedTransport(rec.events, rec.blobs)
+    t = RecordedTransport(rec.events, rec.blobs, replayed=rec.events)
     with pytest.raises(ReplayDivergence) as div:
         asyncio.run(t.call("toy", "word_count", {"text": "b"}, dispatched_seq=1))
     assert div.value.step == 1 and t.divergence is div.value
@@ -216,7 +216,7 @@ def test_recorded_transport_serves_transport_field_when_substituted(tmp_path):
     sub = _model_result('{"replaced": true}', origin="substituted",
                         transport={"text": '{"words": 1}', "is_error": False, "outcome": "returned"})
     rec = _recording(tmp_path, [(sub, 0)])  # a substituted result hangs off its proposal (rule 3)
-    tr = asyncio.run(RecordedTransport(rec.events, rec.blobs).call("toy", "word_count", {"text": "a"},
+    tr = asyncio.run(RecordedTransport(rec.events, rec.blobs, replayed=rec.events).call("toy", "word_count", {"text": "a"},
                                                                    dispatched_seq=1))
     assert (tr.text, tr.is_error, tr.outcome) == ('{"words": 1}', False, "returned")
 
@@ -232,6 +232,40 @@ def test_recorded_transport_prefers_dispatcher_result(tmp_path):
 
     rec = _recording(tmp_path, [(_model_result("model-facing"), 1), (raw("rollback", "final"), 1),
                                 (raw("confirm_flow", "first request"), 1)])
-    tr = asyncio.run(RecordedTransport(rec.events, rec.blobs).call("toy", "word_count", {"text": "a"},
+    tr = asyncio.run(RecordedTransport(rec.events, rec.blobs, replayed=rec.events).call("toy", "word_count", {"text": "a"},
                                                                    dispatched_seq=1))
     assert (tr.text, tr.outcome) == ("first request", "timeout")  # rule 1 over rule 2; confirm_flow over rollback
+
+
+def test_recorded_transport_diverges_on_another_purpose(tmp_path):
+    """The purpose comes from the replay's own tool.dispatched at that seq: never taken on trust."""
+    import asyncio
+    import dataclasses
+
+    import pytest
+
+    from gavel.intercept.contract import ReplayDivergence
+    from gavel.mcp.recorded import RecordedTransport
+
+    rec = _recording(tmp_path, [(_model_result('{"words": 1}'), 1)])
+    mine = list(rec.events)
+    mine[1] = dataclasses.replace(mine[1], payload={**mine[1].payload, "purpose": "rollback"})
+    with pytest.raises(ReplayDivergence) as div:
+        asyncio.run(RecordedTransport(rec.events, rec.blobs, replayed=mine).call(
+            "toy", "word_count", {"text": "a"}, dispatched_seq=1))
+    assert div.value.got[2] == "rollback" and div.value.expected[2] == "model_call"
+    with pytest.raises(ReplayDivergence):  # no replayed tool.dispatched at that seq at all
+        asyncio.run(RecordedTransport(rec.events, rec.blobs, replayed=[]).call(
+            "toy", "word_count", {"text": "a"}, dispatched_seq=1))
+
+
+def test_mint_clock_serves_the_exact_recorded_expiry():
+    import random
+
+    from gavel.replay.recorded import TOKEN_TTL_S, _mint_reading
+
+    rng = random.Random(7)
+    samples = [1300.1, 1733900000.123456, 0.1 + 300, 1e9 + 1 / 3, 300.0000001]
+    samples += [rng.uniform(lo, hi) for lo, hi in ((300, 1e3), (1e3, 1e9), (1e9, 4e9)) for _ in range(2000)]
+    for expires_at in samples:
+        assert _mint_reading(expires_at) + TOKEN_TTL_S == expires_at
