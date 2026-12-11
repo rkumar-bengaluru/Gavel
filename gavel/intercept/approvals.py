@@ -22,6 +22,7 @@ from gavel.intercept.contract import (
     Verdict,
     Warn,
 )
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.wraps import POLICY_NEUTRAL
 
 if TYPE_CHECKING:
@@ -31,12 +32,14 @@ if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.intercept.contract import Interceptor
     from gavel.intercept.gates import CallDecision
+    from gavel.tools.registry import ToolRegistry
 
 
 class ApprovalMixin:
     # Provided by Pipeline.
     interceptors: tuple[Interceptor, ...]
     log: Any
+    registry: ToolRegistry
     approval_port: ApprovalPort | None
     clock: Callable[[], float]
     max_escalations: int
@@ -115,6 +118,11 @@ class ApprovalMixin:
             return Deny("rejected_by_human"), None, call
         if edited is not None:
             new_call = dataclasses.replace(call, args=copy.deepcopy(edited), args_hash=sha256_hex(edited))
+            if (refusal := floor_refusal(new_call, self.registry)) is not None:
+                # The floor would refuse this edit at dispatch: say so now instead of asking again.
+                await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
+                await self._append_deny("pipeline_floor@1", refusal[0], new_call.args_hash, ctx, call.name, call.id)
+                return Deny(refusal[0], model_message=refusal[1]), None, call
             if decision.action == "approve":
                 token = self._mint_token(new_call, card, decision.approver, approval_id, ctx)
                 payload["token"] = dataclasses.asdict(token)

@@ -1,6 +1,6 @@
 import dataclasses
 
-from conftest import ScriptedApprovalPort
+from conftest import ScriptedApprovalPort, registry_of
 from rich.console import Console
 
 from gavel.approval.cards import build_card
@@ -62,6 +62,7 @@ def esc_unless_safe(args):
 def make_pipeline(tmp_path, gates, decisions, **kw):
     log = EventLog.create(tmp_path / "run")
     port = ScriptedApprovalPort(decisions)
+    kw.setdefault("registry", registry_of([make_call({}).manifest]))  # an edit is floor-checked: tool 't' must exist
     return Pipeline(gates, log, PRINCIPAL, port, clock=lambda: 1000.0, **kw), log, port
 
 

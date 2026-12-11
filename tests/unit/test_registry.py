@@ -243,7 +243,7 @@ async def test_manifest_gate_message_matches_floor(tmp_path):
     assert (v.reason, v.model_message) == ("tool_not_available", "Tool 'zzz' is not available. Available tools: a")
 
 
-async def test_unpinned_visible_tool_denied_by_tool_pin(tmp_path):
+async def test_changed_visible_tool_denied_by_floor(tmp_path):
     reg = build([man("t")], [defn("t")])
     reg.set_definitions("s", [defn("t", desc="rug pulled")], impl="local")
     log = EventLog.create(tmp_path / "run")

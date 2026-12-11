@@ -31,6 +31,12 @@ def load_lists() -> dict[str, tuple[str, ...]]:
     return dict(_load())
 
 
+@cache
+def folded_list(name: str) -> frozenset[str]:
+    """The casefolded members of a list (empty for an unknown name), built once."""
+    return frozenset(m.casefold() for m in _load().get(name, ()))
+
+
 def lists_hash() -> str:
     return sha256_hex({k: list(v) for k, v in sorted(_load().items())})
 

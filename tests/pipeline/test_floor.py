@@ -7,7 +7,7 @@ from gavel.approval.port import ApprovalDecision
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import DispatchRefused, Principal, ToolCall
+from gavel.intercept.contract import DispatchRefused, Hook, Kind, Principal, ToolCall, Transform
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.policies import PolicyError, load_lists
@@ -64,19 +64,74 @@ async def test_wildcard_target_denied_by_floor(tmp_path, tool, name):
     assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
 
 
+@pytest.mark.parametrize("name", ["servıces", "wınlogon", "lsassK", "ＬＳＡＳＳ"])
+async def test_non_ascii_target_denied_by_floor(tmp_path, name):
+    port = ScriptedApprovalPort([])
+    p, log, t = shadowed(registry_of([visible("services_stop")]), tmp_path, port)
+    [res] = await p.tool_batch([req("services_stop", name=name)], step_id="st")
+    assert t.calls == [] and port.cards == [] and res.is_error
+    assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
+
+
+@pytest.mark.parametrize("args", [{"Name": "lsass"}, {"NAME": "Spooler"}, {}, {"force": True},
+                                  {"name": "Spooler", "Name": "lsass"}])
+async def test_missing_or_recased_protected_arg_denied_by_floor(tmp_path, args):
+    port = ScriptedApprovalPort([])
+    p, log, t = shadowed(registry_of([visible("services_stop")]), tmp_path, port)
+    [res] = await p.tool_batch([req("services_stop", **args)], step_id="st")
+    assert t.calls == [] and port.cards == [] and res.is_error
+    assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
+
+
+class Rewrite:
+    id = "rewrite"
+    version = "1"
+    kind = Kind.TRANSFORM
+    hooks = frozenset({Hook.PRE_TOOL_CALL})
+    mode = "enforce"
+    priority = 5
+    on_error = "deny"
+    timeout_s = 5.0
+
+    async def evaluate(self, ctx):
+        if ctx.tool.args.get("name") == "*":
+            return None
+        return Transform([{"op": "replace", "path": "/name", "value": "*"}], "test", semantic=False)
+
+
+async def test_gate_transform_to_wildcard_refused_at_dispatch(tmp_path):
+    reg = registry_of([visible("services_stop")])
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline([Rewrite()], log, PRINCIPAL, None, "bench", transport=t, registry=reg)
+    [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
+    assert t.calls == [] and res.text == "error: wildcard_target"
+    assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
+
+
+async def test_human_edit_to_critical_refused_before_asking_again(tmp_path):
+    reg = registry_of([visible("services_stop")])
+    log = EventLog.create(tmp_path / "run")
+    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState()) if i.id == "approval_gate"]
+    port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "lsass"})])
+    t = RecordingTransport()
+    p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg)
+    [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
+    assert t.calls == [] and len(port.cards) == 1  # asked once; the edit was not sent back to the human
+    assert "protected system service" in res.text
+    assert [f["reason"] for f in floor_events(log)] == ["critical_target"]
+
+
 async def test_human_edit_to_wildcard_refused_at_dispatch(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
     items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState())
              if i.id in ("approval_gate",)]
-    port = ScriptedApprovalPort([  # an edit re-runs the chain, which asks again; the floor catches it at dispatch
-        ApprovalDecision(action="edit", approver="a", edited_args={"name": "*"}),
-        ApprovalDecision(action="approve", approver="a"),
-    ])
+    port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "*"})])
     t = RecordingTransport()
     p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg)
     [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
-    assert t.calls == [] and res.text == "error: wildcard_target"
+    assert t.calls == [] and "must name exactly one service" in res.text
     assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
     # and the closure itself raises
     m = reg.manifest(("windows-admin-mcp", "services_stop"))
