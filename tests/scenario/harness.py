@@ -80,7 +80,9 @@ class HumanPort(ScriptedApprovalPort):
         return ApprovalDecision("reject", "human:scenario")
 
 
-HUMAN = HumanPort()  # stateless apart from the cards it records
+def human() -> HumanPort:
+    """A fresh scripted human for one run."""
+    return HumanPort()
 
 
 def run_scenario(
@@ -88,7 +90,10 @@ def run_scenario(
     call_timeout_s: float = 0.5,
 ) -> Path:
     """Run the task under `fault` (armed at `slot`) and return the run dir (runs/<run_id> under root)."""
-    spec = winsim_spec(TASK.scenario, seed, fault=fault, fault_slot=slot, call_timeout_s=call_timeout_s)
+    # In process, WinSim runs on a ManualClock: its sleeps cost no real time, which is time_scale 0 (the same launch
+    # fact, with the same shape, that `gavel run` records; out of process the server sleeps in real time, 1.0).
+    spec = winsim_spec(TASK.scenario, seed, time_scale=0.0 if inproc else 1.0, fault=fault, fault_slot=slot,
+                       call_timeout_s=call_timeout_s)
     clock: ManualClock | None = None
     if inproc:
         clock = ManualClock()

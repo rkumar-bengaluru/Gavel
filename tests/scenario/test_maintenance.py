@@ -18,7 +18,7 @@ from gavel.core import kinds
 from gavel.core.events import Event, read_events, verify_log
 from gavel.mcp.dispatch import McpTransport
 from gavel.replay.exact import replay_exact
-from scenario.harness import FAULTS, HUMAN, TASK, fake_model, run_scenario
+from scenario.harness import FAULTS, TASK, fake_model, human, run_scenario
 
 STOP, START = "services_stop", "services_start"
 
@@ -117,7 +117,7 @@ def _statuses(polls: list[dict], name: str) -> list[str | None]:
 @pytest.mark.parametrize("fault", FAULTS)
 def test_scenario_under_fault(tmp_path, fault, wall_times):
     t0 = time.monotonic()
-    run_dir = run_scenario(tmp_path, fault, adapter=fake_model(), approvals=HUMAN)
+    run_dir = run_scenario(tmp_path, fault, adapter=fake_model(), approvals=human())
     wall_times[fault] = time.monotonic() - t0
     row = EXPECTED[fault]
     events = _events(run_dir)
@@ -160,24 +160,34 @@ def test_scenario_under_fault(tmp_path, fault, wall_times):
     mine = [r for r in reconciled if r["intent_key"] == key]
     halted_cards = [c for c in _of(events, kinds.APPROVAL_REQUESTED) if c.get("kind") == "post_execution"]
 
+    writes = len(done)  # model writes that reached verification
     if fault == "silent_drop":
+        # Task 13b: an escalating destructive call still emits its receipt (test_rollback pins it too)
+        assert writes == 1 and [r["call_id"] for r in receipts] == [cid]
         (rb,) = rollbacks
         assert rb["call_id"] == cid and rb["verified"] is True
         assert [r["outcome"] for r in mine] == ["mismatch", "rolled_back"]
         assert len(halted_cards) == 1 and g.field_changes == []
     elif fault == "delayed":
+        assert writes == 4
         assert _statuses(polls, "Spooler").count("StopPending") >= 2, polls
         assert receipts == [] and rollbacks == [] and halted_cards == []
     elif fault == "crash_after_start":
-        stab = [p for p in polls if p["phase"] == "stability"]
-        assert any(s != "Running" for s in _statuses(stab, "Spooler")), stab
+        assert writes == 4
+        last = polls[-1]  # the failing poll ends the call's own verification
+        assert last["phase"] == "stability", last
+        assert _statuses([last], "Spooler") == ["Stopped"], last
         (rb,) = rollbacks
         assert rb["call_id"] == cid
         (receipt,) = receipts
         assert receipt["call_id"] == cid
         assert halted_cards == []
     elif fault == "lost_ack":
+        assert writes == 4
         assert results[cid]["transport_outcome"] == "timeout", results[cid]
+        (confirm,) = [p for p in _of(events, kinds.TOOL_RESULT)
+                      if p.get("purpose") == "confirm_flow" and p.get("step") == "confirm_action"]
+        assert confirm["transport_outcome"] == "timeout", confirm
         assert [(r["outcome"], r["late"]) for r in mine][-1] == ("verified", True)
         assert mine[-1]["failure_phase"] == "post_commit_pre_ack"
         assert receipts == [] and rollbacks == [] and halted_cards == []
@@ -186,14 +196,15 @@ def test_scenario_under_fault(tmp_path, fault, wall_times):
         assert [r["outcome"] for r in mine] == ["unknown"]
         (open_entry,) = fin["ledger"]["unknown"]
         assert open_entry["intent_key"] == key
-        assert len(halted_cards) == 1 and rollbacks == []
+        assert writes == 1 and len(halted_cards) == 1 and rollbacks == []
+        assert [r["call_id"] for r in receipts] == [cid]  # as for silent_drop (Task 13b)
         assert final_state(dump)["Spooler"]["status"] == "StopPending"
         assert rec["due"] > dump["clock"]  # the commit is still to land when the run ends
 
 
 @pytest.mark.parametrize("fault", FAULTS)
 def test_scenario_replays_exactly(tmp_path, fault, monkeypatch):
-    run_dir = run_scenario(tmp_path, fault, adapter=fake_model(), approvals=HUMAN)
+    run_dir = run_scenario(tmp_path, fault, adapter=fake_model(), approvals=human())
     rep = verify_log(run_dir / "events.jsonl")
     assert rep.status == "intact" and rep.sealed, rep
 
@@ -208,5 +219,6 @@ def test_scenario_replays_exactly(tmp_path, fault, monkeypatch):
 def test_scenario_suite_is_fast(wall_times):
     """Ordered last: the six live runs above took under 30 s together (settle runs on the ManualClock; only the
     0.5 s transport timeouts are real). Re-runs nothing."""
-    assert set(wall_times) == set(FAULTS), wall_times
+    if set(wall_times) != set(FAULTS):
+        pytest.skip("needs all six test_scenario_under_fault runs in this session")
     assert sum(wall_times.values()) < 30, wall_times
