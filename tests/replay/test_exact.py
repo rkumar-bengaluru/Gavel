@@ -325,7 +325,6 @@ class _ShadowPassWrap:
         return await call_next(ctx)
 
 
-@pytest.mark.xfail(strict=True, reason="M3b: replay cut level, open decision 1")
 def test_shadow_wrap_run_replays_equal(tmp_path):
     profile = load_profile("qwen3-8b")
     run_dir = tmp_path / "RUN1"
@@ -362,3 +361,218 @@ def test_replay_checks_fingerprint_version_before_budget_wall(tmp_path, capsys, 
     _edit_run_started(run_dir, edit)
     assert main(["replay", "--exact", str(run_dir)]) == 1
     assert capsys.readouterr().out == f"refused: recorded with fingerprint v{v}; re-record the run\n"
+
+
+# --- M3b Task 2b: replay cuts at the transport and the adapter (decision 1) ---------------------------
+
+
+class _Wrap:
+    """A tool wrap whose around() is `fn(ctx, call_next)`; counts how often it is entered."""
+
+    kind = Kind.WRAP
+    version = "1"
+    priority = 50
+    on_error = "deny"
+    timeout_s = 5.0
+
+    def __init__(self, id, fn, *, mode="enforce", hooks=frozenset({Hook.WRAP_TOOL})):
+        self.id = id
+        self.fn = fn
+        self.mode = mode
+        self.hooks = hooks
+        self.entered = 0
+
+    async def around(self, ctx, call_next):
+        self.entered += 1
+        return await self.fn(ctx, call_next)
+
+
+def _destructive_registry(servers=()):
+    from gavel.tools.manifest import ToolManifest
+
+    registry = local_registry(servers)
+    registry.manifests[("toy", "word_count")] = ToolManifest(
+        tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
+    )
+    return registry
+
+
+def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pipeline_kw):
+    """record() with extra interceptors, approvals and clocks: one word_count call, then a final answer."""
+    profile = load_profile("qwen3-8b")
+    log = EventLog.create(run_dir, run_dir.name)
+    call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
+    adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), make_response("three words")])
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    registry = registry if registry is not None else local_registry()
+    pipeline = Pipeline(
+        [*required_interceptors(registry, budgets, state), *interceptors],
+        log,
+        Principal(user="user:t", host="h", elevation="standard", session_id="s"),
+        ScriptedApprovalPort(list(approvals)),
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        registry=registry,
+        adapter=adapter,
+        **pipeline_kw,
+    )
+    result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
+                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+    log.close()
+    assert result.status == "completed"
+    return log
+
+
+def _decisions(log, interceptor):
+    return [e.payload for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == interceptor]
+
+
+async def _raise_after(ctx, call_next):
+    await call_next(ctx)
+    raise RuntimeError("wrap broke")
+
+
+def test_enforce_wrap_host_error_run_replays_equal(tmp_path):
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("breaks", _raise_after)])
+    [d] = _decisions(rec, "breaks@1")
+    assert d["reason"] == "host_error:RuntimeError" and d["effective"] == "Deny"
+    assert any(e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call" for e in rec.events)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[_Wrap("breaks", _raise_after)])
+    assert report.equal, report.first_diff
+
+
+async def _shadow_model_sub(ctx, call_next):
+    await call_next(ctx)
+    from gavel.intercept.contract import Substitute
+
+    return Substitute(make_response("not applied").model_dump(mode="json"), "shadow_sub")
+
+
+def test_shadow_wrap_model_decision_replays_equal(tmp_path):
+    def wrap():
+        return _Wrap("msub", _shadow_model_sub, mode="shadow", hooks=frozenset({Hook.WRAP_MODEL}))
+
+    rec = _record_with(tmp_path / "RUN1", [wrap()])
+    assert [d["verdict"] for d in _decisions(rec, "msub@1")] == ["Substitute", "Substitute"]
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[wrap()])
+    assert report.equal, report.first_diff
+
+
+async def _swap_args(ctx, call_next):
+    return await call_next(dataclasses.replace(ctx, tool=dataclasses.replace(ctx.tool, args={"text": "x"})))
+
+
+def test_args_mismatch_refusal_replays_equal(tmp_path, monkeypatch):
+    """R9 by construction: the real Dispatcher refuses the swapped args in replay exactly as it did live."""
+    from gavel.mcp.recorded import RecordedTransport
+
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("swap", _swap_args)])
+    assert [d["reason"] for d in _decisions(rec, "dispatch@1")] == ["args_mismatch"]
+    calls = []
+    real = RecordedTransport.call
+
+    async def spy(self, *a, **k):
+        calls.append(a)
+        return await real(self, *a, **k)
+
+    monkeypatch.setattr(RecordedTransport, "call", spy)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[_Wrap("swap", _swap_args)])
+    assert report.equal, report.first_diff
+    replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
+    assert [e.payload["reason"] for e in replayed if e.kind == "decision.made"
+            and e.payload["interceptor"] == "dispatch@1"] == ["args_mismatch"]
+    assert calls == []
+
+
+def test_approval_expired_refusal_replays_equal(tmp_path, monkeypatch):
+    from gavel.approval.port import ApprovalDecision
+
+    monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
+    rec = _record_with(tmp_path / "RUN1", approvals=[ApprovalDecision("approve", "human:a")],
+                       registry=_destructive_registry(), clock=lambda: 1000.0, dispatch_clock=lambda: 10.0**9)
+    [d] = _decisions(rec, "dispatch@1")
+    assert d["reason"] == "approval_expired" and d["token_checked_at"] == 10.0**9
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+async def _equal_copy(ctx, call_next):
+    from gavel.intercept.contract import ToolOutcome
+
+    out = await call_next(ctx)
+    return ToolOutcome(status="unknown", transport=dataclasses.replace(out.transport))
+
+
+def test_substituted_equal_text_replays_equal(tmp_path):
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("copy", _equal_copy)])
+    [r] = [e for e in rec.events if e.kind == "tool.result" and e.payload.get("purpose") == "model_call"]
+    assert r.payload["origin"] == "substituted" and "transport" not in r.payload
+    [prop] = [e for e in rec.events if e.kind == "tool.proposed"]
+    assert r.parent_seq == prop.seq  # rule 3: served by call_id, not by parent_seq
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[_Wrap("copy", _equal_copy)])
+    assert report.equal, report.first_diff
+
+
+async def _passthrough(ctx, call_next):
+    return await call_next(ctx)
+
+
+def test_replay_runs_dispatcher_and_wraps(tmp_path):
+    live = _Wrap("count", _passthrough)
+    rec = _record_with(tmp_path / "RUN1", [live])
+    assert live.entered == 1
+    replayed = _Wrap("count", _passthrough)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[replayed])
+    assert report.equal, report.first_diff
+    assert replayed.entered == 1
+    events, _ = read_events(tmp_path / "out" / "events.jsonl")
+    assert [e.payload["ticket_id"] for e in events if e.kind == "tool.dispatched"] == [
+        e.payload["ticket_id"] for e in rec.events if e.kind == "tool.dispatched"
+    ]
+
+
+def test_replay_serves_local_tool_from_recording(tmp_path, monkeypatch):
+    run_dir = record(tmp_path / "RUN1")
+
+    def boom(args):
+        raise AssertionError("local tool ran during replay")
+
+    monkeypatch.setitem(TOOLS, "word_count", (TOOLS["word_count"][0], boom))
+    report = replay_exact(run_dir, tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+def _rechain(run_dir, edit):
+    """Edit every recorded event dict in place and re-hash the chain, so the log is not refused as broken."""
+    import json
+
+    from gavel.core.canon import canonical, sha256_hex
+    from gavel.core.events import GENESIS
+
+    path = run_dir / "events.jsonl"
+    prev = GENESIS
+    out = []
+    for line in path.read_bytes().split(b"\n"):
+        if not line:
+            continue
+        d = json.loads(line)
+        edit(d)
+        d["prev_hash"] = prev
+        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
+        prev = d["hash"]
+        out.append(canonical(d))
+    path.write_bytes(b"\n".join(out) + b"\n")
+
+
+def test_replay_refuses_pre_m3b_recording(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+
+    def strip(d):
+        if d["kind"] == "tool.dispatched" and d["payload"].get("purpose") == "model_call":
+            d["payload"].pop("call_id")
+
+    _rechain(run_dir, strip)
+    with pytest.raises(ReplayRefused, match=r"recorded before M3b \(tool.dispatched has no call_id\); re-record"):
+        replay_exact(run_dir, tmp_path / "out")

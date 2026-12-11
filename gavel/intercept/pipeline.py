@@ -12,13 +12,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from gavel.core.ulid import new_ulid
 from gavel.intercept.approvals import ApprovalMixin
 from gavel.intercept.batch import BatchMixin
-from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.contract import (
     ApprovalToken,
     DispatchRefused,
     Hook,
     InterceptContext,
     Interceptor,
+    ReplayDivergence,
     Substitute,
     ToolCall,
     ToolOutcome,
@@ -75,6 +75,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         adapter: ModelAdapter | None = None,
         id_source: Callable[[], str] = new_ulid,
         recorded: Sequence[Event] | None = None, recorded_blobs: Any = None,  # replay: the recording, its BlobStore
+        origin_run_id: str | None = None,  # replay: the recorded run id, for intent keys (Task 12a)
     ) -> None:
         """tools.listed (startup and mid-run) is written through self.append, so observers see it; its
         on_behalf_of is this Pipeline's principal.user, which cmd_run and replay_exact build from the same
@@ -93,6 +94,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self.registry = registry if registry is not None else ToolRegistry({}, {})
         self.adapter = adapter
         self._new_approval_id = id_source  # replay serves the recorded approval ids
+        self.origin_run_id = origin_run_id
         self._history = HistoryView(log, log.blobs)
         self.halted: str | None = None
         self._approval_lock = asyncio.Lock()
@@ -104,8 +106,11 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         if len(set(names)) != len(names) or "toy" in names:
             raise ValueError(f"server names must be unique and not 'toy': {names}")
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
-        self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded)  # replay: no server
+        # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
+        self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
         local = transport if transport is not None else LocalToolTransport(tools or {})
+        if run_mode == "replay":
+            local = self._mcp
         self._dispatcher = Dispatcher(
             RoutingTransport(  # the local route serves only servers the registry records as impl "local"
                 {"toy": local, **dict.fromkeys(names, self._mcp)}, default=local,
@@ -120,9 +125,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
-        for i in self.interceptors:
-            if isinstance(i, ReplayWrap):
-                i.bind_rerecord(self.append, self._note_dispatch)
 
     # --- MCP servers (the session itself lives only in dispatch.py) ----------------------
 
@@ -147,6 +149,11 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": exc.reason}
         return out
 
+    @property
+    def replay_divergence(self) -> ReplayDivergence | None:
+        """Replay: the first transport call the recording could not serve (replay_exact raises it)."""
+        return getattr(self._mcp, "divergence", None)
+
     async def aclose(self) -> None:
         """Stop the servers. Idempotent; run() calls it on every exit path, agent_shutdown too."""
         await self._mcp.close()
@@ -168,10 +175,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 
-    def _note_dispatch(self, step_id: str | None, call_id: str, seq: int, tr: TransportResult) -> None:
-        """Record the (tool.dispatched seq, TransportResult) the innermost layer produced (ReplayWrap too)."""
-        self._produced[(step_id, call_id)] = (seq, tr)
-
     def _wraps(self, hook: Hook = Hook.WRAP_TOOL) -> list[Interceptor]:
         return select_wraps(self.interceptors, hook)
 
@@ -185,7 +188,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         async def dispatch(c: InterceptContext) -> ToolOutcome:
             # The dispatcher re-hashes whatever args reach it, so a wrap cannot smuggle new args.
             tr, seq = await self._dispatcher.call(ticket, c.tool or call, token)
-            self._note_dispatch(ctx.step_id, call.id, seq, tr)
+            self._produced[(ctx.step_id, call.id)] = (seq, tr)  # only this outcome counts as dispatched
             return ToolOutcome(status="unknown", transport=tr, dispatched_seq=seq)
 
         return await run_wraps(

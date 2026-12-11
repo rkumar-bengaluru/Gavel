@@ -30,15 +30,31 @@ class EventingMixin:
         payload: dict[str, Any],
         *,
         ctx: InterceptContext | None = None,
-        **kw: Any,
+        step_id: str | None = None,
+        parent_seq: int | None = None,
+        approval_id: str | None = None,
+        blobs: dict[str, str] | None = None,
     ) -> Event:
-        """Append to the log, then notify observers."""
-        if ctx is not None:
-            kw.setdefault("step_id", ctx.step_id)
-        kw.setdefault("actor", ACTOR)
-        kw.setdefault("on_behalf_of", self.principal.user)
-        kw.setdefault("mode", self._event_mode)
-        event = self.log.append(kind, payload, **kw)
+        """Append a harness event (actor ACTOR, on behalf of the principal, in this run's mode), then notify
+        observers. step_id defaults to ctx's."""
+        if step_id is None and ctx is not None:
+            step_id = ctx.step_id
+        return await self._write(
+            kind, payload, ACTOR, step_id=step_id, parent_seq=parent_seq, approval_id=approval_id, blobs=blobs
+        )
+
+    async def _append_as(self, kind: str, payload: dict[str, Any], *, actor: str, **kw: Any) -> Event:
+        """Server-actor events only (a harness read's tool.result, actor server:<name>); every other event is
+        append()'s, as the harness."""
+        if not actor.startswith("server:"):
+            raise ValueError(f"_append_as is for server actors only, not {actor!r}")
+        return await self._write(kind, payload, actor, **kw)
+
+    async def _write(self, kind: str, payload: dict[str, Any], actor: str, **kw: Any) -> Event:
+        """on_behalf_of and mode are always the principal's and this run's: no caller overrides them."""
+        event = self.log.append(
+            kind, payload, actor=actor, on_behalf_of=self.principal.user, mode=self._event_mode, **kw
+        )
         await self.emit(event)
         return event
 

@@ -159,10 +159,11 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
 
 
 def test_no_tool_transport_implementation_outside_dispatch():
-    """A class with the ToolTransport shape (async call(self, server, name, args)) lives only in dispatch.py."""
+    """A class with the ToolTransport shape (async call(self, server, name, args)) lives only in gavel/mcp/
+    (dispatch.py, and recorded.py's RecordedTransport, which only serves recorded results, Task 2b)."""
     bad = []
     for rel, tree in _sources():
-        if rel == DISPATCH:
+        if rel.startswith("gavel/mcp/"):
             continue
         for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
             for fn in cls.body:
@@ -264,3 +265,20 @@ def test_dispatch_refused_lives_in_contract():
     from gavel.mcp import dispatch
 
     assert dispatch.DispatchRefused is contract.DispatchRefused
+
+
+RECORDED = "gavel/mcp/recorded.py"
+
+
+def test_recorded_transport_executes_nothing():
+    """Task 2b: replay's transport imports no MCP SDK, holds no session and runs no tool function; ReplayWrap
+    and its re-record stopgap are gone."""
+    tree = dict(_sources())[RECORDED]
+    names = {name for _, name, _ in _accesses(tree)}
+    assert not names & {"call_tool", "_sessions", "_tools", "_transport", "_key", "harness_read"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(("mcp", "gavel.tools.toy")), node.module
+            if node.module == "gavel.mcp.dispatch":
+                assert {a.name for a in node.names} == {"ServerError"}
+    assert not (PKG / "intercept" / "builtin" / "replay.py").exists()

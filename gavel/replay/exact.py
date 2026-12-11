@@ -17,12 +17,12 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ulid import new_ulid
-from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
-from gavel.tools import TOOLS, local_registry
+from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
+from gavel.tools import local_registry
 from gavel.tools.servers import IMPLS, ServerSpec
 
 __all__ = [
@@ -191,6 +191,12 @@ def replay_exact(
     task = _field(_first(recorded, kinds.INPUT_RECEIVED).payload, "text", "input.received")
     if fp.get("v", 1) != 2:  # a v1 fingerprint has no "v"
         raise ReplayRefused(f"recorded with fingerprint v{fp.get('v', 1)}; re-record the run")
+    if any(
+        e.kind == kinds.TOOL_DISPATCHED and e.payload.get("purpose", "model_call") == "model_call"
+        and "call_id" not in e.payload
+        for e in recorded
+    ):  # D9: the transport serves a substituted result by its call_id
+        raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
@@ -210,26 +216,28 @@ def replay_exact(
     state = BudgetState()
     registry = local_registry(servers)
     recorded_blobs = BlobStore(run_dir / "blobs")
-    wrap = ReplayWrap(recorded, recorded_blobs)
+    adapter = RecordedAdapter(recorded, recorded_blobs, profile)
     approvals = ReplayApprovalPort(recorded)
+    mint_clock, check_clock = recorded_token_clocks(recorded)
     principal = recorded[0].on_behalf_of
-    # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
-    # innermost layer would raise. The tool functions are registered but never reached (ReplayWrap substitutes).
-    # The servers are the recorded ones; replay launches none (their definitions and harness reads are recorded).
+    # The default `gavel run` pipeline, cut at the adapter and the transport (owner decision 1): the gates,
+    # every wrap and the real Dispatcher run as they did live; the RecordedAdapter serves the model responses
+    # and one RecordedTransport every transport call, local and MCP. No server is launched and no tool runs.
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra_interceptors, wrap],
+        [*required_interceptors(registry, budgets, state), *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
         approvals,
         "replay",
-        clock=lambda: 0.0,  # approval tokens never expire in replay
-        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        clock=mint_clock,
+        dispatch_clock=check_clock,
         registry=registry,
         servers=servers,
-        adapter=None,
+        adapter=adapter,
         id_source=approvals.next_id,
         recorded=recorded,  # mid-run tools.listed are applied from the recording, never re-listed
         recorded_blobs=recorded_blobs,
+        origin_run_id=recorded[0].run_id,
     )
     try:
         asyncio.run(
@@ -247,9 +255,11 @@ def replay_exact(
         )
     finally:
         log.close()
-    if pipeline.replay_divergence is not None:  # a harness read, at startup: before any model call
+    # The transport's first: a transport divergence lets the run go on (the call gets an error result), so
+    # the adapter's, if any, came after it; an adapter divergence ends the run.
+    if pipeline.replay_divergence is not None:
         raise pipeline.replay_divergence
-    if wrap.divergence:
-        raise wrap.divergence
+    if adapter.divergence is not None:
+        raise adapter.divergence
     notes = _environment_notes(fp.get("environment"), _first(log.events, kinds.RUN_STARTED).payload["fingerprint"]["environment"])
     return dataclasses.replace(compare_events(recorded, log.events), warning=warning, notes=notes)

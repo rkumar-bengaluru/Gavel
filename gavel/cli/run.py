@@ -157,9 +157,9 @@ def cmd_replay_exact(run_dir: str) -> int:
         print(f"divergence: {escape_text(div)}")
         return 1
     if report.warning:
-        print(f"warning: {report.warning}")
+        print(f"warning: {escape_text(report.warning)}")
     for note in report.notes:
-        print(f"note: {note}")
+        print(f"note: {escape_text(note)}")
     if report.equal:
         print(f"fidelity: equal ({report.events} events)")
         return 0

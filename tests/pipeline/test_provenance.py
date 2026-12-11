@@ -17,7 +17,6 @@ from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.core.ports import ToolResult
-from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Deny, Hook, Kind, Principal, ToolOutcome, TransportResult, result_text
 from gavel.intercept.pipeline import Pipeline
@@ -207,34 +206,37 @@ def test_duplicate_call_shares_first_dispatched_seq(tmp_path, profile):
 
 
 def test_replay_text_exact_without_redump(tmp_path):
-    rec = EventLog.create(tmp_path / "rec")
+    """The RecordedTransport serves the recorded text byte for byte; the real Dispatcher logs the dispatch."""
     cases = [("step-1", "c1", "a", '{"a":   1}', False), ("step-2", "c2", "b", "tool exploded", True)]
     for step, call_id, text, result, is_error in cases:
-        rec.append(
+        rec = EventLog.create(tmp_path / f"rec-{call_id}")
+        d = rec.append(
             kinds.TOOL_DISPATCHED,
-            {"tool": "word_count", "args_hash": sha256_hex({"text": text}), "ticket_id": "t", "purpose": "model_call"},
+            {"tool": "word_count", "args_hash": sha256_hex({"text": text}), "ticket_id": "t", "purpose": "model_call",
+             "server": "toy", "call_id": call_id},
             actor="harness", on_behalf_of="u", step_id=step,
         )
         rec.append(
             kinds.TOOL_RESULT,
             {"call_id": call_id, "name": "word_count", "text": result, "is_error": is_error,
              "origin": "dispatched", "purpose": "model_call", "transport_outcome": "returned"},
-            actor="server:toy", on_behalf_of="u", step_id=step,
+            actor="server:toy", on_behalf_of="u", step_id=step, parent_seq=d.seq,
         )
-    log = EventLog.create(tmp_path / "out")
-    p = Pipeline([ReplayWrap(rec.events, rec.blobs)], log, PRINCIPAL, None, "replay", registry=local_registry())
-    for step, call_id, text, result, is_error in cases:
+        log = EventLog.create(tmp_path / f"out-{call_id}")
+        p = Pipeline([], log, PRINCIPAL, None, "replay", registry=local_registry(), recorded=rec.events,
+                     recorded_blobs=rec.blobs)
         [res] = asyncio.run(p.tool_batch([wc(call_id[1:], text)], step_id=step))
         assert (res.text, res.is_error) == (result, is_error)
         assert res.origin == "dispatched" and res.transport_outcome == "returned"
         assert res.actor == "server:toy"
-        assert res.dispatched_seq == log.events[-1].seq
-        assert log.events[-1].kind == kinds.TOOL_DISPATCHED
+        assert res.dispatched_seq == log.events[-1].seq == d.seq
+        assert log.events[-1].kind == kinds.TOOL_DISPATCHED and p.replay_divergence is None
 
 
 def test_replay_dispatch_refusal_equal(tmp_path, profile, monkeypatch):
-    """The Dispatcher refuses an approved call whose token expired before dispatch; replay re-records the
-    refusal and raises DispatchRefused, so the tool.result (origin harness, parent tool.proposed) is equal."""
+    """The Dispatcher refuses an approved call whose token expired before dispatch; in replay the real
+    Dispatcher, on the recorded clock readings, refuses it again, so the tool.result (origin harness, parent
+    tool.proposed) is equal."""
     destructive_toy(monkeypatch)
     ticks = iter([0.0])
 

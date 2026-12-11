@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
-from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
@@ -65,8 +64,6 @@ class ModelPathMixin:
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
     tool_lists: ToolLists
-    # Replay: the first harness read the recording could not serve (it ends the run; replay_exact raises it).
-    replay_divergence: ReplayDivergence | None = None
     _run_harness_reads: Callable[[], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
 
@@ -107,11 +104,7 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
-        try:
-            reads = await self._run_harness_reads()
-        except ReplayDivergence as exc:
-            self.replay_divergence = exc
-            raise
+        reads = await self._run_harness_reads()  # replay: a read the recording cannot serve raises (and is kept)
         await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
 
     def _load_recorded_servers(self) -> None:
@@ -171,7 +164,8 @@ class ModelPathMixin:
 
     async def run_wrap_model(self, ctx: InterceptContext, req: ModelRequest) -> ModelResponse:
         """Nest the model wraps (wraps.py); the innermost call_next is the adapter. A wrap may return a
-        ModelResponse or a Substitute holding a ModelResponse dump (ReplayWrap, ModelCacheWrap). A raising
+        ModelResponse or a Substitute holding a ModelResponse dump (ModelCacheWrap). In replay the adapter is the
+        RecordedAdapter, so every wrap runs as it did live. A raising
         enforce wrap halts the run with host_error:<Type>."""
 
         async def complete(_c: InterceptContext) -> ModelResponse:

@@ -128,8 +128,9 @@ def test_replay_launches_no_server(recorded, tmp_path, monkeypatch):
 
 
 def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
-    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it. A read
-    outside HARNESS_READ_TOOLS is not collected at all (final review M3), so none is left to serve."""
+    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it. The
+    replay's read (config_get, the only one the Dispatcher allows) is matched against the recorded
+    tool.dispatched at its own seq (Task 2b), which names pending_actions."""
     run_dir = _copy(recorded, tmp_path / "copy")
 
     def edit(d):
@@ -140,7 +141,9 @@ def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
     with pytest.raises(ReplayDivergence) as div:
         replay_exact(run_dir, tmp_path / "replay")
     assert div.value.step == 0  # at agent_startup's harness read, before any model call
-    assert div.value.expected == "no recorded harness read" and div.value.got == (SERVER, "config_get", {})
+    h = sha256_hex({})
+    assert div.value.expected == (SERVER, "pending_actions", "harness_read", h)
+    assert div.value.got == (SERVER, "config_get", "harness_read", h)
 
 
 def test_replay_edited_harness_text_differs(recorded, tmp_path):
@@ -185,3 +188,21 @@ def test_cli_winsim_run_replays_equal(tmp_path, monkeypatch, capsys):
     _no_server(monkeypatch)
     assert main(["replay", "--exact", str(run_dir)]) == 0
     assert capsys.readouterr().out.startswith("fidelity: equal (")
+
+
+def test_replay_note_escaped(recorded, tmp_path, capsys):
+    """Recording-supplied text in a replay note goes through escape_text."""
+    from gavel.cli.main import main
+
+    run_dir = _copy(recorded, tmp_path / "copy")
+
+    def edit(d):
+        if d["kind"] == kinds.RUN_STARTED:
+            d["payload"]["fingerprint"]["environment"]["os_build"] = "x\x1b[31m"
+
+    _rewrite(run_dir, edit)
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "note: environment differs: os_build x\\x1b[31m -> " in out
+    assert "\x1b" not in out

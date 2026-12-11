@@ -178,11 +178,11 @@ async def test_policy_neutral_shadow_pass_through_logs_nothing(tmp_path):
     async def passthrough(ctx, call_next):
         return await call_next(ctx)
 
-    for wid in ("replay", "model_cache"):
+    for wid, logged in (("model_cache", 0), ("replay", 1)):  # Task 2b: "replay" is no longer exempt (D8)
         p, log, t = make(tmp_path / wid, [W(wid, passthrough, mode="shadow")])
         res = await one_call(p)
         assert len(t.calls) == 1 and (res.text, res.is_error) == (TRANSPORT_TEXT, False)
-        assert wrap_decisions(log) == []  # replay equality: infrastructure wraps add no events
+        assert len(wrap_decisions(log)) == logged  # only model_cache, an infrastructure wrap, adds no events
 
 
 async def test_shadow_wrap_cannot_change_dispatched_args(tmp_path):

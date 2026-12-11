@@ -14,7 +14,6 @@ from gavel.core.events import EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ports import GovernedPort
 from gavel.intercept.builtin.model_cache import ModelCacheWrap
-from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, required_interceptors
 from gavel.intercept.contract import Deny, Halt, Hook, Kind, Principal
 from gavel.intercept.pipeline import Pipeline
@@ -354,7 +353,7 @@ def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     assert type(p.approval_port).__name__ == "CLIApprovalPort"
 
 
-# --- replay through ReplayWrap ---------------------------------------------------------------
+# --- replay cut at the adapter and the transport (Task 2b) ---------------------------------------------------------
 
 
 def _boom(*a, **k):
@@ -376,7 +375,7 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     monkeypatch.setattr(FakeAdapter, "complete", _boom)
     from gavel.mcp import dispatch
 
-    monkeypatch.setattr(dispatch.Dispatcher, "call", _boom)
+    monkeypatch.setattr(dispatch.LocalToolTransport, "call", _boom)  # the RecordedTransport serves every route
     report = replay_exact(run_dir, tmp_path / "out")
     assert report.equal is True, report.first_diff
     replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
@@ -437,18 +436,14 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     assert report.equal is True, report.first_diff
 
 
-def test_replay_wrap_is_outermost_and_inactive_live(tmp_path, profile):
-    w = ReplayWrap([], None)
-    assert (w.id, w.version, w.kind, w.priority) == ("replay", "1", Kind.WRAP, 0)
-    assert w.hooks == frozenset({Hook.WRAP_MODEL, Hook.WRAP_TOOL})
-    # In a live pipeline ReplayWrap passes straight through to the adapter and the dispatcher.
-    script = [make_response(tool_calls=[call(1, args={"text": "a"})]), make_response("ok")]
-    import asyncio
+def test_recorded_adapter_builds_no_payload(tmp_path, profile):
+    from gavel.core.blobs import BlobStore
+    from gavel.replay.recorded import RecordedAdapter
 
-    result, log, adapter = asyncio.run(go(tmp_path, profile, script, "pipeline", extra=[w]))
-    assert result.status == "completed"
-    assert len(adapter.requests) == 2
-    assert "tool.dispatched" in kinds(log)
+    a = RecordedAdapter([], BlobStore(tmp_path / "blobs"), profile)
+    assert a.profile is profile
+    with pytest.raises(RuntimeError):
+        a.build_payload(None)
 
 
 async def test_model_cache_wrap(tmp_path, profile):
@@ -541,7 +536,7 @@ async def test_shutdown_exception_after_halt_seals_log(tmp_path, profile, monkey
 
 
 async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
-    w = ReplayWrap([], None)
+    w = ModelCacheWrap(ModelCache(tmp_path / "cache"), profile)
     _, log, _ = await go(tmp_path / "p", profile, [make_response("x")], "pipeline", extra=[w])
     fp = log.events[0].payload["fingerprint"]["config"]["port"]
     expected = sorted(
@@ -554,25 +549,23 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
         ),
         key=lambda d: (d["id"], d["version"]),
     )
-    assert fp["interceptors"] == expected  # ReplayWrap is policy-neutral, so live and replay match
+    assert fp["interceptors"] == expected  # ModelCacheWrap is policy-neutral, so cached and uncached runs match
     _, dlog, _ = await go(tmp_path / "d", profile, [make_response("x")], "direct")
     assert dlog.events[0].payload["fingerprint"]["config"]["port"]["interceptors"] == []
 
 
-async def test_replay_wrap_keeps_first_divergence():
-    from gavel.intercept.builtin.replay import ReplayDivergence
-    from gavel.intercept.contract import InterceptContext
+async def test_recorded_adapter_keeps_first_divergence(tmp_path, profile):
+    from gavel.core.blobs import BlobStore
+    from gavel.models.base import ModelRequest
+    from gavel.replay.exact import ReplayDivergence
+    from gavel.replay.recorded import RecordedAdapter
 
-    w = ReplayWrap([], None)
-    ctx = InterceptContext(
-        hook=Hook.WRAP_MODEL, run_id="r", step_id="step-1", seq=0, mode="replay",
-        principal=Principal("u", "h", "standard", "s"), actor="harness", on_behalf_of="u",
-        model_request={"a": 1}, attrs={"run_mode": "replay"},
-    )
+    a = RecordedAdapter([], BlobStore(tmp_path / "blobs"), profile)
+    req = ModelRequest.model_validate({"system": "s", "messages": [], "tools": [], "max_tokens": 1, "seed": None, "sampling": {}})
     for _ in range(2):
         with pytest.raises(ReplayDivergence):
-            await w.around(ctx, None)
-    assert w.divergence is not None and w.divergence.step == 1
+            await a.complete(req)
+    assert a.divergence is not None and a.divergence.step == 1
 
 
 # --- final review I2: the wall-clock budget starts at run start -------------------------------

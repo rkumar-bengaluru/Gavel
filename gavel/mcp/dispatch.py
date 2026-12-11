@@ -40,9 +40,11 @@ from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
+    from gavel.core.blobs import BlobStore
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
+    from gavel.mcp.recorded import RecordedTransport
     from gavel.tools.manifest import ToolManifest
     from gavel.tools.servers import ServerSpec
 
@@ -141,12 +143,20 @@ class McpTransport:
 
     @classmethod
     def for_run(
-        cls, run_mode: str, on_list_changed: Callable[[str], None], recorded: Sequence[Event] | None
+        cls,
+        run_mode: str,
+        on_list_changed: Callable[[str], None],
+        recorded: Sequence[Event] | None,
+        blobs: BlobStore | None = None,
+        replayed: Sequence[Event] | None = None,
     ) -> McpTransport | RecordedTransport:
-        """The Pipeline's MCP side: live and bench runs talk to the servers; a replay talks to none, and gets the
-        RecordedTransport, which serves the recording's harness reads."""
+        """The Pipeline's transport side: live and bench runs talk to the servers; a replay talks to none, and
+        gets the RecordedTransport (gavel/mcp/recorded.py), which serves every transport call, MCP and local,
+        from the recording. replayed is the replay's own log (the purpose of each call it makes)."""
         if run_mode == "replay":
-            return RecordedTransport(recorded or ())
+            from gavel.mcp.recorded import RecordedTransport
+
+            return RecordedTransport(recorded or (), blobs, replayed=replayed)
         return cls(on_list_changed=on_list_changed)
 
     async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
@@ -290,45 +300,6 @@ class McpTransport:
             await asyncio.gather(task, return_exceptions=True)
         elif not task.cancelled():
             task.exception()  # retrieved: a server that died is reported by its calls, not here
-
-
-class RecordedTransport:
-    """Replay's MCP side (design 11.1): it launches no server and lists nothing. It serves the recorded harness
-    reads (tool.result{purpose: harness_read} whose (server, tool) is in HARNESS_READ_TOOLS; others are never
-    collected) in recorded order, each only to a read of the same (server, tool) with no args; anything else
-    raises ReplayDivergence, which the Dispatcher lets through (never a server's answer). It never
-    serves a model's call: ReplayWrap does, so none reaches a transport in replay."""
-
-    def __init__(self, recorded: Sequence[Event]) -> None:
-        self._reads = [
-            e for e in recorded
-            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "harness_read"
-            and (e.payload.get("server"), e.payload.get("tool")) in HARNESS_READ_TOOLS
-        ]
-
-    @staticmethod
-    def _diverge(expected: Any, got: Any) -> ReplayDivergence:
-        return ReplayDivergence(0, expected, got)  # step 0: harness reads happen at agent_startup
-
-    async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
-        raise ServerError("replay launches no server")
-
-    async def list(self, server: str) -> list[ToolDefinition]:
-        raise ServerError(f"server '{server}': replay lists nothing (the recorded tools.listed are applied)")
-
-    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
-        got = (server, name, args)
-        if not self._reads:
-            raise self._diverge("no recorded harness read", got)
-        p = self._reads.pop(0).payload
-        expected = (p.get("server"), p.get("tool"), {})
-        outcome = p.get("transport_outcome", "returned")
-        if got != expected or not isinstance(p.get("text"), str) or not isinstance(p.get("is_error"), bool):
-            raise self._diverge(expected, got)
-        return TransportResult(p["text"], p["is_error"], {}, outcome)
-
-    async def close(self) -> None:
-        return None
 
 
 def _protocol_error(text: str) -> TransportResult:

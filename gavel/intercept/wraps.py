@@ -28,8 +28,8 @@ WrapFailed(reason); the tool path turns that into the error result "error: host_
 path into PipelineHalted. A wrong result type or an invalid Substitute dump is the same, with reason
 "host_error:invalid_result". In shadow it is effective "Allow" and the inner result is used. Two kinds of
 exception propagate unchanged: one re-raised from call_next (the very object the inner chain raised: an
-adapter or dispatch failure, or an inner wrap's WrapFailed), and anything ReplayWrap raises (it re-raises
-recorded outcomes on purpose). A cancelled inner call is never memoised: a later await of the same
+adapter or dispatch failure, or an inner wrap's WrapFailed); in replay that includes the RecordedAdapter's
+re-raised recorded outcomes and every ReplayDivergence. A cancelled inner call is never memoised: a later await of the same
 call_next raises RuntimeError("inner chain cancelled").
 """
 
@@ -48,14 +48,13 @@ from gavel.intercept.contract import Hook, InterceptContext, Interceptor, Kind, 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
 
-REPLAY_ID = "replay"
 INVALID_RESULT = "host_error:invalid_result"
 # Infrastructure wraps that change no allow/deny outcome. They are left out of the token policy_hash
-# (pipeline.py) so a replay (ReplayWrap) or a cached run (ModelCacheWrap) binds approvals to the same policy
-# as the live run, and in shadow a pass-through logs nothing, so a replay's event stream equals the live one.
+# (approvals.py) so a cached run (ModelCacheWrap) binds approvals to the same policy as the live run, and in
+# shadow a pass-through logs nothing. Replay has no wrap of its own: it cuts at the adapter and the transport.
 # Note: a shadow model_cache *hit* is still logged (Substitute/cache_hit) and would break replay equality;
 # the CLI only builds ModelCacheWrap in enforce, so a recorded run never contains one (M3a Task 5 ledger).
-POLICY_NEUTRAL = frozenset({REPLAY_ID, "model_cache"})
+POLICY_NEUTRAL = frozenset({"model_cache"})
 
 
 class WrapFailed(Exception):
@@ -149,7 +148,7 @@ async def run_wraps(
         try:
             out = await w.around(wctx, call_next)  # type: ignore[attr-defined]
         except Exception as exc:
-            if exc is inner.exc or w.id == REPLAY_ID:
+            if exc is inner.exc:
                 raise
             return await _failed(w, c, inner, f"host_error:{type(exc).__name__}", start, exc)
         try:

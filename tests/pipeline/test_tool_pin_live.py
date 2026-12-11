@@ -10,7 +10,7 @@ from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make
 
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.events import EventLog
+from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Principal
@@ -283,32 +283,32 @@ async def test_change_heard_mid_batch_refuses_later_call(tmp_path):
     assert res["c2"].payload["origin"] == "harness" and res["c1"].payload["origin"] == "dispatched"
 
 
-async def test_replay_reproduces_tool_list_refusal(tmp_path):
-    """Replay has no notifications: the recorded refusal is served again, at the same call, from the log."""
-    from gavel.intercept.builtin.replay import ReplayWrap
+async def test_replay_reproduces_tool_list_refusal(tmp_path, monkeypatch):
+    """Replay has no notifications: the recorded refusal is served again, at the same call, from the log, and
+    the call before it reaches the real Dispatcher and the RecordedTransport, never WinSim."""
+    from gavel.mcp.recorded import RecordedTransport
+    from gavel.replay.exact import replay_exact
 
-    scenario = _changing_scenario(tmp_path)
-    _, rec, _ = await _mid_batch_run(tmp_path / "r1", scenario)
-    spec = _spec(scenario)
-    reg = _write_first_registry(spec)
-    reg.set_definitions(SERVER, [ToolDefinition(**d) for d in _startup_defs(rec)], impl="winsim")
-    log = EventLog.create(tmp_path / "replay")
-    wrap = ReplayWrap(rec.events, rec.blobs)
-    p = Pipeline(
-        [*required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), wrap], log, PRINCIPAL,
-        ScriptedApprovalPort([]), "replay", registry=reg, servers=[spec], recorded=rec.events, recorded_blobs=rec.blobs,
-    )
-    calls = list(BATCH_SCRIPT[0].tool_calls)
-    out = await p.tool_batch(calls, step_id="step-1")
-    assert [r.text for r in out][1] == "error: tool_list_changed" and out[0].origin == "dispatched"
-    assert wrap.divergence is None
+    _, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000C", _changing_scenario(tmp_path))
+    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
+    served = []
+    real = RecordedTransport.call
+
+    async def spy(self, server, name, args, *, dispatched_seq):
+        served.append((server, name))
+        return await real(self, server, name, args, dispatched_seq=dispatched_seq)
+
+    monkeypatch.setattr(RecordedTransport, "call", spy)
+    report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
+    assert report.equal, report.first_diff
+    assert (SERVER, "services_list") in served and (SERVER, "services_get") not in served
+    replayed, _ = read_events(tmp_path / "replay" / "events.jsonl")
     want = [e for e in rec.events if e.step_id == "step-1" and e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
-    got = [e for e in log.events if e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
+    got = [e for e in replayed if e.step_id == "step-1" and e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
     strip = ("latency_ms",)
     assert [(e.kind, {k: v for k, v in e.payload.items() if k not in strip}) for e in got] == [
         (e.kind, {k: v for k, v in e.payload.items() if k not in strip}) for e in want
     ]
-    log.close()
 
 
 async def test_mid_batch_refusal_run_replays_equal(tmp_path, monkeypatch):

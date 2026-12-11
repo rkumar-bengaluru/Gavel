@@ -162,3 +162,76 @@ async def test_token_checked_at_logged_only_with_approval(tmp_path):
     by_call = {e.payload["call_id"]: e.payload for e in of_kind(log, "tool.dispatched")}
     assert "token_checked_at" not in by_call["cR"]
     assert by_call["cD"]["token_checked_at"] == 1100.0
+
+
+# --- Task 2b: RecordedTransport serves each transport call by its dispatched_seq -------------------------
+
+
+def _recording(tmp_path, results):
+    """A recorded model call at seq 1 (its proposal at seq 0), then the given tool.result payloads, each
+    with its parent_seq."""
+    from gavel.core.canon import sha256_hex
+
+    rec = EventLog.create(tmp_path / "rec")
+    rec.append("tool.proposed", {"call_id": "c1", "name": "word_count", "args": {"text": "a"},
+                                 "args_hash": sha256_hex({"text": "a"}), "parse_error": None},
+               actor="model:m", on_behalf_of="u", step_id="step-1")
+    rec.append("tool.dispatched", {"args_hash": sha256_hex({"text": "a"}), "ticket_id": "tk-x", "server": "toy",
+                                   "tool": "word_count", "purpose": "model_call", "call_id": "c1"},
+               actor="harness", on_behalf_of="u", step_id="step-1")
+    for payload, parent in results:
+        rec.append("tool.result", payload, actor="harness", on_behalf_of="u", step_id="step-1", parent_seq=parent)
+    return rec
+
+
+def _model_result(text, **extra):
+    return {"call_id": "c1", "name": "word_count", "text": text, "is_error": False, "origin": "dispatched",
+            "purpose": "model_call", "transport_outcome": "returned", **extra}
+
+
+def test_recorded_transport_diverges_on_changed_args(tmp_path):
+    import asyncio
+
+    import pytest
+
+    from gavel.intercept.contract import ReplayDivergence
+    from gavel.mcp.recorded import RecordedTransport
+
+    rec = _recording(tmp_path, [(_model_result('{"words": 1}'), 1)])
+    t = RecordedTransport(rec.events, rec.blobs)
+    with pytest.raises(ReplayDivergence) as div:
+        asyncio.run(t.call("toy", "word_count", {"text": "b"}, dispatched_seq=1))
+    assert div.value.step == 1 and t.divergence is div.value
+    with pytest.raises(ReplayDivergence):  # seq 0 is no tool.dispatched
+        asyncio.run(t.call("toy", "word_count", {"text": "a"}, dispatched_seq=0))
+    assert t.divergence is div.value  # the first one is kept
+    assert asyncio.run(t.call("toy", "word_count", {"text": "a"}, dispatched_seq=1)).text == '{"words": 1}'
+
+
+def test_recorded_transport_serves_transport_field_when_substituted(tmp_path):
+    import asyncio
+
+    from gavel.mcp.recorded import RecordedTransport
+
+    sub = _model_result('{"replaced": true}', origin="substituted",
+                        transport={"text": '{"words": 1}', "is_error": False, "outcome": "returned"})
+    rec = _recording(tmp_path, [(sub, 0)])  # a substituted result hangs off its proposal (rule 3)
+    tr = asyncio.run(RecordedTransport(rec.events, rec.blobs).call("toy", "word_count", {"text": "a"},
+                                                                   dispatched_seq=1))
+    assert (tr.text, tr.is_error, tr.outcome) == ('{"words": 1}', False, "returned")
+
+
+def test_recorded_transport_prefers_dispatcher_result(tmp_path):
+    import asyncio
+
+    from gavel.mcp.recorded import RecordedTransport
+
+    def raw(purpose, text):
+        return {"purpose": purpose, "server": "toy", "tool": "word_count", "text": text, "is_error": False,
+                "transport_outcome": "timeout"}
+
+    rec = _recording(tmp_path, [(_model_result("model-facing"), 1), (raw("rollback", "final"), 1),
+                                (raw("confirm_flow", "first request"), 1)])
+    tr = asyncio.run(RecordedTransport(rec.events, rec.blobs).call("toy", "word_count", {"text": "a"},
+                                                                   dispatched_seq=1))
+    assert (tr.text, tr.outcome) == ("first request", "timeout")  # rule 1 over rule 2; confirm_flow over rollback

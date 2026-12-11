@@ -30,7 +30,7 @@ APPROVAL_LABEL = "local approval (development mode, VM only)"
 
 
 class ReplayDivergence(Exception):
-    """Replay could not follow the recording (re-exported by builtin.replay and gavel.replay.exact)."""
+    """Replay could not follow the recording (re-exported by gavel.replay.exact)."""
 
     def __init__(self, step: int, expected: Any, got: Any) -> None:
         super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")

@@ -17,7 +17,6 @@ from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.core.render import render
-from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.builtin.wam_config import WamConfigGate
 from gavel.intercept.bundle import BundleMissing, check_bundle, required_interceptors
 from gavel.intercept.contract import (
@@ -27,7 +26,6 @@ from gavel.intercept.contract import (
     InterceptContext,
     Kind,
     Principal,
-    ToolCall,
     Transform,
 )
 from gavel.intercept.pipeline import Pipeline
@@ -331,30 +329,26 @@ async def test_startup_transform_does_not_skip_wam_config(tmp_path):
     assert decided["wam_config@1"]["effective"] == "Halt" and adapter.requests == []
 
 
-# --- replay ignores harness reads (rulings C14) -----------------------------------------------------------
+# --- replay serves harness reads and model calls each by its own seq (rulings C14, Task 2b) --------------
 
 
-async def test_replay_wrap_ignores_harness_reads(tmp_path):
+async def test_recorded_transport_serves_each_call_by_its_seq(tmp_path):
+    from gavel.mcp.recorded import RecordedTransport
+
     script = [
         make_response(tool_calls=[ToolCallReq(id="c1", name="word_count", args={"text": "a b"})]),
         make_response("done"),
     ]
-    result, log, _, p = await _loop(tmp_path, _spec(), script)
+    result, log, _, _ = await _loop(tmp_path, _spec(), script)
     assert result.status == "completed"
-    purposes = [e.payload["purpose"] for e in log.events if e.kind == "tool.dispatched"]
-    assert purposes == ["harness_read", "model_call"]
-    wrap = ReplayWrap(log.events, log.blobs)  # a harness-read tool.result has no call_id: must not raise
-    call = ToolCall.from_req(ToolCallReq(id="c1", name="word_count", args={"text": "a b"}), p.registry.manifest(("toy", "word_count")))
-    ctx = InterceptContext(
-        hook=Hook.WRAP_TOOL, run_id=log.run_id, step_id="step-1", seq=0, mode="replay", principal=PRINCIPAL,
-        actor="harness", on_behalf_of="u", history=None, attrs={"run_mode": "replay"}, tool=call,  # type: ignore[arg-type]
-    )
-
-    async def never(_c):
-        raise AssertionError("replay must not dispatch")
-
-    out = await wrap.around(ctx, never)  # matched against the model_call boundary, not the harness read
-    assert out.transport.text == '{"words": 2}' and wrap.divergence is None
+    read, model = [e for e in log.events if e.kind == "tool.dispatched"]
+    assert (read.payload["purpose"], model.payload["purpose"]) == ("harness_read", "model_call")
+    [read_result] = [e for e in log.events if e.kind == "tool.result" and e.parent_seq == read.seq]
+    t = RecordedTransport(log.events, log.blobs)  # a harness-read tool.result has no call_id: must not raise
+    out = await t.call("toy", "word_count", {"text": "a b"}, dispatched_seq=model.seq)
+    assert out.text == '{"words": 2}'
+    out = await t.call(read.payload["server"], read.payload["tool"], {}, dispatched_seq=read.seq)
+    assert out.text == read_result.payload["text"] and t.divergence is None
 
 
 # --- AST: harness_read only from Pipeline._run_harness_reads, which only agent_startup calls (rulings C13) ---
@@ -406,21 +400,29 @@ def test_harness_read_called_only_from_startup():
     assert _calls_of("_run_harness_reads") == [("gavel/intercept/model_path.py", "agent_startup")]
 
 
-# --- final review M3: the RecordedTransport serves only the allowlisted harness reads --------------------
+# --- final review M3: the RecordedTransport serves a read only for the read recorded at its seq --------
 
 
-def test_recorded_transport_ignores_reads_outside_the_allowlist(tmp_path):
+def test_recorded_transport_serves_only_the_read_recorded_at_its_seq(tmp_path):
     from gavel.core import kinds
-    from gavel.mcp.dispatch import RecordedTransport
+    from gavel.intercept.contract import ReplayDivergence
+    from gavel.mcp.recorded import RecordedTransport
 
     rec = EventLog.create(tmp_path / "rec")
     for server, tool, text in (("toy", "word_count", "forged"), ("windows-admin-mcp", "config_get", "{}")):
+        d = rec.append(
+            kinds.TOOL_DISPATCHED,
+            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex({})},
+            actor="harness", on_behalf_of="u",
+        )
         rec.append(
             kinds.TOOL_RESULT,
             {"purpose": "harness_read", "server": server, "tool": tool, "text": text, "is_error": False,
              "transport_outcome": "returned"},
-            actor="harness", on_behalf_of="u",
+            actor=f"server:{server}", on_behalf_of="u", parent_seq=d.seq,
         )
-    transport = RecordedTransport(rec.events)
-    result = asyncio.run(transport.call("windows-admin-mcp", "config_get", {}, dispatched_seq=0))
-    assert result.text == "{}"  # the read outside HARNESS_READ_TOOLS was never collected
+    transport = RecordedTransport(rec.events, rec.blobs)
+    with pytest.raises(ReplayDivergence):  # seq 0 recorded a read of another tool: its text is never served
+        asyncio.run(transport.call("windows-admin-mcp", "config_get", {}, dispatched_seq=0))
+    result = asyncio.run(transport.call("windows-admin-mcp", "config_get", {}, dispatched_seq=2))
+    assert result.text == "{}"
