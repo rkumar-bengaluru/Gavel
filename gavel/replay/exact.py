@@ -215,10 +215,10 @@ def replay_exact(
     registry = local_registry(servers)
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12). Built first: a recording without one is refused here.
-    try:
-        executor = ReplayChangeExecutor(registry, recorded)
-    except ReplayDivergence as exc:  # recorded before M3b Task 10: the run.started has no executor
-        raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run") from exc
+    port = config.get("port")
+    if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
+        raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
+    executor = ReplayChangeExecutor(registry, recorded)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()

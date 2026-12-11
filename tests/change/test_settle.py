@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from change_fixtures import call, live, replay
+from pydantic import ValidationError
 
 from gavel.bench.winsim.clock import ManualClock
 from gavel.change.executor import InProcessChangeExecutor
@@ -17,10 +21,11 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import TransportResult
 from gavel.tools import local_registry
-from gavel.tools.manifest import Effect, Settle
+from gavel.tools.manifest import Effect, ManifestError, Poll, Settle, load_manifests
 from gavel.verify.effects import collateral, diff_expected, observe
 
 REG = local_registry()
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _settle(tool: str = "services_stop", stability: object = "derived") -> Settle:
@@ -163,8 +168,52 @@ async def test_stability_pending_is_a_mismatch():
 
 
 async def test_fixed_zero_window_has_no_stability_polls():
-    f, _ = await _run(Script([{"service:Spooler": "Stopped"}]), ManualClock(), stability=Stability(0.0, "fixed", {}))
+    zero = Stability(0.0, "fixed", {"stability": 0})
+    f, ev = await _run(Script([{"service:Spooler": "Stopped"}]), ManualClock(), stability=zero)
     assert f.outcome == "verified" and f.settle_attempts == 1
+    (done,) = ev.of(kinds.VERIFICATION_COMPLETED)
+    assert done["stability"] == {"seconds": 0.0, "rule": "fixed", "inputs": {"stability": 0}}  # logged all the same
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"deadline_s": math.inf}, {"deadline_s": math.nan}, {"deadline_s": -1.0}, {"stability": math.inf},
+        {"stability": math.nan}, {"trigger_window_s": math.inf},
+        {"poll": {"initial_ms": 0}}, {"poll": {"initial_ms": 500, "backoff": 0.5}},
+        {"poll": {"initial_ms": 500, "backoff": math.inf}}, {"poll": {"initial_ms": 500, "max_ms": 0}},
+    ],
+)
+def test_non_finite_settle_refused_at_load(update):
+    m = REG.manifest(("windows-admin-mcp", "services_stop")).settle
+    data = {**m.model_dump(mode="python"), **update}
+    with pytest.raises(ValidationError):
+        Settle.model_validate(data)
+    # A Settle built in code without validation still fails closed before any read or event (second lock).
+    unchecked = m.model_copy(update={k: (Poll.model_construct(**v) if k == "poll" else v) for k, v in update.items()})
+    read = Script([{"service:Spooler": "Stopped"}])
+    with pytest.raises(ValueError):
+        if "stability" in update or "trigger_window_s" in update:
+            derive_stability("services_stop", unchecked, {}, [])
+        else:
+            asyncio.run(_run(read, ManualClock(), settle=unchecked))
+    assert read.n == 0
+
+
+def test_non_finite_manifest_is_a_manifest_error(tmp_path):
+    src = ROOT / "gavel" / "tools" / "manifests" / "windows_admin_mcp" / "services_stop.yaml"
+    (tmp_path / "wam").mkdir()
+    (tmp_path / "wam" / "services_stop.yaml").write_text(
+        src.read_text(encoding="utf-8").replace("deadline_s: 60", "deadline_s: .inf"), encoding="utf-8")
+    with pytest.raises(ManifestError, match="deadline_s"):
+        load_manifests(tmp_path)
+
+
+async def test_infinite_stability_seconds_fails_closed():
+    read = Script([{"service:Spooler": "Stopped"}])
+    with pytest.raises(ValueError):
+        await _run(read, ManualClock(), stability=Stability(math.inf, "fixed", {}))
+    assert read.n == 0
 
 
 # --- the stability window (design 5.4) --------------------------------------------------------------------
@@ -249,17 +298,20 @@ class FakeWam:
     def __init__(self, statuses: dict[str, str], dependents: dict[str, list[str]]) -> None:
         self.statuses, self.dependents = statuses, dependents
         self.fail: TransportResult | None = None
+        self.recovery: dict = {"actions": [], "reset_s": 86400, "non_crash_failures": False}
+        self.tools: list[str] = []
         self.events = Events()
 
     async def read(self, key, args) -> TransportResult:
         if self.fail is not None:
             return self.fail
         tool, name = key[1].removeprefix("sim_probe_"), args["name"]
+        self.tools.append(tool)
         value: object = {
             "svc_state": {"name": name, "status": self.statuses[name]},
             "svc_config": {"name": name, "display_name": name, "start_mode": "Automatic", "depends_on": []},
             "svc_dependents": [{"name": d, "status": self.statuses[d]} for d in self.dependents.get(name, [])],
-            "svc_recovery": {"actions": [], "reset_s": 86400, "non_crash_failures": False},
+            "svc_recovery": self.recovery,
             "svc_triggers": [],
         }[tool]
         return TransportResult(json.dumps(value), False, {})
@@ -327,6 +379,22 @@ async def test_verify_without_snapshot_checks_expected_effects_only():
     f = await ex.verify(c, _dispatched(), None, step_id="step-9")
     assert f.outcome == "verified" and f.rollback_available is False
     assert f.expected == {"service:Spooler.status": "Stopped"}
+
+
+async def test_verify_without_snapshot_derives_window_from_probes():
+    """No snapshot (Task 13a): the window is still derived from svc_recovery/svc_triggers, never a silent base."""
+    wam = FakeWam({"Spooler": "Running"}, {})
+    wam.recovery = {"actions": [{"type": "restart", "delay_ms": 60000}], "reset_s": 86400, "non_crash_failures": False}
+    ex = wam.executor(ManualClock())
+    c = call(REG, "services_start", {"name": "Spooler"})
+    f = await ex.verify(c, _dispatched(), None, step_id="step-9")
+    assert f.outcome == "verified"
+    assert {"svc_recovery", "svc_triggers"} <= set(wam.tools)
+    polls = wam.events.of(kinds.SETTLE_POLLED)
+    assert polls[1]["stability"]["seconds"] == 82.0
+    assert polls[1]["stability"]["rule"] == "scm_recovery_after_crash"
+    assert polls[1]["stability"]["inputs"]["restart_delays_s"] == [60.0]
+    assert polls[-1]["clock_reads"][-1] >= polls[0]["clock_reads"][-1] + 82.0
 
 
 async def test_probe_server_exited_gives_unknown():

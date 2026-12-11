@@ -658,3 +658,10 @@ def test_replay_refuses_recording_without_executor(tmp_path):
     _edit_run_started(run_dir, lambda fp: fp["config"]["port"].pop("executor"))
     with pytest.raises(ReplayRefused, match=r"config\.port\.executor.*re-record the run"):
         replay_exact(run_dir, tmp_path / "out")
+
+
+def test_replay_malformed_executor_stays_a_divergence(tmp_path):
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"]["port"].__setitem__("executor", {"id": 3}))
+    with pytest.raises(ReplayDivergence, match=r"config\.port\.executor"):
+        replay_exact(run_dir, tmp_path / "out")

@@ -41,6 +41,10 @@ class Stability:
         return {"seconds": self.seconds, "rule": self.rule, "inputs": copy.deepcopy(self.inputs)}
 
 
+def _finite(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
 def _restart_delays(recovery: dict) -> list[float]:
     """The delay (s) of every restart action; a restart action without a readable delay raises (fail closed)."""
     actions = recovery.get("actions", []) if isinstance(recovery, dict) else None
@@ -60,7 +64,11 @@ def derive_stability(tool: str, settle: Settle, recovery: dict, triggers: list) 
     """The window (design 5.4): the first rule that applies, except that trigger_start takes the maximum with the
     recovery rule."""
     if not isinstance(settle.stability, str):
+        if not _finite(settle.stability):
+            raise ValueError(f"settle.stability must be finite and non-negative, got {settle.stability!r}")
         return Stability(float(settle.stability), "fixed", {"stability": settle.stability})
+    if not _finite(settle.trigger_window_s):
+        raise ValueError(f"settle.trigger_window_s must be finite and non-negative, got {settle.trigger_window_s!r}")
     delays = _restart_delays(recovery)
     non_crash = isinstance(recovery, dict) and recovery.get("non_crash_failures") is True
     starts = sum(1 for t in triggers if isinstance(t, dict) and t.get("action") == "start")
@@ -82,9 +90,9 @@ class _Settle:
     """One settle_and_verify run: its clock readings not yet logged, its attempts and its last observation."""
 
     def __init__(self, call: ToolCall, effects: list[tuple[str, Effect]], read_scope: Any, clock: SettleClock,
-                 append: Any, settle: Settle) -> None:
+                 append: Any, settle: Settle, stability: Stability) -> None:
         self.call, self.effects, self.read_scope, self.clock, self.append = call, effects, read_scope, clock, append
-        self.settle = settle
+        self.settle, self.stability = settle, stability
         self.resources = list(dict.fromkeys(res for res, _ in effects))
         self.reads: list[float] = []
         self.attempts = 0
@@ -132,6 +140,7 @@ class _Settle:
         await self.append(kinds.VERIFICATION_COMPLETED, {
             "call_id": self.call.id, "outcome": outcome, "certainty": certainty, "attempts": self.attempts,
             "diff": diff, "elapsed_s": self.last_t - self.t0, "clock_reads": self._taken(),
+            "stability": self.stability.to_json(),  # also when the window is zero and no stability poll ran
         })
         expected = {f"{r}.{e.field}": e.equals if e.equals is not None else "absent" for r, e in self.effects}
         return Finding(
@@ -152,7 +161,12 @@ async def settle_and_verify(
     (never mismatch). On a match, re-read every poll.max_ms for the whole window (D15): any non-match is mismatch
     (exact). Then collateral over the snapshot scope: mismatch (heuristic). A probe that cannot be reached is
     unknown at once; a probe the server answered with an error is a non-pending poll."""
-    run = _Settle(call, effects, read_scope, clock, append, settle)
+    # The manifest refuses these at load (gavel/tools/manifest.py); a second lock for a Settle built in code.
+    p = settle.poll
+    if not (_finite(settle.deadline_s) and _finite(stability.seconds) and _finite(p.initial_ms) and p.initial_ms > 0
+            and _finite(p.backoff) and p.backoff >= 1 and (p.max_ms is None or (_finite(p.max_ms) and p.max_ms > 0))):
+        raise ValueError(f"settle times must be finite and bounded: {settle!r}, {stability!r}")
+    run = _Settle(call, effects, read_scope, clock, append, settle, stability)
     delay = settle.poll.initial_ms / 1000
     deadline = run.t0 + settle.deadline_s
     while True:

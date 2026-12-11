@@ -233,8 +233,12 @@ class InProcessChangeExecutor:
             raise TemplateError(f"{call.name} has no settle spec")
         plan = list(dict.fromkeys([*(m.verifier.probes if m.verifier else []), *(m.snapshot.probes if m.snapshot
                                                                                    else [])]))
-        stability = derive_stability(call.name, m.settle, snap.recovery if snap else {}, snap.triggers if snap else [])
         facts = await self._effect_facts(call, snap, probes, plan, step_id)
+        recovery, triggers = (snap.recovery, snap.triggers) if snap is not None else ({}, [])
+        if snap is None and m.settle.stability == "derived":  # never a silent base window: read what can restart it
+            recovery = await probes.svc_recovery(facts["name"])
+            triggers = await probes.svc_triggers(facts["name"])
+        stability = derive_stability(call.name, m.settle, recovery, triggers)
         effects = expand_effects(list(m.expected_effect), call.args, facts)
         invariants = expand_effects(list(m.invariants), call.args, facts) if snap is not None else []
         resources = list(dict.fromkeys([*(snap.scope if snap else []), *(r for r, _ in effects)]))

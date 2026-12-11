@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Hashable
 from pathlib import Path
@@ -88,15 +89,34 @@ class Verifier(BaseModel):
     probes: list[ProbeName]
 
 
+def _finite(v: float, what: str, *, positive: bool = False) -> None:
+    if not math.isfinite(v) or v < 0 or (positive and v == 0):
+        raise ValueError(f"{what} must be a finite {'positive' if positive else 'non-negative'} number, got {v!r}")
+
+
 class Poll(BaseModel):
+    """Settle never loops forever: every interval is positive and the backoff never shrinks it (Task 11)."""
+
     model_config = _STRICT
 
     initial_ms: int
     backoff: float = 1.0
     max_ms: int | None = None
 
+    @model_validator(mode="after")
+    def _bounded(self) -> Poll:
+        _finite(self.initial_ms, "poll.initial_ms", positive=True)
+        _finite(self.backoff, "poll.backoff", positive=True)
+        if self.backoff < 1:
+            raise ValueError(f"poll.backoff must be at least 1, got {self.backoff!r}")
+        if self.max_ms is not None:
+            _finite(self.max_ms, "poll.max_ms", positive=True)
+        return self
+
 
 class Settle(BaseModel):
+    """A .inf or NaN deadline or window would loop forever or skip the window: refused at load (Task 11)."""
+
     model_config = _STRICT
 
     consistency: Literal["strong", "eventual"]
@@ -106,6 +126,14 @@ class Settle(BaseModel):
     terminal: list[str]
     stability: Literal["derived"] | float = 5.0
     trigger_window_s: float = 120.0
+
+    @model_validator(mode="after")
+    def _finite_times(self) -> Settle:
+        _finite(self.deadline_s, "settle.deadline_s")
+        _finite(self.trigger_window_s, "settle.trigger_window_s")
+        if not isinstance(self.stability, str):
+            _finite(self.stability, "settle.stability")
+        return self
 
 
 class InverseStep(BaseModel):
