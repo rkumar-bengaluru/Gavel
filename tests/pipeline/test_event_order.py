@@ -71,7 +71,7 @@ class OrderedTransport:
         self.buffers: list[eventbuf.CallBuffer | None] = []
         self.armed: list[bool] = []  # the call's buffer was armed when the send reached the transport
 
-    async def call(self, server, name, args, *, dispatched_seq):
+    async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
         if self.check is not None:
             self.check(dispatched_seq)
         buf = eventbuf.current()
@@ -181,7 +181,7 @@ class _SeqTransport:
     def __init__(self):
         self.buffers = []
 
-    async def call(self, server, name, args, *, dispatched_seq):
+    async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
         self.buffers.append(eventbuf.current())
         await asyncio.sleep(0)
         return result_text({"words": len(args["text"].split())})

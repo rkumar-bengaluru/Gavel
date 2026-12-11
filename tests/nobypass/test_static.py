@@ -178,6 +178,51 @@ def test_no_tool_transport_implementation_outside_dispatch():
     assert bad == []
 
 
+def test_every_tool_transport_takes_a_timeout():
+    """Second review C11: every ToolTransport-shaped call (in gavel/ and in the tests' fakes) takes the
+    keyword-only timeout_s the Dispatcher passes through RoutingTransport (its call deadline, design 5.8)."""
+    bad, found = [], []
+    files = [(rel, tree) for rel, tree in _sources()]
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        files.append((rel, ast.parse(path.read_text(encoding="utf-8"), filename=rel)))
+    for rel, tree in files:
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            for fn in cls.body:
+                if isinstance(fn, ast.AsyncFunctionDef) and fn.name == "call":
+                    if [a.arg for a in fn.args.args][:4] != ["self", "server", "name", "args"]:
+                        continue
+                    found.append(f"{rel}:{cls.name}")
+                    kw = {a.arg: d for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True)}
+                    default = kw.get("timeout_s")
+                    if "dispatched_seq" not in kw or not (isinstance(default, ast.Constant) and default.value is None):
+                        bad.append(f"{rel}:{fn.lineno}: {cls.name}.call")
+    assert bad == []
+    assert {"gavel/mcp/dispatch.py:McpTransport", "gavel/mcp/dispatch.py:RoutingTransport",
+            "gavel/mcp/dispatch.py:LocalToolTransport", "gavel/mcp/recorded.py:RecordedTransport",
+            "tests/conftest.py:RecordingTransport"} <= set(found)
+
+
+CONFIRM = "gavel/mcp/confirm.py"
+
+
+def test_confirm_flow_imports_no_mcp_and_holds_no_session():
+    """confirm.py parses WAM's texts and runs the confirm state machine over the Dispatcher's send_sub closure:
+    it imports no MCP name (the SDK or the rest of gavel.mcp) and never reaches a session or a transport."""
+    tree = dict(_sources())[CONFIRM]
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "no relative imports"
+            names = [node.module or ""]
+        for name in names:
+            assert not (name == "mcp" or name.startswith(("mcp.", "mcp_types", "gavel.mcp"))), name
+    accessed = {name for _, name, _ in _accesses(tree)}
+    assert not accessed & (PRIVATE | {"_session", "_specs", "_send", "_send_then_notify", "_dispatched"})
+
+
 def test_import_contract_covers_every_subpackage():
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["importlinter"]
     subpackages = {f"gavel.{p.name}" for p in PKG.iterdir() if (p / "__init__.py").is_file()}

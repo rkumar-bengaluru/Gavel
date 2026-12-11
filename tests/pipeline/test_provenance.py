@@ -164,7 +164,7 @@ def test_concurrent_distinct_reads_attributed_by_ticket(tmp_path, profile):
             self.second_done = asyncio.Event()
             self.started = 0
 
-        async def call(self, server, name, args, *, dispatched_seq=None):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             self.started += 1
             if self.started == 1:
                 await self.second_done.wait()
@@ -288,7 +288,7 @@ def test_result_text_rules():
 
 def test_transport_answering_without_a_transport_result_is_an_error(tmp_path):
     class DictTransport:
-        async def call(self, server, name, args, *, dispatched_seq=None):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             return {"words": 1}
 
     log = EventLog.create(tmp_path / "run")

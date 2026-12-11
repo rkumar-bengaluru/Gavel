@@ -48,7 +48,7 @@ class RecordingTransport:
         self.seqs = []
         self.delay = delay
 
-    async def call(self, server, name, args, *, dispatched_seq):
+    async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
         self.calls.append((server, name, args))
         self.seqs.append(dispatched_seq)
         if self.delay:
@@ -437,7 +437,7 @@ async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
     order = []
 
     class OrderTransport:
-        async def call(self, server, name, args, *, dispatched_seq=None):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             order.append(("transport", log.last.kind))
             return result_text({"ok": name})
 
@@ -471,7 +471,7 @@ async def test_result_actor_is_server_only_when_dispatched(tmp_path):
 
 async def test_result_actor_server_when_transport_raises(tmp_path):
     class Boom:
-        async def call(self, server, name, args, *, dispatched_seq=None):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             raise RuntimeError("tool broke")
 
     p, _, _, _ = make(tmp_path, transport=Boom())

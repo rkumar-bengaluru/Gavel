@@ -33,7 +33,7 @@ MANIFESTS = {
 
 
 class Transport:
-    async def call(self, server, name, args, *, dispatched_seq):
+    async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
         return result_text({"ok": name})
 
 

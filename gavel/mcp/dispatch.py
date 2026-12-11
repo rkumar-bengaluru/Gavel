@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import math
 import re
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.core.ledger import intent_key
 from gavel.intercept.contract import (
     ACTOR,
     DispatchRefused,
@@ -37,12 +39,14 @@ from gavel.intercept.contract import (
     result_text,
 )
 from gavel.intercept.tickets import verify_ticket
+from gavel.mcp.confirm import run_confirm_flow
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
     from gavel.core.events import Event, EventLog
+    from gavel.core.ledger import LedgerHook
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
     from gavel.mcp.recorded import RecordedTransport
@@ -57,7 +61,17 @@ MAX_LIST_PAGES = 100  # a tools/list that keeps paginating is an error (a fail-c
 
 
 class ToolTransport(Protocol):
-    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult: ...
+    async def call(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult: ...
+
+
+def call_deadline_s(manifest: ToolManifest, spec_timeout_s: float) -> float:
+    """A tool call's deadline (5.8: WAM has no execFile timeout): the server's call timeout, cut to the settle
+    deadline plus a 10 s margin when the manifest declares settle. Nothing else computes it."""
+    if manifest.settle is None:
+        return spec_timeout_s
+    return min(spec_timeout_s, manifest.settle.deadline_s + 10)
 
 
 class LocalToolTransport:
@@ -66,8 +80,10 @@ class LocalToolTransport:
     def __init__(self, tools: Mapping[str, Callable[[dict], Any]]) -> None:
         self._tools = dict(tools)
 
-    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
-        try:
+    async def call(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
+        try:  # timeout_s is ignored: an in-process function is not a server that can hang (5.8)
             fn = self._tools.get(name)
             if fn is None:
                 raise LookupError(f"unknown tool '{name}'")
@@ -106,11 +122,13 @@ class RoutingTransport:
     def routes(self, server: str) -> bool:
         return self._route(server) is not None
 
-    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
+    async def call(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
         route = self._route(server)
         if route is None:  # the Dispatcher refuses before this; never run anything for an unrouted server
             raise LookupError(f"no transport for server '{server}'")
-        return await route.call(server, name, args, dispatched_seq=dispatched_seq)
+        return await route.call(server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
 
 
 class ServerError(Exception):
@@ -243,12 +261,17 @@ class McpTransport:
     def _open_timeout(self, server: str) -> float:
         return max(self._specs[server].call_timeout_s, OPEN_TIMEOUT_S)
 
-    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
+    async def call(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
+        """timeout_s (the Dispatcher's call deadline) can only shorten the spec's call_timeout_s."""
         exited = TransportResult(f"error: server '{server}' exited", True, {}, "server_exited")
         session = self._session(server)
         if session is None:
             return exited
         timeout = self._specs[server].call_timeout_s
+        if timeout_s is not None:
+            timeout = min(timeout, timeout_s)
         timed_out = TransportResult(f"error: tool call timed out after {timeout} s", True, {}, "timeout")
         fault: asyncio.Future[Exception] = asyncio.get_running_loop().create_future()
         faults = self._faults.setdefault(server, set())
@@ -371,12 +394,14 @@ class Dispatcher:
         mode: str = "live",
         write: Callable[..., Awaitable[Event | None]] | None = None,
         notify: Callable[[Event], Awaitable[None]] | None = None,
+        origin_run_id: str | None = None,
     ) -> None:
         """write(kind, payload, *, actor=None (the harness) | "server:<name>", notify=True, step_id, parent_seq,
         approval_id) is the Pipeline's writer (Pipeline._append_as): on behalf of its principal, in its mode,
         through its per-call buffers and observers. It writes a tool.dispatched at once and syncs it. notify
         tells observers of an event written with notify=False. Without a writer (tests), events go straight to
-        the log and nobody is notified."""
+        the log and nobody is notified. origin_run_id is the run id of intent keys (the recorded one in replay,
+        D9; default the log's)."""
         self._transport = transport
         self._key = key
         self._log = log
@@ -385,6 +410,7 @@ class Dispatcher:
         self._mode = mode
         self._write = write if write is not None else self._write_log
         self._notify = notify
+        self._origin_run_id = origin_run_id if origin_run_id is not None else log.run_id
         self._used_tickets: set[str] = set()
         self._used_tokens: set[str] = set()
 
@@ -416,11 +442,11 @@ class Dispatcher:
         return event
 
     async def _send_then_notify(
-        self, event: Event, server: str, name: str, args: dict
+        self, event: Event, server: str, name: str, args: dict, timeout_s: float | None = None
     ) -> TransportResult:
         """Start the transport call, then tell observers of its tool.dispatched: nothing is awaited between
         the check and the send but the log write and sync."""
-        send = asyncio.ensure_future(self._send(server, name, args, dispatched_seq=event.seq))
+        send = asyncio.ensure_future(self._send(server, name, args, dispatched_seq=event.seq, timeout_s=timeout_s))
         try:
             if self._notify is not None:
                 await asyncio.sleep(0)  # the send starts before any observer runs
@@ -531,9 +557,15 @@ class Dispatcher:
         return None
 
     async def call(
-        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, *, step_id: str | None
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, *, step_id: str | None,
+        ledger: LedgerHook | None = None, timeout_s: float | None = None,
     ) -> tuple[TransportResult, int]:
-        """Run the call; returns the transport's result and the seq of the tool.dispatched written for it."""
+        """Run the call; returns the result the model's call gets and the seq of its tool.dispatched.
+
+        ledger is the call's entry (Task 12b's executor opens it at requested): a refusal cancels it, a plain
+        call is dispatched immediately before the send, and a confirm_id tool runs WAM's confirm flow
+        (gavel/mcp/confirm.py), which advances it phase by phase. timeout_s is the server's call timeout as the
+        caller knows it; every transport call gets call_deadline_s of it (5.8)."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
         args = copy.deepcopy(call.args)
         try:
@@ -544,23 +576,56 @@ class Dispatcher:
         checked_at = self._clock() if isinstance(ticket.approval_id, str) else None
         reason = self._check(ticket, call, token, args_hash, checked_at)
         if reason is not None:
-            await self._refuse(reason, ticket, args_hash, call, checked_at, step_id)
+            try:  # B5: nothing was sent, so the entry closes cancelled rather than staying open
+                if ledger is not None:
+                    await ledger.advance("cancelled", failure_phase="pre_dispatch")
+            finally:
+                await self._refuse(reason, ticket, args_hash, call, checked_at, step_id)
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
+        deadline = call_deadline_s(call.manifest, math.inf if timeout_s is None else timeout_s)
+        sub_timeout = deadline if math.isfinite(deadline) else None
+        envelope = {"step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
+                    "approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None}
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
+        # The intent key is the harness's (6.8), over the args the transport gets.
         dispatched = await self._dispatched(
             {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
-             "purpose": "model_call", "call_id": call.id,
+             "purpose": ticket.purpose if isinstance(ticket.purpose, str) else "model_call", "call_id": call.id,
+             "intent_key": intent_key(self._origin_run_id, call.name, args, envelope["approval_id"]),
              **({"token_checked_at": checked_at} if checked_at is not None else {})},
-            step_id=ticket.step_id if isinstance(ticket.step_id, str) else None,
-            approval_id=ticket.approval_id if isinstance(ticket.approval_id, str) else None,
+            **envelope,
         )
-        return await self._send_then_notify(dispatched, call.server, call.name, args), dispatched.seq
+        if call.manifest.native_gate != "confirm_id":
+            if ledger is not None:
+                await ledger.advance("dispatched")
+            return await self._send_then_notify(dispatched, call.server, call.name, args, sub_timeout), dispatched.seq
 
-    async def _send(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
+        async def send_sub(name: str, sub_args: dict, *, step: str, first: bool = False) -> TransportResult:
+            """One confirm-flow sub-call: the first request under the call's own tool.dispatched, every other
+            under its own; each raw result is logged, parented to the tool.dispatched it was sent under (B1)."""
+            event = dispatched if first else await self._dispatched(
+                {"purpose": "confirm_flow", "step": step, "server": call.server, "tool": name,
+                 "args_hash": sha256_hex(sub_args), "ticket_id": ticket.ticket_id},
+                parent_seq=dispatched.seq, **envelope,
+            )
+            result = await self._send_then_notify(event, call.server, name, sub_args, sub_timeout)
+            await self._write(
+                kinds.TOOL_RESULT,
+                {"purpose": "confirm_flow", "step": step, "tool": name, "text": result.text,
+                 "is_error": result.is_error, "transport_outcome": result.outcome},
+                actor=f"server:{call.server}", parent_seq=event.seq, **envelope,
+            )
+            return result
+
+        return await run_confirm_flow(call, args, dispatched.seq, send_sub, ledger), dispatched.seq
+
+    async def _send(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
         try:
-            result = await self._transport.call(server, name, args, dispatched_seq=dispatched_seq)
+            result = await self._transport.call(server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
         except ReplayDivergence:
             raise  # replay could not follow the recording: never turn that into a server's answer
         except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering

@@ -297,9 +297,9 @@ async def test_replay_reproduces_tool_list_refusal(tmp_path, monkeypatch):
     served = []
     real = RecordedTransport.call
 
-    async def spy(self, server, name, args, *, dispatched_seq):
+    async def spy(self, server, name, args, *, dispatched_seq, timeout_s=None):
         served.append((server, name))
-        return await real(self, server, name, args, dispatched_seq=dispatched_seq)
+        return await real(self, server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
 
     monkeypatch.setattr(RecordedTransport, "call", spy)
     report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")

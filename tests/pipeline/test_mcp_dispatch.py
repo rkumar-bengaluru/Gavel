@@ -335,7 +335,7 @@ async def test_routing_transport_local_and_mcp(tmp_path):
         def __init__(self):
             self.calls = []
 
-        async def call(self, server, name, args, *, dispatched_seq=None):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             self.calls.append((server, name))
             return TransportResult("mcp", False, {})
 

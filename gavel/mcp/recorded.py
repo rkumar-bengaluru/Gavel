@@ -94,7 +94,10 @@ class RecordedTransport:
         e = events[seq]
         return e if e.seq == seq and e.kind == kinds.TOOL_DISPATCHED else None
 
-    async def call(self, server: str, name: str, args: dict, *, dispatched_seq: int) -> TransportResult:
+    async def call(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
+        del timeout_s  # a recorded answer cannot hang: the recording already holds the call's outcome
         mine = self._event(self._replayed, dispatched_seq)
         rec = self._event(self._recorded, dispatched_seq)
         step = _step(mine.step_id if mine is not None else rec.step_id if rec is not None else None)

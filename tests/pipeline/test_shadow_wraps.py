@@ -29,7 +29,7 @@ class RecordingTransport:
     def __init__(self):
         self.calls = []
 
-    async def call(self, server, name, args, *, dispatched_seq=None):
+    async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
         self.calls.append((server, name, args))
         return result_text({"ok": name, "args": args})
 

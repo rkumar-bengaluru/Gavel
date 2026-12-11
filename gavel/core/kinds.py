@@ -27,6 +27,7 @@ APPROVAL_REQUESTED = "approval.requested"
 APPROVAL_RESOLVED = "approval.resolved"
 LEDGER_OPENED = "ledger.opened"
 LEDGER_RECONCILED = "ledger.reconciled"
+LEDGER_ADVANCED = "ledger.advanced"  # D16: requested -> wam_pending -> dispatched needs its own kind
 BUDGET_TICK = "budget.tick"
 STUCK_DETECTED = "stuck.detected"
 ESCALATION_RAISED = "escalation.raised"

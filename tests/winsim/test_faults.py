@@ -201,6 +201,21 @@ def test_fault_plan_take_exactly_once_at_slot():
     assert FaultPlan(FaultSpec("lost_ack"), "0" * 64).take("services_get") is None
 
 
+@pytest.mark.parametrize("spec_timeout_s", [0.5, 10, 60, 600])
+def test_late_commit_lands_after_gavel_bound(spec_timeout_s):
+    """Ruling on D12 (C1): late_commit's commit is due after Gavel's last possible settle read, whatever the
+    server's call timeout. The bound uses the Dispatcher's own call_deadline_s, never a re-typed formula, and
+    includes the poll overshoot."""
+    from gavel.mcp.dispatch import call_deadline_s
+    from gavel.tools import local_registry
+
+    m = local_registry().manifest(("windows-admin-mcp", "services_stop"))
+    assert m.settle is not None and m.settle.poll.max_ms is not None
+    plan = FaultPlan(FaultSpec("late_commit"), "ab" * 32)
+    bound = call_deadline_s(m, spec_timeout_s) + m.settle.deadline_s + m.settle.poll.max_ms / 1000
+    assert plan.late_commit_s > bound
+
+
 def test_same_seed_same_fault_params():
     sha = "ab" * 32
     a, b = FaultPlan(FaultSpec("delayed", seed=3), sha), FaultPlan(FaultSpec("delayed", seed=3), sha)

@@ -134,6 +134,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             mode=self._event_mode,
             write=self._append_as,  # through the per-call buffers; a harness read's result keeps actor server:<name>
             notify=self.emit,
+            origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,  # intent keys (D9)
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
