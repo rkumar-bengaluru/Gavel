@@ -24,6 +24,26 @@ def wait_until(pred, timeout: float, interval: float = 0.05) -> None:
     raise TimeoutError("condition not met in time")
 
 
+def manifest_field_reads(tree) -> set[int]:
+    """ids of the `.harness_read` Attribute nodes that read the manifest field (owner decision 2), not the
+    Dispatcher's method of the same name: `x.harness_read.at`, `x.harness_read.args`, and
+    `x.harness_read is [not] None`. None of these forms can call a method, so the no-bypass AST checks skip
+    them and still see every other reference."""
+    import ast
+
+    out: set[int] = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Attribute) and node.attr in ("at", "args")
+                and isinstance(node.value, ast.Attribute) and node.value.attr == "harness_read"):
+            out.add(id(node.value))
+        elif (isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute)
+              and node.left.attr == "harness_read" and len(node.ops) == 1
+              and isinstance(node.ops[0], ast.Is | ast.IsNot)
+              and isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None):
+            out.add(id(node.left))
+    return out
+
+
 def line_count(path) -> int:
     try:
         return open(path, "rb").read().count(b"\n")

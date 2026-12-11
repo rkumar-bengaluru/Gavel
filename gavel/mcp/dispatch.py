@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -53,10 +54,6 @@ INTERCEPTOR_ID = "dispatch@1"
 # the spec's call_timeout_s.
 OPEN_TIMEOUT_S = 30.0
 MAX_LIST_PAGES = 100  # a tools/list that keeps paginating is an error (a fail-closed re-list), never a hang
-# What the harness itself may read from a server, with no ticket and no args (design 5.7): only these.
-# pending_actions is not one (M3b checks it inside the ticketed dispatch of a confirm_id call), and
-# confirm_action, cancel_action and config_reload never are.
-HARNESS_READ_TOOLS: frozenset[ToolKey] = frozenset({("windows-admin-mcp", "config_get")})
 
 
 class ToolTransport(Protocol):
@@ -329,6 +326,25 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
         yield streams
 
 
+def _harness_read_allowed(
+    key: ToolKey, manifest: ToolManifest | None, pin_status: str, args: dict, reason: str
+) -> bool:
+    """Owner decision 2: the manifest's harness_read field is the whole allowlist."""
+    if manifest is None or manifest.harness_read is None:
+        return False
+    at, patterns = manifest.harness_read.at, manifest.harness_read.args
+    if (
+        (manifest.server, manifest.tool) != key
+        or manifest.risk != "read"
+        or manifest.model_visible is not False
+        or pin_status != "ok"
+        or reason != at
+        or set(args) != set(patterns)
+    ):
+        return False
+    return all(isinstance(v, str) and re.fullmatch(patterns[k], v) is not None for k, v in args.items())
+
+
 def _errlog() -> Any:
     """Where a server's stderr goes, chosen at launch (the SDK's default is sys.stderr as it was at import): this
     process's stderr if it is a real file, else the original one, else nowhere. A stand-in without a file
@@ -343,8 +359,6 @@ def _errlog() -> Any:
 
 
 class Dispatcher:
-    harness_read_tools = HARNESS_READ_TOOLS  # the only keys harness_read serves
-
     def __init__(
         self,
         transport: ToolTransport,
@@ -415,26 +429,25 @@ class Dispatcher:
             if not send.done():  # cancelled while notifying: never leave the call running unawaited
                 send.cancel()
 
-    async def harness_read(self, key: ToolKey, manifest: ToolManifest | None, pin_status: str) -> TransportResult:
-        """Read from a server on the harness's own behalf (never the model's): no ticket, no args.
+    async def harness_read(
+        self, key: ToolKey, manifest: ToolManifest | None, pin_status: str, args: dict | None = None, *,
+        reason: str = "startup",
+    ) -> TransportResult:
+        """Read from a server on the harness's own behalf (never the model's): no ticket.
 
-        Only a key in HARNESS_READ_TOOLS whose manifest is a hidden read with an ok pin. The read is logged
-        as tool.dispatched and tool.result with purpose harness_read, so a replay serves it exactly."""
-        if (
-            key not in HARNESS_READ_TOOLS
-            or manifest is None
-            or (manifest.server, manifest.tool) != key
-            or manifest.risk != "read"
-            or manifest.model_visible is not False
-            or pin_status != "ok"
-        ):
+        Only a tool whose manifest declares harness_read (owner decision 2; design 5.7), is a hidden read with an
+        ok pin, at the moment it declares (`reason` == harness_read.at), with exactly the args it declares, each
+        a str fullmatching its pattern. The read is logged as tool.dispatched and tool.result with purpose
+        harness_read and its reason, so a replay serves it exactly."""
+        args = {} if args is None else dict(args) if isinstance(args, dict) else None  # checked and sent: one copy
+        if args is None or not _harness_read_allowed(key, manifest, pin_status, args, reason):
             raise DispatchRefused("not_a_harness_read")
         server, tool = key
         if isinstance(self._transport, RoutingTransport) and not self._transport.routes(server):
             raise DispatchRefused("no_transport")
-        args: dict[str, Any] = {}
         dispatched = await self._dispatched(
-            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args)}
+            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args),
+             "reason": reason}
         )
         result = await self._send_then_notify(dispatched, server, tool, args)
         await self._write(
@@ -446,6 +459,7 @@ class Dispatcher:
                 "text": result.text,
                 "is_error": result.is_error,
                 "transport_outcome": result.outcome,
+                "reason": reason,
             },
             actor=f"server:{server}",
             parent_seq=dispatched.seq,

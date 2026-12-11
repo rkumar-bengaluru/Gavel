@@ -14,10 +14,10 @@ args_policy:
 native_gate: confirm_id               # Gavel calls confirm_action itself, only with a valid ticket
 preview:
   probes: [svc_state, svc_config, svc_dependents]
-  render: |
+  render: |                          # plain {placeholder} fields only (plan D17)
     Stop service {name} ({display_name}). Status now: {status}. Start mode: {start_mode}.
-    Running dependents: {running_dependents or "none"}.
-    {if force: "-Force will also stop: {running_dependents}" else: "Will fail if running dependents exist."}
+    Running dependents: {running_dependents}.
+    {force_note}
 snapshot:
   probes: [svc_state, svc_config, svc_dependents]
   scope: ["service:{name}", "service:{d} for d in dependents"]

@@ -65,7 +65,7 @@ class ModelPathMixin:
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
     tool_lists: ToolLists
-    _run_harness_reads: Callable[[], Awaitable[dict[str, dict]]]
+    _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
@@ -105,7 +105,7 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
-        reads = await self._run_harness_reads()  # replay: a read the recording cannot serve raises (and is kept)
+        reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
         await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
 
     def _load_recorded_servers(self) -> None:
@@ -144,8 +144,11 @@ class ModelPathMixin:
         }
 
     async def agent_shutdown(self) -> None:
+        """The harness reads declared for shutdown, then the agent_shutdown gates with them as
+        attrs["harness_reads"] (nothing left to stop; decisions are only logged), then close the servers."""
         try:
-            await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
+            reads = await self._run_harness_reads("shutdown")
+            await self._gate(Hook.AGENT_SHUTDOWN, attrs={"harness_reads": reads})
         finally:
             await self.aclose()
 

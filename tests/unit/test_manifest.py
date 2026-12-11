@@ -99,3 +99,99 @@ def test_manifest_yaml_unhashable_key_is_manifest_error(tmp_path):
     write(tmp_path, "one", "t", yaml_of() + "? [a, b]\n: 1\n")
     with pytest.raises(ManifestError, match=r"t\.yaml"):
         load_manifests(tmp_path)
+
+
+# --- Task 7: typed design 5.4 fields and the harness_read field ------------------------------------------
+
+
+def test_manifest_typed_safe_change_fields():
+    from gavel.tools.manifest import ArgPolicy, Effect, OnOutcome, ProbePlan, Settle
+
+    ms = load_manifests(MANIFEST_ROOT)
+    stop = ms[("windows-admin-mcp", "services_stop")]
+    assert isinstance(stop.settle, Settle) and stop.settle.deadline_s == 60 and stop.settle.stability == "derived"
+    assert isinstance(stop.on_outcome, OnOutcome) and stop.on_outcome.mismatch == "rollback_then_escalate"
+    assert isinstance(stop.args_policy["name"], ArgPolicy) and stop.args_policy["name"].no_wildcards is True
+    assert stop.args_policy["name"].deny == "@lists/critical_services"
+    assert stop.args_policy["force"].escalate_if_true == "stops dependents" and stop.args_policy["force"].default is False
+    assert isinstance(stop.preview, ProbePlan) and stop.preview.probes == ["svc_state", "svc_config", "svc_dependents"]
+    assert stop.preview.render == (  # D17: plain {placeholder} fields only
+        "Stop service {name} ({display_name}). Status now: {status}. Start mode: {start_mode}.\n"
+        "Running dependents: {running_dependents}.\n"
+        "{force_note}\n"
+    )
+    assert stop.settle.poll.backoff == 1.5 and stop.settle.poll.max_ms == 2000
+    assert all(isinstance(e, Effect) for e in [*stop.expected_effect, *stop.invariants])
+    assert stop.expected_effect[1].when == "force" and stop.invariants[1].when == "not force"
+    assert stop.verifier.probes == ["svc_state", "svc_dependents"]
+    assert stop.inverse[1].for_each == "d in snapshot.dependents if d.status == Running"
+    assert stop.recovery_tools == ["services_get", "services_start", "gavel.rollback", "escalate"]
+    start = ms[("windows-admin-mcp", "services_start")]
+    assert start.snapshot.probes == ["svc_state", "svc_config", "svc_dependents"]
+    assert start.snapshot.scope == ["service:{name}", "service:{d} for d in depends_on"]
+    assert [(e.resource, e.field, e.equals) for e in start.expected_effect] == [
+        ("service:{name}", "status", "Running"), ("service:{d} for d in depends_on", "status", "Running"),
+    ]
+    assert [(e.resource, e.field, e.unchanged) for e in start.invariants] == [("service:{name}", "start_mode", True)]
+    assert start.verifier.probes == ["svc_state", "svc_dependents"]
+    assert start.recovery_tools == ["services_get", "services_stop", "gavel.rollback", "escalate"]
+    assert (start.on_outcome.verified, start.on_outcome.mismatch, start.on_outcome.unknown) == (
+        "allow", "rollback_then_receipt", "receipt",
+    )
+    cfg = ms[("windows-admin-mcp", "config_get")]
+    assert cfg.harness_read is not None and (cfg.harness_read.at, cfg.harness_read.args) == ("startup", {})
+    assert [k for k, m in ms.items() if m.harness_read is not None] == [("windows-admin-mcp", "config_get")]
+
+
+def test_typed_fields_reject_unknown_keys_and_bad_values():
+    bad = [
+        {"args_policy": {"name": {"no_wildcard": True}}},  # misspelt key
+        {"args_policy": {"name": {"no_wildcards": "yes"}}},
+        {"args_policy": {"name": {"deny": "critical_services"}}},  # not @lists/<name>
+        {"args_policy": {"name": {"deny": "@lists/"}}},
+        {"preview": {"probes": ["svc_events_since"]}},  # not a probe M3b has
+        {"settle": {"consistency": "eventual", "poll": {"initial_ms": 500}, "deadline_s": 60, "pending": [],
+                    "terminal": [], "stability": "sometimes"}},
+        {"on_outcome": {"verified": "allow", "mismatch": "shrug", "unknown": "receipt"}},
+        {"inverse": [{"tool": "t", "args": {"name": 5}}]},
+        {"recovery_tools": "services_get"},
+    ]
+    for over in bad:
+        with pytest.raises(ValidationError):
+            ToolManifest(**BASE, **over)
+
+
+def test_deny_not_a_list_ref_is_manifest_error(tmp_path):
+    write(tmp_path, "one", "t", yaml_of(args_policy={"name": {"deny": "lsass"}}))
+    with pytest.raises(ManifestError, match=r"t\.yaml"):
+        load_manifests(tmp_path)
+
+
+def test_effect_requires_exactly_one_comparator():
+    from gavel.tools.manifest import Effect
+
+    base = {"resource": "service:{name}", "field": "status"}
+    assert Effect(**base, equals="Stopped").equals == "Stopped"
+    assert Effect(**base, unchanged=True).unchanged is True
+    assert Effect(**base, absent=True).absent is True
+    assert Effect(**base, equals=False).equals is False  # a falsy comparator is still one
+    for kw in ({}, {"equals": "Stopped", "unchanged": True}, {"unchanged": True, "absent": True},
+               {"equals": 1, "unchanged": False, "absent": True}):
+        with pytest.raises(ValidationError):
+            Effect(**base, **kw)
+    with pytest.raises(ValidationError):
+        Effect(**base, equals="Stopped", when="sometimes")
+
+
+def test_harness_read_manifest_must_be_hidden_read():
+    hidden = {**BASE, "model_visible": False}
+    m = ToolManifest(**hidden, harness_read={"at": "probe", "args": {"name": "^[A-Za-z]+$"}})
+    assert (m.harness_read.at, m.harness_read.args) == ("probe", {"name": "^[A-Za-z]+$"})
+    assert ToolManifest(**hidden, harness_read={"at": "startup"}).harness_read.args == {}
+    for over in ({"model_visible": True}, {"risk": "write"}, {"risk": "destructive"}):
+        with pytest.raises(ValidationError):
+            ToolManifest(**{**hidden, **over}, harness_read={"at": "startup"})
+    for hr in ({"at": "sometime"}, {"at": "probe", "args": {"name": 5}}, {"at": "probe", "args": {"name": "("}},
+               {"at": "probe", "extra": 1}):
+        with pytest.raises(ValidationError):
+            ToolManifest(**hidden, harness_read=hr)

@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from conftest import manifest_field_reads
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "gavel"
@@ -21,7 +22,8 @@ ALLOWED = {DISPATCH, PIPELINE, BATCH}  # batch.py uses only _execute and _ticket
 PRIVATE = {
     "call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute", "_mcp", "_sessions", "harness_read",
 }
-# harness_read: the Dispatcher's ticketless read; only Pipeline._run_harness_reads calls it (Task 12).
+# harness_read: the Dispatcher's ticketless read; only Pipeline._run_harness_reads calls it (Task 12). The
+# manifest field of the same name (owner decision 2) is read only in forms that cannot call (manifest_field_reads).
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
 SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
@@ -61,9 +63,11 @@ def _is_self(node: ast.expr) -> bool:
 
 
 def _accesses(tree: ast.Module):
-    """(lineno, name, on_self) for every attribute access, including getattr(obj, "<name>")-style calls."""
+    """(lineno, name, on_self) for every attribute access, including getattr(obj, "<name>")-style calls, but
+    reads of the manifest's harness_read field."""
+    fields = manifest_field_reads(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
+        if isinstance(node, ast.Attribute) and id(node) not in fields:
             yield node.lineno, node.attr, _is_self(node.value)
         elif (
             isinstance(node, ast.Call)

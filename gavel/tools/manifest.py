@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Hashable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from gavel.core.canon import sha256_hex
+from gavel.policies import list_name
 
 ToolKey = tuple[str, str]  # (server, tool)
 
@@ -18,11 +20,128 @@ class ManifestError(Exception):
     """A manifest file is unreadable, invalid, misnamed or duplicates another."""
 
 
+_STRICT = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery", "svc_triggers"]
+
+
 class ServerPin(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    model_config = _STRICT
 
     package: str
     commit: str
+
+
+class ArgPolicy(BaseModel):
+    """One argument's constraints (design 5.2). `deny` names a policy list, `@lists/<name>`, and nothing else."""
+
+    model_config = _STRICT
+
+    required: bool = False
+    type: str | None = None
+    pattern: str | None = None
+    no_wildcards: bool = False
+    deny: str | None = None
+    default: Any = None
+    escalate_if_true: str | None = None
+
+    @field_validator("deny")
+    @classmethod
+    def _deny_is_list_ref(cls, v: str | None) -> str | None:
+        if v is not None and not list_name(v):
+            raise ValueError(f"deny {v!r} must be '@lists/<name>'")
+        return v
+
+
+class ProbePlan(BaseModel):
+    """preview and snapshot: which probes to run, the preview's render template, the snapshot's scope."""
+
+    model_config = _STRICT
+
+    probes: list[ProbeName]
+    render: str | None = None
+    scope: list[str] = []
+
+
+class Effect(BaseModel):
+    """One expected_effect or invariant row: exactly one of equals, unchanged or absent."""
+
+    model_config = _STRICT
+
+    resource: str
+    field: str
+    equals: str | int | bool | None = None
+    unchanged: bool | None = None
+    absent: bool | None = None
+    when: Literal["force", "not force"] | None = None
+
+    @model_validator(mode="after")
+    def _one_comparator(self) -> Effect:
+        if sum(v is not None for v in (self.equals, self.unchanged, self.absent)) != 1:
+            raise ValueError("an effect needs exactly one of equals, unchanged or absent")
+        return self
+
+
+class Verifier(BaseModel):
+    model_config = _STRICT
+
+    probes: list[ProbeName]
+
+
+class Poll(BaseModel):
+    model_config = _STRICT
+
+    initial_ms: int
+    backoff: float = 1.0
+    max_ms: int | None = None
+
+
+class Settle(BaseModel):
+    model_config = _STRICT
+
+    consistency: Literal["strong", "eventual"]
+    poll: Poll
+    deadline_s: float
+    pending: list[str]
+    terminal: list[str]
+    stability: Literal["derived"] | float = 5.0
+    trigger_window_s: float = 120.0
+
+
+class InverseStep(BaseModel):
+    model_config = _STRICT
+
+    tool: str
+    args: dict[str, str]
+    for_each: str | None = None
+
+
+class OnOutcome(BaseModel):
+    model_config = _STRICT
+
+    verified: Literal["allow"]
+    mismatch: Literal["receipt", "rollback_then_receipt", "rollback_then_escalate", "escalate"]
+    unknown: Literal["receipt", "escalate"]
+
+
+class HarnessRead(BaseModel):
+    """The harness may read this tool on its own behalf (owner decision 2): when, and with which args, each
+    a str that must fullmatch its regex. Only Dispatcher.harness_read honours it."""
+
+    model_config = _STRICT
+
+    at: Literal["startup", "probe", "shutdown"]
+    args: dict[str, str] = {}
+
+    @field_validator("args")
+    @classmethod
+    def _patterns_compile(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, pattern in v.items():
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"harness_read arg {name!r}: bad pattern: {exc}") from exc
+        return v
 
 
 class ToolManifest(BaseModel):
@@ -39,18 +158,25 @@ class ToolManifest(BaseModel):
     reversibility: Literal["snapshot_restore", "inverse_op", "compensate", "irreversible"] | None = None
     idempotent: bool | None = None
     retry_safe: Literal["idempotent", "keyed", "verify_first", "never"] | None = None
-    args_policy: dict = {}
+    args_policy: dict[str, ArgPolicy] = {}
     native_gate: Literal["confirm_id", "none"] = "none"
-    # Design 5.4 safe-change fields, loosely typed until M3b tightens them.
-    preview: dict | list | None = None
-    snapshot: dict | list | None = None
-    expected_effect: dict | list | None = None
-    invariants: dict | list | None = None
-    verifier: dict | list | None = None
-    settle: dict | list | None = None
-    inverse: dict | list | None = None
-    recovery_tools: dict | list | None = None
-    on_outcome: dict | list | None = None
+    # Design 5.4 safe-change fields.
+    preview: ProbePlan | None = None
+    snapshot: ProbePlan | None = None
+    expected_effect: list[Effect] = []
+    invariants: list[Effect] = []
+    verifier: Verifier | None = None
+    settle: Settle | None = None
+    inverse: list[InverseStep] | None = None
+    recovery_tools: list[str] = []
+    on_outcome: OnOutcome | None = None
+    harness_read: HarnessRead | None = None
+
+    @model_validator(mode="after")
+    def _harness_read_is_hidden_read(self) -> ToolManifest:
+        if self.harness_read is not None and (self.risk != "read" or self.model_visible is not False):
+            raise ValueError("harness_read is only for a hidden read (risk: read, model_visible: false)")
+        return self
 
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))

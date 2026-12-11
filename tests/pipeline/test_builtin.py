@@ -184,3 +184,24 @@ def test_bundle_rejects_impostor_with_required_id():
     with pytest.raises(BundleMissing) as ei:
         check_bundle(items, "live")
     assert ei.value.missing == ["approval_gate"]
+
+
+async def test_arg_validate_draft07_specific():
+    """ArgValidate validates with the schema's own draft: draft-07's if/then is enforced (an older draft ignores
+    both keywords), so an argument only `then` forbids is denied."""
+    schema = {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"force": {"type": "boolean"}, "n": {"type": "integer"}},
+        "if": {"properties": {"force": {"const": True}}, "required": ["force"]},
+        "then": {"properties": {"n": {"maximum": 5}}},
+    }
+    spec = ToolSpec(name="typed", description="d", input_schema=schema)
+    g = ArgValidate(registry_of([M_TYPED], [spec]))
+    assert await g.evaluate(ctx_for("typed", {"force": False, "n": 9}, M_TYPED)) is None  # `if` not met
+    assert await g.evaluate(ctx_for("typed", {"force": True, "n": 5}, M_TYPED)) is None
+    v = await g.evaluate(ctx_for("typed", {"force": True, "n": 9}, M_TYPED))  # only `then` forbids n=9
+    assert isinstance(v, Deny) and v.reason == "invalid_args"
+    draft4 = {**schema, "$schema": "http://json-schema.org/draft-04/schema#"}
+    g4 = ArgValidate(registry_of([M_TYPED], [ToolSpec(name="typed", description="d", input_schema=draft4)]))
+    assert await g4.evaluate(ctx_for("typed", {"force": True, "n": 9}, M_TYPED)) is None  # draft-04: no if/then

@@ -77,6 +77,10 @@ class ToolRegistry:
         """Any manifest, hidden ones included."""
         return self.manifests.get(key)
 
+    def harness_reads(self, at: str) -> list[ToolKey]:
+        """The tools the harness reads on its own behalf at `at` (manifest harness_read.at), sorted."""
+        return sorted(k for k, m in self.manifests.items() if m.harness_read is not None and m.harness_read.at == at)
+
     def _by_name(self) -> dict[str, list[ToolKey]]:
         """Model-visible tools that have a manifest and a definition, grouped by the name the model uses."""
         names: dict[str, list[ToolKey]] = defaultdict(list)

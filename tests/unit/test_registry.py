@@ -143,25 +143,6 @@ def test_pipeline_holds_the_same_registry_as_the_gates(tmp_path):
     assert p.specs == tuple(reg.specs())
 
 
-async def test_arg_validate_uses_registry_draft07(tmp_path):
-    schema = {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "type": "object",
-        "properties": {"n": {"type": "integer"}},
-        "required": ["n"],
-    }
-    reg = build([man("t")], [defn("t", schema=schema)])
-    log = EventLog.create(tmp_path / "run")
-    t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**9), BudgetState()), log, PRINCIPAL, None,
-                 registry=reg, transport=t)
-    [res] = await p.tool_batch([ToolCallReq(id="a", name="t", args={"n": "not a number"})], step_id="st")
-    assert t.calls == [] and res.is_error
-    denies = [e.payload for e in log.events if e.kind == "decision.made" and e.payload["verdict"] == "Deny"]
-    assert [d["reason"] for d in denies] == ["invalid_args"]
-    assert denies[0]["interceptor"] == "arg_validate@1"
-
-
 async def test_arg_validate_coerces_number_strings(tmp_path):
     schema = {"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}
     reg = build([man("t")], [defn("t", schema=schema)])

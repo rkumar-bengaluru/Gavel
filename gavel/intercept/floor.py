@@ -30,7 +30,7 @@ def validate_policy_refs(registry: ToolRegistry) -> None:
     lists = load_lists()
     for key, m in registry.manifests.items():
         for arg, pol in m.args_policy.items():
-            ref = pol.get("deny") if isinstance(pol, dict) else None
+            ref = pol.deny
             if ref is None:
                 continue
             name = list_name(ref)
@@ -54,8 +54,8 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
         return "tool_definition_changed", (
             f"Tool '{name}' changed since it was reviewed; it cannot be called until the owner re-pins it."
         )
-    policy = {a: p for a, p in manifest.args_policy.items() if isinstance(p, dict)}
-    guarded = [a for a, p in policy.items() if p.get("no_wildcards") or p.get("deny") is not None]
+    policy = manifest.args_policy
+    guarded = [a for a, p in policy.items() if p.no_wildcards or p.deny is not None]
     for arg in guarded:  # fail closed: a guarded arg must be present, spelled exactly, a plain ASCII string
         v = call.args.get(arg)
         if (
@@ -67,10 +67,10 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
             return _wildcard(arg, name)
     for arg in guarded:
         v = call.args[arg]
-        if policy[arg].get("no_wildcards") and WILDCARD_CHARS & set(v):
+        if policy[arg].no_wildcards and WILDCARD_CHARS & set(v):
             return _wildcard(arg, name)
     for arg in guarded:
-        ref = policy[arg].get("deny")
+        ref = policy[arg].deny
         if ref is not None and _protected(call.args[arg], ref):
             v = call.args[arg]
             return "critical_target", f"'{v}' is a protected system service; Gavel will not run '{name}' on it."

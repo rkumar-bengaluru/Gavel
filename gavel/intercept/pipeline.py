@@ -144,14 +144,19 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         for server, defs in (await self._mcp.open(self.servers)).items():
             self.registry.set_definitions(server, defs, impl=impl[server])
 
-    async def _run_harness_reads(self) -> dict[str, dict]:
-        """agent_startup's reads of configured servers; a refused read is an error result (fail closed)."""
+    async def _run_harness_reads(self, at: str) -> dict[str, dict]:
+        """The configured servers' harness reads declared for `at` (manifest harness_read; owner decision 2), keyed
+        "server/tool". A refused read, or a tool its server does not define (never sent), is an error entry, so
+        a gate that needs it fails closed."""
         out: dict[str, dict] = {}
         configured = {s.name for s in self.servers}
-        for key in sorted(k for k in self._dispatcher.harness_read_tools if k[0] in configured):
+        for key in (k for k in self.registry.harness_reads(at) if k[0] in configured):
+            if key not in self.registry.definitions:
+                out["/".join(key)] = {"text": "", "is_error": True, "refused": "not_defined"}
+                continue
             try:
                 manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
-                tr = await self._dispatcher.harness_read(key, manifest, pin)
+                tr = await self._dispatcher.harness_read(key, manifest, pin, reason=at)
                 out["/".join(key)] = {"text": tr.text, "is_error": tr.is_error}
             except DispatchRefused as exc:  # the reason reaches the gate: wam_config_unreadable:<reason>
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": exc.reason}

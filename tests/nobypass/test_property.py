@@ -9,7 +9,8 @@ call the transport receives, keyed by (tool, args_hash):
 (c) no enforce gate of a denying kind fires on those args, the args are schema-valid, no enforce Deny/Halt
     was logged for them; and a batch with a rejection, Halt or failed escalation dispatches nothing (4.8).
 With a (random) WinSim configured as windows-admin-mcp, every call that reaches it without a ticket must be a
-harness read of a key in HARNESS_READ_TOOLS, preceded by its own tool.dispatched{purpose: harness_read}; the
+harness read the shipped manifests declare (harness_read, owner decision 2) at its declared moment, with the
+args it declares, preceded by its own tool.dispatched{purpose: harness_read}; the
 model's calls to it (services_list, services_get) are held to (a)-(c) like any other. Every result the pipeline
 reports as dispatched hangs off (dispatched_seq) a tool.dispatched for that tool, whose args_hash is that of the
 args the receiver got.
@@ -48,7 +49,7 @@ from gavel.intercept.contract import (
 from gavel.intercept.floor import floor_refusal
 from gavel.intercept.pipeline import Pipeline
 from gavel.intercept.tickets import TicketMint
-from gavel.mcp.dispatch import HARNESS_READ_TOOLS, DispatchRefused
+from gavel.mcp.dispatch import DispatchRefused
 from gavel.models.base import ToolCallReq, ToolSpec
 from gavel.tools import MANIFEST_ROOT
 from gavel.tools.manifest import ToolManifest, load_manifests
@@ -76,6 +77,7 @@ REQUIRED_TOOL_GATES = {
 assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget"}
 
 WAM_TOOLS = ("services_list", "services_get")  # model-visible reads served by WinSim
+SHIPPED = load_manifests(MANIFEST_ROOT)  # their harness_read fields are the harness-read allowlist
 
 DENYING = ("deny", "halt", "raising", "slow")  # an enforce gate of these kinds that fires never lets a call by
 KINDS = ("allow", "deny", "escalate", "raising", "slow", "transforming", "semantic", "halt")
@@ -264,7 +266,8 @@ def _check_unticketed(log: EventLog, server_calls: list) -> list:
     for read, (name, args, n_before) in zip(reads, harness, strict=True):
         prior = events[n_before - 1]  # the last event written before the call reached the server
         assert prior is read and "ticket_id" not in prior.payload
-        assert (prior.payload["server"], prior.payload["tool"]) in HARNESS_READ_TOOLS
+        declared = SHIPPED[(prior.payload["server"], prior.payload["tool"])].harness_read
+        assert declared is not None and prior.payload["reason"] == declared.at and set(args) == set(declared.args)
         assert prior.payload["tool"] == name and args == {} and prior.payload["args_hash"] == sha256_hex(args)
     # A concurrent read batch may write a sibling's tool.dispatched before this call reaches the server, so a
     # model call is matched to an unused ticketed tool.dispatched written before it, for that tool and args.

@@ -61,9 +61,9 @@ def test_stop_manifest_matches_design_5_4():
     assert m.reversibility == "inverse_op"
     assert m.native_gate == "confirm_id"
     assert m.idempotent is True and m.retry_safe == "verify_first"
-    assert m.settle["deadline_s"] == 60
-    assert m.settle["pending"] == ["StopPending", "ContinuePending", "PausePending"]
-    assert m.settle["terminal"] == ["Stopped", "Running", "Paused"]
+    assert m.settle.deadline_s == 60
+    assert m.settle.pending == ["StopPending", "ContinuePending", "PausePending"]
+    assert m.settle.terminal == ["Stopped", "Running", "Paused"]
     assert m.model_visible is False
     comment = r"^model_visible: false\s+# visible in M3b once the safe-change loop exists$"
     assert re.search(comment, _raw("services_stop"), re.MULTILINE)
@@ -71,6 +71,9 @@ def test_stop_manifest_matches_design_5_4():
     design = _design_5_4()
     assert design["server_pin"].pop("definition_sha256")
     design["model_visible"] = False
+    # D17: the design's render is pseudo-syntax ({x or "none"}, {if force: ...}); the manifest's is plain fields.
+    assert '{running_dependents or "none"}' in design["preview"]["render"]
+    design["preview"]["render"] = m.preview.render
     assert m == ToolManifest.model_validate(design)
 
 
@@ -79,8 +82,9 @@ def test_start_manifest_mirrors_stop():
     assert (start.category, start.risk, start.model_visible) == ("services", "write", False)
     assert (start.reversibility, start.idempotent, start.retry_safe) == ("inverse_op", True, "verify_first")
     assert start.native_gate == "none"
-    assert start.inverse == [{"tool": "services_stop", "args": {"name": "{name}"}}]
-    assert start.settle == {**stop.settle, "pending": ["StartPending"], "terminal": ["Running", "Stopped"]}
+    assert [i.model_dump() for i in start.inverse] == [{"tool": "services_stop", "args": {"name": "{name}"},
+                                                      "for_each": None}]
+    assert start.settle == stop.settle.model_copy(update={"pending": ["StartPending"], "terminal": ["Running", "Stopped"]})
 
 
 def test_safety_and_config_tools_hidden():
