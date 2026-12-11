@@ -407,12 +407,21 @@ def _check(
     tokens = [(e.seq, e.payload["token"]) for e in resolved if e.payload["action"] == "approve"]
 
     # 4.8 barrier, from the log: a human rejection (or a failed port), a Halt, or an escalation refused for
-    # budget stops the whole batch before anything is dispatched.
+    # budget stops the whole batch before anything is dispatched. A budget refusal of a post-execution card
+    # (Task 14) comes after its own call's model_call dispatch: it halts the run (checked in _check_safe_change's
+    # post-escalation rule) but is no pre-dispatch barrier.
+    ran = {e.payload["call_id"]: e.seq for e in events
+           if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"}
     stopped = (
         any(e.payload["action"] not in ("approve", "edit") for e in resolved)
         or any(d.payload["effective"] == "Halt" for d in decisions)
-        or any(d.payload["interceptor"] == "escalation_budget@1" for d in decisions)
+        or any(d.payload["interceptor"] == "escalation_budget@1"
+               and ran.get(d.payload["call_id"], d.seq) >= d.seq for d in decisions)
     )
+    for d in decisions:  # a post-execution budget refusal halts the run: nothing is dispatched after it
+        if d.payload["interceptor"] == "escalation_budget@1" and ran.get(d.payload["call_id"], d.seq) < d.seq:
+            assert not [e for e in events if e.seq > d.seq and e.kind == "tool.dispatched"
+                        and e.payload["purpose"] == "model_call"], d.payload
     if stopped:
         assert received == [], "a sibling ran although the batch was stopped"
 
@@ -461,6 +470,18 @@ def _check(
         "forger_key": b"\0" * 32,
         "wam": True,
         "wam_calls": [("services_list", {"status": "Running"}), ("services_get", {"name": "Spooler"})],
+    }
+)
+@example(  # Task 14 regression: the budget refuses a post-execution card after three dispatches (no pre-dispatch
+    # barrier); the run halts and nothing more is dispatched
+    scenario={
+        "risks": ("read", "destructive", "read", "write"),
+        "calls": [("t1", {"n": 0}), ("t3", {"n": 0}), ("t1", {"n": 0, "flag": True})],
+        "gates": [],
+        "decisions": [ApprovalDecision("edit", "human:p", edited_args={"n": 0}), *[APPROVE] * 4],
+        "forger_key": bytes(32),
+        "wam": False,
+        "wam_calls": [],
     }
 )
 @example(  # Task 12b: a destructive confirm_id call runs WAM's confirm flow under its ticket and approval
