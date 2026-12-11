@@ -274,7 +274,7 @@ class ToolOutcome:
     transport: TransportResult | None = None
     dispatched_seq: int | None = None
     # The planned design 6.7 response (gavel.change.response.Response) and the receipt to the model (6.6), as
-    # RollbackWrap sets them (Task 13b); without a response the batch plans one from `finding`.
+    # RollbackWrap sets them (Task 13b; SettleVerifyWrap the no-settle response): the batch only hands them off.
     response: str | None = None
     receipt: dict | None = None
 

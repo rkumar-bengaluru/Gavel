@@ -1,13 +1,15 @@
 """InProcessChangeExecutor (design 4.11): the safe-change loop inside Gavel, over the probes (M3b: WinSim).
 
 Task 10 lands preview (design 6.2) and snapshot (6.3), Task 11 verify (6.5), Task 12b dispatch and the ledger
-(6.8); rollback and receipt (Task 13b) follow. Every probe runs in order, one at a time, so a replay's harness
+(6.8), Task 13b rollback and the receipt (6.6, 6.7). Every probe runs in order, one at a time, so a replay's harness
 reads land at the recorded seqs. Per-call state is keyed by (step_id, call.id) (C7) and every event carries
 step_id (a ledger event, the step of the call that opened its entry).
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change.probes import McpProbes, Probes
@@ -16,6 +18,7 @@ from gavel.change.templates import derive_inverse, expand_effects, expand_resour
 from gavel.change.types import (
     DispatchResult,
     ExecutorPorts,
+    InverseAction,
     MonotonicClock,
     Preview,
     ProbeError,
@@ -29,21 +32,38 @@ from gavel.change.types import (
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN, Ledger, intent_key
-from gavel.intercept.contract import DispatchRefused, Hook
+from gavel.intercept.contract import DispatchRefused, Hook, ToolCall
+from gavel.tools.manifest import Effect
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from gavel.core.ledger import LedgerHook
-    from gavel.intercept.contract import ApprovalToken, Finding, ToolCall, TransportResult
+    from gavel.intercept.contract import ApprovalToken, Finding, TransportResult
+    from gavel.tools.manifest import Settle
     from gavel.tools.registry import ToolRegistry
 
 # What the scope row of a resource holds: each probe's fields, merged (svc_dependents under "dependents").
 _ROW_PROBES = ("svc_state", "svc_config", "svc_dependents")
 
 
+YOU_MAY = "stop and call escalate(reason) if you cannot make progress"
+
+
 def _joined(names: list[str]) -> str:
     return ", ".join(names) if names else "none"
+
+
+def _shown(v: Any) -> str:
+    """A receipt value: a string as it is, anything else as JSON."""
+    return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+
+def _scope_row(snap: SnapshotRef, name: Any) -> dict | None:
+    if not isinstance(name, str):
+        return None
+    key = f"service:{name}".lower()
+    return next((r for k, r in snap.scope.items() if k.lower() == key), None)
 
 
 class InProcessChangeExecutor:
@@ -69,6 +89,7 @@ class InProcessChangeExecutor:
         self._keys: dict[tuple[str | None, str], str] = {}
         self._dispatched: dict[tuple[str | None, str], DispatchResult] = {}
         self._step_of: dict[str, str | None] = {}
+        self._elapsed: dict[tuple[str | None, str], float] = {}  # each verification's elapsed_s, for its receipt
 
     def bind(self, ports: ExecutorPorts) -> None:
         if self._ports is not None:
@@ -360,8 +381,10 @@ class InProcessChangeExecutor:
             return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in resources}
 
         async def append(kind: str, payload: dict, **kw: Any) -> Any:
-            if shadow and kind == kinds.VERIFICATION_COMPLETED:  # an observation only: it closes nothing
-                payload = {**payload, "shadow": True}
+            if kind == kinds.VERIFICATION_COMPLETED:
+                self._elapsed[(step_id, call.id)] = payload["elapsed_s"]  # the receipt's "over <s> s" (6.6)
+                if shadow:  # an observation only: it closes nothing
+                    payload = {**payload, "shadow": True}
             return await ports.append(kind, payload, step_id=step_id, **kw)
 
         finding = await settle_and_verify(
@@ -371,14 +394,119 @@ class InProcessChangeExecutor:
             await self._close(dispatched, finding)
         return finding
 
+    # --- rollback and the receipt (design 6.6, 6.7) ---------------------------------------------------------
+
+    async def _changed(self, call: ToolCall, snap: SnapshotRef, probes: Probes) -> list[InverseAction]:
+        """The inverse actions whose resource's status now differs from the snapshot (read now, in order)."""
+        plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
+        out = []
+        for a in snap.inverse:
+            name = a.args.get("name")
+            before = _scope_row(snap, name)
+            if not isinstance(name, str) or before is None:
+                raise TemplateError(f"the inverse action {a.to_json()} names no resource in the snapshot scope")
+            if (await self._row(probes, plan, name)).get("status") != before.get("status"):
+                out.append(a)
+        return out
+
+    def _restore_settle(self, call: ToolCall, actions: list[InverseAction], snap: SnapshotRef) -> tuple[Settle, str]:
+        """What the restore settles on: the inverse tool's settle spec (the first action's, else the first inverse
+        step's), with every pending and terminal status of the original call's, and the longer deadline."""
+        m = call.manifest
+        tool = (actions or list(snap.inverse))[0].tool if (actions or snap.inverse) else call.name
+        inv = self.registry.manifest((call.server, tool))
+        base = inv.settle if inv is not None and inv.settle is not None else m.settle
+        if base is None or m.settle is None:
+            raise TemplateError(f"no settle spec to verify the restore of {call.name}")
+        return base.model_copy(update={
+            "pending": list(dict.fromkeys([*base.pending, *m.settle.pending])),
+            "terminal": list(dict.fromkeys([*base.terminal, *m.settle.terminal])),
+            "deadline_s": max(base.deadline_s, m.settle.deadline_s),
+        }), tool
+
     async def rollback(
         self, call: ToolCall, finding: Finding, snap: SnapshotRef | None, *, step_id: str | None, shadow: bool = False
     ) -> RollbackResult:
+        """Restore the snapshot (design 6.7): rollback.started with only the inverse actions whose resource now
+        differs, each sent as a harness action (ports.act: a rollback ticket, its own ledger entry), then
+        settle-and-verify the whole scope against the snapshot's statuses and rollback.completed. Each action's
+        entry closes with the restore finding (B6); a verified restore closes the original entry rolled_back. Any
+        failure after rollback.started still writes rollback.completed (verified false) before it raises."""
         if shadow:
             raise ShadowWrite("rollback")
-        raise NotImplementedError("ChangeExecutor.rollback lands in M3b Task 13b")
+        if snap is None or not snap.reversible:
+            raise ValueError(f"{call.name} has no reversible snapshot: nothing to roll back to")
+        ports, probes = self._bound()
+        actions = await self._changed(call, snap, probes)
+        await ports.append(kinds.ROLLBACK_STARTED, {"call_id": call.id, "actions": [a.to_json() for a in actions]},
+                           step_id=step_id)
+        try:
+            restore = await self._restore(call, actions, snap, ports, probes, step_id)
+        except Exception as exc:
+            await ports.append(kinds.ROLLBACK_COMPLETED, {"call_id": call.id, "verified": False, "diff": [],
+                                                          "error": f"{type(exc).__name__}: {exc}"}, step_id=step_id)
+            raise
+        verified = restore.outcome == "verified"
+        await ports.append(kinds.ROLLBACK_COMPLETED,
+                           {"call_id": call.id, "verified": verified, "diff": restore.diff}, step_id=step_id)
+        for n in range(len(actions)):  # B6: never leave a successful rollback's own entries open
+            d = self._dispatched.get((step_id, f"{call.id}:rollback:{n}"))
+            if d is not None:
+                await self._close(d, restore)
+        original = self.dispatched_for(step_id, call.id)
+        entry = self.ledger.entry(original.intent_key) if original is not None else None
+        if verified and original is not None and entry is not None and entry.state == "mismatch":
+            await self.ledger.close(original.intent_key, "rolled_back")
+        return RollbackResult(actions=tuple(actions), verified=verified, finding=restore)
+
+    async def _restore(self, call: ToolCall, actions: list[InverseAction], snap: SnapshotRef, ports: ExecutorPorts,
+                       probes: Probes, step_id: str | None) -> Finding:
+        for n, a in enumerate(actions):
+            args = dict(a.args)
+            manifest = self.registry.manifest((call.server, a.tool))
+            if manifest is None:
+                raise TemplateError(f"the inverse tool {a.tool} has no manifest")
+            action = ToolCall(id=f"{call.id}:rollback:{n}", server=call.server, name=a.tool, args=args,
+                              args_hash=sha256_hex(args), manifest=manifest)
+            # Refused or failed: its entry is already honest (cancelled or unknown); the restore's read-back decides.
+            with contextlib.suppress(Exception):
+                await ports.act(action, step_id=step_id, rollback_of=call)
+        settle, tool = self._restore_settle(call, actions, snap)
+        effects = [(res, Effect(resource=res, field="status", equals=row.get("status")))
+                   for res, row in snap.scope.items()]
+        plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
+
+        async def read_scope() -> dict[str, dict]:
+            return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in snap.scope}
+
+        async def append(kind: str, payload: dict, **kw: Any) -> Any:
+            return await ports.append(kind, {**payload, "rollback": True}, step_id=step_id, **kw)
+
+        stability = derive_stability(tool, settle, snap.recovery, snap.triggers)
+        return await settle_and_verify(call, settle, effects, [], None, read_scope, self.clock, append, stability)
 
     async def receipt(
         self, call: ToolCall, finding: Finding, rb: RollbackResult | None, *, step_id: str | None
     ) -> Receipt:
-        raise NotImplementedError("ChangeExecutor.receipt lands in M3b Task 13b")
+        """The receipt to the model (design 6.6), written as receipt.emitted{call_id, receipt}: state-oriented
+        (expected versus observed, from the finding's diff and the logged clock readings), what the harness did,
+        the manifest's recovery tools and explicit permission to stop or escalate."""
+        ports, _ = self._bound()
+        polls, secs = finding.settle_attempts, self._elapsed.get((step_id, call.id), 0.0)
+        checks = [
+            f"expected {d.get('path')} = {_shown(d.get('expected', 'readable'))}; observed "
+            f"{_shown(d.get('observed'))} after {polls} polls over {secs:.1f} s"
+            for d in finding.diff
+        ] or [f"no difference recorded after {polls} polls over {secs:.1f} s"]
+        if rb is not None:
+            action = "rolled back to snapshot; rollback verified" if rb.verified else \
+                "rollback attempted; rollback NOT verified"
+        else:
+            action = "none (outcome unknown; not rolled back)" if finding.outcome == "unknown" else "none"
+        receipt = Receipt(
+            call=f"{call.name}#{call.id}", outcome=finding.outcome, certainty=finding.certainty,
+            state_check="; ".join(checks), harness_action=action, recovery_tools=tuple(call.manifest.recovery_tools),
+            you_may=YOU_MAY,
+        )
+        await ports.append(kinds.RECEIPT_EMITTED, {"call_id": call.id, "receipt": receipt.to_json()}, step_id=step_id)
+        return receipt

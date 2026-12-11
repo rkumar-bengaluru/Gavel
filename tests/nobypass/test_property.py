@@ -75,12 +75,13 @@ SCHEMA = {
     "required": ["n"],
 }
 SPECS = [ToolSpec(name=n, description=f"tool {n}", input_schema=SCHEMA) for n in TOOL_NAMES]
-# Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate; snapshot and
-# settle_verify are wraps).
+# Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate; snapshot,
+# rollback and settle_verify are wraps).
 REQUIRED_TOOL_GATES = {
     "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1", "ledger@1",
 }
-assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget", "snapshot", "settle_verify"}
+assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget", "snapshot", "rollback",
+                                                                                  "settle_verify"}
 
 WAM_READS = ("services_list", "services_get")  # model-visible reads served by WinSim
 # services_stop, made model-visible here: a destructive confirm_id tool, so its calls run WAM's confirm flow.
@@ -253,7 +254,7 @@ async def _run(scenario: dict, run_dir: Path):
         before = (len(transport.calls), len(server_calls))
         refusals, expected = [], []
         for i in p.interceptors:  # the forged-ticket check is the Dispatcher's: no snapshot or settle probes
-            if i.id in ("snapshot", "settle_verify"):
+            if i.id in ("snapshot", "rollback", "settle_verify"):
                 i.mode = "off"
         for r in reqs:
             call = ToolCall.from_req(r, p._manifest(r.name))

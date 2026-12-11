@@ -243,7 +243,7 @@ async def test_expired_confirmation_not_executed(tmp_path):
 
 async def test_mismatch_escalates_and_cancels_later_siblings(tmp_path):
     """silent_drop: the stop is reported done but Spooler keeps running: mismatch (exact), destructive and
-    reversible, so rollback_escalate (rollback lands in Task 13b); the run halts and a later sibling is cancelled."""
+    reversible, so rollback_escalate (rolled back, Task 13b); the run halts and a later sibling is cancelled."""
     r = await _rig(tmp_path, fault="silent_drop")
     try:
         stop, get = await r.batch(STOP_SPOOLER, ("services_get", {"name": "W32Time"}))
@@ -358,7 +358,7 @@ def test_required_bundle_includes_safe_change_wraps(tmp_path):
     ex = InProcessChangeExecutor(reg)
     items = required_interceptors(reg, Budgets(tokens=10), BudgetState(), ex)
     wraps = {i.id: i for i in items if i.kind == Kind.WRAP}
-    assert set(wraps) == {"snapshot", "settle_verify"}
+    assert set(wraps) == {"snapshot", "rollback", "settle_verify"}
     for i, prio in ((wraps["snapshot"], 20), (wraps["settle_verify"], 40)):
         assert i.hooks == frozenset({Hook.WRAP_TOOL}) and i.priority == prio and i.on_error == "deny"
         assert i.version == "1" and i.mode == "enforce" and i.executor is ex  # type: ignore[attr-defined]

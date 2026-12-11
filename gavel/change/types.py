@@ -100,12 +100,13 @@ class Receipt:
 class ExecutorPorts:
     """What the Pipeline lends an executor at bind time.
 
-    read: a probe read (Dispatcher.harness_read, reason "probe"). act: a harness action (rollback, Task 13b).
+    read: a probe read (Dispatcher.harness_read, reason "probe"). act(call, *, step_id, rollback_of): a harness
+    action (a rollback action of rollback_of, Task 13b) under a rollback ticket, through the executor's dispatch.
     append: Pipeline.append. put_blob: the run's BlobStore.put_json (returns the blob's sha256).
     origin_run_id: the run id intent keys use (the recorded one in replay, D9)."""
 
     read: Callable[[ToolKey, dict], Awaitable[TransportResult]]
-    act: Callable[[ToolCall], Awaitable[tuple[TransportResult, int]]]
+    act: Callable[..., Awaitable[tuple[TransportResult, int]]]
     append: Callable[..., Awaitable[Event | None]]
     put_blob: Callable[[Any], str]
     origin_run_id: str

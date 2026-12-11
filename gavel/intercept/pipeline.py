@@ -183,8 +183,26 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
         return await self._dispatcher.harness_read(key, manifest, pin, args, reason="probe")
 
-    async def _harness_action(self, call: ToolCall) -> tuple[TransportResult, int]:
-        raise NotImplementedError("harness actions (rollback) land in M3b Task 13b")
+    async def _harness_action(
+        self, call: ToolCall, *, step_id: str | None, rollback_of: ToolCall
+    ) -> tuple[TransportResult, int]:
+        """A rollback action (design 6.7): the structural floor (an inverse tool need not be model-visible, C20),
+        a purpose="rollback" ticket with no approval, then the executor's dispatch (its own ledger entry and the
+        same-resource backstop) and the Dispatcher, which checks it is an inverse tool of rollback_of's manifest.
+        No gate runs: the human approved the original call, and the inverse was derived before it executed."""
+        if (refusal := floor_refusal(call, self.registry, visible_only=False)) is not None:
+            await self._append_deny("pipeline_floor@1", refusal[0], call.args_hash, self._tool_ctx(step_id), call.name,
+                                    call.id)
+            raise DispatchRefused(refusal[0])
+        ticket = self._ticket_mint.mint(call, None, self.log.run_id, step_id, purpose="rollback")
+        timeout_s = next((s.call_timeout_s for s in self.servers if s.name == call.server), None)
+
+        async def send(hook: Any) -> tuple[TransportResult, int]:
+            return await self._dispatcher.call(ticket, call, None, step_id=step_id, ledger=hook, timeout_s=timeout_s,
+                                               rollback_of=rollback_of.manifest)
+
+        d = await self.executor.dispatch(call, None, None, send, step_id=step_id)
+        return d.transport, d.dispatched_seq
 
     def final_report(self) -> dict:
         """The ledger's verified / unverified / unknown lists for run.finished (6.9, B9); {} with no entry.

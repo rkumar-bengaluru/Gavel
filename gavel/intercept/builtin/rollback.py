@@ -1,0 +1,84 @@
+"""RollbackWrap: the design 6.7 response for a verified call's finding, the rollback and the receipt (6.6).
+
+It sits between SnapshotWrap (20) and SettleVerifyWrap (40), so its call_next returns the finding. The response is
+computed here and only here (the batch uses outcome.response); a rollback_* response runs the executor's rollback
+(its own restore verification decides after_rollback), and any response but allow writes a receipt the model sees
+as a new user turn. No finding (nothing dispatched, a shadowed SettleVerify, a manifest without settle) means no
+response of its own and no receipt: the inner outcome is returned as it is, with SettleVerify's response if any.
+
+A rollback that raises is a rollback that was not verified: halt_escalate (fail closed), never the post-dispatch
+unknown path, whose 6.7 response would let a half-restored write go on. In shadow it observes only: a rollback is
+refused by the executor before any I/O (host_error:ShadowWrite), and no receipt is written.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
+
+from gavel.change.response import after_rollback, response_for
+from gavel.change.types import RollbackResult, ShadowWrite
+from gavel.intercept.contract import (
+    DEFAULT_TIMEOUT_S,
+    Hook,
+    InterceptContext,
+    Kind,
+    Mode,
+    ReplayDivergence,
+    ToolOutcome,
+)
+
+if TYPE_CHECKING:
+    from gavel.change.types import ChangeExecutor
+
+
+class RollbackWrap:
+    id = "rollback"
+    version = "1"
+    kind = Kind.WRAP
+    hooks = frozenset({Hook.WRAP_TOOL})
+    priority = 30
+    on_error = "deny"
+    timeout_s = DEFAULT_TIMEOUT_S
+
+    def __init__(self, executor: ChangeExecutor, *, mode: Mode = "enforce") -> None:
+        self.executor = executor
+        self.mode: Mode = mode
+
+    def applies_to(self, ctx: InterceptContext) -> bool:
+        return ctx.tool is not None and ctx.tool.manifest.risk != "read"
+
+    async def around(
+        self, ctx: InterceptContext, call_next: Callable[[InterceptContext], Awaitable[ToolOutcome]]
+    ) -> ToolOutcome:
+        call = ctx.tool
+        if call is None or call.manifest.risk == "read":
+            return await call_next(ctx)
+        out = await call_next(ctx)
+        finding = out.finding
+        if finding is None:
+            return out
+        shadow = ctx.attrs.get("interceptor_mode") == "shadow"
+        m = call.manifest
+        response = response_for(m.risk, m.reversibility, finding)
+        rb: RollbackResult | None = None
+        if response.startswith("rollback_"):
+            d = self.executor.dispatched_for(ctx.step_id, call.id)
+            try:
+                rb = await self.executor.rollback(call, finding, d.snapshot if d is not None else None,
+                                                  step_id=ctx.step_id, shadow=shadow)
+            except (ShadowWrite, ReplayDivergence):
+                raise  # shadow: logged as host_error, nothing written; replay could not follow: never a failed rollback
+            except Exception:  # noqa: BLE001 - a rollback that failed is not verified: halt and escalate (6.7)
+                rb = RollbackResult(actions=(), verified=False, finding=None)
+            response = after_rollback(response, rb.verified)
+        if shadow:
+            return out  # observe only: no receipt reaches the model
+        receipt = None
+        if response != "allow":
+            receipt = (await self.executor.receipt(call, finding, rb, step_id=ctx.step_id)).to_json()
+        return dataclasses.replace(
+            out, rolled_back=rb is not None, rollback_verified=rb.verified if rb is not None else None,
+            response=response, receipt=receipt,
+        )

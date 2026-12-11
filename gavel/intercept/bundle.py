@@ -10,6 +10,7 @@ from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
 from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.rollback import RollbackWrap
 from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
 from gavel.intercept.builtin.snapshot import SnapshotWrap
 from gavel.intercept.builtin.tool_pin import ToolPin
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
-# M3 adds these members (design 4.5) as they land: policy_gate (M4, D20), rollback (Task 13b).
+# M3 adds these members (design 4.5) as they land: policy_gate (M4, D20).
 # The constant never lists an interceptor that does not exist yet.
 REQUIRED_BUNDLE: dict[str, type] = {
     "manifest_gate": ManifestGate,
@@ -32,6 +33,7 @@ REQUIRED_BUNDLE: dict[str, type] = {
     "budget": BudgetGate,
     "ledger": LedgerGate,
     "snapshot": SnapshotWrap,
+    "rollback": RollbackWrap,
     "settle_verify": SettleVerifyWrap,
 }
 # Required, in enforce mode, whenever a windows-admin-mcp server is configured (design 5.7).
@@ -81,6 +83,7 @@ def required_interceptors(
         BudgetGate(budgets, state),
         LedgerGate(executor),
         SnapshotWrap(executor),
+        RollbackWrap(executor),
         SettleVerifyWrap(executor),
         WamConfigGate(),
     ]

@@ -5,7 +5,8 @@ only for a ticket the Pipeline minted (HMAC under a key only the Pipeline holds)
 args hash the gate chain allowed, and with a live single-use approval token when one was required.
 
 The MCP client session is built here and never leaves this module: McpTransport holds it privately and
-hands out only ToolDefinitions and TransportResults.
+hands out only ToolDefinitions and TransportResults. The session-less transports (LocalToolTransport,
+RoutingTransport) live in gavel/mcp/transports.py and are re-exported here, the Pipeline's one import of gavel.mcp.
 """
 
 from __future__ import annotations
@@ -13,14 +14,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
-import inspect
 import math
 import re
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from mcp import ClientSession, MCPError, StdioServerParameters, stdio_client
@@ -37,10 +37,10 @@ from gavel.intercept.contract import (
     Hook,
     ReplayDivergence,
     TransportResult,
-    result_text,
 )
 from gavel.intercept.tickets import verify_ticket
 from gavel.mcp.confirm import check_unbuffered, run_confirm_flow
+from gavel.mcp.transports import LocalToolTransport, RoutingTransport, ToolTransport  # noqa: F401 - re-export
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
@@ -61,75 +61,12 @@ OPEN_TIMEOUT_S = 30.0
 MAX_LIST_PAGES = 100  # a tools/list that keeps paginating is an error (a fail-closed re-list), never a hang
 
 
-class ToolTransport(Protocol):
-    async def call(
-        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
-    ) -> TransportResult: ...
-
-
 def call_deadline_s(manifest: ToolManifest, spec_timeout_s: float) -> float:
     """A tool call's deadline (5.8: WAM has no execFile timeout): the server's call timeout, cut to the settle
     deadline plus a 10 s margin when the manifest declares settle. Nothing else computes it."""
     if manifest.settle is None:
         return spec_timeout_s
     return min(spec_timeout_s, manifest.settle.deadline_s + 10)
-
-
-class LocalToolTransport:
-    """M2 transport: in-process functions by tool name. M3 adds the MCP session beside it, here only."""
-
-    def __init__(self, tools: Mapping[str, Callable[[dict], Any]]) -> None:
-        self._tools = dict(tools)
-
-    async def call(
-        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
-    ) -> TransportResult:
-        try:  # timeout_s is ignored: an in-process function is not a server that can hang (5.8)
-            fn = self._tools.get(name)
-            if fn is None:
-                raise LookupError(f"unknown tool '{name}'")
-            out = fn(args)
-            if inspect.isawaitable(out):
-                out = await out
-        except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, as the model sees it
-            return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {})
-        return result_text(out)
-
-
-class RoutingTransport:
-    """Routes a call by server: the toy server to the local transport, each ServerSpec.name to MCP.
-
-    The default route (the local transport) serves only servers that default_for accepts: the Pipeline
-    passes "the registry records this server as impl local", so a call judged under an MCP server that
-    has no route never reaches a same-named local function (fail closed). The Dispatcher asks routes()
-    before it writes tool.dispatched and refuses an unrouted call as no_transport.
-    """
-
-    def __init__(
-        self,
-        routes: Mapping[str, ToolTransport],
-        default: ToolTransport | None = None,
-        default_for: Callable[[str], bool] | None = None,
-    ) -> None:
-        self._routes = dict(routes)
-        self._default = default
-        self._default_for = default_for or (lambda _server: False)
-
-    def _route(self, server: str) -> ToolTransport | None:
-        if server in self._routes:
-            return self._routes[server]
-        return self._default if self._default is not None and self._default_for(server) else None
-
-    def routes(self, server: str) -> bool:
-        return self._route(server) is not None
-
-    async def call(
-        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
-    ) -> TransportResult:
-        route = self._route(server)
-        if route is None:  # the Dispatcher refuses before this; never run anything for an unrouted server
-            raise LookupError(f"no transport for server '{server}'")
-        return await route.call(server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
 
 
 class ServerError(Exception):
@@ -523,7 +460,7 @@ class Dispatcher:
 
     def _check(
         self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, args_hash: str | None,
-        checked_at: float | None,
+        checked_at: float | None, rollback_of: ToolManifest | None = None,
     ) -> str | None:
         try:
             valid = verify_ticket(self._key, ticket)
@@ -531,6 +468,12 @@ class Dispatcher:
             valid = False
         if not valid:
             return "ticket_invalid"
+        # A rollback ticket runs only an inverse tool of the original call's manifest; a model_call one is never one.
+        model_ok = ticket.purpose == "model_call" and rollback_of is None
+        rollback_ok = (ticket.purpose == "rollback" and rollback_of is not None and rollback_of.server == call.server
+                       and call.name in {step.tool for step in rollback_of.inverse or []})
+        if not (model_ok or rollback_ok):
+            return "ticket_purpose_mismatch"
         if ticket.ticket_id in self._used_tickets:
             return "ticket_reused"
         if args_hash is None or args_hash != ticket.args_hash:
@@ -559,14 +502,16 @@ class Dispatcher:
 
     async def call(
         self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, *, step_id: str | None,
-        ledger: LedgerHook | None = None, timeout_s: float | None = None,
+        ledger: LedgerHook | None = None, timeout_s: float | None = None, rollback_of: ToolManifest | None = None,
     ) -> tuple[TransportResult, int]:
         """Run the call; returns the result the model's call gets and the seq of its tool.dispatched.
 
         ledger is the call's entry (Task 12b's executor opens it at requested): a refusal cancels it, a plain
         call is dispatched just before its record and send, and a confirm_id tool runs WAM's confirm flow
         (gavel/mcp/confirm.py), which advances it phase by phase. timeout_s is the server's call timeout as the
-        caller knows it; every transport call gets call_deadline_s of it (5.8)."""
+        caller knows it; every transport call gets call_deadline_s of it (5.8). rollback_of is the original call's
+        manifest under a purpose="rollback" ticket (Task 13b): the action's raw result is logged as its own
+        tool.result{purpose: rollback} (B1: no loop-written result exists for it, and replay serves this one)."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
         args = copy.deepcopy(call.args)
         try:
@@ -575,7 +520,7 @@ class Dispatcher:
             args_hash = None
         # One clock reading per call, whenever the ticket carries an approval, logged where it is used (B8, C14).
         checked_at = self._clock() if isinstance(ticket.approval_id, str) else None
-        reason = self._check(ticket, call, token, args_hash, checked_at)
+        reason = self._check(ticket, call, token, args_hash, checked_at, rollback_of)
         if reason is not None:
             try:  # B5: nothing was sent, so the entry closes cancelled rather than staying open
                 if ledger is not None:
@@ -608,9 +553,6 @@ class Dispatcher:
              **({"token_checked_at": checked_at} if checked_at is not None else {})},
             **envelope,
         )
-        if not confirm:
-            return await self._send_then_notify(dispatched, call.server, call.name, args, sub_timeout), dispatched.seq
-
         async def send_sub(name: str, sub_args: dict, *, step: str, first: bool = False) -> TransportResult:
             """One confirm-flow sub-call: the first request under the call's own tool.dispatched, every other
             under its own; each raw result is logged, parented to the tool.dispatched it was sent under (B1)."""
@@ -628,7 +570,18 @@ class Dispatcher:
             )
             return result
 
-        return await run_confirm_flow(call, args, dispatched.seq, send_sub, ledger), dispatched.seq
+        if confirm:
+            result = await run_confirm_flow(call, args, dispatched.seq, send_sub, ledger)
+        else:
+            result = await self._send_then_notify(dispatched, call.server, call.name, args, sub_timeout)
+        if ticket.purpose == "rollback":
+            await self._write(
+                kinds.TOOL_RESULT,
+                {"purpose": "rollback", "call_id": call.id, "tool": call.name, "text": result.text,
+                 "is_error": result.is_error, "transport_outcome": result.outcome},
+                actor=None if result.harness else f"server:{call.server}", parent_seq=dispatched.seq, **envelope,
+            )
+        return result, dispatched.seq
 
     async def _send(
         self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None

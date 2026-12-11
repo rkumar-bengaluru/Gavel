@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -37,6 +38,15 @@ def render(
     if first is None:
         raise ValueError("no input.received event")
     messages: list[Message] = [Message(role="user", text=first.payload["text"])]
+    # Receipts (design 6.6): a new user turn after the last tool message of their step, in log order. A log
+    # without receipt.emitted renders exactly as before (render_policy stays v1).
+    receipts: dict[str | None, list[Event]] = {}
+    last_tool: dict[str | None, int] = {}
+    for e in events:
+        if e.kind == "receipt.emitted":
+            receipts.setdefault(e.step_id, []).append(e)
+        elif e.kind == "tool.result" and e.payload.get("purpose", "model_call") == "model_call":
+            last_tool[e.step_id] = e.seq
     for e in events:
         p = e.payload
         if e.kind == "model.response":
@@ -55,6 +65,9 @@ def render(
             messages.append(
                 Message(role="tool", text=p["text"], tool_call_id=p["call_id"], is_error=p["is_error"])
             )
+            if last_tool.get(e.step_id) == e.seq:
+                messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
+                             for r in receipts.get(e.step_id, [])]
     request = ModelRequest(
         system=load_system_prompt()[0],
         messages=tuple(messages),

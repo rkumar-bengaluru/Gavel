@@ -38,7 +38,7 @@ GUARDED = {
     "EventingMixin": "gavel/intercept/eventing.py",
     "Dispatcher": DISPATCH,
     "McpTransport": DISPATCH,
-    "RoutingTransport": DISPATCH,
+    "RoutingTransport": "gavel/mcp/transports.py",  # dispatch.py's overflow home (no session)
     "TicketMint": "gavel/intercept/tickets.py",
     "ToolLists": "gavel/intercept/tool_lists.py",  # holds the McpTransport lister (Task 13)
 }
@@ -198,8 +198,8 @@ def test_every_tool_transport_takes_a_timeout():
                     if "dispatched_seq" not in kw or not (isinstance(default, ast.Constant) and default.value is None):
                         bad.append(f"{rel}:{fn.lineno}: {cls.name}.call")
     assert bad == []
-    assert {"gavel/mcp/dispatch.py:McpTransport", "gavel/mcp/dispatch.py:RoutingTransport",
-            "gavel/mcp/dispatch.py:LocalToolTransport", "gavel/mcp/recorded.py:RecordedTransport",
+    assert {"gavel/mcp/dispatch.py:McpTransport", "gavel/mcp/transports.py:RoutingTransport",
+            "gavel/mcp/transports.py:LocalToolTransport", "gavel/mcp/recorded.py:RecordedTransport",
             "tests/conftest.py:RecordingTransport"} <= set(found)
 
 

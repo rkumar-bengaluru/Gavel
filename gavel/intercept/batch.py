@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from gavel.change.response import ESCALATING, plan_response, response_for
+from gavel.change.response import ESCALATING, plan_response
 from gavel.core import kinds
 from gavel.core.ports import ToolResult
 from gavel.intercept import eventbuf
@@ -228,11 +228,9 @@ class BatchMixin:
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
         result = _from_outcome(call, outcome, produced, approval_id)
-        response = outcome.response
-        if response is None and outcome.finding is not None:  # until RollbackWrap (Task 13b) plans it
-            response = response_for(call.manifest.risk, call.manifest.reversibility, outcome.finding)
+        # RollbackWrap plans the 6.7 response (SettleVerifyWrap the no-settle one); the batch only hands it off.
         verification = outcome.finding.outcome if outcome.finding is not None else None
-        return self._hand_off(call, outcome.status, result, verification, response), False
+        return self._hand_off(call, outcome.status, result, verification, outcome.response), False
 
     def _hand_off(
         self, call: ToolCall, status: str, result: ToolResult, verification: str | None, response: str | None
