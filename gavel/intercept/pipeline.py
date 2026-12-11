@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+from gavel.change.executor import InProcessChangeExecutor
+from gavel.change.types import ExecutorPorts
 from gavel.core.ulid import new_ulid
 from gavel.intercept.approvals import ApprovalMixin
 from gavel.intercept.batch import BatchMixin
@@ -38,6 +40,7 @@ from gavel.tools.registry import ToolDefinition, ToolRegistry
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
+    from gavel.change.types import ChangeExecutor
     from gavel.core.events import Event, EventLog
     from gavel.intercept.contract import Principal
     from gavel.models.base import ModelAdapter, ToolSpec
@@ -82,6 +85,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         id_source: Callable[[], str] = new_ulid,
         recorded: Sequence[Event] | None = None, recorded_blobs: Any = None,  # replay: the recording, its BlobStore
         origin_run_id: str | None = None,  # replay: the recorded run id, for intent keys (Task 12a)
+        executor: ChangeExecutor | None = None,  # live/bench default InProcessChangeExecutor; replay_exact the replay one
     ) -> None:
         """tools.listed (startup and mid-run) is written through self.append, so observers see it; its
         on_behalf_of is this Pipeline's principal.user, which cmd_run and replay_exact build from the same
@@ -133,6 +137,12 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
+        # The safe-change seam (design 4.11): it reads and acts only through these ports (a second bind raises).
+        self.executor = executor if executor is not None else InProcessChangeExecutor(self.registry)
+        self.executor.bind(ExecutorPorts(
+            read=self._probe_read, act=self._harness_action, append=self.append, put_blob=self.log.blobs.put_json,
+            origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,
+        ))
 
     # --- MCP servers (the session itself lives only in dispatch.py) ----------------------
 
@@ -161,6 +171,14 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             except DispatchRefused as exc:  # the reason reaches the gate: wam_config_unreadable:<reason>
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": exc.reason}
         return out
+
+    async def _probe_read(self, key: tuple[str, str], args: dict) -> TransportResult:
+        """The executor's probe read: a harness read at reason "probe" (owner decision 2, D7). Refusals raise."""
+        manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
+        return await self._dispatcher.harness_read(key, manifest, pin, args, reason="probe")
+
+    async def _harness_action(self, call: ToolCall) -> tuple[TransportResult, int]:
+        raise NotImplementedError("harness actions (rollback) land in M3b Task 13b")
 
     @property
     def replay_divergence(self) -> ReplayDivergence | None:

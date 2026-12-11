@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.replay import ReplayChangeExecutor
 from gavel.core import kinds
 from gavel.core.blobs import BlobStore
 from gavel.core.budgets import Budgets, BudgetState
@@ -211,10 +212,13 @@ def replay_exact(
         raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
 
     servers = _servers(config)
+    registry = local_registry(servers)
+    # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
+    # settle on MonotonicClock and really sleep (C12). Built first: a recording without one is refused here.
+    executor = ReplayChangeExecutor(registry, recorded)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
-    registry = local_registry(servers)
     recorded_blobs = BlobStore(run_dir / "blobs")
     adapter = RecordedAdapter(recorded, recorded_blobs, profile)
     approvals = ReplayApprovalPort(recorded)
@@ -238,6 +242,7 @@ def replay_exact(
         recorded=recorded,  # mid-run tools.listed are applied from the recording, never re-listed
         recorded_blobs=recorded_blobs,
         origin_run_id=recorded[0].run_id,
+        executor=executor,
     )
     try:
         asyncio.run(

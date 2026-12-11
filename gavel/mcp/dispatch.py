@@ -342,7 +342,8 @@ def _harness_read_allowed(
         or set(args) != set(patterns)
     ):
         return False
-    return all(isinstance(v, str) and re.fullmatch(patterns[k], v) is not None for k, v in args.items())
+    # ASCII semantics: a pattern's \w, \d and case folding never admit a non-ASCII name (Task 7 review).
+    return all(isinstance(v, str) and re.fullmatch(patterns[k], v, re.ASCII) is not None for k, v in args.items())
 
 
 def _errlog() -> Any:

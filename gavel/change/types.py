@@ -1,0 +1,177 @@
+"""The ChangeExecutor seam's types (design 4.11): what preview, snapshot, dispatch, verify, rollback and receipt
+hand back, the ports the Pipeline binds, and the settle clock.
+
+Nothing here reaches a server: an executor reads and acts only through the ExecutorPorts the Pipeline binds.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from gavel.core.events import Event
+    from gavel.intercept.contract import ApprovalToken, Finding, ToolCall, TransportResult
+    from gavel.tools.manifest import ToolKey
+
+
+@dataclass(frozen=True)
+class Preview:
+    """The state-derived preview (design 6.2). hash = sha256_hex(facts)."""
+
+    facts: dict
+    text: str
+    undo: tuple[str, ...]
+    hash: str
+
+    def to_json(self) -> dict:
+        return {"facts": self.facts, "text": self.text, "undo": list(self.undo), "hash": self.hash}
+
+
+@dataclass(frozen=True)
+class InverseAction:
+    tool: str
+    args: dict
+
+    def to_json(self) -> dict:
+        return {"tool": self.tool, "args": dict(self.args)}
+
+
+@dataclass(frozen=True)
+class SnapshotRef:
+    """One capture of the scope (design 6.3). ref is the sha256 of the snapshot blob; scope maps each resource
+    to its probed fields; the inverse is derived before execution."""
+
+    ref: str
+    scope: dict[str, dict]
+    inverse: tuple[InverseAction, ...]
+    reversible: bool
+    recovery: dict
+    triggers: list
+
+
+@dataclass(frozen=True)
+class DispatchResult:
+    transport: TransportResult
+    dispatched_seq: int
+    intent_key: str
+    ledger_state: str
+
+
+@dataclass(frozen=True)
+class RollbackResult:
+    actions: tuple[InverseAction, ...]
+    verified: bool
+    finding: Finding | None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """The receipt to the model (design 6.6)."""
+
+    call: str
+    outcome: str
+    certainty: str
+    state_check: str
+    harness_action: str
+    recovery_tools: tuple[str, ...]
+    you_may: str
+
+    def to_json(self) -> dict:
+        return {
+            "gavel_receipt": {
+                "call": self.call,
+                "outcome": self.outcome,
+                "certainty": self.certainty,
+                "state_check": self.state_check,
+                "harness_action": self.harness_action,
+                "recovery_tools": list(self.recovery_tools),
+                "you_may": self.you_may,
+            }
+        }
+
+
+@dataclass(frozen=True)
+class ExecutorPorts:
+    """What the Pipeline lends an executor at bind time.
+
+    read: a probe read (Dispatcher.harness_read, reason "probe"). act: a harness action (rollback, Task 13b).
+    append: Pipeline.append. put_blob: the run's BlobStore.put_json (returns the blob's sha256).
+    origin_run_id: the run id intent keys use (the recorded one in replay, D9)."""
+
+    read: Callable[[ToolKey, dict], Awaitable[TransportResult]]
+    act: Callable[[ToolCall], Awaitable[tuple[TransportResult, int]]]
+    append: Callable[..., Awaitable[Event | None]]
+    put_blob: Callable[[Any], str]
+    origin_run_id: str
+
+
+class ShadowWrite(Exception):
+    """A shadowed member asked for a state-changing step (snapshot, dispatch, rollback): refused before any I/O."""
+
+
+class ProbeError(Exception):
+    """A probe failed: an error or non-returned result, unparsable text, an unknown enum or a refused read."""
+
+    def __init__(self, probe: str, name: str, text: str) -> None:
+        super().__init__(f"probe {probe}({name!r}) failed: {text}")
+        self.probe = probe
+        self.name = name
+        self.text = text
+
+
+class TemplateError(Exception):
+    """A manifest template outside the fixed grammar (gavel/change/templates.py), or a value it lacks."""
+
+
+class SettleClock(Protocol):
+    def now(self) -> float: ...
+
+    async def sleep(self, s: float) -> None: ...
+
+
+class MonotonicClock:
+    """The live settle clock. Non-live tests pass a ManualClock shared with WinSim; replay a RecordedClock."""
+
+    def now(self) -> float:
+        return time.monotonic()
+
+    async def sleep(self, s: float) -> None:
+        await asyncio.sleep(s)
+
+
+class ChangeExecutor(Protocol):
+    """Owns preview, snapshot, execution, verification, rollback and the receipt for one mutating call
+    (design 4.11). Per-call state is keyed by (step_id, call.id) (C7), and every event it writes carries step_id."""
+
+    authority: Literal["gavel", "broker"]
+
+    def bind(self, ports: ExecutorPorts) -> None: ...
+
+    def fingerprint(self) -> dict: ...
+
+    async def preview(self, call: ToolCall, *, step_id: str | None) -> Preview: ...
+
+    async def snapshot(
+        self, call: ToolCall, preview: Preview | None, *, step_id: str | None, shadow: bool = False
+    ) -> SnapshotRef: ...
+
+    async def dispatch(
+        self, call: ToolCall, token: ApprovalToken | None, snap: SnapshotRef | None, send: Any, *,
+        step_id: str | None, shadow: bool = False,
+    ) -> DispatchResult: ...
+
+    async def verify(
+        self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None
+    ) -> Finding: ...
+
+    async def rollback(
+        self, call: ToolCall, finding: Finding, snap: SnapshotRef | None, *, step_id: str | None, shadow: bool = False
+    ) -> RollbackResult: ...
+
+    async def receipt(
+        self, call: ToolCall, finding: Finding, rb: RollbackResult | None, *, step_id: str | None
+    ) -> Receipt: ...

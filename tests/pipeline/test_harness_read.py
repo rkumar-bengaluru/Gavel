@@ -168,6 +168,17 @@ async def test_harness_read_args_allowlist_and_patterns(tmp_path):
     assert len(t.calls) == 1 and len(log.events) == 2
 
 
+async def test_harness_read_patterns_are_ascii(tmp_path):
+    """Task 7 review carry: a pattern's \\w and \\d match ASCII only, so no non-ASCII name reaches a probe."""
+    d, t, _ = _dispatcher(tmp_path)
+    for pattern, bad, good in ((r"^\w+$", "Spöoler", "Spooler_1"), (r"^\d+$", "١٢", "12"), (r"^(?i:k)$", "K", "k")):
+        m = PROBE_READ.model_copy(update={"harness_read": PROBE_READ.harness_read.model_copy(update={"args": {"name": pattern}})})
+        with pytest.raises(DispatchRefused):
+            await d.harness_read(PROBE_KEY, m, "ok", {"name": bad}, reason="probe")
+        await d.harness_read(PROBE_KEY, m, "ok", {"name": good}, reason="probe")
+    assert [c[2]["name"] for c in t.calls] == ["Spooler_1", "12", "k"]
+
+
 async def test_harness_read_reason_must_match_at(tmp_path):
     """A startup read cannot be issued as a probe, nor a probe at startup or shutdown."""
     d, t, log = _dispatcher(tmp_path)

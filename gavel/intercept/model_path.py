@@ -67,6 +67,7 @@ class ModelPathMixin:
     tool_lists: ToolLists
     _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
+    executor: Any
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -146,6 +147,7 @@ class ModelPathMixin:
             "pins_hash": self.registry.pins_hash(),
             "policy_lists_hash": lists_hash(),
             "servers": [s.fingerprint() for s in self.servers],
+            "executor": self.executor.fingerprint(),
         }
 
     async def agent_shutdown(self) -> None:
