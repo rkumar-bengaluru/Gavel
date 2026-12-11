@@ -60,6 +60,7 @@ class DispatchResult:
     dispatched_seq: int
     intent_key: str
     ledger_state: str
+    snapshot: SnapshotRef | None = None  # the capture SnapshotWrap took for this call (None: no snapshot)
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,8 @@ class ChangeExecutor(Protocol):
 
     async def preview(self, call: ToolCall, *, step_id: str | None) -> Preview: ...
 
+    def cached_preview(self, step_id: str | None, call_id: str, args_hash: str) -> Preview | None: ...
+
     async def snapshot(
         self, call: ToolCall, preview: Preview | None, *, step_id: str | None, shadow: bool = False
     ) -> SnapshotRef: ...
@@ -193,7 +196,8 @@ class ChangeExecutor(Protocol):
     async def abandon(self, step_id: str | None, call_id: str) -> None: ...
 
     async def verify(
-        self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None
+        self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None,
+        shadow: bool = False,
     ) -> Finding: ...
 
     async def rollback(

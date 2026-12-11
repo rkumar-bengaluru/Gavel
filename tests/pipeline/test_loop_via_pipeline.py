@@ -237,7 +237,7 @@ async def test_decisions_logged_per_call(tmp_path, profile):
     events = log.events
     dispatched = [e for e in events if e.kind == "tool.dispatched"]
     assert len(dispatched) == 3  # the call with invalid args is denied, never dispatched
-    tool_gates = set(REQUIRED_BUNDLE) - {"budget"}
+    tool_gates = set(REQUIRED_BUNDLE) - {"budget", "snapshot", "settle_verify"}  # the wraps skip reads
     for d in dispatched:
         before = [e for e in events[: d.seq] if e.kind == "decision.made"]
         ids = {e.payload["interceptor"].split("@")[0] for e in before if e.payload["args_hash"] == d.payload["args_hash"]}
@@ -329,9 +329,8 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     monkeypatch.setattr(cli_run, "required_interceptors", lambda *a, **k: [])
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
-    assert "refused to start: missing approval_gate, arg_validate, budget, ledger, manifest_gate, tool_pin" in (
-        capsys.readouterr().out
-    )
+    missing = "approval_gate, arg_validate, budget, ledger, manifest_gate, settle_verify, snapshot, tool_pin"
+    assert f"refused to start: missing {missing}" in capsys.readouterr().out
 
 
 def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
@@ -550,7 +549,7 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
                 ("approval_gate", "gate", 90), ("budget", "gate", 10), ("ledger", "gate", 40),
-                ("wam_config", "gate", 10),
+                ("wam_config", "gate", 10), ("snapshot", "wrap", 20), ("settle_verify", "wrap", 40),
             ]
         ),
         key=lambda d: (d["id"], d["version"]),

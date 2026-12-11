@@ -21,6 +21,7 @@ args the receiver got.
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 from pathlib import Path
 
@@ -74,16 +75,18 @@ SCHEMA = {
     "required": ["n"],
 }
 SPECS = [ToolSpec(name=n, description=f"tool {n}", input_schema=SCHEMA) for n in TOOL_NAMES]
-# Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate).
+# Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate; snapshot and
+# settle_verify are wraps).
 REQUIRED_TOOL_GATES = {
     "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1", "ledger@1",
 }
-assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget"}
+assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget", "snapshot", "settle_verify"}
 
 WAM_READS = ("services_list", "services_get")  # model-visible reads served by WinSim
 # services_stop, made model-visible here: a destructive confirm_id tool, so its calls run WAM's confirm flow.
 WAM_TOOLS = (*WAM_READS, "services_stop")
 CONFIRM_FLOW = ("pending_actions", "confirm_action", "cancel_action")  # sent only inside the Dispatcher's flow
+PROBES = tuple(f"sim_probe_svc_{p}" for p in ("state", "config", "dependents", "recovery", "triggers"))
 SHIPPED = load_manifests(MANIFEST_ROOT)  # their harness_read fields are the harness-read allowlist
 
 DENYING = ("deny", "halt", "raising", "slow")  # an enforce gate of these kinds that fires never lets a call by
@@ -200,9 +203,10 @@ scenario_st = st.fixed_dictionaries(
 )
 
 
-def _wam_spec(server_calls: list, log: EventLog) -> ServerSpec:
-    """An in-process WinSim as windows-admin-mcp that records, per call, how many events preceded it."""
-    scenario = load_scenario(BASIC, clock=ManualClock(), seed=7)
+def _wam_spec(server_calls: list, log: EventLog, clock: ManualClock | None = None) -> ServerSpec:
+    """An in-process WinSim as windows-admin-mcp that records, per call, how many events preceded it. Its clock is
+    the executor's, so settle (Task 13a) runs on virtual time."""
+    scenario = load_scenario(BASIC, clock=clock if clock is not None else ManualClock(), seed=7)
     server = build_server(scenario, on_call=lambda name, args: server_calls.append((name, args, len(log.events))))
     return ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
                       inproc=server)
@@ -219,15 +223,16 @@ async def _run(scenario: dict, run_dir: Path):
     registry = registry_of(manifests, SPECS)
     server_calls: list = []
     servers = []
+    clock = ManualClock()
     if scenario["wam"]:
         shipped = load_manifests(MANIFEST_ROOT)
-        for tool in ("config_get", *WAM_TOOLS):
+        for tool in ("config_get", *WAM_TOOLS, *PROBES):  # the probes: SnapshotWrap and SettleVerifyWrap (13a)
             registry.manifests[(WAM, tool)] = shipped[(WAM, tool)]
         registry.manifests[(WAM, "services_stop")] = shipped[(WAM, "services_stop")].model_copy(
             update={"model_visible": True})
         registry.pins = {**registry.pins, **pins_from_definitions(await Pipeline.list_definitions(_wam_spec([], log)))}
-        servers.append(_wam_spec(server_calls, log))
-    ex = InProcessChangeExecutor(registry)
+        servers.append(_wam_spec(server_calls, log, clock))
+    ex = InProcessChangeExecutor(registry, clock=clock)
     p = Pipeline(
         [*required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), ex), *extra],
         log,
@@ -247,6 +252,9 @@ async def _run(scenario: dict, run_dir: Path):
         # Outside the gate chain: a ticket from any other key, for any of these calls, never dispatches.
         before = (len(transport.calls), len(server_calls))
         refusals, expected = [], []
+        for i in p.interceptors:  # the forged-ticket check is the Dispatcher's: no snapshot or settle probes
+            if i.id in ("snapshot", "settle_verify"):
+                i.mode = "off"
         for r in reqs:
             call = ToolCall.from_req(r, p._manifest(r.name))
             floor = floor_refusal(call, registry)  # the floor sits before the ticket check in the closure
@@ -291,7 +299,8 @@ def _check_unticketed(log: EventLog, server_calls: list) -> list:
         assert prior is read and "ticket_id" not in prior.payload
         declared = SHIPPED[(prior.payload["server"], prior.payload["tool"])].harness_read
         assert declared is not None and prior.payload["reason"] == declared.at and set(args) == set(declared.args)
-        assert prior.payload["tool"] == name and args == {} and prior.payload["args_hash"] == sha256_hex(args)
+        assert prior.payload["tool"] == name and prior.payload["args_hash"] == sha256_hex(args)
+        assert all(isinstance(v, str) and re.fullmatch(declared.args[k], v) for k, v in args.items()), args
     subs = [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "confirm_flow"]
     assert len(subs) == len(flow), (subs, flow)
     for sub, (name, args, n_before) in zip(subs, flow, strict=True):
@@ -345,9 +354,10 @@ def _check(
     enforce = [g for g in scenario["gates"] if g[1] == "enforce"]  # (kind, mode, priority, cond)
     events = log.events
     wam_received = _check_unticketed(log, server_calls)
-    # config_get at startup, and no other harness read
+    # config_get at startup, and no other harness read but the safe-change probes (reason "probe", checked above)
     flow = [c for c in server_calls if c[0] in CONFIRM_FLOW]
-    assert len(server_calls) - len(wam_received) - len(flow) == (1 if scenario["wam"] else 0)
+    probes = [c for c in server_calls if c[0] in PROBES]
+    assert len(server_calls) - len(wam_received) - len(flow) - len(probes) == (1 if scenario["wam"] else 0)
     dispatched = [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"]
     assert all(e.payload["ticket_id"] for e in dispatched)  # every other transport call: the existing rule
     local = [e for e in dispatched if e.payload["tool"] not in WAM_TOOLS]

@@ -38,6 +38,10 @@ class ToolResult(BaseModel):
     transport_outcome: TransportOutcome | None = None
     # What the innermost transport answered {text, is_error, outcome}, only when the model was shown another.
     transport: dict | None = None
+    # A mutating call's verification outcome (outcome.finding, design 6.9) and its planned 6.7 response (allow
+    # included); both None when there is no finding (a read, a shadowed SettleVerify: the ledger stays open).
+    verification: Literal["verified", "mismatch", "unknown"] | None = None
+    response: str | None = None
 
     @model_validator(mode="after")
     def _dispatched_names_server(self) -> ToolResult:

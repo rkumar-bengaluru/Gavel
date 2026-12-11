@@ -273,6 +273,10 @@ class ToolOutcome:
     # The innermost layer sets both; a wrap that substitutes sets its own transport and no dispatched_seq.
     transport: TransportResult | None = None
     dispatched_seq: int | None = None
+    # The planned design 6.7 response (gavel.change.response.Response) and the receipt to the model (6.6), as
+    # RollbackWrap sets them (Task 13b); without a response the batch plans one from `finding`.
+    response: str | None = None
+    receipt: dict | None = None
 
 
 class Interceptor(Protocol):

@@ -17,6 +17,9 @@ Modes (4.9 applied to wraps):
   always runs the inner chain with the context the pipeline handed the wrap, so a shadow wrap cannot
   change what is dispatched.
 
+A wrap may define applies_to(ctx) -> bool: where it is false (e.g. the safe-change wraps on a risk: read call)
+the wrap is not entered at all, in any mode, and logs nothing; the inner chain runs as if it were absent.
+
 Side-effect rule: a shadow wrap may observe and decide, but it must not change state except through
 call_next. ctx.attrs["interceptor_mode"] (the wrap's own mode) is the signal: a wrap that writes anything
 (a cache entry, a snapshot) checks it and skips the write under "shadow". M3b's ChangeExecutor raises on
@@ -145,6 +148,9 @@ async def run_wraps(
         return call
 
     async def _one(w: Interceptor, c: InterceptContext, inner: _Once) -> Any:
+        applies = getattr(w, "applies_to", None)
+        if applies is not None and not applies(c):
+            return await inner(c)
         shadow = w.mode == "shadow"
         wctx = dataclasses.replace(c, hook=hook, attrs={**c.attrs, "interceptor_mode": w.mode})
         call_next = (lambda _c: inner(c)) if shadow else inner  # shadow: the pipeline's ctx, never the wrap's

@@ -232,8 +232,8 @@ class InProcessChangeExecutor:
         before the Dispatcher began its first tool.dispatched (a refusal, a re-check: nothing sent) cancels it
         pre_dispatch; a raise after that (something may be on the wire, whatever the entry's state) leaves it
         unknown (mid_mutation); a CancelledError re-raises with no transition (the final report lists the entry as
-        unknown). snap may be None (a shadowed SnapshotWrap)."""
-        del snap  # the snapshot is verify's and rollback's; dispatch only drops it once the call has gone
+        unknown). snap may be None (a shadowed SnapshotWrap); it is kept on the DispatchResult for verify and
+        rollback, and dropped from snapshot_for once the call has gone."""
         if shadow:
             raise ShadowWrite("dispatch")
         ports, _ = self._bound()
@@ -257,7 +257,7 @@ class InProcessChangeExecutor:
         finally:
             self._snaps.pop(slot, None)
         entry = ledger.entry(key)
-        result = DispatchResult(tr, seq, key, entry.state if entry is not None else "unknown")
+        result = DispatchResult(tr, seq, key, entry.state if entry is not None else "unknown", snap)
         self._dispatched[slot] = result
         return result
 
@@ -332,11 +332,13 @@ class InProcessChangeExecutor:
         return {**row, "running_dependents": [d["name"] for d in deps if d.get("status") == "Running"]}
 
     async def verify(
-        self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None
+        self, call: ToolCall, dispatched: DispatchResult, snap: SnapshotRef | None, *, step_id: str | None,
+        shadow: bool = False,
     ) -> Finding:
         """Settle then verify (design 6.5), whatever the transport result said: an error result can hide a slow
         success or a late commit. Reads the snapshot scope (plus the expected resources) with the verifier's
-        probes and the snapshot's; with no snapshot (Task 13a), the expected effects only, without collateral."""
+        probes and the snapshot's; with no snapshot (Task 13a), the expected effects only, without collateral.
+        Shadow (a shadowed SettleVerifyWrap) only observes: the ledger entry is not closed (it stays open)."""
         if dispatched.ledger_state in ("cancelled", "expired"):  # nothing executed: never verify (or roll back) it
             raise ValueError(f"the call was not executed (ledger {dispatched.ledger_state}): nothing to verify")
         ports, probes = self._bound()
@@ -362,7 +364,8 @@ class InProcessChangeExecutor:
             call, m.settle, effects, invariants, snap, read_scope, self.clock,
             functools.partial(ports.append, step_id=step_id), stability,
         )
-        await self._close(dispatched, finding)
+        if not shadow:
+            await self._close(dispatched, finding)
         return finding
 
     async def rollback(

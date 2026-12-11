@@ -10,6 +10,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+from gavel.change.response import ESCALATING, plan_response, response_for
 from gavel.core import kinds
 from gavel.core.ports import ToolResult
 from gavel.intercept import eventbuf
@@ -72,8 +73,11 @@ def _from_outcome(
     dispatched_seq is kept only when it is the seq the innermost layer wrote, so a wrap cannot forge one."""
     seq_ok = produced is not None and outcome.dispatched_seq == produced[0]
     tr = outcome.transport
-    failed = outcome.status in ("error", "not_executed")
-    dispatched = seq_ok and produced is not None and tr is produced[1] and not failed
+    # not_executed over the innermost's own result (SettleVerifyWrap: WAM cancelled or expired the request) is an
+    # annotation: the model sees what the server (or the confirm flow) answered, under its own origin.
+    kept = seq_ok and produced is not None and tr is produced[1]
+    failed = outcome.status == "error" or (outcome.status == "not_executed" and not kept)
+    dispatched = kept and not failed
     if failed:
         text, is_error = f"error: {outcome.error or outcome.status}", True
     else:  # a wrap may still answer with a bare raw_result
@@ -223,24 +227,39 @@ class BatchMixin:
             return _harness(call.id, call.name, f"error: {reason}"), refused
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
-        return _from_outcome(call, outcome, produced, approval_id), False
+        result = _from_outcome(call, outcome, produced, approval_id)
+        response = outcome.response
+        if response is None and outcome.finding is not None:  # until RollbackWrap (Task 13b) plans it
+            response = response_for(call.manifest.risk, call.manifest.reversibility, outcome.finding)
+        verification = outcome.finding.outcome if outcome.finding is not None else None
+        return self._hand_off(call, outcome.status, result, verification, response), False
+
+    def _hand_off(
+        self, call: ToolCall, status: str, result: ToolResult, verification: str | None, response: str | None
+    ) -> ToolResult:
+        """The one escalation path (design 6.7): the planned response goes on the result, and an escalating one
+        stops the run for the human (Task 14 replaces the halt with escalate_after's post-execution card)."""
+        if response in ESCALATING and self.halted is None:
+            self.halted = f"escalated:{call.name}:{status}"
+        return result.model_copy(update={"verification": verification, "response": response})
 
     async def _ran_unknown(
         self, call: ToolCall, reason: str, produced: tuple[int | None, TransportResult | None], approval_id: str | None,
         step_id: str | None,
     ) -> ToolResult:
-        """An enforce wrap (or the inner layer) failed after the call was sent: its outcome is unknown. The
-        ledger entry becomes unknown, and a destructive call halts for the human (6.7 ledger_escalate, B10;
-        Task 13a moves this onto the response policy)."""
+        """An enforce wrap (or the inner layer, or verify) failed after the call was sent: its outcome is unknown.
+        The ledger entry becomes unknown (never verified), and the 6.7 response for unknown goes through the same
+        hand-off as a finding's (B10): a destructive or irreversible call escalates."""
         seq, tr = produced
         await self.executor.abandon(step_id, call.id)
-        if call.manifest.risk == "destructive" and self.halted is None:
-            self.halted = f"escalated:{call.name}:unknown"
-        return ToolResult(
+        m = call.manifest
+        response = plan_response(m.risk, m.reversibility, "unknown", "exact")
+        result = ToolResult(
             call_id=call.id, name=call.name, text=f"error: {reason} (the call was dispatched; its outcome is unknown)",
             is_error=True, origin="harness", dispatched_seq=seq, approval_id=approval_id,
             transport_outcome=tr.outcome if tr is not None else None,
         )
+        return self._hand_off(call, "unknown", result, None if m.risk == "read" else "unknown", response)
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
@@ -335,8 +354,9 @@ class BatchMixin:
         else:
             failed = False
             for (n, _), d in zip(work, decided, strict=True):
-                if failed:  # a failed dispatch cancels every later sibling
-                    results[n] = _harness(calls[n].id, calls[n].name, SIBLING_FAILED_TEXT)
+                if failed or self.halted is not None:  # a failed dispatch or an escalation cancels later siblings
+                    text = SIBLING_FAILED_TEXT if failed else HALTED_TEXT
+                    results[n] = _harness(calls[n].id, calls[n].name, text)
                     continue
                 results[n], failed = await self._execute_flagged(d, ctx)
 

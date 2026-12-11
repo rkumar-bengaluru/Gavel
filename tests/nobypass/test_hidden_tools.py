@@ -198,8 +198,9 @@ async def test_confirm_action_only_inside_ticketed_dispatch(tmp_path):
 
     server_calls: list[tuple[str, dict, int]] = []
     log = EventLog.create(tmp_path / "run")
+    clock = ManualClock()  # shared with the executor: settle runs on virtual time
     server = build_server(
-        load_scenario(WINSIM_SCENARIO, clock=ManualClock(), seed=7),
+        load_scenario(WINSIM_SCENARIO, clock=clock, seed=7),
         on_call=lambda name, args: server_calls.append((name, args, len(log.events))),
     )
     spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
@@ -217,7 +218,7 @@ async def test_confirm_action_only_inside_ticketed_dispatch(tmp_path):
         for k, turn in enumerate(turns)
     ] + [make_response(text="done")]
     budgets, state = Budgets(tokens=10**9), BudgetState()
-    ex = InProcessChangeExecutor(registry)
+    ex = InProcessChangeExecutor(registry, clock=clock)
     pipeline = Pipeline(
         required_interceptors(registry, budgets, state, ex), log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
@@ -229,7 +230,7 @@ async def test_confirm_action_only_inside_ticketed_dispatch(tmp_path):
                            budget_state=state)
     finally:
         log.close()
-    assert result.status == "halted"  # the stop is never verified here (Task 13a), so no "done" claim passes
+    assert result.status == "completed"  # SettleVerifyWrap verified the stop (Task 13a): the "done" claim passes
     events = log.events
     flow = [(n, a, before) for n, a, before in server_calls if n in ("confirm_action", "cancel_action",
                                                                       "pending_actions")]

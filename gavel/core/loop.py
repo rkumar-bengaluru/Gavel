@@ -203,6 +203,8 @@ async def _run(
                         "purpose": "model_call",
                         "transport_outcome": r.transport_outcome,
                         **({"transport": r.transport} if r.transport is not None else {}),
+                        **({"verification": r.verification} if r.verification is not None else {}),  # 6.9
+                        **({"response": r.response} if r.response is not None else {}),  # 6.7 (C17)
                     },
                     actor=r.actor,
                     step_id=step_id,
