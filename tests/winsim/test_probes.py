@@ -52,7 +52,7 @@ async def test_probe_config_and_dependents():
     assert c["start_name"] == "LocalSystem" and c["path_name"] is None and c["depends_on"] == deps
     assert isinstance(c["start_mode"], str) and isinstance(c["delayed_auto"], bool)
     assert [d["name"] for d in json.loads(dep)] == dependents
-    assert all(d["status"] == "Running" or isinstance(d["status"], str) for d in json.loads(dep))
+    assert [d["status"] for d in json.loads(dep)] == [sc.state.get(n).status for n in dependents]
 
 
 async def test_probe_recovery_and_triggers():
@@ -150,3 +150,15 @@ def test_sim_tools_hidden_from_model():
     assert not any(n.startswith("sim_") for n in reg.visible())
     assert {k[1] for k in reg.harness_reads("shutdown")} == {"sim_state_dump"}
     assert {k[1] for k in reg.harness_reads("probe")} == set(PROBES)
+
+
+async def test_probe_config_depends_on_is_canonical_case(tmp_path):
+    p = tmp_path / "s.yaml"
+    p.write_text(
+        "services:\n  - name: RpcSs\n    display_name: R\n  - name: A\n    display_name: A\n    depends_on: [rpcss]\n",
+        encoding="utf-8",
+    )
+    _, _, server = _make(p)
+    async with _connect(server) as s:
+        text, _ = await _call(s, "sim_probe_svc_config", {"name": "a"})
+    assert json.loads(text)["depends_on"] == ["RpcSs"]

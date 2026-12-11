@@ -166,7 +166,7 @@ def test_replay_edited_harness_text_differs(recorded, tmp_path):
         replay_exact(run_dir, tmp_path / "replay")
     events, _ = read_events(tmp_path / "replay" / "events.jsonl")
     halt = [e for e in events if e.kind == kinds.DECISION_MADE and e.payload.get("verdict") not in ("Abstain", "Allow")]
-    assert halt and "wam_confirmation_off" in str(halt[0].payload), [(e.kind, e.payload) for e in events]
+    assert halt and halt[0].payload.get("reason") == "wam_confirmation_off", [(e.kind, e.payload) for e in events]
 
 
 def test_replay_refuses_unknown_server_impl(recorded, tmp_path):

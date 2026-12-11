@@ -445,7 +445,7 @@ class _WinSim:
                 "start_name": "LocalSystem",
                 "path_name": None,
                 # What services_start's scope, effects and inverse expand (B7). fidelity: M4 probe reads (Get-Service X).ServicesDependedOn
-                "depends_on": list(s.depends_on),
+                "depends_on": [self.state.get(d).name for d in s.depends_on],  # canonical case, as the loader matches
             },
         )
 
