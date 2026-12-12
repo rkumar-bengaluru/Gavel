@@ -39,9 +39,8 @@ def gavel_notes(events: Sequence[Event]) -> dict[str | None, list[str]]:
         if v is None or v.get("outcome") != "verified":
             continue
         lines = []
-        if p.get("is_error"):
-            effects = "; ".join(f"{x['resource']} {x['field']} = {_equals(x.get('equals'))}"
-                                for x in v.get("effects", []))
+        if p.get("is_error") and v.get("effects"):  # no logged effect: nothing to say took effect
+            effects = "; ".join(f"{x['resource']} {x['field']} = {_equals(x.get('equals'))}" for x in v["effects"])
             lines.append(LATE.format(tool=p["name"], call_id=p["call_id"], effects=effects))
         if changed := v.get("also_changed"):
             items = "; ".join(f"{x['resource']} {x['field']} {x['from']} -> {x['to']}" for x in changed)

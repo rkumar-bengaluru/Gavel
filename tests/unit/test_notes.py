@@ -101,7 +101,8 @@ def _case(case):
         "rollback_verified": _events(
             verification(step="step-1", call="call_0", also_changed=DEPENDENTS, rollback=True), errored),
         "wrap_failed_after_verify": _events(
-            v, tool_result(step="step-1", call="call_0", is_error=True, verification=None)),
+            # what _ran_unknown writes for a write that raised after its verification (batch.py)
+            v, tool_result(step="step-1", call="call_0", is_error=True, verification="unknown")),
     }[case]
 
 
@@ -125,3 +126,13 @@ def test_a_verification_in_another_step_is_not_this_calls():
                  tool_result(step="step-1", call="call_0", verification=None),
                  tool_result(step="step-2", call="call_0", is_error=True))
     assert gavel_notes(ev) == {}
+
+
+def test_no_late_note_without_effects():
+    # a verified call with no logged effects has nothing to say took effect: no "took effect: ." line
+    ev = _events(verification(step="step-1", call="call_0", effects=[]),
+                 tool_result(step="step-1", call="call_0", is_error=True))
+    assert gavel_notes(ev) == {}
+    ev = _events(verification(step="step-1", call="call_0", effects=[], also_changed=DEPENDENTS),
+                 tool_result(step="step-1", call="call_0", is_error=True))
+    assert gavel_notes(ev) == {"step-1": [ALSO]}

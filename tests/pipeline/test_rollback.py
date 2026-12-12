@@ -311,6 +311,9 @@ async def test_receipt_rendered_as_new_user_turn_after_tool_result(tmp_path):
     assert msgs[6].text == json.dumps(emitted.payload["receipt"], ensure_ascii=False)
     # the third request the model saw ends with the receipt turn
     assert [m.role for m in r.pipeline.adapter.requests[2].messages][-2:] == ["tool", "user"]
+    # and the model really got the also-changed note during the run: the second request ends with it
+    sent = r.pipeline.adapter.requests[1].messages
+    assert [m.role for m in sent][-2:] == ["tool", "user"] and sent[-1].text == msgs[3].text
 
 
 async def test_receipt_wording_state_oriented(tmp_path):
