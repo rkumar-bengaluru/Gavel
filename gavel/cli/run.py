@@ -206,6 +206,8 @@ def cmd_replay_exact(run_dir: str) -> int:
         print(f"warning: {escape_text(report.warning)}")
     for note in report.notes:
         print(f"note: {escape_text(note)}")
+    if report.served_timeouts > 0:
+        print(f"note: {report.served_timeouts} recorded gate timeouts served, not re-evaluated")
     if report.equal:
         print(f"fidelity: equal ({report.events} events)")
         return 0

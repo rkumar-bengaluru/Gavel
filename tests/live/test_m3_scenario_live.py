@@ -41,15 +41,19 @@ pytestmark = pytest.mark.live
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE_NAME = os.environ.get("GAVEL_LIVE_PROFILE", "qwen3-8b")
-PROFILE = load_profile(PROFILE_NAME)
-SEEDS = (7, 8, 9) if PROFILE.provider == "ollama" else (7,)
 ATTEMPTS_LOG = ROOT / "runs" / "m3c_live_attempts.jsonl"
 
 
+@pytest.fixture(scope="module")
+def profile():
+    """Loaded when a live test runs, so a wrong GAVEL_LIVE_PROFILE cannot break collection under -m "not live"."""
+    return load_profile(PROFILE_NAME)
+
+
 @pytest.fixture(scope="module", autouse=True)
-def profile_is_available() -> None:
+def profile_is_available(profile) -> None:
     """Skip (never fall back to another profile) unless the chosen profile is usable and allowed."""
-    if PROFILE.provider != "ollama":
+    if profile.provider != "ollama":
         if os.environ.get("GAVEL_LIVE_BILLED") != "1":
             pytest.skip(f"{PROFILE_NAME} is billed: set GAVEL_LIVE_BILLED=1 to run it")
         load_env_file(ROOT / ".env")
@@ -61,8 +65,8 @@ def profile_is_available() -> None:
             models = {m.get("name") for m in json.load(resp).get("models", [])}
     except OSError as exc:
         pytest.skip(f"Ollama is not reachable on localhost:11434: {exc}")
-    if PROFILE.model not in models:
-        pytest.skip(f"Ollama does not serve {PROFILE.model}")
+    if profile.model not in models:
+        pytest.skip(f"Ollama does not serve {profile.model}")
 
 
 @pytest.fixture(scope="module")
@@ -95,11 +99,12 @@ def _summary(run_dir: Path, fault: str, seed: int, hit: bool) -> dict:
 
 
 @pytest.mark.parametrize("fault", FAULTS)
-def test_scenario_live(fault, policy_dir):
+def test_scenario_live(fault, policy_dir, profile):
+    seeds = (7, 8, 9) if profile.provider == "ollama" else (7,)
     attempts = []
-    for seed in SEEDS:
+    for seed in seeds:
         run_dir = run_scenario(
-            ROOT, fault, adapter=make_adapter(PROFILE), approvals=human(), inproc=False,
+            ROOT, fault, adapter=make_adapter(profile), approvals=human(), inproc=False,
             seed=seed, call_timeout_s=10, profile_name=PROFILE_NAME,
         )
         replayed, verified = cmd_replay_exact(str(run_dir)), cmd_verify(str(run_dir))
@@ -120,4 +125,4 @@ def test_scenario_live(fault, policy_dir):
         if hit:
             assert judged == {"gavel_side": "pass", "goal": "pass"}, f"{run_dir.name}: {judged}"
             return
-    pytest.fail(f"{fault}: the model never made the faulted call in seeds {SEEDS}: {attempts}")
+    pytest.fail(f"{fault}: the model never made the faulted call in seeds {seeds}: {attempts}")

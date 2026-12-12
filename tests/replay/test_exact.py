@@ -822,3 +822,26 @@ def test_harness_origin_without_transport_record_diverges(tmp_path, monkeypatch)
     with pytest.raises(ReplayDivergence) as exc:
         replay_exact(tmp_path / "RUN1", tmp_path / "out")
     assert f"seq {seq}" in str(exc.value.expected)
+
+
+def test_cli_exact_notes_served_gate_timeouts(tmp_path, capsys, monkeypatch):
+    from gavel.cli.run import cmd_replay_exact
+    from gavel.replay.exact import FidelityReport
+
+    monkeypatch.setattr("gavel.replay.exact.replay_exact",
+                        lambda *a, **k: FidelityReport(True, None, 5, served_timeouts=2))
+    assert cmd_replay_exact(str(tmp_path / "RUN1")) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "note: 2 recorded gate timeouts served, not re-evaluated", "fidelity: equal (5 events)"]
+    monkeypatch.setattr("gavel.replay.exact.replay_exact", lambda *a, **k: FidelityReport(True, None, 5))
+    assert cmd_replay_exact(str(tmp_path / "RUN1")) == 0
+    assert capsys.readouterr().out == "fidelity: equal (5 events)\n"
+
+
+def test_render_policy_refusal_beats_budget_wall(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M3c); re-record the run\n"

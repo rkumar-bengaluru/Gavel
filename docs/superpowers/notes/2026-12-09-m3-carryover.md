@@ -113,3 +113,5 @@ Carried from the M3b final whole-branch review (`.superpowers/sdd/2026-12-10-gav
 - **Package cycle `gavel.change` <-> `gavel.intercept`.** Add an import-linter contract when the Broker executor lands. **[M8]**
 - **Missing `config.toy` defaults to toy-on.** Affects only branch-local recordings. **Won't fix**
 - **Live checker limits.** It cannot judge a run in which the model re-issues the faulted call, and `verdicts()` lumps checker exceptions together with Gavel faults. **[Live checker]**
+- **The C10 port marker is inferred, not recorded.** It is read from a `no_approval_port@1` decision, so a port-less run with no escalation replays with a port, and a new escalation in cut-point shows Escalate where live would show Deny (no_approval_port). Fix: add a fingerprint field for port presence. **[M4]**
+- **Exit codes differ between replay modes.** Exact replay exits 1 on a refusal, while cut-point exits 2. Align them. **[M4]**

@@ -39,6 +39,7 @@ class FidelityReport:
     events: int
     warning: str | None = None  # set when the source log was truncated and only its valid prefix replayed
     notes: tuple[str, ...] = ()  # environment differences between the recording and this replay
+    served_timeouts: int = 0  # recorded gate timeouts served as replay boundaries, not re-evaluated (plan C9)
 
 
 def compare_events(recorded: Sequence[Event], replayed: Sequence[Event]) -> FidelityReport:
@@ -85,4 +86,5 @@ def replay_exact(
         raise replayed.divergence
     now = first_event(replayed.events, kinds.RUN_STARTED).payload["fingerprint"]["environment"]
     notes = _environment_notes(src.fingerprint.get("environment"), now)
-    return dataclasses.replace(compare_events(src.recorded, replayed.events), warning=src.warning, notes=notes)
+    return dataclasses.replace(compare_events(src.recorded, replayed.events), warning=src.warning, notes=notes,
+                               served_timeouts=replayed.served_timeouts)

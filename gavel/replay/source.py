@@ -207,13 +207,13 @@ def prepare(run_dir: Path) -> Source:
         for e in recorded
     ):  # D9: the transport serves a substituted result by its call_id
         raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
-    fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
-    if fin.get("reason") == "budget:wall":
-        raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     config = _field(fp, "config", "the fingerprint", dict)
     if config.get("render_policy") != RENDER_POLICY:  # plan C5: v2 logs more facts and renders notes
         raise ReplayRefused(
             f"recorded with render policy {config.get('render_policy')} (before M3c); re-record the run")
+    fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
+    if fin.get("reason") == "budget:wall":
+        raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     profile_name = _field(config, "profile_name", "the fingerprint")
     try:
         profile = load_profile(profile_name)

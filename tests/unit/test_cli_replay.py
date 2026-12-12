@@ -154,3 +154,24 @@ def test_policies_required_with_cut_point(tmp_path):
     with pytest.raises(SystemExit) as e:
         main(["replay", "--cut-point", "policy", str(tmp_path)])
     assert e.value.code == 2
+
+
+def test_derived_and_non_run_entries_are_skipped_without_affecting_exit(fake, tmp_path, capsys):
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "ok.replay-01ABC").mkdir()
+    (tmp_path / "ok.cutpoint-01ABC").mkdir()
+    (tmp_path / "ok.jsonl").write_text("x", encoding="utf-8")
+    fake["ok"] = _report("ok")
+    names = ["ok", "ok.replay-01ABC", "ok.cutpoint-01ABC", "ok.jsonl"]
+    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), *[str(tmp_path / n) for n in names]]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "run ok: no divergence (3 calls)",
+        "run ok.replay-01ABC: skipped: derived replay output",
+        "run ok.cutpoint-01ABC: skipped: derived replay output",
+        "run ok.jsonl: skipped: not a run folder",
+    ]
+
+
+def test_skip_line_escapes_name(fake, tmp_path, capsys):
+    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), str(tmp_path / "a\x1bb")]) == 0
+    assert capsys.readouterr().out == r"run a\x1bb: skipped: not a run folder" + "\n"

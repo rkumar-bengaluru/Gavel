@@ -1,6 +1,7 @@
 """The injectable policy bundle (M3c Task 4): replacement lists and manifest overlays, validated at load."""
 
 import re
+from pathlib import Path
 
 import pytest
 import yaml
@@ -47,6 +48,10 @@ def _bad(tmp_path, bad):
     ok = {"critical_services": ["lsass"]}
     if bad == "empty_dir":
         root.mkdir()
+    elif bad == "empty_manifests":
+        (root / "manifests").mkdir(parents=True)
+    elif bad == "empty_manifest_dir":
+        (root / "manifests" / "x").mkdir(parents=True)
     elif bad == "malformed_lists":
         _write(root / "lists.yaml", "critical_services: lsass\n")
     elif bad == "unknown_tool_overlay":
@@ -76,6 +81,8 @@ def _bad(tmp_path, bad):
 def _expected_path(bad):
     return {
         "empty_dir": "no lists.yaml and no manifests/",
+        "empty_manifests": "no lists.yaml and no overlay",
+        "empty_manifest_dir": re.escape(str(Path("manifests") / "x")),
         "malformed_lists": re.escape("lists.yaml"),
         "unknown_tool_overlay": "no_such_tool.yaml",
         "stray_file": "notes.txt",
@@ -103,7 +110,7 @@ def test_overlay_replaces_shipped_manifest(tmp_path):
     assert local_registry().manifest(KEY).risk == "read"
 
 
-@pytest.mark.parametrize("bad", ["empty_dir", "malformed_lists", "unknown_tool_overlay", "stray_file",
+@pytest.mark.parametrize("bad", ["empty_dir", "empty_manifests", "empty_manifest_dir", "malformed_lists", "unknown_tool_overlay", "stray_file",
                                  "invalid_manifest", "stray_in_manifests", "lists_missing_referenced_list",
                                  "non_utf8_lists", "non_utf8_overlay", "overlay_dangling_deny"])
 def test_bad_policy_dir_refused_naming_path(tmp_path, bad):

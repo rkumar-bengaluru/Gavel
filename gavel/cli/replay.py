@@ -33,6 +33,15 @@ def _line(report: CutPointReport) -> str:
     return text
 
 
+def _skip_reason(src: Path) -> str | None:
+    """A `runs/*` glob also matches replay output dirs and stray files; those are skipped, not refused."""
+    if not src.is_dir():
+        return "not a run folder"
+    if ".replay-" in src.name or ".cutpoint-" in src.name:
+        return "derived replay output"
+    return None
+
+
 def cmd_replay_cut_point(run_dirs: Sequence[str], policies: str) -> int:
     from gavel.policies import PolicyError
     from gavel.replay.cut_point import replay_cut_point
@@ -47,6 +56,10 @@ def cmd_replay_cut_point(run_dirs: Sequence[str], policies: str) -> int:
     refused = diverged = False
     for run_dir in run_dirs:
         src = Path(run_dir).resolve()
+        skip = _skip_reason(src)
+        if skip:
+            print(f"run {escape_text(src.name)}: skipped: {skip}")
+            continue
         replay_id = new_ulid()
         out_dir = src.parent / f"{src.name}.cutpoint-{replay_id}"
         try:

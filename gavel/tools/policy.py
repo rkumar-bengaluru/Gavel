@@ -31,6 +31,8 @@ def _refuse_strays(root: Path) -> None:
     for d in sorted(mroot.iterdir()):
         if not d.is_dir():
             raise PolicyError(f"{d}: manifests/ holds only <server-dir>/<tool>.yaml")
+        if not any(d.iterdir()):
+            raise PolicyError(f"{d}: empty manifests/<dir>/ (an overlay dir holds <tool>.yaml files)")
         for f in sorted(d.iterdir()):
             if not (f.is_file() and f.suffix == ".yaml"):
                 raise PolicyError(f"{f}: manifests/<dir>/ holds only <tool>.yaml files")
@@ -61,6 +63,8 @@ def load_policy_bundle(path: Path) -> PolicyBundle:
     for key in sorted(overlays):
         if key not in shipped:
             raise PolicyError(f"{_overlay_path(root, key)}: overlay {key[0]}/{key[1]} is not in the shipped bundle")
+    if not lists_path.exists() and not overlays:
+        raise PolicyError(f"{root}: policy dir has no lists.yaml and no overlay manifests")
     bundle = PolicyBundle(lists, overlays)
     validate_policy_refs(
         local_registry(policy=bundle),
