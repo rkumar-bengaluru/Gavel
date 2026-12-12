@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from gavel.change.facts import also_changed
 from gavel.change.types import ProbeError
 from gavel.core import kinds
 from gavel.intercept.contract import Finding
@@ -137,10 +138,13 @@ class _Settle:
         return kind, diff, t
 
     async def finish(self, outcome: str, certainty: str, diff: list[dict], snap: SnapshotRef | None) -> Finding:
+        changed = also_changed(self.effects, snap.scope if snap else {}, self.effects[0][0])             if outcome == "verified" and self.effects else []
         await self.append(kinds.VERIFICATION_COMPLETED, {
             "call_id": self.call.id, "outcome": outcome, "certainty": certainty, "attempts": self.attempts,
             "diff": diff, "elapsed_s": self.last_t - self.t0, "clock_reads": self._taken(),
             "stability": self.stability.to_json(),  # also when the window is zero and no stability poll ran
+            "effects": [{"resource": r, "field": e.field, "equals": e.equals} for r, e in self.effects],
+            "also_changed": changed,
         })
         expected = {f"{r}.{e.field}": e.equals if e.equals is not None else "absent" for r, e in self.effects}
         return Finding(
