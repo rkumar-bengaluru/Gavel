@@ -486,7 +486,8 @@ class _WinSim:
         )
 
     async def probe_dependents(self, args: dict[str, Any]) -> CallToolResult:
-        # fidelity: unconfirmed (M4 traces): .NET DependentServices may be transitive; this is the direct dependents
+        # fidelity: differs from the real probe: .NET DependentServices (EnumDependentServices) is transitive,
+        # direct and indirect dependents; this is the direct dependents only
         return await self._probe(
             args, lambda s: [{"name": d, "status": self.state.read_status(d)} for d in s.dependents]
         )

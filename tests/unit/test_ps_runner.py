@@ -15,13 +15,23 @@ import rfc8785
 from gavel.windows import ps
 from gavel.windows.ps import PRELUDE, encoded_command, run, scripts_sha256
 
+SHIPPED = Path(ps.__file__).parent / "scripts"
+DEFAULT_ROOT = ps.SCRIPTS_ROOT  # read at import, before the autouse fixture below replaces it
+FIXTURES = Path(__file__).resolve().parents[1] / "windows_host" / "scripts"  # echo.ps1 lives here (Task 2)
+
+
+@pytest.fixture(autouse=True)
+def _fixture_scripts(monkeypatch):
+    """The runner's own tests use the test fixture scripts (echo) as their default root."""
+    monkeypatch.setattr(ps, "SCRIPTS_ROOT", FIXTURES)
+
 
 def _decode(encoded: str) -> str:
     return base64.b64decode(encoded).decode("utf-16-le")
 
 
 def _shipped_ids() -> list[str]:
-    return sorted(p.stem for p in (Path(ps.__file__).parent / "scripts").glob("*.ps1"))
+    return sorted(p.stem for p in SHIPPED.glob("*.ps1"))
 
 
 class FakePopen:
@@ -241,8 +251,19 @@ def test_scripts_root_is_honoured(tmp_path):
 
 def test_every_shipped_script_fits_the_command_line():
     ids = _shipped_ids()
-    assert "echo" in ids
-    assert all(len(encoded_command(s, {})) < 32000 for s in ids)
+    assert ids and "echo" not in ids  # the fixture is test-only, so scripts_sha256 covers only the probes
+    assert all(len(encoded_command(s, {"a": "x" * 300}, scripts_root=SHIPPED)) < 32000 for s in ids)
+
+
+def test_params_are_decoded_without_date_coercion():
+    """PowerShell 6+ ConvertFrom-Json alters ISO 8601 and /Date()/ strings unless -DateKind String; a shell
+    without that parameter is refused, and 5.1 keeps the plain decode (Task 2 fix round 1)."""
+    script = _decode(encoded_command("echo", {"x": 1}))
+    assert "if ($PSVersionTable.PSVersion.Major -ge 6) {" in script
+    assert "(Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')" in script
+    assert "ConvertFrom-Json -InputObject $GavelJson -DateKind String" in script
+    assert "} else { $GavelParams = ConvertFrom-Json -InputObject $GavelJson }" in script
+    assert script.index("-DateKind String") < script.index("$Error.Clear()") < script.index("} catch {")
 
 
 def test_scripts_sha256_matches_jcs_definition(tmp_path):
@@ -255,8 +276,10 @@ def test_scripts_sha256_matches_jcs_definition(tmp_path):
     assert scripts_sha256(tmp_path) != hashlib.sha256(rfc8785.dumps(pairs)).hexdigest()
 
 
-def test_scripts_sha256_default_is_the_shipped_dir():
-    assert scripts_sha256() == scripts_sha256(Path(ps.__file__).parent / "scripts")
+def test_scripts_sha256_default_is_the_shipped_dir(monkeypatch):
+    assert DEFAULT_ROOT.resolve() == SHIPPED.resolve()
+    monkeypatch.setattr(ps, "SCRIPTS_ROOT", DEFAULT_ROOT)
+    assert scripts_sha256() == scripts_sha256(SHIPPED)
 
 
 def test_result_is_frozen():

@@ -15,12 +15,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from gavel.verify.normalise import START_TYPE_NAMES, STATUS_NAMES, TASK_STATE_NAMES
+from gavel.verify.normalise import START_TYPE_NAMES, STATUS_NAMES, TASK_STATE_NAMES, status_name
 from gavel.windows.ps import Shell, run
 
 NAME = r"^[A-Za-z0-9_.\-]{1,256}$"
-PATH = r'^\\([^\\/:*?"<>|]+\\)*$'
-TASK = r'^[^\\/:*?"<>|]{1,238}$'
+# No [ or ] in a task path or name: the ScheduledTasks cmdlets read them as wildcards (fix round 1).
+PATH = r'^\\([^\\/:*?"<>|\[\]]+\\)*$'
+TASK = r'^[^\\/:*?"<>|\[\]]{1,238}$'
 TARGET = r"^(pid:[0-9]{1,10}|name:[A-Za-z0-9_.\-]{1,128})$"
 PID = r"^[0-9]{1,10}$"
 TIME = r"^[0-9T:.\-+Z]{10,40}$"
@@ -45,7 +46,8 @@ class ProbeSpec:
     script: str
     args: Mapping[str, str]  # argument -> pattern, matched with re.fullmatch(..., re.ASCII)
     one: bool  # the script's array must hold exactly one element, which is returned unwrapped
-    shape: Callable[[Any], bool]
+    shape: Callable[[Any], bool]  # checked on the finished value
+    finish: Callable[[Any], Any] | None = None  # the script's raw value -> the probe's value; ValueError = bad_shape
 
 
 def _int(v: Any) -> bool:
@@ -82,6 +84,41 @@ def _bool(v: Any) -> bool:
 
 
 _status = _record(name=_str, status=lambda s: s in STATUS_NAMES)
+_scm_raw = _record(service=_str, events=_list_of(_record(id=_int, time=_utc, data=_str)))
+
+
+def _scm_binary(event_id: int, data: str) -> tuple[str, str | None]:
+    """An SCM event's binary data -> (service key name, status name or None). The data is UTF-16LE text ending
+    in NUL: the key name for 7031/7034 (checked on this laptop), `ServiceName/N` with N the status code for 7036
+    (documented; unverified on the dev box, verify in the M4b VM). Anything else is a ValueError."""
+    text = bytes.fromhex(data).decode("utf-16-le")
+    if not text.endswith("\0") or "\0" in text[:-1]:
+        raise ValueError("SCM binary data is not one NUL-terminated string")
+    text = text[:-1]
+    if event_id != 7036:
+        if "/" in text or text == "":
+            raise ValueError(f"SCM event {event_id} binary data is not a service key name")
+        return text, None
+    name, slash, code = text.rpartition("/")
+    if not slash or not name or not code.isdigit() or not code.isascii():
+        raise ValueError("SCM event 7036 binary data is not ServiceName/N")
+    return name, status_name(int(code))
+
+
+def scm_events(raw: Any) -> list[dict]:
+    """svc_events_since's script value -> its events for the service, matched case-insensitively on the key
+    name in each event's binary data (never on localised text)."""
+    if not _scm_raw(raw):
+        raise ValueError("svc_events_since script value does not have its shape")
+    want = raw["service"].casefold()
+    out = []
+    for e in raw["events"]:
+        name, state = _scm_binary(e["id"], e["data"])
+        if name.casefold() == want:
+            out.append({"id": e["id"], "time": e["time"], "state": state})
+    return out
+
+
 _svc = {"name": NAME}
 _task = {"path": PATH, "task": TASK}
 
@@ -89,10 +126,11 @@ PROBES: Mapping[str, ProbeSpec] = MappingProxyType({
     "svc_state": ProbeSpec("svc_state", _svc, True, _status),
     "svc_config": ProbeSpec("svc_config", _svc, True, _record(
         name=_str, start_mode=lambda s: s in START_TYPE_NAMES, delayed_auto=_bool, start_name=_opt_str,
-        path_name=_opt_str, depends_on=_list_of(_str))),
+        path_name=_str, depends_on=_list_of(_str))),
     "svc_dependents": ProbeSpec("svc_dependents", _svc, False, _list_of(_status)),
-    "svc_events_since": ProbeSpec("svc_events_since", {"name": NAME, "t0": TIME, "ids": IDS}, False,
-                                  _list_of(_record(id=_int, time=_utc, state=_opt_str))),
+    "svc_events_since": ProbeSpec("svc_events_since", {"name": NAME, "t0": TIME, "ids": IDS}, True,
+                                  _list_of(_record(id=_int, time=_utc, state=lambda s: s is None or s in STATUS_NAMES)),
+                                  finish=scm_events),
     "svc_recovery": ProbeSpec("svc_recovery", _svc, True, _record(
         actions=_list_of(_record(type=lambda t: t in RECOVERY_TYPES, delay_ms=lambda d: _int(d) and d >= 0)),
         reset_s=lambda r: _int(r) and r >= 0, non_crash_failures=_bool)),
@@ -139,6 +177,11 @@ def run_probe(
         if not isinstance(value, list) or len(value) != 1:
             raise WindowsProbeError(name, "bad_shape", f"expected one element, got {_count(value)}")
         value = value[0]
+    if spec.finish is not None:
+        try:
+            value = spec.finish(value)
+        except ValueError as exc:  # UnicodeDecodeError included
+            raise WindowsProbeError(name, "bad_shape", str(exc)) from None
     if not spec.shape(value):
         raise WindowsProbeError(name, "bad_shape", "result does not have the probe's shape")
     return value

@@ -3,6 +3,7 @@ started and stopped is the non-ASCII test's own child (C15(b))."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -70,18 +71,54 @@ def test_dependents_never_silently_empty(shell):
         assert dependents  # elevated readers see RpcSs's many dependents
 
 
-def test_events_since_matches_display_name(shell):
+def test_events_since_matches_the_key_name_in_binary_data(shell):
+    """The newest service event that carries binary data, found by display name in a test script; the probe
+    must find it by the key name decoded from the binary data (no localised text), within both time bounds."""
     events = _read("latest_scm_event", shell)
     if not events:
-        pytest.skip("no Service Control Manager 7040 event in the System log")
+        pytest.skip("no Service Control Manager 7000/7023/7024/7031/7034 event for an installed service")
     (latest,) = events
     at = _iso(latest["time"])
+    ids = str(latest["id"])
     t0 = (at - timedelta(seconds=1)).isoformat()
-    got = run_probe("svc_events_since", {"name": latest["service"], "t0": t0, "ids": "7040"}, **shell)
-    assert got and got[-1]["time"] == latest["time"]
-    assert all(e["id"] == 7040 and e["state"] is None and _iso(e["time"]) >= at - timedelta(seconds=1) for e in got)
+    got = run_probe("svc_events_since", {"name": latest["service"], "t0": t0, "ids": ids}, **shell)
+    assert got and got[-1] == {"id": latest["id"], "time": latest["time"], "state": None}
+    assert all(_iso(e["time"]) >= at - timedelta(seconds=1) for e in got)
     after = (at + timedelta(milliseconds=1)).isoformat()  # UTC with an offset, the other accepted form
-    assert run_probe("svc_events_since", {"name": latest["service"], "t0": after, "ids": "7040"}, **shell) == []
+    assert run_probe("svc_events_since", {"name": latest["service"], "t0": after, "ids": ids}, **shell) == []
+
+
+def test_events_since_before_the_log_starts_fails(shell):
+    """A t0 older than the System log's oldest record cannot be answered: [] would claim no events."""
+    with pytest.raises(WindowsProbeError) as e:
+        run_probe("svc_events_since", {"name": "EventLog", "t0": "2000-01-01T00:00:00Z", "ids": "7031"}, **shell)
+    assert e.value.fault == "script_error"
+
+
+def test_lsm_config_comes_from_the_registry(shell):
+    """Win32_Service gives a standard user null PathName and StartName for LSM; the registry has both."""
+    config = run_probe("svc_config", {"name": "LSM"}, **shell)
+    assert config["path_name"].lower().startswith("%systemroot%\\system32\\svchost.exe")
+    assert config["start_name"] == "LocalSystem"
+
+
+def test_never_run_task_has_no_last_run(shell):
+    tasks = _read("never_run_task", shell)
+    if not tasks:
+        pytest.skip("no never-run task (last result 267011) on this machine")
+    (task,) = tasks
+    info = run_probe("task_info", {"path": task["path"], "task": task["task"]}, **shell)
+    assert info["last_result"] == 267011 and info["last_run"] is None
+
+
+def test_task_hidden_from_this_user_reads_as_missing(shell):
+    """Task Scheduler answers 0x80070003 for a folder a standard user may not read (UpdateOrchestrator exists:
+    its directory is listed under System32/Tasks), so task_exists is False there. Documented limit."""
+    folder = Path(os.environ["SystemRoot"]) / "System32" / "Tasks" / "Microsoft" / "Windows" / "UpdateOrchestrator"
+    if not (folder / "Schedule Scan").exists():
+        pytest.skip("no UpdateOrchestrator Schedule Scan task here")
+    args = {"path": "\\Microsoft\\Windows\\UpdateOrchestrator\\", "task": "Schedule Scan"}
+    assert run_probe("task_exists", args, **shell) is False
 
 
 @pytest.mark.parametrize("probe", ["svc_state", "svc_config", "svc_recovery", "svc_dependents", "svc_triggers"])
@@ -120,15 +157,17 @@ def test_proc_probes_on_system_and_missing(shell):
 
 
 def test_non_ascii_child_process(shell, tmp_path):
-    """C15(b), probe half: the test's own child, started from a non-ASCII cwd with a non-ASCII argument."""
+    """C15(b), probe half: the test's own child, started from a non-ASCII cwd with a non-ASCII argument. The
+    command line must come back exactly; proc_snapshot has no cwd field, so the cwd half is not asserted."""
     cwd = tmp_path / "gavel-ünï-✓"
     cwd.mkdir()
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", NON_ASCII_ARG], cwd=cwd,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    argv = [sys.executable, "-c", "import time; time.sleep(60)", NON_ASCII_ARG]
+    child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.5)
         (p,) = run_probe("proc_snapshot", {"target": f"pid:{child.pid}"}, **shell)
-        assert NON_ASCII_ARG in p["cmdline"] and p["pid"] == child.pid
+        assert p["cmdline"] == subprocess.list2cmdline(argv) and p["pid"] == child.pid
         assert p["owner"] and p["path"] and p["start_time"].endswith("Z")
         assert run_probe("proc_alive", {"pid": str(child.pid), "start_time": p["start_time"]}, **shell) is True
         earlier = (_iso(p["start_time"]) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")

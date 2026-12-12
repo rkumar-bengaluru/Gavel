@@ -1,7 +1,7 @@
 """The PowerShell runner (design 6.4, M4a C6): fixed scripts, JSON params, structured faults, tree kill.
 
 Parameters are JCS JSON, base64-encoded into a single-quoted literal that the prelude decodes, so nothing a
-caller passes is ever interpolated into PowerShell. Output is always a JSON array on stdout; an error is one
+caller passes is ever interpolated into PowerShell; strings arrive unaltered (no date coercion) on 5.1 and 7.5+. Output is always a JSON array on stdout; an error is one
 `{"gavel_error": {...}}` line on stderr, classified by exception type and FullyQualifiedErrorId, never by
 localised text. Imports nothing from gavel.core (contract 3): it hashes with rfc8785 and hashlib directly.
 """
@@ -37,9 +37,16 @@ MAX_COMMAND_LINE = 32767  # Windows' CreateProcess limit, terminating NUL includ
 # The decode and the $Error check sit inside the try, so a decode failure and a non-terminating error (from a
 # function that ignores the caller's $ErrorActionPreference) each become a gavel_error line, never a success.
 # A script that means to tolerate an error must use -ErrorAction Ignore, which does not record it in $Error.
+# PowerShell 6+ ConvertFrom-Json turns ISO 8601 and /Date()/ strings into DateTime, so params are decoded with
+# -DateKind String there (7.5+); a 6.x-7.4 shell without it is refused rather than handed altered strings.
 _TEMPLATE = """{prelude}
 try {{
-$GavelParams = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{blob}')) | ConvertFrom-Json
+$GavelJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{blob}'))
+if ($PSVersionTable.PSVersion.Major -ge 6) {{
+if (-not (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {{
+  throw 'ConvertFrom-Json has no -DateKind: PowerShell 7.5 or later is required' }}
+$GavelParams = ConvertFrom-Json -InputObject $GavelJson -DateKind String
+}} else {{ $GavelParams = ConvertFrom-Json -InputObject $GavelJson }}
 $Error.Clear()
 $GavelOut = ConvertTo-Json -InputObject @(& {{
 {body}

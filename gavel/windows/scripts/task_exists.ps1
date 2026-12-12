@@ -1,10 +1,19 @@
-# Probe task_exists (design 5.3): whether exactly this task exists at exactly this path. Only the
-# ScheduledTasks "not found" fault means false; any other fault fails.
+# Probe task_exists (design 5.3): whether exactly this task exists at exactly this path, through Schedule.Service
+# COM GetFolder(path).GetTask(name) (no wildcards). Only 0x80070002 (file not found) and 0x80070003 (path not
+# found) mean false; any other HRESULT, access denied included, fails. Task Scheduler itself answers 0x80070003
+# for a folder this user may not read, so false means "no such task that this user can see".
+$folder = $GavelParams.path
+if ($folder -ne '\') { $folder = $folder.TrimEnd('\') }
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
 try {
-    $found = @(Get-ScheduledTask -TaskPath $GavelParams.path -TaskName $GavelParams.task -ErrorAction Stop)
+    $null = $scheduler.GetFolder($folder).GetTask($GavelParams.task)
+    $true
 } catch {
-    if ($_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*') { throw }
+    $ex = $_.Exception
+    if ($ex -is [Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) { $ex = $ex.InnerException }
+    $code = '{0:X8}' -f $ex.HResult
+    if ($code -ne '80070002' -and $code -ne '80070003') { throw }
     $Error.RemoveAt(0)
-    $found = @()
+    $false
 }
-@($found | Where-Object { $_.TaskPath -eq $GavelParams.path -and $_.TaskName -eq $GavelParams.task }).Count -eq 1

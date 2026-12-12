@@ -33,7 +33,7 @@ def _alive(pid: int) -> bool:
 
 
 def test_non_ascii_round_trip(shell):
-    r = run("echo", {"s": "Ünïcødé ✓ 服务 Ω"}, timeout_s=30, **shell)
+    r = run("echo", {"s": "Ünïcødé ✓ 服务 Ω"}, timeout_s=30, scripts_root=SCRIPTS, **shell)
     assert r.fault is None, r
     assert r.value == [{"s": "Ünïcødé ✓ 服务 Ω"}]
 
@@ -80,7 +80,7 @@ def test_non_terminating_error_is_a_fault(shell):
 
 def test_params_decode_failure_is_a_gavel_error(shell):
     """Keys differing only in case cannot be decoded by ConvertFrom-Json: the failure is a gavel_error line."""
-    r = run("echo", {"a": 1, "A": 2}, timeout_s=30, **shell)
+    r = run("echo", {"a": 1, "A": 2}, timeout_s=30, scripts_root=SCRIPTS, **shell)
     assert r.fault == "script_error" and r.value is None, r
     assert r.error is not None and r.error["type"] and r.error["id"], r
 
@@ -90,3 +90,12 @@ def test_single_object_and_empty_are_arrays(shell):
     assert one.fault is None and one.value == [{"a": 1}], one
     none = run("nothing", {}, timeout_s=30, scripts_root=SCRIPTS, **shell)
     assert none.fault is None and none.value == [], none
+
+
+def test_date_like_strings_round_trip(shell):
+    """PowerShell 7's ConvertFrom-Json would turn these into DateTime; the runner decodes with -DateKind String
+    (Task 2 fix round 1), and 5.1 never coerced them."""
+    params = {"iso": "2026-12-12T01:02:03.1234567Z", "ms": "/Date(0)/", "plain": "2026-12-12T01:02:03"}
+    r = run("echo", params, timeout_s=30, scripts_root=SCRIPTS, **shell)
+    assert r.fault is None, r
+    assert r.value == [params]

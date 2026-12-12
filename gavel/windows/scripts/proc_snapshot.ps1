@@ -7,7 +7,7 @@ if ($kind -eq 'pid' -and [long]$value -gt [uint32]::MaxValue) {
     $procs = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([long]$value)")
 } else {
     $procs = @(Get-CimInstance -ClassName Win32_Process | Where-Object {
-        $_.Name -eq $value -or [IO.Path]::GetFileNameWithoutExtension($_.Name) -eq $value })
+        $_.Name -eq $value -or $_.Name -eq ($value + '.exe') })  # -eq ignores case: X matches X.EXE, not X.com
 }
 $procs | Sort-Object ProcessId | ForEach-Object {
     $owner = $null

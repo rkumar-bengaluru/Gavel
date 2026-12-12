@@ -547,15 +547,15 @@ Probes are the independent read path, the analogue of STFR's `independent_get`. 
 | Probe | Returns | PowerShell basis (audit Q3) |
 |---|---|---|
 | `svc_state(name)` | `{name, status}` as a string | `(Get-Service X).Status.ToString()` |
-| `svc_config(name)` | `{start_mode, delayed_auto, start_name, path_name}` | `Get-CimInstance Win32_Service` (+ registry `Start`/`DelayedAutostart`) |
+| `svc_config(name)` | `{name, start_mode, delayed_auto, start_name, path_name, depends_on}` | `Get-Service` (`StartType`, `ServicesDependedOn`) + registry `ImagePath` (unexpanded), `ObjectName` and `DelayedAutostart`; not `Win32_Service`, which gives a standard user null path and account for some services (LSM, McmSvc, ...) (M4a) |
 | `svc_dependents(name)` | `[{name, status}]` | `(Get-Service X).get_DependentServices()`, called as a method: property access swallows the access-denied a standard user gets for some services (e.g. RpcSs) and reads as "no dependents" (M4a) |
-| `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0 | `Get-WinEvent @{LogName='System'; ProviderName='Service Control Manager'; Id=...; StartTime=t0}`, matched on the service's DisplayName (the events' first parameter) |
+| `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0: `[{id, time, state}]`, `state` the Status name from 7036, else null | `Get-WinEvent @{LogName='System'; ProviderName='Service Control Manager'; Id=...; StartTime=t0}`, matched case-insensitively on the service key name decoded from each event's binary data (UTF-16LE: the key name; `ServiceName/N` for 7036, N the status code), never on the localised display name or insertion strings; missing or undecodable binary data fails, and so does a t0 older than the log's oldest record (M4a; the 7036 layout is documented, verified in M4b) |
 | `svc_recovery(name)` | `{actions: [{type, delay_ms}], reset_s, non_crash_failures: bool}` | registry `HKLM:\SYSTEM\CurrentControlSet\Services\X`: the `FailureActions` REG_BINARY (`SERVICE_FAILURE_ACTIONS`: reset period in seconds, then `(type, delay_ms)` DWORD pairs; type 0–3 = `none`, `restart`, `reboot`, `run_command`) and `FailureActionsOnNonCrashFailures` (M4a C5: `sc.exe` text is localised) |
 | `svc_triggers(name)` | `[{type, action, subtype}]` (trigger-start / trigger-stop) | registry `...\Services\X\TriggerInfo\<n>` subkeys: `Type`, `Action` (1 = `start`, 2 = `stop`) and `GUID` (the subtype) (M4a C5) |
 | `task_running_instances(path, name)` | `[{instance_guid, current_action, engine_pid}]` | `Schedule.Service` COM `GetRunningTasks(1)` filtered by full path (confirmed on PS 5.1 and 7, M4a) |
-| `task_exists(path, name)` | bool | `Get-ScheduledTask -TaskName X -TaskPath P`; only the "not found" fault (`CmdletizationQuery_NotFound`) means false, any other fault fails (M4a) |
+| `task_exists(path, name)` | bool | `Schedule.Service` COM `GetFolder(P).GetTask(X)` (no wildcards; task paths and names exclude `[`/`]`); only HRESULT 0x80070002/0x80070003 means false, any other (access denied included) fails. Task Scheduler answers 0x80070003 for a folder the user may not read, so false means "no such task visible to this user" (M4a) |
 | `task_export_xml(path, name)` | XML blob | `Export-ScheduledTask` |
-| `task_info(path, name)` | `{state, last_run, last_result, next_run}` | `Get-ScheduledTaskInfo` |
+| `task_info(path, name)` | `{state, last_run, last_result, next_run}` | `Get-ScheduledTaskInfo`; a never-run task (`LastTaskResult` 267011, `LastRunTime` 1999-11-30) has `last_run` null (M4a) |
 | `proc_snapshot(pid or name)` | `[{pid, name, path, cmdline, start_time, parent_pid, owner}]` | `Get-CimInstance Win32_Process` |
 | `proc_alive(pid, start_time)` | bool | `Win32_Process` `CreationDate` for the pid plus start-time match in ticks (PID-reuse guard; the clock `proc_snapshot` reports, and readable for other users' processes, unlike `Get-Process` `StartTime`, M4a) |
 
