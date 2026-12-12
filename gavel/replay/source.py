@@ -33,7 +33,7 @@ from gavel.tools.servers import IMPLS, ServerSpec
 
 __all__ = [
     "ENVELOPE_IGNORED", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable", "prepare",
-    "recorded_timeouts", "run_replay",
+    "recorded_timeouts", "recorded_without_port", "run_replay",
 ]
 
 
@@ -249,6 +249,12 @@ def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozen
     return {k: frozenset(v) for k, v in out.items()}
 
 
+def recorded_without_port(recorded: Sequence[Event]) -> bool:
+    """Plan C10: the run was recorded with no approval port when any decision.made is from no_approval_port@1."""
+    return any(e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == "no_approval_port@1"
+               for e in recorded)
+
+
 def _apply_recorded_modes(
     config: dict, members: Sequence[Interceptor], extras: Sequence[Interceptor], servers: Sequence[ServerSpec],
 ) -> None:
@@ -325,14 +331,14 @@ def run_replay(
         [*members, *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
-        approvals,
+        None if recorded_without_port(recorded) else approvals,  # C10: no port live, no port in replay
         "replay",
         clock=mint_clock,
         dispatch_clock=check_clock,
         registry=registry,
         servers=src.servers,
         adapter=adapter,
-        id_source=approvals.next_id,
+        id_source=approvals.next_id,  # the recorded approval ids, with or without a port
         recorded=recorded,  # mid-run tools.listed are applied from the recording, never re-listed
         recorded_blobs=recorded_blobs,
         origin_run_id=recorded[0].run_id,

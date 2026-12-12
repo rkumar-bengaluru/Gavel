@@ -172,14 +172,15 @@ class BatchMixin:
 
     async def _append_deny(
         self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None,
-        call_id: str,
+        call_id: str, hook: Hook = Hook.PRE_TOOL_CALL,
     ) -> None:
-        """decision.made for a Deny the harness itself makes (not a configured interceptor)."""
+        """decision.made for a Deny the harness itself makes (not a configured interceptor); a post-execution one
+        (escalate_after) is logged under post_tool_call."""
         await self.append(
             kinds.DECISION_MADE,
             {
                 "interceptor": interceptor,
-                "hook": Hook.PRE_TOOL_CALL.value,
+                "hook": hook.value,
                 "verdict": "Deny",
                 "reason": reason,
                 "latency_ms": 0,

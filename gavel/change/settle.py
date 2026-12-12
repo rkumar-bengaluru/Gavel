@@ -112,8 +112,8 @@ class _Settle:
         return reads
 
     async def poll(self, phase: str, extra: dict) -> tuple[str, list[dict], float]:
-        """One poll: (kind, diff, t). kind is match, pending, terminal, other, error or unavailable."""
-        t = self.tick()
+        """One poll: (kind, diff, t). kind is match, pending, terminal, other, error or unavailable. The clock is
+        read after the read_scope, so a read that raises anything but a ProbeError leaves no reading unlogged."""
         try:
             obs = observe(await self.read_scope())
         except ProbeError as exc:
@@ -130,6 +130,7 @@ class _Settle:
                 kind = "match"
             else:
                 kind = "terminal" if all(s in self.settle.terminal for s in statuses) else "other"
+        t = self.tick()
         self.attempts += 1
         await self.append(kinds.SETTLE_POLLED, {
             "call_id": self.call.id, "attempt": self.attempts, "phase": phase, "observed": observed,

@@ -474,3 +474,28 @@ async def test_verify_replays_through_the_pipeline(tmp_path):
     assert a == b
     assert any(e.kind == kinds.VERIFICATION_COMPLETED and e.step_id == "step-1" for e in lv.log.events)
 
+
+
+async def test_failed_read_consumes_no_clock_reading():
+    """A read_scope that raises anything but a ProbeError takes no clock reading: none is left unlogged."""
+    from gavel.change.types import TemplateError
+
+    class Counting(ManualClock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reads = 0
+
+        def now(self) -> float:
+            self.reads += 1
+            return super().now()
+
+    async def broken():
+        raise TemplateError("no such field")
+
+    clock = Counting()
+    ev = Events()
+    with pytest.raises(TemplateError):
+        await settle_and_verify(call(REG, "services_stop", {"name": "Spooler"}), _settle(), [("service:Spooler", STOPPED)],
+                                [], None, broken, clock, ev, BASE)
+    assert clock.reads == 1  # t0 only, logged by no event: the failed poll read nothing
+    assert ev.events == []

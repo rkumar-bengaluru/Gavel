@@ -123,8 +123,9 @@ class ModelPathMixin:
         return task
 
     async def loop_tick(self, state: BudgetState) -> Stop | None:
-        """Stop(reason) for a merged Halt or Deny (BudgetGate halts with "budget:<name>"), else None."""
-        stop = await self._gate(Hook.LOOP_TICK, attrs={"budget_state": state})
+        """Stop(reason) for a merged Halt or Deny (BudgetGate halts with "budget:<name>"), else None. The decisions
+        carry the id of the step they gate (plan C8)."""
+        stop = await self._gate(Hook.LOOP_TICK, f"step-{state.steps + 1}", attrs={"budget_state": state})
         return Stop(stop.reason) if stop is not None else None
 
     async def output(self, text: str) -> str:

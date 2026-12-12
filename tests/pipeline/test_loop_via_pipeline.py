@@ -292,6 +292,19 @@ async def test_loop_tick_halt_is_halted_not_budget(tmp_path, profile):
     check_log(log)
 
 
+async def test_loop_tick_decision_has_next_step_id(tmp_path, profile):
+    """Plan C8: a loop_tick decision carries the id of the step it gates, step-{steps + 1}."""
+    script = [make_response(tool_calls=[call(1, args={"text": "a"})]), make_response(text="one")]
+    result, log, _ = await go(tmp_path, profile, script, "pipeline")
+    assert result.status == "completed"
+    ticks = [e for e in log.events if e.kind == "decision.made" and e.payload["hook"] == Hook.LOOP_TICK.value]
+    assert {e.payload["interceptor"] for e in ticks} == {"budget@1"}
+    assert [e.step_id for e in ticks] == ["step-1", "step-2"]
+    budget_ticks = [e for e in log.events if e.kind == "budget.tick"]
+    assert [e.step_id for e in budget_ticks] == ["step-1", "step-2"]  # the step each decision gated
+    check_log(log)
+
+
 async def test_tool_halt_finishes_run_halted(tmp_path, profile):
     g = Gate("kill", Hook.PRE_TOOL_CALL, Halt("kill_switch"))
     script = [make_response(tool_calls=[call(1, args={"text": "a"})]), make_response(text="never")]

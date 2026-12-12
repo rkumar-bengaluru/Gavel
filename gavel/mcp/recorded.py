@@ -131,12 +131,9 @@ class RecordedTransport:
         t = p.get("transport")
         if isinstance(t, dict):
             return _result(t.get("text"), t.get("is_error"), t.get("outcome"))
-        outcome = p.get("transport_outcome")
-        if outcome is None and p.get("origin") == "harness":
-            # The model was shown the harness's error (a wrap failed after the dispatch); what the transport
-            # answered was not recorded (M3b Task 12b). The re-run wrap fails the same way, whatever it gets.
-            outcome = "returned"
-        return _result(p.get("text"), p.get("is_error"), outcome)
+        # No fallback (M3c Task 8): a harness-made result with no transport outcome is a send whose answer was
+        # never captured (_ran_unknown with produced=(seq, None)); replay cannot serve it, so it diverges.
+        return _result(p.get("text"), p.get("is_error"), p.get("transport_outcome"))
 
 
 def _result(text: Any, is_error: Any, outcome: Any) -> TransportResult | None:
