@@ -17,6 +17,7 @@ from gavel.core.blobs import BlobStore
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
+from gavel.core.render import RENDER_POLICY
 from gavel.core.ulid import new_ulid
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Principal, ReplayDivergence
@@ -215,6 +216,9 @@ def replay_exact(
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     config = _field(fp, "config", "the fingerprint", dict)
+    if config.get("render_policy") != RENDER_POLICY:  # plan C5: v2 logs more facts and renders notes
+        raise ReplayRefused(
+            f"recorded with render policy {config.get('render_policy')} (before M3c); re-record the run")
     profile_name = _field(config, "profile_name", "the fingerprint")
     try:
         profile = load_profile(profile_name)

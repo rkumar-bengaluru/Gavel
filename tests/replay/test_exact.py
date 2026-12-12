@@ -175,7 +175,7 @@ def _fake_log(run_dir, events):
 
 
 def _fp(**config):
-    return {"fingerprint": {"v": 2, "config": config, "environment": {}}}
+    return {"fingerprint": {"v": 2, "config": {"render_policy": "v2", **config}, "environment": {}}}
 
 
 @pytest.mark.parametrize(
@@ -295,9 +295,28 @@ def test_replay_compares_config(tmp_path, capsys):
     from gavel.cli.main import main
 
     run_dir = record(tmp_path / "RUN1")
-    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v0"))
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(sampling={"temperature": 0.5}))
     assert main(["replay", "--exact", str(run_dir)]) == 1
     assert "fidelity: DIFFERENT" in capsys.readouterr().out
+
+
+def test_exact_replay_refuses_render_v1_recording(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
+    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M3c\); re-record the run"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+@pytest.mark.parametrize("value", ["v0", "v3", None])
+def test_exact_replay_refusal_names_any_render_policy_but_v2(tmp_path, value):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy=value))
+    with pytest.raises(ReplayRefused, match=f"recorded with render policy {value} "):
+        replay_exact(run_dir, tmp_path / "out")
 
 
 def test_replay_refuses_v1_fingerprint(tmp_path, capsys):
