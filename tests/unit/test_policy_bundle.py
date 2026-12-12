@@ -26,6 +26,12 @@ def _overlay_text(**changes):
     return yaml.safe_dump(raw)
 
 
+def _stop_overlay(ref):
+    raw = yaml.safe_load((MANIFEST_ROOT / "windows_admin_mcp" / "services_stop.yaml").read_text(encoding="utf-8"))
+    raw["args_policy"]["name"]["deny"] = ref
+    return yaml.safe_dump(raw)
+
+
 def _dir(tmp_path, lists=None, overlay=None):
     root = tmp_path / "policy"
     root.mkdir()
@@ -54,6 +60,14 @@ def _bad(tmp_path, bad):
     elif bad == "stray_in_manifests":
         _dir(tmp_path, overlay=_overlay_text())
         _write(root / "manifests" / "windows_admin_mcp" / "README.md", "x")
+    elif bad == "non_utf8_lists":
+        root.mkdir()
+        (root / "lists.yaml").write_bytes(b"\xff\xfe")
+    elif bad == "non_utf8_overlay":
+        (root / "manifests" / "windows_admin_mcp").mkdir(parents=True)
+        (root / "manifests" / "windows_admin_mcp" / "services_list.yaml").write_bytes(b"\xff\xfe")
+    elif bad == "overlay_dangling_deny":
+        _write(root / "manifests" / "windows_admin_mcp" / "services_stop.yaml", _stop_overlay("@lists/nope"))
     elif bad == "lists_missing_referenced_list":
         _write(root / "lists.yaml", yaml.safe_dump({"other": ["x"]}))
     return root
@@ -63,10 +77,13 @@ def _expected_path(bad):
     return {
         "empty_dir": "no lists.yaml and no manifests/",
         "malformed_lists": re.escape("lists.yaml"),
-        "unknown_tool_overlay": "no_such_tool",
+        "unknown_tool_overlay": "no_such_tool.yaml",
         "stray_file": "notes.txt",
         "invalid_manifest": "services_list.yaml",
         "stray_in_manifests": "README.md",
+        "non_utf8_lists": "lists.yaml",
+        "non_utf8_overlay": "services_list.yaml",
+        "overlay_dangling_deny": "services_stop.yaml",
         "lists_missing_referenced_list": "lists.yaml",
     }[bad]
 
@@ -80,14 +97,15 @@ def test_overlay_replaces_shipped_manifest(tmp_path):
     shipped = load_manifests(MANIFEST_ROOT)[KEY]
     assert shipped.risk == "read"
     b = load_policy_bundle(_dir(tmp_path, overlay=_overlay_text(risk="destructive")))
-    assert b.lists is shipped_lists() or b.lists == shipped_lists()  # no lists.yaml: the shipped lists
+    assert b.lists is shipped_lists()  # no lists.yaml: the shipped lists
     assert set(b.manifests) == {KEY}
     assert local_registry(policy=b).manifest(KEY).risk == "destructive"
     assert local_registry().manifest(KEY).risk == "read"
 
 
 @pytest.mark.parametrize("bad", ["empty_dir", "malformed_lists", "unknown_tool_overlay", "stray_file",
-                                 "invalid_manifest", "stray_in_manifests", "lists_missing_referenced_list"])
+                                 "invalid_manifest", "stray_in_manifests", "lists_missing_referenced_list",
+                                 "non_utf8_lists", "non_utf8_overlay", "overlay_dangling_deny"])
 def test_bad_policy_dir_refused_naming_path(tmp_path, bad):
     with pytest.raises(PolicyError, match=_expected_path(bad)):
         load_policy_bundle(_bad(tmp_path, bad))
@@ -120,3 +138,12 @@ def test_shipped_policy_hashes_unchanged():
 
 def test_bundle_is_a_value_type():
     assert PolicyBundle(PolicyLists({"a": ("b",)}), {}).lists.folded("a") == {"b"}
+
+
+def test_policy_lists_are_frozen_copies():
+    src = {"a": ["x"]}
+    pl = PolicyLists(src)
+    src["b"] = ()
+    assert "b" not in pl.lists
+    with pytest.raises(TypeError):
+        pl.lists["c"] = ()  # type: ignore[index]

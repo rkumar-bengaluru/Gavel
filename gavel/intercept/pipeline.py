@@ -28,7 +28,7 @@ from gavel.intercept.contract import (
     result_text,
 )
 from gavel.intercept.eventing import EventingMixin
-from gavel.intercept.floor import floor_refusal, validate_policy_refs
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
@@ -36,7 +36,7 @@ from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
-from gavel.tools.registry import ToolDefinition, ToolRegistry
+from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort

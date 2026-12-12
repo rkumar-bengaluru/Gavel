@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Literal
 
 from gavel.core.canon import sha256_hex
 from gavel.models.base import ToolSpec
-from gavel.policies import PolicyLists, shipped_lists
+from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.tools.manifest import ToolKey, ToolManifest
 
 
@@ -49,6 +50,23 @@ def pins_from_definitions(defs: Iterable[ToolDefinition]) -> dict[ToolKey, str]:
     """The pins these definitions would have: `gavel tools pin` writes them to a pin file, and tests use them.
     A running registry's pins come only from the pin files (gavel/tools/pins.py)."""
     return {(d.server, d.name): d.pin_hash() for d in defs}
+
+
+def validate_policy_refs(
+    registry: ToolRegistry, *, sources: Mapping[ToolKey, Path] | None = None, default_source: Path | None = None
+) -> None:
+    """Every `deny: "@lists/<name>"` must name an existing list (PolicyError, at Pipeline construction).
+    A bundle load passes the overlay files (`sources`) and lists.yaml (`default_source`) so a failure names the file."""
+    lists = registry.lists.lists
+    for key, m in registry.manifests.items():
+        for arg, pol in m.args_policy.items():
+            ref = pol.deny
+            if ref is None:
+                continue
+            name = list_name(ref)
+            if name is None or name not in lists:
+                src = (sources or {}).get(key, default_source)
+                raise PolicyError(f"{src}: " * (src is not None) + f"{key[0]}/{key[1]} arg '{arg}': deny {ref!r} names no known list")
 
 
 class ToolRegistry:

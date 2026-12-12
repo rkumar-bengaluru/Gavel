@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
+from types import MappingProxyType
 
 import yaml
 
@@ -19,7 +20,7 @@ class PolicyError(Exception):
     """The policy data is unusable (fail closed): a deny names a list that does not exist."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=True, unsafe_hash=False)  # eq without hash: unhashable on purpose (it holds a mapping)
 class PolicyLists:
     """Named lists of strings (a shipped file or a replacement bundle's `lists.yaml`)."""
 
@@ -27,13 +28,14 @@ class PolicyLists:
     _folded: dict[str, frozenset[str]] = field(init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "lists", MappingProxyType({k: tuple(v) for k, v in self.lists.items()}))
         object.__setattr__(self, "_folded", {k: frozenset(m.casefold() for m in v) for k, v in self.lists.items()})
 
     @classmethod
     def load(cls, path: Path) -> PolicyLists:
         try:
             raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             raise PolicyError(f"{path}: {exc}") from exc
         if not isinstance(raw, dict) or not all(
             isinstance(k, str) and isinstance(v, list) and all(isinstance(m, str) for m in v) for k, v in raw.items()

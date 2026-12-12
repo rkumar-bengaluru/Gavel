@@ -6,9 +6,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from gavel.intercept.floor import validate_policy_refs
 from gavel.policies import PolicyError, PolicyLists, shipped_lists
 from gavel.tools.manifest import ManifestError, ToolKey, ToolManifest, load_manifests
+from gavel.tools.registry import validate_policy_refs
 
 LISTS_FILE = "lists.yaml"
 MANIFESTS_DIR = "manifests"
@@ -36,9 +36,14 @@ def _refuse_strays(root: Path) -> None:
                 raise PolicyError(f"{f}: manifests/<dir>/ holds only <tool>.yaml files")
 
 
+def _overlay_path(root: Path, key: ToolKey) -> Path:
+    """The overlay file for a key: its directory is not the server name (windows_admin_mcp), so search by stem."""
+    return next((root / MANIFESTS_DIR).glob(f"*/{key[1]}.yaml"))
+
+
 def load_policy_bundle(path: Path) -> PolicyBundle:
     """Load and validate a policy dir. Every failure is a PolicyError naming the offending path."""
-    from gavel.tools import MANIFEST_ROOT, local_registry  # lazily: gavel.tools imports this package's types
+    from gavel.tools import MANIFEST_ROOT, local_registry  # lazily: gavel.tools' __init__ imports this module
 
     root = Path(path)
     if not root.is_dir():
@@ -55,10 +60,11 @@ def load_policy_bundle(path: Path) -> PolicyBundle:
     shipped = load_manifests(MANIFEST_ROOT)
     for key in sorted(overlays):
         if key not in shipped:
-            raise PolicyError(f"{root / MANIFESTS_DIR}: overlay {key[0]}/{key[1]} is not in the shipped bundle")
+            raise PolicyError(f"{_overlay_path(root, key)}: overlay {key[0]}/{key[1]} is not in the shipped bundle")
     bundle = PolicyBundle(lists, overlays)
-    try:
-        validate_policy_refs(local_registry(policy=bundle))
-    except PolicyError as exc:
-        raise PolicyError(f"{lists_path if lists_path.exists() else root}: {exc}") from exc
+    validate_policy_refs(
+        local_registry(policy=bundle),
+        sources={k: _overlay_path(root, k) for k in overlays},
+        default_source=lists_path if lists_path.exists() else root,
+    )
     return bundle

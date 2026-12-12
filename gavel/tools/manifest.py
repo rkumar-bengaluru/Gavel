@@ -280,7 +280,7 @@ def load_manifests(root: Path) -> dict[ToolKey, ToolManifest]:
         try:
             raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
             manifest = ToolManifest.model_validate(raw)
-        except (OSError, yaml.YAMLError, ValidationError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValidationError) as exc:
             raise ManifestError(f"{path}: {exc}") from exc
         if manifest.tool != path.stem:
             raise ManifestError(f"{path}: tool {manifest.tool!r} does not match the file stem {path.stem!r}")
