@@ -2,7 +2,9 @@
 
 Every clock reading that decides anything is taken from the SettleClock and logged in the `clock_reads` of the
 event that follows it (t0 and one per poll, nothing else), so a RecordedClock replays settle exactly. `elapsed_s`
-and every deadline or window comparison use those readings only.
+and every deadline or window comparison use those readings only. No reading is taken before a read_scope answers
+(t0 is taken with the first poll's reading), so a read that raises anything but a ProbeError leaves no reading
+unlogged.
 """
 
 from __future__ import annotations
@@ -97,8 +99,8 @@ class _Settle:
         self.resources = list(dict.fromkeys(res for res, _ in effects))
         self.reads: list[float] = []
         self.attempts = 0
-        self.t0 = self.tick()
-        self.last_t = self.t0
+        self.t0: float | None = None  # taken by the first poll, after its read_scope answered
+        self.last_t = 0.0
         self.obs: dict = {}
 
     def tick(self) -> float:
@@ -113,7 +115,8 @@ class _Settle:
 
     async def poll(self, phase: str, extra: dict) -> tuple[str, list[dict], float]:
         """One poll: (kind, diff, t). kind is match, pending, terminal, other, error or unavailable. The clock is
-        read after the read_scope, so a read that raises anything but a ProbeError leaves no reading unlogged."""
+        read after the read_scope (t0 too, on the first poll), so a read that raises anything but a ProbeError
+        takes no reading; every reading taken is logged by this poll's settle.polled."""
         try:
             obs = observe(await self.read_scope())
         except ProbeError as exc:
@@ -130,6 +133,8 @@ class _Settle:
                 kind = "match"
             else:
                 kind = "terminal" if all(s in self.settle.terminal for s in statuses) else "other"
+        if self.t0 is None:
+            self.t0 = self.tick()
         t = self.tick()
         self.attempts += 1
         await self.append(kinds.SETTLE_POLLED, {
@@ -143,7 +148,8 @@ class _Settle:
         changed = also_changed(self.effects, snap.scope if snap else {}, primary) if outcome == "verified" else []
         await self.append(kinds.VERIFICATION_COMPLETED, {
             "call_id": self.call.id, "outcome": outcome, "certainty": certainty, "attempts": self.attempts,
-            "diff": diff, "elapsed_s": self.last_t - self.t0, "clock_reads": self._taken(),
+            "diff": diff, "elapsed_s": self.last_t - (self.t0 if self.t0 is not None else self.last_t),
+            "clock_reads": self._taken(),
             "stability": self.stability.to_json(),  # also when the window is zero and no stability poll ran
             "effects": [{"resource": r, "field": e.field, "equals": e.equals} for r, e in self.effects],
             "also_changed": changed,
@@ -174,9 +180,12 @@ async def settle_and_verify(
         raise ValueError(f"settle times must be finite and bounded: {settle!r}, {stability!r}")
     run = _Settle(call, effects, read_scope, clock, append, settle, stability)
     delay = settle.poll.initial_ms / 1000
-    deadline = run.t0 + settle.deadline_s
+    deadline: float | None = None
     while True:
         kind, diff, t = await run.poll("settle", {})
+        if deadline is None:  # t0 is taken by the first poll
+            assert run.t0 is not None
+            deadline = run.t0 + settle.deadline_s
         if kind == "unavailable":
             return await run.finish("unknown", "exact", diff, snap)
         if kind == "match":

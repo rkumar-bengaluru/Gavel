@@ -475,19 +475,26 @@ async def test_verify_replays_through_the_pipeline(tmp_path):
     assert any(e.kind == kinds.VERIFICATION_COMPLETED and e.step_id == "step-1" for e in lv.log.events)
 
 
+class Counting(ManualClock):
+    """A ManualClock that counts its readings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+
+    def now(self) -> float:
+        self.reads += 1
+        return super().now()
+
+
+def _logged_reads(ev: Events) -> int:
+    return sum(len(e.payload.get("clock_reads", [])) for e in ev.events)
+
 
 async def test_failed_read_consumes_no_clock_reading():
-    """A read_scope that raises anything but a ProbeError takes no clock reading: none is left unlogged."""
+    """A first read_scope that raises anything but a ProbeError takes no clock reading (not even t0): every
+    reading the settle takes is logged by some event."""
     from gavel.change.types import TemplateError
-
-    class Counting(ManualClock):
-        def __init__(self) -> None:
-            super().__init__()
-            self.reads = 0
-
-        def now(self) -> float:
-            self.reads += 1
-            return super().now()
 
     async def broken():
         raise TemplateError("no such field")
@@ -497,5 +504,75 @@ async def test_failed_read_consumes_no_clock_reading():
     with pytest.raises(TemplateError):
         await settle_and_verify(call(REG, "services_stop", {"name": "Spooler"}), _settle(), [("service:Spooler", STOPPED)],
                                 [], None, broken, clock, ev, BASE)
-    assert clock.reads == 1  # t0 only, logged by no event: the failed poll read nothing
+    assert clock.reads == _logged_reads(ev) == 0
     assert ev.events == []
+
+
+async def test_probe_error_poll_still_ticks_and_logs():
+    """The ProbeError branch still reads the clock after the read, and logs t0 and that reading."""
+
+    class Flaky(Script):
+        async def __call__(self):
+            self.n += 1
+            if self.n == 1:
+                raise ProbeError("svc_state", "Spooler", "not json")
+            return {"service:Spooler": _row("Spooler", "Stopped")}
+
+    clock = Counting()
+    f, ev = await _run(Flaky([]), clock, stability=Stability(0.0, "fixed", {}))
+    assert f.outcome == "verified" and f.settle_attempts == 2
+    first = ev.of(kinds.SETTLE_POLLED)[0]
+    assert "probe_error" in first["observed"] and len(first["clock_reads"]) == 2  # t0 and the poll's reading
+    assert clock.reads == _logged_reads(ev)
+
+
+async def test_template_error_settle_then_change_replays_equal(tmp_path):
+    """A settle whose first read raises TemplateError, then a later change that verifies: the failed settle leaves
+    no clock reading unlogged, so the replay serves the later settle its own readings and is equal."""
+    from gavel.change.executor import InProcessChangeExecutor
+    from gavel.change.types import TemplateError
+
+    def arm(ex):
+        real, state = ex._row, {"armed": False}
+
+        async def row(*a, **k):
+            if state["armed"]:
+                state["armed"] = False
+                raise TemplateError("no such field")
+            return await real(*a, **k)
+
+        ex._row = row
+        return state
+
+    async def steps(ex, registry):
+        state = arm(ex)
+        c1 = call(registry, "services_stop", {"name": "Spooler"}, "c1")
+        snap = await ex.snapshot(c1, None, step_id="step-1")
+        state["armed"] = True
+        with pytest.raises(TemplateError):
+            await ex.verify(c1, _dispatched(), snap, step_id="step-1")
+        c2 = call(registry, "services_stop", {"name": "Spooler", "force": True}, "c2")
+        return c2, await ex.snapshot(c2, None, step_id="step-2")
+
+    lv = await live(tmp_path)
+    assert isinstance(lv.executor, InProcessChangeExecutor)
+    try:
+        c2, snap = await steps(lv.executor, lv.pipeline.registry)
+        await lv.state.stop("Spooler", force=True)
+        f = await lv.executor.verify(c2, _dispatched(), snap, step_id="step-2")
+    finally:
+        await lv.pipeline.aclose()
+    assert f.outcome == "verified"
+    rp, rex = await replay(tmp_path, lv)
+    try:
+        c2, rsnap = await steps(rex, rp.registry)
+        rf = await rex.verify(c2, _dispatched(), rsnap, step_id="step-2")
+    finally:
+        await rp.aclose()
+    assert rp.replay_divergence is None and rex.clock.divergence is None and rf == f
+    strip = ("ts", "run_id", "hash", "prev_hash", "mode")
+    a = [{k: v for k, v in e.to_dict().items() if k not in strip} for e in lv.log.events]
+    b = [{k: v for k, v in e.to_dict().items() if k not in strip} for e in rp.log.events]
+    assert a == b
+    with pytest.raises(Exception, match="clock"):  # every recorded reading was served, exactly once
+        rex.clock.now()
