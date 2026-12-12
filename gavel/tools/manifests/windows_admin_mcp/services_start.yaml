@@ -2,11 +2,21 @@ tool: services_start
 server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
 category: services
-model_visible: false  # visible in M3b once the safe-change loop exists
+model_visible: true  # visible in M3b: the safe-change loop exists (Task 15b)
 risk: write
 reversibility: inverse_op
 idempotent: true                      # starting a Running service changes nothing
 retry_safe: verify_first
+args_policy: {name: {required: true, pattern: '^[A-Za-z0-9_.\-]{1,256}$', no_wildcards: true}}
+snapshot:
+  probes: [svc_state, svc_config, svc_dependents]
+  scope: ["service:{name}", "service:{d} for d in depends_on"]
+expected_effect:
+  - {resource: "service:{name}", field: status, equals: Running}
+  - {resource: "service:{d} for d in depends_on", field: status, equals: Running}
+invariants:
+  - {resource: "service:{name}", field: start_mode, unchanged: true}
+verifier: {probes: [svc_state, svc_dependents]}
 settle:                               # the mirror of services_stop
   consistency: eventual
   poll: {initial_ms: 500, backoff: 1.5, max_ms: 2000}
@@ -16,3 +26,8 @@ settle:                               # the mirror of services_stop
   stability: derived
 inverse:
   - {tool: services_stop, args: {name: "{name}"}}
+recovery_tools: [services_get, services_stop, gavel.rollback, escalate]
+on_outcome:
+  verified: allow
+  mismatch: rollback_then_receipt     # a reversible write: restore, verify the restore, tell the model (6.7)
+  unknown:  ledger_receipt            # ledger open; receipt; re-issue blocked (6.7)

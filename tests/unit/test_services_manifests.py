@@ -1,4 +1,5 @@
-"""The windows-admin-mcp manifests (Task 14): only services_list and services_get are model-visible in M3a."""
+"""The windows-admin-mcp manifests (Task 14): services_list, services_get, and since M3b Task 15b services_start and
+services_stop are model-visible."""
 
 from __future__ import annotations
 
@@ -18,7 +19,11 @@ DESIGN = ROOT / "docs" / "design" / "gavel-design.md"
 SERVER = "windows-admin-mcp"
 PIN = ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
 HIDDEN = {"confirm_action", "cancel_action", "config_get", "pending_actions", "audit_query", "config_reload"}
-ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN
+SIM = {
+    "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery",
+    "sim_probe_svc_triggers", "sim_state_dump",
+}
+ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN | SIM
 
 
 def _manifests() -> dict[str, ToolManifest]:
@@ -49,9 +54,10 @@ async def test_visible_services_tools_exactly_list_and_get():
     assert {d.name for d in live} >= ALL - {"audit_query"}  # every WinSim tool has a manifest
     reg = local_registry([spec])
     reg.set_definitions(SERVER, live, impl="winsim")
-    assert set(reg.visible()) == {"services_list", "services_get", "word_count"}  # the toy server is on
+    four = {"services_list", "services_get", "services_start", "services_stop"}
+    assert set(reg.visible()) == four | {"word_count"}  # the toy server is on
     reg.set_definitions("toy", [], impl="local")
-    assert set(reg.visible()) == {"services_list", "services_get"}
+    assert set(reg.visible()) == four
 
 
 def test_stop_manifest_matches_design_5_4():
@@ -61,26 +67,30 @@ def test_stop_manifest_matches_design_5_4():
     assert m.reversibility == "inverse_op"
     assert m.native_gate == "confirm_id"
     assert m.idempotent is True and m.retry_safe == "verify_first"
-    assert m.settle["deadline_s"] == 60
-    assert m.settle["pending"] == ["StopPending", "ContinuePending", "PausePending"]
-    assert m.settle["terminal"] == ["Stopped", "Running", "Paused"]
-    assert m.model_visible is False
-    comment = r"^model_visible: false\s+# visible in M3b once the safe-change loop exists$"
-    assert re.search(comment, _raw("services_stop"), re.MULTILINE)
+    assert m.settle.deadline_s == 60
+    assert m.settle.pending == ["StopPending", "ContinuePending", "PausePending"]
+    assert m.settle.terminal == ["Stopped", "Running", "Paused"]
+    assert m.model_visible is True
+    comment = r"^model_visible: true\s+# visible in M3b: the safe-change loop exists \(Task 15b\)$"
+    for tool in ("services_stop", "services_start"):
+        assert re.search(comment, _raw(tool), re.MULTILINE), tool
     # Every other field is exactly the design's, server_pin without definition_sha256 (pins live in pin files).
     design = _design_5_4()
     assert design["server_pin"].pop("definition_sha256")
-    design["model_visible"] = False
+    # D17: the design's render is pseudo-syntax ({x or "none"}, {if force: ...}); the manifest's is plain fields.
+    assert '{running_dependents or "none"}' in design["preview"]["render"]
+    design["preview"]["render"] = m.preview.render
     assert m == ToolManifest.model_validate(design)
 
 
 def test_start_manifest_mirrors_stop():
     start, stop = _manifests()["services_start"], _manifests()["services_stop"]
-    assert (start.category, start.risk, start.model_visible) == ("services", "write", False)
+    assert (start.category, start.risk, start.model_visible) == ("services", "write", True)
     assert (start.reversibility, start.idempotent, start.retry_safe) == ("inverse_op", True, "verify_first")
     assert start.native_gate == "none"
-    assert start.inverse == [{"tool": "services_stop", "args": {"name": "{name}"}}]
-    assert start.settle == {**stop.settle, "pending": ["StartPending"], "terminal": ["Running", "Stopped"]}
+    assert [i.model_dump() for i in start.inverse] == [{"tool": "services_stop", "args": {"name": "{name}"},
+                                                      "for_each": None}]
+    assert start.settle == stop.settle.model_copy(update={"pending": ["StartPending"], "terminal": ["Running", "Stopped"]})
 
 
 def test_safety_and_config_tools_hidden():

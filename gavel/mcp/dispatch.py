@@ -5,19 +5,22 @@ only for a ticket the Pipeline minted (HMAC under a key only the Pipeline holds)
 args hash the gate chain allowed, and with a live single-use approval token when one was required.
 
 The MCP client session is built here and never leaves this module: McpTransport holds it privately and
-hands out only ToolDefinitions and TransportResults.
+hands out only ToolDefinitions and TransportResults. The session-less transports (LocalToolTransport,
+RoutingTransport) live in gavel/mcp/transports.py and are re-exported here, the Pipeline's one import of gavel.mcp.
 """
 
 from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
+import dataclasses
+import math
+import re
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from mcp import ClientSession, MCPError, StdioServerParameters, stdio_client
@@ -27,16 +30,27 @@ from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
-from gavel.intercept.builtin.replay import ReplayDivergence
-from gavel.intercept.contract import ACTOR, DispatchRefused, Hook, TransportResult, result_text
+from gavel.core.ledger import intent_key
+from gavel.intercept.contract import (
+    ACTOR,
+    DispatchRefused,
+    Hook,
+    ReplayDivergence,
+    TransportResult,
+)
 from gavel.intercept.tickets import verify_ticket
+from gavel.mcp.confirm import check_unbuffered, run_confirm_flow
+from gavel.mcp.transports import LocalToolTransport, RoutingTransport, ToolTransport  # noqa: F401 - re-export
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 
 if TYPE_CHECKING:
+    from gavel.core.blobs import BlobStore
     from gavel.core.events import Event, EventLog
+    from gavel.core.ledger import LedgerHook
     from gavel.intercept.contract import ApprovalToken, ToolCall
     from gavel.intercept.tickets import DispatchTicket
+    from gavel.mcp.recorded import RecordedTransport
     from gavel.tools.manifest import ToolManifest
     from gavel.tools.servers import ServerSpec
 
@@ -45,67 +59,14 @@ INTERCEPTOR_ID = "dispatch@1"
 # the spec's call_timeout_s.
 OPEN_TIMEOUT_S = 30.0
 MAX_LIST_PAGES = 100  # a tools/list that keeps paginating is an error (a fail-closed re-list), never a hang
-# What the harness itself may read from a server, with no ticket and no args (design 5.7): only these.
-# pending_actions is not one (M3b checks it inside the ticketed dispatch of a confirm_id call), and
-# confirm_action, cancel_action and config_reload never are.
-HARNESS_READ_TOOLS: frozenset[ToolKey] = frozenset({("windows-admin-mcp", "config_get")})
 
 
-class ToolTransport(Protocol):
-    async def call(self, server: str, name: str, args: dict) -> TransportResult: ...
-
-
-class LocalToolTransport:
-    """M2 transport: in-process functions by tool name. M3 adds the MCP session beside it, here only."""
-
-    def __init__(self, tools: Mapping[str, Callable[[dict], Any]]) -> None:
-        self._tools = dict(tools)
-
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
-        try:
-            fn = self._tools.get(name)
-            if fn is None:
-                raise LookupError(f"unknown tool '{name}'")
-            out = fn(args)
-            if inspect.isawaitable(out):
-                out = await out
-        except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, as the model sees it
-            return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {})
-        return result_text(out)
-
-
-class RoutingTransport:
-    """Routes a call by server: the toy server to the local transport, each ServerSpec.name to MCP.
-
-    The default route (the local transport) serves only servers that default_for accepts: the Pipeline
-    passes "the registry records this server as impl local", so a call judged under an MCP server that
-    has no route never reaches a same-named local function (fail closed). The Dispatcher asks routes()
-    before it writes tool.dispatched and refuses an unrouted call as no_transport.
-    """
-
-    def __init__(
-        self,
-        routes: Mapping[str, ToolTransport],
-        default: ToolTransport | None = None,
-        default_for: Callable[[str], bool] | None = None,
-    ) -> None:
-        self._routes = dict(routes)
-        self._default = default
-        self._default_for = default_for or (lambda _server: False)
-
-    def _route(self, server: str) -> ToolTransport | None:
-        if server in self._routes:
-            return self._routes[server]
-        return self._default if self._default is not None and self._default_for(server) else None
-
-    def routes(self, server: str) -> bool:
-        return self._route(server) is not None
-
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
-        route = self._route(server)
-        if route is None:  # the Dispatcher refuses before this; never run anything for an unrouted server
-            raise LookupError(f"no transport for server '{server}'")
-        return await route.call(server, name, args)
+def call_deadline_s(manifest: ToolManifest, spec_timeout_s: float) -> float:
+    """A tool call's deadline (5.8: WAM has no execFile timeout): the server's call timeout, cut to the settle
+    deadline plus a 10 s margin when the manifest declares settle. Nothing else computes it."""
+    if manifest.settle is None:
+        return spec_timeout_s
+    return min(spec_timeout_s, manifest.settle.deadline_s + 10)
 
 
 class ServerError(Exception):
@@ -135,12 +96,20 @@ class McpTransport:
 
     @classmethod
     def for_run(
-        cls, run_mode: str, on_list_changed: Callable[[str], None], recorded: Sequence[Event] | None
+        cls,
+        run_mode: str,
+        on_list_changed: Callable[[str], None],
+        recorded: Sequence[Event] | None,
+        blobs: BlobStore | None,
+        replayed: Sequence[Event],
     ) -> McpTransport | RecordedTransport:
-        """The Pipeline's MCP side: live and bench runs talk to the servers; a replay talks to none, and gets the
-        RecordedTransport, which serves the recording's harness reads."""
+        """The Pipeline's transport side: live and bench runs talk to the servers; a replay talks to none, and
+        gets the RecordedTransport (gavel/mcp/recorded.py), which serves every transport call, MCP and local,
+        from the recording. replayed is the replay's own log (the purpose of each call it makes)."""
         if run_mode == "replay":
-            return RecordedTransport(recorded or ())
+            from gavel.mcp.recorded import RecordedTransport
+
+            return RecordedTransport(recorded or (), blobs, replayed=replayed)
         return cls(on_list_changed=on_list_changed)
 
     async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
@@ -170,7 +139,7 @@ class McpTransport:
         try:
             async with AsyncExitStack() as stack:
                 for spec in specs:
-                    read, write = await stack.enter_async_context(_streams(spec))
+                    read, write = await stack.enter_async_context(_watched(_streams(spec), self._exited.add, spec.name))
                     session = await stack.enter_async_context(
                         ClientSession(read, write, message_handler=self._message_handler(spec.name))
                     )
@@ -196,6 +165,10 @@ class McpTransport:
                 self.on_list_changed(server)
 
         return handle
+
+    def exited(self, server: str) -> bool:
+        """Whether the server is gone: its process ended, its stdout closed, or the transport was closed."""
+        return self._session(server) is None
 
     def _session(self, server: str) -> ClientSession | None:
         if server in self._exited or self._supervisor is None or self._supervisor.done():
@@ -230,12 +203,17 @@ class McpTransport:
     def _open_timeout(self, server: str) -> float:
         return max(self._specs[server].call_timeout_s, OPEN_TIMEOUT_S)
 
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
+    async def call(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
+        """timeout_s (the Dispatcher's call deadline) can only shorten the spec's call_timeout_s."""
         exited = TransportResult(f"error: server '{server}' exited", True, {}, "server_exited")
         session = self._session(server)
         if session is None:
             return exited
         timeout = self._specs[server].call_timeout_s
+        if timeout_s is not None:
+            timeout = min(timeout, timeout_s)
         timed_out = TransportResult(f"error: tool call timed out after {timeout} s", True, {}, "timeout")
         fault: asyncio.Future[Exception] = asyncio.get_running_loop().create_future()
         faults = self._faults.setdefault(server, set())
@@ -286,45 +264,6 @@ class McpTransport:
             task.exception()  # retrieved: a server that died is reported by its calls, not here
 
 
-class RecordedTransport:
-    """Replay's MCP side (design 11.1): it launches no server and lists nothing. It serves the recorded harness
-    reads (tool.result{purpose: harness_read} whose (server, tool) is in HARNESS_READ_TOOLS; others are never
-    collected) in recorded order, each only to a read of the same (server, tool) with no args; anything else
-    raises ReplayDivergence, which the Dispatcher lets through (never a server's answer). It never
-    serves a model's call: ReplayWrap does, so none reaches a transport in replay."""
-
-    def __init__(self, recorded: Sequence[Event]) -> None:
-        self._reads = [
-            e for e in recorded
-            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "harness_read"
-            and (e.payload.get("server"), e.payload.get("tool")) in HARNESS_READ_TOOLS
-        ]
-
-    @staticmethod
-    def _diverge(expected: Any, got: Any) -> ReplayDivergence:
-        return ReplayDivergence(0, expected, got)  # step 0: harness reads happen at agent_startup
-
-    async def open(self, specs: Iterable[ServerSpec]) -> dict[str, list[ToolDefinition]]:
-        raise ServerError("replay launches no server")
-
-    async def list(self, server: str) -> list[ToolDefinition]:
-        raise ServerError(f"server '{server}': replay lists nothing (the recorded tools.listed are applied)")
-
-    async def call(self, server: str, name: str, args: dict) -> TransportResult:
-        got = (server, name, args)
-        if not self._reads:
-            raise self._diverge("no recorded harness read", got)
-        p = self._reads.pop(0).payload
-        expected = (p.get("server"), p.get("tool"), {})
-        outcome = p.get("transport_outcome", "returned")
-        if got != expected or not isinstance(p.get("text"), str) or not isinstance(p.get("is_error"), bool):
-            raise self._diverge(expected, got)
-        return TransportResult(p["text"], p["is_error"], {}, outcome)
-
-    async def close(self) -> None:
-        return None
-
-
 def _protocol_error(text: str) -> TransportResult:
     return TransportResult(text, True, {}, "protocol_error")
 
@@ -352,6 +291,60 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
         yield streams
 
 
+@asynccontextmanager
+async def _watched(
+    streams: Any, on_eof: Callable[[str], None], server: str
+) -> AsyncIterator[tuple[Any, Any]]:
+    """The supervisor's watch on a session's receive loop: every message the server sends passes through a
+    relay, and when its read stream ends (EOF on stdout, whether or not the process lives) the server is
+    marked exited at once. The session then sees the end too, and fails every call in flight.
+
+    on_eof also fires when the relay ends any other way: a normal close and a cancellation (close()) both mark
+    the server exited. An exception the relay does not catch tears down this task group and with it the
+    supervisor, which marks every server exited (fail closed). Only a real EOF reaches the relay: on Windows the
+    venv python.exe launcher keeps its own copy of the child's stdout, so a child behind it that closes stdout
+    gives no EOF (carryover, M4)."""
+    async with streams as (read, write):
+        send, relayed = anyio.create_memory_object_stream[Any](0)
+
+        async def relay() -> None:
+            async with send:
+                try:
+                    async for item in read:
+                        await send.send(item)
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream):
+                    pass  # either end closed under the relay: the stream has ended all the same
+                finally:
+                    on_eof(server)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(relay)
+            try:
+                yield relayed, write
+            finally:
+                tg.cancel_scope.cancel()
+
+
+def _harness_read_allowed(
+    key: ToolKey, manifest: ToolManifest | None, pin_status: str, args: dict, reason: str
+) -> bool:
+    """Owner decision 2: the manifest's harness_read field is the whole allowlist."""
+    if manifest is None or manifest.harness_read is None:
+        return False
+    at, patterns = manifest.harness_read.at, manifest.harness_read.args
+    if (
+        (manifest.server, manifest.tool) != key
+        or manifest.risk != "read"
+        or manifest.model_visible is not False
+        or pin_status != "ok"
+        or reason != at
+        or set(args) != set(patterns)
+    ):
+        return False
+    # ASCII semantics: a pattern's \w, \d and case folding never admit a non-ASCII name (Task 7 review).
+    return all(isinstance(v, str) and re.fullmatch(patterns[k], v, re.ASCII) is not None for k, v in args.items())
+
+
 def _errlog() -> Any:
     """Where a server's stderr goes, chosen at launch (the SDK's default is sys.stderr as it was at import): this
     process's stderr if it is a real file, else the original one, else nowhere. A stand-in without a file
@@ -366,82 +359,101 @@ def _errlog() -> Any:
 
 
 class Dispatcher:
-    harness_read_tools = HARNESS_READ_TOOLS  # the only keys harness_read serves
-
     def __init__(
         self,
         transport: ToolTransport,
         key: bytes,
         log: EventLog,
-        clock: Callable[[], float],
+        clock: Callable[[], float],  # the approval-expiry check's clock (Pipeline's dispatch_clock)
         *,
         on_behalf_of: str = "",
         mode: str = "live",
-        emit: Callable[[Event], Awaitable[None]] | None = None,
+        write: Callable[..., Awaitable[Event | None]] | None = None,
+        notify: Callable[[Event], Awaitable[None]] | None = None,
+        origin_run_id: str | None = None,
     ) -> None:
+        """write(kind, payload, *, actor=None (the harness) | "server:<name>", notify=True, step_id, parent_seq,
+        approval_id) is the Pipeline's writer (Pipeline._append_as): on behalf of its principal, in its mode,
+        through its per-call buffers and observers. It writes a tool.dispatched at once and syncs it. notify
+        tells observers of an event written with notify=False. Without a writer (tests), events go straight to
+        the log and nobody is notified. origin_run_id is the run id of intent keys (the recorded one in replay,
+        D9; default the log's)."""
         self._transport = transport
         self._key = key
         self._log = log
         self._clock = clock
         self._on_behalf_of = on_behalf_of
         self._mode = mode
-        self._emit = emit
+        self._write = write if write is not None else self._write_log
+        self._notify = notify
+        self._origin_run_id = origin_run_id if origin_run_id is not None else log.run_id
         self._used_tickets: set[str] = set()
         self._used_tokens: set[str] = set()
 
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
 
-    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> Event:
+    async def _write_log(
+        self, kind: str, payload: dict[str, Any], *, actor: str | None = None, notify: bool = True, **kw: Any
+    ) -> Event:
         event = self._log.append(
-            kind,
-            payload,
-            actor=ACTOR,
-            on_behalf_of=self._on_behalf_of,
+            kind, payload, actor=actor or ACTOR, on_behalf_of=self._on_behalf_of, mode=self._mode, **kw
+        )
+        if kind == kinds.TOOL_DISPATCHED:
+            self._log.sync()  # durable before the call leaves the process (3.2)
+        return event
+
+    async def _append(self, kind: str, payload: dict[str, Any], ticket: DispatchTicket) -> Event | None:
+        return await self._write(
+            kind, payload,
             step_id=ticket.step_id if isinstance(ticket.step_id, str) else None,
             approval_id=ticket.approval_id if isinstance(ticket.approval_id, str) else None,
-            mode=self._mode,
         )
-        if self._emit is not None:
-            await self._emit(event)
+
+    async def _dispatched(self, payload: dict[str, Any], **kw: Any) -> Event:
+        """Write a tool.dispatched: at once, synced, never queued, observers not yet notified."""
+        event = await self._write(kinds.TOOL_DISPATCHED, payload, notify=False, **kw)
+        if event is None:  # a writer that queued it would break the record-before-send rule: never send
+            raise RuntimeError("tool.dispatched was not written")
         return event
 
-    async def _append_read(self, kind: str, payload: dict[str, Any], actor: str, parent_seq: int | None = None
-                           ) -> Event:
-        """An event of a harness read: no step, no ticket, no approval."""
-        event = self._log.append(
-            kind, payload, actor=actor, on_behalf_of=self._on_behalf_of, parent_seq=parent_seq, mode=self._mode
-        )
-        if self._emit is not None:
-            await self._emit(event)
-        return event
+    async def _send_then_notify(
+        self, event: Event, server: str, name: str, args: dict, timeout_s: float | None = None
+    ) -> TransportResult:
+        """Start the transport call, then tell observers of its tool.dispatched: nothing is awaited between
+        the check and the send but the log write and sync."""
+        send = asyncio.ensure_future(self._send(server, name, args, dispatched_seq=event.seq, timeout_s=timeout_s))
+        try:
+            if self._notify is not None:
+                await asyncio.sleep(0)  # the send starts before any observer runs
+                await self._notify(event)
+            return await send
+        finally:
+            if not send.done():  # cancelled while notifying: never leave the call running unawaited
+                send.cancel()
 
-    async def harness_read(self, key: ToolKey, manifest: ToolManifest | None, pin_status: str) -> TransportResult:
-        """Read from a server on the harness's own behalf (never the model's): no ticket, no args.
+    async def harness_read(
+        self, key: ToolKey, manifest: ToolManifest | None, pin_status: str, args: dict | None = None, *,
+        reason: str = "startup",
+    ) -> TransportResult:
+        """Read from a server on the harness's own behalf (never the model's): no ticket.
 
-        Only a key in HARNESS_READ_TOOLS whose manifest is a hidden read with an ok pin. The read is logged
-        as tool.dispatched and tool.result with purpose harness_read, so a replay serves it exactly."""
-        if (
-            key not in HARNESS_READ_TOOLS
-            or manifest is None
-            or (manifest.server, manifest.tool) != key
-            or manifest.risk != "read"
-            or manifest.model_visible is not False
-            or pin_status != "ok"
-        ):
+        Only a tool whose manifest declares harness_read (owner decision 2; design 5.7), is a hidden read with an
+        ok pin, at the moment it declares (`reason` == harness_read.at), with exactly the args it declares, each
+        a str fullmatching its pattern. The read is logged as tool.dispatched and tool.result with purpose
+        harness_read and its reason, so a replay serves it exactly."""
+        args = {} if args is None else dict(args) if isinstance(args, dict) else None  # checked and sent: one copy
+        if args is None or not _harness_read_allowed(key, manifest, pin_status, args, reason):
             raise DispatchRefused("not_a_harness_read")
         server, tool = key
         if isinstance(self._transport, RoutingTransport) and not self._transport.routes(server):
             raise DispatchRefused("no_transport")
-        args: dict[str, Any] = {}
-        dispatched = await self._append_read(
-            kinds.TOOL_DISPATCHED,
-            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args)},
-            ACTOR,
+        dispatched = await self._dispatched(
+            {"purpose": "harness_read", "server": server, "tool": tool, "args_hash": sha256_hex(args),
+             "reason": reason}
         )
-        self._log.sync()  # durable before the call leaves the process (3.2)
-        result = await self._send(server, tool, args)
-        await self._append_read(
+        result = await self._send_then_notify(dispatched, server, tool, args)
+        await self._write(
             kinds.TOOL_RESULT,
             {
                 "purpose": "harness_read",
@@ -450,14 +462,19 @@ class Dispatcher:
                 "text": result.text,
                 "is_error": result.is_error,
                 "transport_outcome": result.outcome,
+                "reason": reason,
             },
-            f"server:{server}",
+            actor=f"server:{server}",
             parent_seq=dispatched.seq,
         )
         return result
 
-    async def _refuse(self, reason: str, ticket: DispatchTicket, args_hash: str | None, tool: str) -> None:
-        await self._append(
+    async def _refuse(
+        self, reason: str, ticket: DispatchTicket, args_hash: str | None, call: ToolCall, checked_at: float | None,
+        step_id: str | None,
+    ) -> None:
+        # The envelope is the Pipeline's step and carries no approval: the ticket's own claims are only data here.
+        await self._write(
             kinds.DECISION_MADE,
             {
                 "interceptor": INTERCEPTOR_ID,
@@ -468,20 +485,33 @@ class Dispatcher:
                 "mode": "enforce",
                 "effective": "Deny",
                 "args_hash": args_hash,
-                "tool": tool,
+                "tool": call.name,
+                "call_id": call.id,
+                "ticket_step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
+                "ticket_approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None,
+                **({"token_checked_at": checked_at} if checked_at is not None else {}),
             },
-            ticket,
+            step_id=step_id,
+            approval_id=None,
         )
         raise DispatchRefused(reason)
 
-    def _check(self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, args_hash: str | None
-               ) -> str | None:
+    def _check(
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, args_hash: str | None,
+        checked_at: float | None, rollback_of: ToolManifest | None = None,
+    ) -> str | None:
         try:
             valid = verify_ticket(self._key, ticket)
         except Exception:  # noqa: BLE001 - a ticket that cannot be canonicalised is not ours
             valid = False
         if not valid:
             return "ticket_invalid"
+        # A rollback ticket runs only an inverse tool of the original call's manifest; a model_call one is never one.
+        model_ok = ticket.purpose == "model_call" and rollback_of is None
+        rollback_ok = (ticket.purpose == "rollback" and rollback_of is not None and rollback_of.server == call.server
+                       and call.name in {step.tool for step in rollback_of.inverse or []})
+        if not (model_ok or rollback_ok):
+            return "ticket_purpose_mismatch"
         if ticket.ticket_id in self._used_tickets:
             return "ticket_reused"
         if args_hash is None or args_hash != ticket.args_hash:
@@ -500,7 +530,7 @@ class Dispatcher:
                 or token.tool != ticket.tool
             ):
                 return "approval_mismatch"
-            if not self._clock() < token.expires_at:
+            if checked_at is None or not checked_at < token.expires_at:
                 return "approval_expired"
             if token.approval_id in self._used_tokens:
                 return "approval_reused"
@@ -509,34 +539,93 @@ class Dispatcher:
         return None
 
     async def call(
-        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None
+        self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, *, step_id: str | None,
+        ledger: LedgerHook | None = None, timeout_s: float | None = None, rollback_of: ToolManifest | None = None,
     ) -> tuple[TransportResult, int]:
-        """Run the call; returns the transport's result and the seq of the tool.dispatched written for it."""
+        """Run the call; returns the result the model's call gets and the seq of its tool.dispatched.
+
+        ledger is the call's entry (Task 12b's executor opens it at requested): a refusal cancels it, a plain
+        call is dispatched just before its record and send, and a confirm_id tool runs WAM's confirm flow
+        (gavel/mcp/confirm.py), which advances it phase by phase. timeout_s is the server's call timeout as the
+        caller knows it; every transport call gets call_deadline_s of it (5.8). rollback_of is the original call's
+        manifest under a purpose="rollback" ticket (Task 13b): the action's raw result is logged as its own
+        tool.result{purpose: rollback} (B1: no loop-written result exists for it, and replay serves this one)."""
         # Hash the exact object handed to the transport, so nothing can change between check and use.
         args = copy.deepcopy(call.args)
         try:
             args_hash: str | None = sha256_hex(args)
         except Exception:  # noqa: BLE001 - unhashable args never match a ticket
             args_hash = None
-        reason = self._check(ticket, call, token, args_hash)
+        # One clock reading per call, whenever the ticket carries an approval, logged where it is used (B8, C14).
+        checked_at = self._clock() if isinstance(ticket.approval_id, str) else None
+        reason = self._check(ticket, call, token, args_hash, checked_at, rollback_of)
         if reason is not None:
-            await self._refuse(reason, ticket, args_hash, call.name)
+            try:  # B5: nothing was sent, so the entry closes cancelled rather than staying open
+                if ledger is not None:
+                    await ledger.advance("cancelled", failure_phase="pre_dispatch")
+            finally:
+                await self._refuse(reason, ticket, args_hash, call, checked_at, step_id)
+        envelope = {"step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
+                    "approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None}
+        # The intent key is the harness's (6.8), over the args the transport gets; the hook must be its entry's.
+        key = intent_key(self._origin_run_id, call.name, args, envelope["approval_id"])
+        if ledger is not None and ledger.key != key:  # another call's entry: refuse, and leave it untouched
+            await self._refuse("intent_key_mismatch", ticket, args_hash, call, checked_at, step_id)
+        confirm = call.manifest.native_gate == "confirm_id"
+        if confirm:
+            check_unbuffered()  # before anything is written or sent
         self._used_tickets.add(ticket.ticket_id)
         if ticket.approval_id is not None:
             self._used_tokens.add(ticket.approval_id)
-        dispatched = await self._append(
-            kinds.TOOL_DISPATCHED,
-            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
-             "purpose": "model_call"},
-            ticket,
-        )
+        if ledger is not None:  # from here on a failure is never pre_dispatch: the record and send may follow
+            if not confirm:
+                await ledger.advance("dispatched")  # before the record: nothing awaits between record and send
+            ledger.mark_sent()
+        deadline = call_deadline_s(call.manifest, math.inf if timeout_s is None else timeout_s)
+        sub_timeout = deadline if math.isfinite(deadline) else None
         # Durable before the call leaves the process: the record that it did, and the approval behind it (3.2).
-        self._log.sync()
-        return await self._send(call.server, call.name, args), dispatched.seq
+        dispatched = await self._dispatched(
+            {"args_hash": args_hash, "ticket_id": ticket.ticket_id, "server": call.server, "tool": call.name,
+             "purpose": ticket.purpose if isinstance(ticket.purpose, str) else "model_call", "call_id": call.id,
+             "intent_key": key,
+             **({"token_checked_at": checked_at} if checked_at is not None else {})},
+            **envelope,
+        )
+        async def send_sub(name: str, sub_args: dict, *, step: str, first: bool = False) -> TransportResult:
+            """One confirm-flow sub-call: the first request under the call's own tool.dispatched, every other
+            under its own; each raw result is logged, parented to the tool.dispatched it was sent under (B1)."""
+            event = dispatched if first else await self._dispatched(
+                {"purpose": "confirm_flow", "step": step, "server": call.server, "tool": name,
+                 "args_hash": sha256_hex(sub_args), "ticket_id": ticket.ticket_id},
+                parent_seq=dispatched.seq, **envelope,
+            )
+            result = await self._send_then_notify(event, call.server, name, sub_args, sub_timeout)
+            await self._write(
+                kinds.TOOL_RESULT,
+                {"purpose": "confirm_flow", "step": step, "tool": name, "text": result.text,
+                 "is_error": result.is_error, "transport_outcome": result.outcome},
+                actor=f"server:{call.server}", parent_seq=event.seq, **envelope,
+            )
+            return result
 
-    async def _send(self, server: str, name: str, args: dict) -> TransportResult:
+        if confirm:
+            result = await run_confirm_flow(call, args, dispatched.seq, send_sub, ledger)
+        else:
+            result = await self._send_then_notify(dispatched, call.server, call.name, args, sub_timeout)
+        if ticket.purpose == "rollback":
+            await self._write(
+                kinds.TOOL_RESULT,
+                {"purpose": "rollback", "call_id": call.id, "tool": call.name, "text": result.text,
+                 "is_error": result.is_error, "transport_outcome": result.outcome},
+                actor=None if result.harness else f"server:{call.server}", parent_seq=dispatched.seq, **envelope,
+            )
+        return result, dispatched.seq
+
+    async def _send(
+        self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
+    ) -> TransportResult:
         try:
-            result = await self._transport.call(server, name, args)
+            result = await self._transport.call(server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
         except ReplayDivergence:
             raise  # replay could not follow the recording: never turn that into a server's answer
         except Exception as exc:  # noqa: BLE001 - a transport that raises instead of answering
@@ -544,4 +633,4 @@ class Dispatcher:
         if not isinstance(result, TransportResult):
             return TransportResult(f"error: invalid transport result: {type(result).__name__}", True, {},
                                    "protocol_error")
-        return result
+        return dataclasses.replace(result, harness=False) if result.harness else result  # only confirm.py says so

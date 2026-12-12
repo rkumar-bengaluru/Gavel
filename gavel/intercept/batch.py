@@ -10,9 +10,10 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+from gavel.change.response import ESCALATING, plan_response
 from gavel.core import kinds
 from gavel.core.ports import ToolResult
-from gavel.intercept.builtin.manifest_gate import unavailable_text
+from gavel.intercept import eventbuf
 from gavel.intercept.contract import (
     ACTOR,
     Allow,
@@ -31,13 +32,13 @@ from gavel.intercept.contract import (
     Warn,
     result_text,
 )
-from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.wraps import WrapFailed
 from gavel.tools.manifest import ToolManifest
 
 if TYPE_CHECKING:
+    from gavel.intercept.gates import CallDecision
     from gavel.intercept.history import HistoryView
-    from gavel.intercept.pipeline import CallDecision
     from gavel.intercept.tickets import DispatchTicket, TicketMint
     from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ToolCallReq
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 
 CANCELLED_TEXT = "cancelled: sibling rejected"
 HALTED_TEXT = "cancelled: run halted"
+SIBLING_FAILED_TEXT = "cancelled: sibling dispatch failed"
 
 
 def _unknown_manifest(name: str) -> ToolManifest:
@@ -71,23 +73,32 @@ def _from_outcome(
     dispatched_seq is kept only when it is the seq the innermost layer wrote, so a wrap cannot forge one."""
     seq_ok = produced is not None and outcome.dispatched_seq == produced[0]
     tr = outcome.transport
-    failed = outcome.status in ("error", "not_executed")
-    dispatched = seq_ok and produced is not None and tr is produced[1] and not failed
+    # not_executed over the innermost's own result (SettleVerifyWrap: WAM cancelled or expired the request) is an
+    # annotation: the model sees what the server (or the confirm flow) answered, under its own origin.
+    kept = seq_ok and produced is not None and tr is produced[1]
+    failed = outcome.status == "error" or (outcome.status == "not_executed" and not kept)
+    dispatched = kept and not failed
     if failed:
         text, is_error = f"error: {outcome.error or outcome.status}", True
     else:  # a wrap may still answer with a bare raw_result
         shown = tr if tr is not None else result_text(outcome.raw_result)
-        text, is_error = shown.text, shown.is_error
+        text, is_error = shown.text, shown.is_error or outcome.status == "not_executed"
+    shown_outcome = tr.outcome if tr is not None else None
+    inner = produced[1] if produced is not None else None
+    # What the server answered, kept only when the model was shown something else (a wrap or a failure).
+    differs = inner is not None and (text, is_error, shown_outcome) != (inner.text, inner.is_error, inner.outcome)
     return ToolResult(
         call_id=call.id,
         name=call.name,
         text=text,
         is_error=is_error,
-        origin="dispatched" if dispatched else "substituted",
-        server=call.server if dispatched else None,
+        # A harness-made result of a dispatched call (tr.harness) keeps its seq but names no server.
+        origin=("harness" if tr.harness else "dispatched") if dispatched and tr is not None else "substituted",
+        server=call.server if dispatched and tr is not None and not tr.harness else None,
         dispatched_seq=outcome.dispatched_seq if seq_ok else None,
         approval_id=approval_id,  # the call ran under the token (dispatched or substituted)
-        transport_outcome=tr.outcome if tr is not None else None,
+        transport_outcome=shown_outcome,
+        transport={"text": inner.text, "is_error": inner.is_error, "outcome": inner.outcome} if differs else None,
     )
 
 
@@ -103,9 +114,12 @@ class BatchMixin:
     _history: HistoryView
     _ticket_mint: TicketMint
     _produced: dict[tuple[str | None, str], tuple[int, TransportResult]]
+    executor: Any
     append: Callable[..., Awaitable[Any]]
+    flush: Callable[[Sequence[eventbuf.CallBuffer]], Awaitable[None]]
     evaluate_tool_call: Callable[[ToolCall, InterceptContext], Awaitable[CallDecision]]
     resolve_escalation: Callable[..., Awaitable[tuple[Verdict, ApprovalToken | None, ToolCall]]]
+    escalate_after: Callable[[ToolCall, ToolOutcome, InterceptContext], Awaitable[None]]
     run_wrap_tool: Callable[
         [InterceptContext, ToolCall, DispatchTicket, ApprovalToken | None], Awaitable[ToolOutcome]
     ]
@@ -120,9 +134,9 @@ class BatchMixin:
             impl = change.impl if change.impl is not None else self.registry.impls[change.server]
             self.registry.set_definitions(change.server, change.definitions, impl=impl)
             payload, defs = self.registry.listed_server(change.server)
-            self.log.append(
-                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id, actor=ACTOR,
-                on_behalf_of=self.principal.user, mode=self._event_mode, blobs={"definitions": self.log.blobs.put_json(defs)},
+            await self.append(
+                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id,
+                blobs={"definitions": self.log.blobs.put_json(defs)},
             )
 
     def _manifest(self, name: str) -> ToolManifest:
@@ -157,7 +171,8 @@ class BatchMixin:
         return dec.verdict, None, dec.call, False
 
     async def _append_deny(
-        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None
+        self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None,
+        call_id: str,
     ) -> None:
         """decision.made for a Deny the harness itself makes (not a configured interceptor)."""
         await self.append(
@@ -172,6 +187,7 @@ class BatchMixin:
                 "effective": "Deny",
                 "args_hash": args_hash,
                 "tool": tool,
+                "call_id": call_id,
             },
             ctx=ctx,
         )
@@ -179,30 +195,75 @@ class BatchMixin:
     async def _execute(
         self, decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool], ctx: InterceptContext
     ) -> ToolResult:
+        return (await self._execute_flagged(decided, ctx))[0]
+
+    async def _execute_flagged(
+        self, decided: tuple[Verdict, ApprovalToken | None, ToolCall, bool], ctx: InterceptContext
+    ) -> tuple[ToolResult, bool]:
+        """(result, dispatch_failed): the flag is set when the dispatcher refused or an enforce wrap failed."""
         verdict, token, call, _ = decided
         if isinstance(verdict, Deny):
-            return _harness(call.id, call.name, verdict.model_message)
+            return _harness(call.id, call.name, verdict.model_message), False
         if isinstance(verdict, Halt):
-            return _harness(call.id, call.name, f"halted: {verdict.reason}")
+            return _harness(call.id, call.name, f"halted: {verdict.reason}"), False
         if isinstance(verdict, Substitute):  # a gate's answer: the harness made it
             tr = result_text(verdict.result)
-            return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness")
+            return ToolResult(call_id=call.id, name=call.name, text=tr.text, is_error=tr.is_error, origin="harness"), False
         if not isinstance(verdict, Allow | Warn):  # fail closed on anything else
-            return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})")
-        if self.tool_lists.refuses(call.server, ctx.step_id, call.id, replay=self.run_mode == "replay"):
-            # list_changed heard after this batch was gated: never send it a call gated on the old list (fail closed)
-            await self._append_deny(REFUSAL_ID, REFUSAL_REASON, call.args_hash, ctx, call.name)
-            return _harness(call.id, call.name, f"error: {REFUSAL_REASON}")
+            return _harness(call.id, call.name, f"error: not dispatched ({type(verdict).__name__})"), False
         ticket = self._ticket_mint.mint(call, token, self.log.run_id, ctx.step_id)
+        approval_id = token.approval_id if token is not None else None
         try:
             outcome = await self.run_wrap_tool(ctx, call, ticket, token)
-        except (DispatchRefused, WrapFailed) as exc:
-            return _harness(call.id, call.name, f"error: {exc.reason}")
-        except Exception as exc:  # noqa: BLE001 - any other failure goes back to the model
-            return _harness(call.id, call.name, f"error: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - any failure goes back to the model
+            refused = isinstance(exc, DispatchRefused | WrapFailed)
+            reason = exc.reason if refused else f"{type(exc).__name__}: {exc}"  # type: ignore[union-attr]
+            produced = self._produced.pop((ctx.step_id, call.id), None)
+            if produced is None and (key := self.executor.sent_intent(ctx.step_id, call.id)) is not None:
+                seq = next((e.seq for e in reversed(self.log.events) if e.kind == kinds.TOOL_DISPATCHED
+                            and e.payload.get("intent_key") == key and e.payload.get("purpose") == "model_call"), None)
+                produced = (seq, None)  # the inner layer raised after the send began: it may have run
+            if produced is not None:  # the call ran: never report it as not sent
+                return await self._ran_unknown(call, reason, produced, approval_id, ctx), True
+            return _harness(call.id, call.name, f"error: {reason}"), refused
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
-        return _from_outcome(call, outcome, produced, token.approval_id if token is not None else None)
+        result = _from_outcome(call, outcome, produced, approval_id)
+        # RollbackWrap plans the 6.7 response (SettleVerifyWrap the no-settle one); the batch only hands it off.
+        verification = outcome.finding.outcome if outcome.finding is not None else None
+        return await self._hand_off(call, outcome, result, verification, ctx), False
+
+    async def _hand_off(
+        self, call: ToolCall, outcome: ToolOutcome, result: ToolResult, verification: str | None,
+        ctx: InterceptContext,
+    ) -> ToolResult:
+        """The one escalation path (design 6.7): the planned response goes on the result, and an escalating one
+        goes to the human on a post-execution card (escalate_after, D11), which halts the run unless continued.
+        escalated: halts are set only there."""
+        if outcome.response in ESCALATING:
+            await self.escalate_after(call, outcome, ctx)
+        return result.model_copy(update={"verification": verification, "response": outcome.response})
+
+    async def _ran_unknown(
+        self, call: ToolCall, reason: str, produced: tuple[int | None, TransportResult | None], approval_id: str | None,
+        ctx: InterceptContext,
+    ) -> ToolResult:
+        """An enforce wrap (or the inner layer, or verify) failed after the call was sent: its outcome is unknown.
+        The ledger entry becomes unknown (never verified), and the 6.7 response for unknown goes through the same
+        hand-off as a finding's (B10): a destructive or irreversible call escalates."""
+        seq, tr = produced
+        await self.executor.abandon(ctx.step_id, call.id)
+        m = call.manifest
+        # A read gets no receipt, so it claims no 6.7 response; what the server answered is kept when known.
+        response = None if m.risk == "read" else plan_response(m.risk, m.reversibility, "unknown", "exact")
+        result = ToolResult(
+            call_id=call.id, name=call.name, text=f"error: {reason} (the call was dispatched; its outcome is unknown)",
+            is_error=True, origin="harness", dispatched_seq=seq, approval_id=approval_id,
+            transport_outcome=tr.outcome if tr is not None else None,
+            transport={"text": tr.text, "is_error": tr.is_error, "outcome": tr.outcome} if tr is not None else None,
+        )
+        outcome = ToolOutcome(status="unknown", error=reason, response=response)
+        return await self._hand_off(call, outcome, result, None if m.risk == "read" else "unknown", ctx)
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
@@ -216,19 +277,19 @@ class BatchMixin:
         seen: dict[tuple[str, str, str], int] = {}
         for n, req in enumerate(calls):
             if req.parse_error is not None:
-                await self._append_deny("parse@1", "parse_error", None, ctx, req.name)
+                await self._append_deny("parse@1", "parse_error", None, ctx, req.name, req.id)
                 results[n] = _harness(req.id, req.name, f"error: could not parse arguments: {req.parse_error}")
                 continue
             try:
                 call = ToolCall.from_req(req, self._manifest(req.name))
             except ValueError as exc:  # args that JCS cannot hash cannot be bound to a ticket
-                await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name)
+                await self._append_deny("parse@1", "unhashable_args", None, ctx, req.name, req.id)
                 results[n] = _harness(req.id, req.name, f"error: invalid arguments: {exc}")
                 continue
-            if not call.manifest.model_visible or call.manifest.server == "unknown":
-                # Structural floor, independent of any gate: hidden or unknown tools never dispatch (4.10).
-                await self._append_deny("pipeline_floor@1", "tool_not_available", call.args_hash, ctx, call.name)
-                results[n] = _harness(req.id, req.name, unavailable_text(self.registry, req.name))
+            if (refusal := floor_refusal(call, self.registry)) is not None:
+                # Structural floor, independent of any gate and of every mode (4.10, floor.py).
+                await self._append_deny("pipeline_floor@1", refusal[0], call.args_hash, ctx, call.name, call.id)
+                results[n] = _harness(req.id, req.name, refusal[1])
                 continue
             key = (call.name, call.intent_key, call.args_hash)
             if key in seen:
@@ -248,6 +309,25 @@ class BatchMixin:
                 if _stops_batch(decided[-1]):
                     break  # the rest are cancelled; never ask the human about them
 
+        # Dedupe on the post-transform args: an allowed call equal to an earlier allowed one is not dispatched.
+        post_seen: dict[tuple[str, str], int] = {}
+        keep: list[int] = []
+        for k, ((n, _), d) in enumerate(zip(work, decided, strict=False)):
+            if isinstance(d[0], Allow | Warn):
+                post_key = (d[2].name, d[2].args_hash)
+                if post_key in post_seen:
+                    dup_of[n] = post_seen[post_key]
+                    continue
+                post_seen[post_key] = n
+            keep.append(k)
+        for n, src in list(dup_of.items()):  # a duplicate of a duplicate points at the call that really runs
+            while src in dup_of:
+                src = dup_of[src]
+            dup_of[n] = src
+        work_all = work
+        work = [work_all[k] for k in keep]
+        decided = [decided[k] for k in keep]
+
         stoppers = [(n, d) for (n, _), d in zip(work, decided, strict=False) if _stops_batch(d)]
         if stoppers:
             halt = next((d[0] for _, d in stoppers if isinstance(d[0], Halt)), None)
@@ -261,16 +341,37 @@ class BatchMixin:
                     continue  # stoppers, their duplicates and parse/floor errors keep their own result
                 results[n] = _harness(req.id, req.name, CANCELLED_TEXT)
         elif all_read:
-            done = await asyncio.gather(*(self._execute(d, ctx) for d in decided))
+            # Concurrent: each call's events after its own tool.dispatched are queued in its buffer and written
+            # here in model order, so the log does not depend on which server answered first (decision 3).
+            bufs = [eventbuf.CallBuffer() for _ in decided]
+            try:
+                done = await asyncio.gather(
+                    *(eventbuf.run_buffered(self._execute(d, ctx), b) for d, b in zip(decided, bufs, strict=True)),
+                    return_exceptions=True,
+                )
+            finally:
+                await self.flush(bufs)  # even when a call raised: what each call wrote is never lost
             for (n, _), r in zip(work, done, strict=True):
-                results[n] = r
+                if isinstance(r, BaseException):
+                    raise r
+                results[n] = r[0]
         else:
+            failed = False
             for (n, _), d in zip(work, decided, strict=True):
-                results[n] = await self._execute(d, ctx)
+                if failed or self.halted is not None:  # a failed dispatch or an escalation cancels later siblings
+                    text = SIBLING_FAILED_TEXT if failed else HALTED_TEXT
+                    results[n] = _harness(calls[n].id, calls[n].name, text)
+                    continue
+                results[n], failed = await self._execute_flagged(d, ctx)
 
         for n, first in dup_of.items():
-            if (src := results[first]) is not None:
-                results[n] = src.model_copy(update={"call_id": calls[n].id})
+            if (src := results[first]) is None:  # fail closed: a source without a result never crashes the batch
+                results[n] = _harness(calls[n].id, calls[n].name, "error: duplicate of a call that produced no result")
+            else:
+                text = f"duplicate of call {src.call_id}; not executed again. Result of that call: {src.text}"
+                # A duplicate ran nothing: it never carries the source's verification or response (6.7, 6.9).
+                results[n] = src.model_copy(update={"call_id": calls[n].id, "text": text, "verification": None,
+                                                    "response": None})
         missing = [calls[n].id for n, r in enumerate(results) if r is None]
         if missing:
             raise RuntimeError(f"tool_batch produced no result for calls {missing}")

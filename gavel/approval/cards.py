@@ -1,20 +1,133 @@
-"""Approval card construction (design 4.7)."""
+"""Approval and escalation cards (design 4.7, 6.2, 9.6): evidence from probed facts and the manifest, never prose.
+
+The model's own text reaches a card only as agent_says, which the CLI prints as "(unverified)".
+"""
 
 from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
-from gavel.intercept.contract import APPROVAL_LABEL, ApprovalCard, Escalate, ToolCall
+from gavel.intercept.contract import APPROVAL_LABEL, ApprovalCard, Escalate, ToolCall, ToolOutcome
+
+if TYPE_CHECKING:
+    from gavel.change.types import Preview
+    from gavel.tools.manifest import ToolManifest
+
+PROVENANCE = "not checked (taint gate: M8)"
+DOT = " · "
 
 
-def build_card(call: ToolCall, escalations: Sequence[Escalate]) -> ApprovalCard:
-    preview = next((e.card.preview for e in escalations if e.card is not None and e.card.preview), None)
+def _label(field: str) -> str:
+    """start_mode -> StartMode, as Windows names the property."""
+    return "".join(part.capitalize() for part in field.split("_"))
+
+
+def _change(manifest: ToolManifest, facts: dict) -> str:
+    """The target's unconditional expected effects, from the manifest, against the probed current values."""
+    target = f"service:{facts.get('name')}"
+    rows = [
+        f"{_label(e.field)} {facts.get(e.field, '?')} -> {e.equals}"
+        for e in manifest.expected_effect
+        if e.when is None and e.equals is not None and e.resource.replace("{name}", str(facts.get("name"))) == target
+    ]
+    return DOT.join(rows) or "none declared"
+
+
+def evidence(call: ToolCall, preview: Preview) -> dict[str, str]:
+    """The pre-execution card's evidence (design 6.2) from the preview's facts and the manifest."""
+    f = preview.facts
+    name = f.get("name", call.args.get("name"))
+    target = f'service "{name}"' + (f" ({f['display_name']})" if f.get("display_name") else "")
+    running = [str(d) for d in f.get("running_dependents") or []]
+    force = f.get("force") is True
+    collateral = f"running dependents: {', '.join(running) or 'none'}"
+    if "force" in call.manifest.args_policy or "force" in call.args:  # only a tool that has a force argument
+        collateral = f"-Force={'true' if force else 'false'}{DOT}{collateral}"
+    if force and running:
+        collateral += " (will also stop)"
+    undo = "; ".join(preview.undo) + " (derived before execution)" if preview.undo else "none derived"
+    return {
+        "target": target,
+        "now": DOT.join(f"{_label(k)} {f[k]}" for k in ("status", "start_mode") if k in f),
+        "change": _change(call.manifest, f),
+        "collateral": collateral,
+        "undo": undo,
+        "provenance": PROVENANCE,
+    }
+
+
+def build_card(
+    call: ToolCall, escalations: Sequence[Escalate], *, preview: Preview | None = None,
+    agent_says: str | None = None, used: int = 0, limit: int = 0,
+) -> ApprovalCard:
+    sem = next((e.card.preview for e in escalations if e.card is not None and e.card.preview), None)
     return ApprovalCard(
         tool=call.name,
         args=copy.deepcopy(call.args),
         args_hash=call.args_hash,
         reasons=tuple(e.reason for e in escalations),
         label=APPROVAL_LABEL,
-        preview=copy.deepcopy(preview) if preview else None,
+        preview=copy.deepcopy(sem) if sem else None,
+        risk=call.manifest.risk,
+        reversibility=call.manifest.reversibility,
+        evidence=evidence(call, preview) if preview is not None else None,
+        agent_says=agent_says,
+        escalations=(used, limit),
+    )
+
+
+def _at(observed: dict, path: str) -> Any:
+    res, _, field = path.rpartition(".")
+    row = observed.get(res)
+    return row.get(field) if isinstance(row, dict) else None
+
+
+def _rollback(outcome: ToolOutcome) -> str:
+    if outcome.rollback_verified is None:
+        return "not run"
+    if outcome.rolled_back:
+        return "ran, verified" if outcome.rollback_verified else "ran, NOT verified"
+    return "attempted, NOT verified"  # the rollback raised part-way: some actions may have run
+
+
+def build_escalation_card(
+    call: ToolCall, outcome: ToolOutcome, open_entries: list[dict], used: int, limit: int, *,
+    elapsed_s: float | None = None,
+) -> ApprovalCard:
+    """The post-execution escalation card (design 9.6): the finding's expected-versus-observed diff, the settle
+    history, whether the rollback ran and verified, and the open ledger entries. Two options: continue or halt."""
+    f = outcome.finding
+    expected = dict(f.expected) if f is not None else {}
+    observed = {p: _at(f.observed, p) for p in expected} if f is not None else {}
+    if f is None:
+        settle = "no settle (no finding)"
+    else:
+        polls = f"{f.settle_attempts} poll{'' if f.settle_attempts == 1 else 's'}"
+        span = f" over {elapsed_s:.1f} s" if elapsed_s is not None else ""  # as the receipt (6.6)
+        settle = f"{polls}{span}; last {next(iter(observed.values()), None)}"
+    finding = {
+        "outcome": outcome.status,
+        "certainty": f.certainty if f is not None else "no finding",
+        "response": outcome.response,
+        "expected": copy.deepcopy(expected),
+        "observed": copy.deepcopy(observed),
+        "diff": copy.deepcopy(f.diff) if f is not None else [],
+        "settle": settle,
+        "rollback": _rollback(outcome),
+        "open_ledger": copy.deepcopy(open_entries),
+    }
+    return ApprovalCard(
+        tool=call.name,
+        args=copy.deepcopy(call.args),
+        args_hash=call.args_hash,
+        reasons=(f"6.7 response {outcome.response}",),
+        label=APPROVAL_LABEL,
+        kind="post_execution",
+        risk=call.manifest.risk,
+        reversibility=call.manifest.reversibility,
+        escalations=(used, limit),
+        finding=finding,
+        options=("approve", "reject"),
     )

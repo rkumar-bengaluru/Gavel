@@ -7,6 +7,7 @@ import json
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response, registry_of
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -29,7 +30,7 @@ class RecordingTransport:
     def __init__(self):
         self.calls = []
 
-    async def call(self, server, name, args):
+    async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
         self.calls.append((server, name, args))
         return result_text({"ok": name, "args": args})
 
@@ -178,11 +179,11 @@ async def test_policy_neutral_shadow_pass_through_logs_nothing(tmp_path):
     async def passthrough(ctx, call_next):
         return await call_next(ctx)
 
-    for wid in ("replay", "model_cache"):
+    for wid, logged in (("model_cache", 0), ("replay", 1)):  # Task 2b: "replay" is no longer exempt (D8)
         p, log, t = make(tmp_path / wid, [W(wid, passthrough, mode="shadow")])
         res = await one_call(p)
         assert len(t.calls) == 1 and (res.text, res.is_error) == (TRANSPORT_TEXT, False)
-        assert wrap_decisions(log) == []  # replay equality: infrastructure wraps add no events
+        assert len(wrap_decisions(log)) == logged  # only model_cache, an infrastructure wrap, adds no events
 
 
 async def test_shadow_wrap_cannot_change_dispatched_args(tmp_path):
@@ -309,11 +310,17 @@ async def test_wrong_result_type_is_invalid_result(tmp_path, profile):
 
     p, log, _ = make(tmp_path / "tool", [W("wrong", wrong)])
     res = await one_call(p)
-    assert (res.text, res.is_error) == ("error: host_error:invalid_result", True)
+    # The wrap failed after the call was dispatched: it is reported as ran, outcome unknown (Task 12b).
+    assert (res.text, res.is_error) == (
+        "error: host_error:invalid_result (the call was dispatched; its outcome is unknown)", True)
+    assert res.origin == "harness" and res.dispatched_seq is not None
     [d] = wrap_decisions(log)
     assert (d.payload["verdict"], d.payload["reason"], d.payload["effective"]) == (
         "Deny", "host_error:invalid_result", "Deny",
     )
+    # Final review M4: a read has no receipt, so no 6.7 response is claimed; what the server answered is kept.
+    assert res.response is None and res.verification is None
+    assert res.transport == {"text": TRANSPORT_TEXT, "is_error": False, "outcome": "returned"}
 
     async def bad_dump(ctx, call_next):
         return Substitute({"text": 1}, "broken")
@@ -394,9 +401,11 @@ async def run_loop(path, profile, script, extra, adapter=None):
     adapter = adapter or FakeAdapter(profile, script)
     budgets, state = Budgets(tokens=10**9), BudgetState()
     registry = registry_of(MANIFESTS)
+    ex = InProcessChangeExecutor(registry)
     p = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),
+        [*required_interceptors(registry, budgets, state, ex), *extra], log, PRINCIPAL, ScriptedApprovalPort([]), transport=RecordingTransport(),
         registry=registry, adapter=adapter,
+        executor=ex,
     )
     result = await run(
         "count", profile=profile, port=p, log=log, principal="u",
@@ -425,4 +434,39 @@ async def test_model_cache_shadow_serves_nothing(tmp_path, profile):
     resp = await p(miss, step_id="step-1")
     assert resp.text == "fresh" and len(adapter.requests) == 1
     assert cache.get(cache_key(miss, profile)) is None
+    assert wrap_decisions(log) == []
+
+
+async def test_enforce_substitute_logged(tmp_path):
+    async def body(ctx, call_next):
+        return Substitute({"fake": True}, "cached")
+
+    p, log, t = make(tmp_path, [W("sub", body)])
+    await one_call(p)
+    assert t.calls == []
+    [d] = wrap_decisions(log)
+    assert d.payload["interceptor"] == "sub@1"
+    assert (d.payload["verdict"], d.payload["mode"], d.payload["effective"]) == ("Substitute", "enforce", "Substitute")
+    assert d.payload["reason"] == "cached"
+
+
+async def test_enforce_annotation_not_logged_as_substitute(tmp_path):
+    async def body(ctx, call_next):
+        out = await call_next(ctx)
+        return ToolOutcome(status="verified", transport=out.transport, dispatched_seq=out.dispatched_seq)
+
+    p, log, t = make(tmp_path, [W("note", body)])
+    await one_call(p)
+    assert len(t.calls) == 1
+    assert wrap_decisions(log) == []
+
+
+async def test_enforce_model_cache_hit_logs_nothing(tmp_path, profile):
+    cache = ModelCache(tmp_path / "cache")
+    req = request()
+    cache.put(cache_key(req, profile), make_response("from cache"))
+    adapter = FakeAdapter(profile, [make_response("from model")])
+    p, log, _ = make(tmp_path / "hit", [ModelCacheWrap(cache, profile, mode="enforce")], adapter)
+    resp = await p(req, step_id="step-1")
+    assert resp.text == "from cache" and adapter.requests == []
     assert wrap_decisions(log) == []

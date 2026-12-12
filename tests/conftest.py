@@ -24,6 +24,26 @@ def wait_until(pred, timeout: float, interval: float = 0.05) -> None:
     raise TimeoutError("condition not met in time")
 
 
+def manifest_field_reads(tree) -> set[int]:
+    """ids of the `.harness_read` Attribute nodes that read the manifest field (owner decision 2), not the
+    Dispatcher's method of the same name: `x.harness_read.at`, `x.harness_read.args`, and
+    `x.harness_read is [not] None`. None of these forms can call a method, so the no-bypass AST checks skip
+    them and still see every other reference."""
+    import ast
+
+    out: set[int] = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Attribute) and node.attr in ("at", "args")
+                and isinstance(node.value, ast.Attribute) and node.value.attr == "harness_read"):
+            out.add(id(node.value))
+        elif (isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute)
+              and node.left.attr == "harness_read" and len(node.ops) == 1
+              and isinstance(node.ops[0], ast.Is | ast.IsNot)
+              and isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None):
+            out.add(id(node.left))
+    return out
+
+
 def line_count(path) -> int:
     try:
         return open(path, "rb").read().count(b"\n")
@@ -83,9 +103,11 @@ class RecordingTransport:
 
     def __init__(self):
         self.calls = []
+        self.seqs = []
 
-    async def call(self, server, name, args):
+    async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
         self.calls.append((server, name, args))
+        self.seqs.append(dispatched_seq)
         from gavel.intercept.contract import result_text
 
         return result_text({"ok": name, "n": len(self.calls)})
@@ -113,7 +135,7 @@ class DirectPort:
         self.adapter = adapter
         self.tools = dict(tools)
         self.log = log
-        self.budgets = budgets or Budgets(tokens=10**9)
+        self.budgets = budgets or Budgets(tokens=adapter.profile.token_budget)
         self.principal = principal
         self.halted: str | None = None
         self.closed = 0
@@ -144,6 +166,9 @@ class DirectPort:
     def fingerprint(self) -> dict:
         return {"interceptors": []}
 
+    def final_report(self) -> dict:
+        return {}
+
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse:
         return await self.adapter.complete(req)
 
@@ -165,6 +190,13 @@ class DirectPort:
             return res(json.dumps(entry[1](c.args or {}), ensure_ascii=False), False, "toy")
         except Exception as exc:  # noqa: BLE001 - tool failures go back to the model
             return res(f"error: {type(exc).__name__}: {exc}", True, "toy")
+
+
+async def reconcile_open(pipeline) -> None:
+    """Close every open ledger entry as verified: a stand-in for Task 13a's verification, so a test of the
+    Dispatcher's own single-use checks reaches the Dispatcher instead of the ledger's identical-intent refusal."""
+    for entry in pipeline.executor.ledger.report()["unknown"]:
+        await pipeline.executor.ledger.close(entry["intent_key"], "verified")
 
 
 def registry_of(manifests, specs=(), server=None):

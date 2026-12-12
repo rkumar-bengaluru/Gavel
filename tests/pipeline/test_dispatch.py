@@ -4,11 +4,12 @@ import json
 import time
 
 import pytest
-from conftest import ScriptedApprovalPort, registry_of
+from conftest import ScriptedApprovalPort, reconcile_open, registry_of
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core.events import EventLog
 from gavel.intercept.contract import (
+    ApprovalToken,
     Deny,
     Escalate,
     Hook,
@@ -17,6 +18,7 @@ from gavel.intercept.contract import (
     Principal,
     Substitute,
     ToolCall,
+    Transform,
     result_text,
 )
 from gavel.intercept.pipeline import Pipeline
@@ -43,10 +45,12 @@ MANIFESTS = {
 class RecordingTransport:
     def __init__(self, delay=0.0):
         self.calls = []
+        self.seqs = []
         self.delay = delay
 
-    async def call(self, server, name, args):
+    async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
         self.calls.append((server, name, args))
+        self.seqs.append(dispatched_seq)
         if self.delay:
             await asyncio.sleep(self.delay)
         return result_text({"ok": name})
@@ -160,6 +164,7 @@ async def test_ticket_single_use(tmp_path):
     out = await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert out.status == "unknown" and out.transport.text == '{"ok": "w"}' and not out.transport.is_error
     assert out.dispatched_seq == next(e.seq for e in log.events if e.kind == "tool.dispatched")
+    await reconcile_open(p)  # else the open ledger entry refuses the repeat first (unknown_outcome_open)
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), call, ticket, None)
     assert e.value.reason == "ticket_reused"
@@ -209,6 +214,7 @@ async def test_approval_ticket_requires_matching_token(tmp_path):
         await p.run_wrap_tool(make_ctx(), final, ticket, None)
     assert e.value.reason == "approval_mismatch"
     await p.run_wrap_tool(make_ctx(), final, ticket, token)  # the ticket was not consumed by the refusal
+    await reconcile_open(p)  # else the open ledger entry refuses the repeat first (unknown_outcome_open)
     ticket2 = p._ticket_mint.mint(final, token, log.run_id, "st")
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), final, ticket2, token)
@@ -259,7 +265,8 @@ async def test_duplicates_run_once(tmp_path):
     results = await p.tool_batch([req("A", "w", x=1), req("B", "w", x=1)], step_id="st")
     assert len(t.calls) == 1
     assert [r.call_id for r in results] == ["A", "B"]
-    assert results[0].text == results[1].text and not results[1].is_error
+    assert results[1].text == f"duplicate of call A; not executed again. Result of that call: {results[0].text}"
+    assert not results[1].is_error
 
 
 async def test_parse_error_never_dispatched(tmp_path):
@@ -432,7 +439,7 @@ async def test_log_synced_after_dispatched_before_transport_call(tmp_path):
     order = []
 
     class OrderTransport:
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             order.append(("transport", log.last.kind))
             return result_text({"ok": name})
 
@@ -466,7 +473,7 @@ async def test_result_actor_is_server_only_when_dispatched(tmp_path):
 
 async def test_result_actor_server_when_transport_raises(tmp_path):
     class Boom:
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             raise RuntimeError("tool broke")
 
     p, _, _, _ = make(tmp_path, transport=Boom())
@@ -528,3 +535,88 @@ async def test_too_deep_substitute_is_error(tmp_path):
     p, _, _, t = make(tmp_path, [W("sub", 10, substitute=_deep())])
     [res] = await p.tool_batch([req("A", "w", x=1)], step_id="st")
     assert res.is_error and res.text == "error: result not serialisable: RecursionError" and t.calls == []
+
+
+async def test_transport_receives_its_dispatched_seq(tmp_path):
+    p, log, _, t = make(tmp_path)
+    await p.tool_batch([req("a", "r1", q=1), req("b", "r2", q=2)], step_id="st")
+    assert len(t.seqs) == 2
+    for (_, name, _), seq in zip(t.calls, t.seqs, strict=True):
+        event = log.events[seq]
+        assert event.kind == "tool.dispatched" and event.payload["tool"] == name
+
+
+async def test_dispatch_failure_cancels_later_siblings(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    t = RecordingTransport()
+    p = Pipeline(
+        [G("approve", escalate_destructive)], log, PRINCIPAL, ScriptedApprovalPort([ApprovalDecision("approve", "h")]),
+        clock=lambda: 1000.0, dispatch_clock=lambda: 9000.0, transport=t, registry=registry_of(MANIFESTS),
+    )
+    results = await p.tool_batch([req("A", "d", x=1), req("B", "w", x=2)], step_id="st")
+    assert results[0].text == "error: approval_expired"
+    assert (results[1].call_id, results[1].text, results[1].is_error) == ("B", "cancelled: sibling dispatch failed", True)
+    assert t.calls == []
+    assert dispatch_denies(log) == ["approval_expired"]
+
+
+async def test_dedupe_after_transform(tmp_path):
+    def trim(call):
+        text = call.args["text"]
+        return Transform([{"op": "replace", "path": "/text", "value": text.strip()}], "trim") if text != text.strip() else None
+
+    p, log, _, t = make(tmp_path, [G("trim", trim)])
+    results = await p.tool_batch([req("A", "w", text="a b"), req("B", "w", text=" a b")], step_id="st")
+    assert len(t.calls) == 1
+    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
+    assert [r.call_id for r in results] == ["A", "B"]
+    assert results[1].text == f"duplicate of call A; not executed again. Result of that call: {results[0].text}"
+    assert not results[1].is_error
+
+
+async def test_refusal_envelope_uses_pipeline_step(tmp_path):
+    p, log, _, t = make(tmp_path)
+    call = make_call(x=1)
+    token = ApprovalToken(
+        approval_id="X", run_id=log.run_id, step_id="step-99", tool="w", args_hash=call.args_hash,
+        manifest_hash="m", policy_hash="p", preview_hash="v", approver="h", expires_at=2000.0,
+    )
+    forged = TicketMint(b"k" * 32).mint(call, token, log.run_id, "step-99")
+    with pytest.raises(DispatchRefused):
+        await p.run_wrap_tool(make_ctx(), call, forged, token)
+    [ev] = [e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "dispatch@1"]
+    assert ev.step_id == "st" and ev.approval_id is None
+    assert ev.payload["ticket_step_id"] == "step-99" and ev.payload["ticket_approval_id"] == "X"
+    assert t.calls == []
+
+
+async def test_approved_duplicate_after_transform_not_executed_again(tmp_path):
+    def trim(call):
+        text = call.args["text"]
+        return Transform([{"op": "replace", "path": "/text", "value": text.strip()}], "trim") if text != text.strip() else None
+
+    p, log, _port, t = make(
+        tmp_path, [G("trim", trim), G("approve", escalate_destructive)],
+        [ApprovalDecision("approve", "h"), ApprovalDecision("approve", "h")],
+    )
+    results = await p.tool_batch([req("A", "d", text="a b"), req("B", "d", text=" a b")], step_id="st")
+    assert len(t.calls) == 1
+    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
+    assert results[1].call_id == "B" and not results[1].is_error
+    assert results[1].text == f"duplicate of call A; not executed again. Result of that call: {results[0].text}"
+    # Pinned: both calls were escalated and approved before dedupe, so the log holds both approvals, one dispatch.
+    granted = [e for e in log.events if e.kind == "approval.resolved"]
+    assert len(granted) == 2
+
+
+async def test_duplicate_of_post_transform_duplicate_gets_a_result(tmp_path):
+    def trim(call):
+        text = call.args["text"]
+        return Transform([{"op": "replace", "path": "/text", "value": text.strip()}], "trim") if text != text.strip() else None
+
+    p, _, _, t = make(tmp_path, [G("trim", trim)])
+    calls = [req("c1", "r1", text="a b"), req("c2", "r1", text=" a b"), req("c3", "r1", text=" a b")]
+    results = await p.tool_batch(calls, step_id="st")
+    assert len(t.calls) == 1
+    assert [r.call_id for r in results] == ["c1", "c2", "c3"]
+    assert all("duplicate of call c1" in r.text for r in results[1:])

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import canonical, sha256_hex
@@ -46,10 +47,12 @@ def _record(root: Path) -> Path:
     state = BudgetState()
     run_dir = root / RUN_ID
     log = EventLog.create(run_dir, RUN_ID)
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log, PRINCIPAL,
+        required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=FakeAdapter(profile, _script()),
+        executor=ex,
     )
     try:
         result = asyncio.run(
@@ -117,6 +120,7 @@ def test_replay_equal_over_mcp(recorded, tmp_path):
     events, _ = read_events(tmp_path / "replay" / "events.jsonl")
     assert [(e.payload["purpose"], e.payload["tool"]) for e in events if e.kind == kinds.TOOL_DISPATCHED] == [
         ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+        ("harness_read", "sim_state_dump"),  # agent_shutdown's state dump
     ]
     assert events[-1].payload["status"] == "completed"
 
@@ -128,19 +132,22 @@ def test_replay_launches_no_server(recorded, tmp_path, monkeypatch):
 
 
 def test_replay_harness_read_mismatch_diverges(recorded, tmp_path):
-    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it. A read
-    outside HARNESS_READ_TOOLS is not collected at all (final review M3), so none is left to serve."""
+    """Rulings C19: the recorded harness read names another tool; the RecordedTransport cannot serve it. The
+    replay's read (config_get, the only one the Dispatcher allows) is matched against the recorded
+    tool.dispatched at its own seq (Task 2b), which names pending_actions."""
     run_dir = _copy(recorded, tmp_path / "copy")
 
     def edit(d):
-        if _is_harness_read(d):
+        if _is_harness_read(d) and d["payload"].get("tool") == "config_get":
             d["payload"]["tool"] = "pending_actions"
 
     _rewrite(run_dir, edit)
     with pytest.raises(ReplayDivergence) as div:
         replay_exact(run_dir, tmp_path / "replay")
     assert div.value.step == 0  # at agent_startup's harness read, before any model call
-    assert div.value.expected == "no recorded harness read" and div.value.got == (SERVER, "config_get", {})
+    h = sha256_hex({})
+    assert div.value.expected == (SERVER, "pending_actions", "harness_read", h)
+    assert div.value.got == (SERVER, "config_get", "harness_read", h)
 
 
 def test_replay_edited_harness_text_differs(recorded, tmp_path):
@@ -150,14 +157,19 @@ def test_replay_edited_harness_text_differs(recorded, tmp_path):
     def edit(d):
         if _is_harness_read(d) and d["kind"] == kinds.TOOL_RESULT:
             doc = json.loads(d["payload"]["text"])
+            if "safety" not in doc:  # the shutdown state dump is a harness read too
+                return
             doc["safety"]["requireConfirmation"] = False
             d["payload"]["text"] = json.dumps(doc, indent=2)
 
     _rewrite(run_dir, edit)
-    report = replay_exact(run_dir, tmp_path / "replay")
-    assert not report.equal
+    # The halted run still makes its shutdown state dump, which the recording (a completed run) has no call for
+    # at that seq: the replay is reported as diverged, after the halt it is being tested for.
+    with pytest.raises(ReplayDivergence):
+        replay_exact(run_dir, tmp_path / "replay")
     events, _ = read_events(tmp_path / "replay" / "events.jsonl")
-    assert events[-1].payload == {"status": "halted", "steps": 0, "reason": "wam_confirmation_off"}
+    halt = [e for e in events if e.kind == kinds.DECISION_MADE and e.payload.get("verdict") not in ("Abstain", "Allow")]
+    assert halt and halt[0].payload.get("reason") == "wam_confirmation_off", [(e.kind, e.payload) for e in events]
 
 
 def test_replay_refuses_unknown_server_impl(recorded, tmp_path):
@@ -185,3 +197,37 @@ def test_cli_winsim_run_replays_equal(tmp_path, monkeypatch, capsys):
     _no_server(monkeypatch)
     assert main(["replay", "--exact", str(run_dir)]) == 0
     assert capsys.readouterr().out.startswith("fidelity: equal (")
+
+
+def test_replay_note_escaped(recorded, tmp_path, capsys):
+    """Recording-supplied text in a replay note goes through escape_text."""
+    from gavel.cli.main import main
+
+    run_dir = _copy(recorded, tmp_path / "copy")
+
+    def edit(d):
+        if d["kind"] == kinds.RUN_STARTED:
+            d["payload"]["fingerprint"]["environment"]["os_build"] = "x\x1b[31m"
+
+    _rewrite(run_dir, edit)
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "note: environment differs: os_build x\\x1b[31m -> " in out
+    assert "\x1b" not in out
+
+
+def test_replay_raises_executor_clock_divergence(recorded, tmp_path, monkeypatch):
+    """Task 13b fix: a settle (or restore) clock read the recording cannot serve is a divergence replay_exact
+    raises, never only a host_error inside a wrap and a "different" report."""
+    from gavel.change.replay import ReplayChangeExecutor
+    from gavel.replay import exact
+
+    class Diverged(ReplayChangeExecutor):
+        def __init__(self, *a, **kw) -> None:
+            super().__init__(*a, **kw)
+            self.clock.divergence = ReplayDivergence(1, "a recorded clock read", "none left")
+
+    monkeypatch.setattr(exact, "ReplayChangeExecutor", Diverged)
+    with pytest.raises(ReplayDivergence, match="a recorded clock read"):
+        replay_exact(recorded, tmp_path / "replay")

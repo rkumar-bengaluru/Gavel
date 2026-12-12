@@ -11,13 +11,13 @@ from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 from pydantic import ValidationError
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.core.ports import ToolResult
-from gavel.intercept.builtin.replay import ReplayWrap
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Deny, Hook, Kind, Principal, ToolOutcome, TransportResult, result_text
 from gavel.intercept.pipeline import Pipeline
@@ -84,8 +84,9 @@ def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=Non
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = REGISTRY["make"]()
+    ex = InProcessChangeExecutor(registry)
     p = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state, ex), *extra],
         log,
         PRINCIPAL,
         ScriptedApprovalPort(list(approvals)),
@@ -94,6 +95,7 @@ def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=Non
         registry=registry,
         adapter=FakeAdapter(profile, script),
         **({"clock": clock} if clock is not None else {}),
+        executor=ex,
     )
     result = asyncio.run(
         run(
@@ -129,9 +131,13 @@ def test_dispatched_result_parent_is_tool_dispatched(tmp_path, profile):
 def test_approved_result_carries_approval_id(tmp_path, profile, monkeypatch):
     destructive_toy(monkeypatch)
     script = [make_response(tool_calls=[wc(1, "a b")]), make_response("done")]
-    result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a")])
-    assert result.status == "completed"
-    [resolved] = of(log, kinds.APPROVAL_RESOLVED)
+    result, log = run_loop(tmp_path, profile, script, approvals=[ApprovalDecision("approve", "human:a"),
+                                                                ApprovalDecision("reject", "human:a")])
+    # The destructive call has no settle spec: no finding, its entry stays open and 6.7 plans unknown for it
+    # (ledger_escalate), so the run halts for the human (Task 13a fix round 1).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
+    resolved, post = of(log, kinds.APPROVAL_RESOLVED)  # the approval, then [h]alt on the post-execution card
+    assert post.payload["action"] == "reject" and "token" not in post.payload
     [d] = of(log, kinds.TOOL_DISPATCHED)
     [r] = of(log, kinds.TOOL_RESULT)
     approval_id = resolved.payload["approval_id"]
@@ -165,7 +171,7 @@ def test_concurrent_distinct_reads_attributed_by_ticket(tmp_path, profile):
             self.second_done = asyncio.Event()
             self.started = 0
 
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             self.started += 1
             if self.started == 1:
                 await self.second_done.wait()
@@ -207,34 +213,37 @@ def test_duplicate_call_shares_first_dispatched_seq(tmp_path, profile):
 
 
 def test_replay_text_exact_without_redump(tmp_path):
-    rec = EventLog.create(tmp_path / "rec")
+    """The RecordedTransport serves the recorded text byte for byte; the real Dispatcher logs the dispatch."""
     cases = [("step-1", "c1", "a", '{"a":   1}', False), ("step-2", "c2", "b", "tool exploded", True)]
     for step, call_id, text, result, is_error in cases:
-        rec.append(
+        rec = EventLog.create(tmp_path / f"rec-{call_id}")
+        d = rec.append(
             kinds.TOOL_DISPATCHED,
-            {"tool": "word_count", "args_hash": sha256_hex({"text": text}), "ticket_id": "t", "purpose": "model_call"},
+            {"tool": "word_count", "args_hash": sha256_hex({"text": text}), "ticket_id": "t", "purpose": "model_call",
+             "server": "toy", "call_id": call_id},
             actor="harness", on_behalf_of="u", step_id=step,
         )
         rec.append(
             kinds.TOOL_RESULT,
             {"call_id": call_id, "name": "word_count", "text": result, "is_error": is_error,
              "origin": "dispatched", "purpose": "model_call", "transport_outcome": "returned"},
-            actor="server:toy", on_behalf_of="u", step_id=step,
+            actor="server:toy", on_behalf_of="u", step_id=step, parent_seq=d.seq,
         )
-    log = EventLog.create(tmp_path / "out")
-    p = Pipeline([ReplayWrap(rec.events, rec.blobs)], log, PRINCIPAL, None, "replay", registry=local_registry())
-    for step, call_id, text, result, is_error in cases:
+        log = EventLog.create(tmp_path / f"out-{call_id}")
+        p = Pipeline([], log, PRINCIPAL, None, "replay", registry=local_registry(), recorded=rec.events,
+                     recorded_blobs=rec.blobs)
         [res] = asyncio.run(p.tool_batch([wc(call_id[1:], text)], step_id=step))
         assert (res.text, res.is_error) == (result, is_error)
         assert res.origin == "dispatched" and res.transport_outcome == "returned"
         assert res.actor == "server:toy"
-        assert res.dispatched_seq == log.events[-1].seq
-        assert log.events[-1].kind == kinds.TOOL_DISPATCHED
+        assert res.dispatched_seq == log.events[-1].seq == d.seq
+        assert log.events[-1].kind == kinds.TOOL_DISPATCHED and p.replay_divergence is None
 
 
 def test_replay_dispatch_refusal_equal(tmp_path, profile, monkeypatch):
-    """The Dispatcher refuses an approved call whose token expired before dispatch; replay re-records the
-    refusal and raises DispatchRefused, so the tool.result (origin harness, parent tool.proposed) is equal."""
+    """The Dispatcher refuses an approved call whose token expired before dispatch; in replay the real
+    Dispatcher, on the recorded clock readings, refuses it again, so the tool.result (origin harness, parent
+    tool.proposed) is equal."""
     destructive_toy(monkeypatch)
     ticks = iter([0.0])
 
@@ -264,7 +273,7 @@ def _deep(n):
 
 def test_local_transport_deep_result_is_error():
     t = LocalToolTransport({"deep": lambda a: _deep(10_000)})
-    tr = asyncio.run(t.call("toy", "deep", {}))
+    tr = asyncio.run(t.call("toy", "deep", {}, dispatched_seq=0))
     assert tr == TransportResult("error: result not serialisable: RecursionError", True, {})
     assert tr.outcome == "returned"
 
@@ -274,7 +283,7 @@ def test_local_transport_raising_tool_keeps_text():
         raise RuntimeError("tool broke")
 
     t = LocalToolTransport({"boom": boom})
-    tr = asyncio.run(t.call("toy", "boom", {}))
+    tr = asyncio.run(t.call("toy", "boom", {}, dispatched_seq=0))
     assert (tr.text, tr.is_error, tr.raw, tr.outcome) == ("error: RuntimeError: tool broke", True, {}, "returned")
 
 
@@ -286,7 +295,7 @@ def test_result_text_rules():
 
 def test_transport_answering_without_a_transport_result_is_an_error(tmp_path):
     class DictTransport:
-        async def call(self, server, name, args):
+        async def call(self, server, name, args, *, dispatched_seq=None, timeout_s=None):
             return {"words": 1}
 
     log = EventLog.create(tmp_path / "run")

@@ -36,6 +36,12 @@ class ToolResult(BaseModel):
     dispatched_seq: int | None = None
     approval_id: str | None = None
     transport_outcome: TransportOutcome | None = None
+    # What the innermost transport answered {text, is_error, outcome}, only when the model was shown another.
+    transport: dict | None = None
+    # A mutating call's verification outcome (outcome.finding, design 6.9) and its planned 6.7 response (allow
+    # included); both None when there is no finding (a read, a shadowed SettleVerify: the ledger stays open).
+    verification: Literal["verified", "mismatch", "unknown"] | None = None
+    response: str | None = None
 
     @model_validator(mode="after")
     def _dispatched_names_server(self) -> ToolResult:
@@ -97,6 +103,11 @@ class GovernedPort(Protocol):
 
     def fingerprint(self) -> dict:
         """What the port contributes to config.port in run.started (known before agent_startup)."""
+        ...
+
+    def final_report(self) -> dict:
+        """What the port adds to every run.finished payload (6.9, B9): {"ledger": {verified, unverified, unknown}}
+        when any change was attempted, else {}. Synchronous and never raises."""
         ...
 
     async def __call__(self, req: ModelRequest, *, step_id: str) -> ModelResponse: ...

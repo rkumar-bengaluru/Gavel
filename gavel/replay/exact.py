@@ -11,18 +11,19 @@ from pathlib import Path
 from typing import Any
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.replay import ReplayChangeExecutor
 from gavel.core import kinds
 from gavel.core.blobs import BlobStore
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ulid import new_ulid
-from gavel.intercept.builtin.replay import ReplayDivergence, ReplayWrap
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import ApprovalCard, Interceptor, Principal
+from gavel.intercept.contract import ApprovalCard, Interceptor, Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile, profile_hash
-from gavel.tools import TOOLS, local_registry
+from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
+from gavel.tools import local_registry
 from gavel.tools.servers import IMPLS, ServerSpec
 
 __all__ = [
@@ -51,12 +52,23 @@ class FidelityReport:
 class ReplayApprovalPort:
     """Serves the recorded human decisions in order (approval.resolved), and the recorded approval ids.
 
-    Out of recorded decisions it rejects. A recorded port error is re-raised under the same type name.
+    Out of recorded decisions it rejects. A recorded port error is re-raised under the same type name. A recording
+    whose approval events lack an approval id, an action or an approver is refused at construction (ReplayRefused).
     """
 
     def __init__(self, recorded: Sequence[Event]) -> None:
-        self._ids = [e.payload["approval_id"] for e in recorded if e.kind == kinds.APPROVAL_REQUESTED]
-        self._decisions = [e.payload for e in recorded if e.kind == kinds.APPROVAL_RESOLVED]
+        self._ids: list[str] = []
+        self._decisions: list[dict] = []
+        for e in recorded:
+            if e.kind == kinds.APPROVAL_REQUESTED:
+                if not isinstance(e.payload.get("approval_id"), str):
+                    raise ReplayRefused(f"malformed run: approval.requested at seq {e.seq} has no approval_id")
+                self._ids.append(e.payload["approval_id"])
+            elif e.kind == kinds.APPROVAL_RESOLVED:
+                if not all(isinstance(e.payload.get(k), str) for k in ("approval_id", "action", "approver")):
+                    raise ReplayRefused(
+                        f"malformed run: approval.resolved at seq {e.seq} lacks approval_id, action or approver")
+                self._decisions.append(e.payload)
 
     def next_id(self) -> str:
         return self._ids.pop(0) if self._ids else new_ulid()
@@ -89,6 +101,8 @@ def _comparable(e: Event) -> dict[str, Any]:
         # expires_at reads the clock; run_id is the replay log's own id (the envelope run_id is ignored too).
         payload["token"] = {k: v for k, v in payload["token"].items() if k not in ("expires_at", "run_id")}
     d["payload"] = payload
+    if "traceback" in d["blobs"]:  # names source lines and paths: logged, never compared
+        d["blobs"] = {k: v for k, v in d["blobs"].items() if k != "traceback"}
     return d
 
 
@@ -191,6 +205,12 @@ def replay_exact(
     task = _field(_first(recorded, kinds.INPUT_RECEIVED).payload, "text", "input.received")
     if fp.get("v", 1) != 2:  # a v1 fingerprint has no "v"
         raise ReplayRefused(f"recorded with fingerprint v{fp.get('v', 1)}; re-record the run")
+    if any(
+        e.kind == kinds.TOOL_DISPATCHED and e.payload.get("purpose", "model_call") == "model_call"
+        and "call_id" not in e.payload
+        for e in recorded
+    ):  # D9: the transport serves a substituted result by its call_id
+        raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
@@ -205,31 +225,45 @@ def replay_exact(
         raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
 
     servers = _servers(config)
+    registry = local_registry(servers)
+    toy_on = config.get("toy", True)  # a launch fact (gavel run: off under --impl winsim unless --toy)
+    if not isinstance(toy_on, bool):
+        raise ReplayRefused("malformed run: the fingerprint's toy is not a boolean")
+    if not toy_on:
+        registry.set_definitions("toy", [], impl="local")
+    # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
+    # settle on MonotonicClock and really sleep (C12). Built first: a recording without one is refused here.
+    port = config.get("port")
+    if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
+        raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
+    executor = ReplayChangeExecutor(registry, recorded)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
-    registry = local_registry(servers)
     recorded_blobs = BlobStore(run_dir / "blobs")
-    wrap = ReplayWrap(recorded, recorded_blobs)
+    adapter = RecordedAdapter(recorded, recorded_blobs, profile)
     approvals = ReplayApprovalPort(recorded)
+    mint_clock, check_clock = recorded_token_clocks(recorded)
     principal = recorded[0].on_behalf_of
-    # The default `gavel run` pipeline plus ReplayWrap outermost. No adapter: a model call that reached the
-    # innermost layer would raise. The tool functions are registered but never reached (ReplayWrap substitutes).
-    # The servers are the recorded ones; replay launches none (their definitions and harness reads are recorded).
+    # The default `gavel run` pipeline, cut at the adapter and the transport (owner decision 1): the gates,
+    # every wrap and the real Dispatcher run as they did live; the RecordedAdapter serves the model responses
+    # and one RecordedTransport every transport call, local and MCP. No server is launched and no tool runs.
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra_interceptors, wrap],
+        [*required_interceptors(registry, budgets, state, executor), *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
         approvals,
         "replay",
-        clock=lambda: 0.0,  # approval tokens never expire in replay
-        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        clock=mint_clock,
+        dispatch_clock=check_clock,
         registry=registry,
         servers=servers,
-        adapter=None,
+        adapter=adapter,
         id_source=approvals.next_id,
         recorded=recorded,  # mid-run tools.listed are applied from the recording, never re-listed
         recorded_blobs=recorded_blobs,
+        origin_run_id=recorded[0].run_id,
+        executor=executor,
     )
     try:
         asyncio.run(
@@ -241,15 +275,21 @@ def replay_exact(
                 principal=principal,
                 budgets=budgets,
                 budget_state=state,
-                extra_fingerprint={"profile_name": profile_name},
+                extra_fingerprint={"profile_name": profile_name, **({"toy": toy_on} if "toy" in config else {})},
                 mode="replay",
             )
         )
     finally:
         log.close()
-    if pipeline.replay_divergence is not None:  # a harness read, at startup: before any model call
+    # The clocks' first (a clock that cannot be served makes every later boundary differ), then the
+    # transport's: a transport divergence lets the run go on (the call gets an error result), so the
+    # adapter's, if any, came after it; an adapter divergence ends the run.
+    for clock in (mint_clock, check_clock, executor.clock):  # the executor's: settle and the rollback's restore
+        if getattr(clock, "divergence", None) is not None:
+            raise clock.divergence  # type: ignore[union-attr]
+    if pipeline.replay_divergence is not None:
         raise pipeline.replay_divergence
-    if wrap.divergence:
-        raise wrap.divergence
+    if adapter.divergence is not None:
+        raise adapter.divergence
     notes = _environment_notes(fp.get("environment"), _first(log.events, kinds.RUN_STARTED).payload["fingerprint"]["environment"])
     return dataclasses.replace(compare_events(recorded, log.events), warning=warning, notes=notes)

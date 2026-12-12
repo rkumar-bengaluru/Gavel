@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import DirectPort, FakeAdapter, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.models.profiles import load_profile
@@ -114,14 +115,16 @@ async def test_event_order_unchanged(tmp_path, profile):
     registry = local_registry()
     budgets, state = Budgets(tokens=10**9), BudgetState()
     log = EventLog.create(tmp_path / "run")
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), _StartupGate()],
+        [*required_interceptors(registry, budgets, state, ex), _StartupGate()],
         log,
         Principal(user="tester", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={n: f for n, (_, f) in TOOLS.items()},
         registry=registry,
         adapter=FakeAdapter(profile, [make_response("ok")]),
+        executor=ex,
     )
     await run("t", profile=profile, port=pipeline, log=log, principal="tester", budgets=budgets, budget_state=state)
     log.close()
@@ -165,3 +168,29 @@ async def test_aclose_failure_is_visible_and_keeps_result(tmp_path, profile, cap
     log.close()
     assert result.status == "completed"
     assert "warning: port release failed: RuntimeError: pipe stuck" in capsys.readouterr().err
+
+
+class _HaltThenBadShutdown(DirectPort):
+    async def loop_tick(self, state):
+        from gavel.core.ports import Stop
+
+        return Stop("stuck")
+
+    async def agent_shutdown(self):
+        raise RuntimeError("shutdown broke")
+
+
+async def test_shutdown_failure_keeps_halt_reason(tmp_path, profile):
+    """Carryover: a failing agent_shutdown no longer overwrites the halt; it is added as shutdown_error."""
+    log = EventLog.create(tmp_path / "run")
+    port = _HaltThenBadShutdown(FakeAdapter(profile, []), TOY, log)
+    result = await run("t", profile=profile, port=port, log=log, principal="tester")
+    log.close()
+    assert result.status == "halted"
+    finished = log.events[-1]
+    assert finished.kind == "run.finished"
+    assert finished.payload["status"] == "halted"
+    assert finished.payload["reason"] == "stuck"
+    assert finished.payload["shutdown_error"] == "RuntimeError: shutdown broke"
+    assert "error" not in finished.payload
+    assert port.closed == 1

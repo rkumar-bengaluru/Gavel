@@ -87,3 +87,37 @@ def test_non_ascii(tmp_path):
 def test_system_prompt_has_no_crlf():
     raw = SYSTEM_PROMPT_PATH.read_bytes()
     assert b"\r" not in raw
+
+
+def _two_calls_with_receipt(tmp_path):
+    """step-1: the model calls c1 and c2; c1's receipt is written during the batch, before the loop's results."""
+    log = EventLog.create(tmp_path, None)
+    log.append("input.received", {"text": "t"}, actor="harness", on_behalf_of="user")
+    calls = [{"id": c, "name": "word_count", "args": {"text": "a"}, "raw_args": None, "parse_error": None}
+             for c in ("c1", "c2")]
+    log.append(
+        "model.response",
+        {"provider": "anthropic", "model": "m", "stop_reason": "tool_use", "usage": {"input": 1, "output": 1,
+         "cached_input": 0}, "latency_ms": 5, "text": "", "tool_calls": calls},
+        actor="model:m", on_behalf_of="user", step_id="step-1", blobs={"response": log.blobs.put_json({})},
+    )
+    receipt = {"gavel_receipt": {"call": "word_count#c1", "outcome": "mismatch", "state_check": "café"}}
+    log.append("receipt.emitted", {"call_id": "c1", "receipt": receipt}, actor="harness", on_behalf_of="user",
+               step_id="step-1")
+    for c in ("c1", "c2"):
+        log.append("tool.result", {"call_id": c, "name": "word_count", "text": f"r-{c}", "is_error": False,
+                                   "purpose": "model_call"},
+                   actor="server:toy", on_behalf_of="user", step_id="step-1")
+    return log, receipt
+
+
+def test_receipt_rendered_as_new_user_turn_after_tool_result(tmp_path):
+    import json
+
+    log, receipt = _two_calls_with_receipt(tmp_path)
+    r = render(log.events, PROFILE, TOOLS, log.blobs)
+    msgs = r.request.messages
+    assert [m.role for m in msgs] == ["user", "assistant", "tool", "tool", "user"]
+    assert [m.text for m in msgs[2:4]] == ["r-c1", "r-c2"]  # the raw tool results are kept, in order
+    assert msgs[4].text == json.dumps(receipt, ensure_ascii=False) and "café" in msgs[4].text
+    assert r.render_policy == "v1"

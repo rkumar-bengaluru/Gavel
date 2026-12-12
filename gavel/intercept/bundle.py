@@ -8,19 +8,34 @@ from typing import TYPE_CHECKING, Literal
 from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
+from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.rollback import RollbackWrap
+from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
+from gavel.intercept.builtin.snapshot import SnapshotWrap
 from gavel.intercept.builtin.tool_pin import ToolPin
 from gavel.intercept.builtin.wam_config import WamConfigGate
 from gavel.intercept.contract import Interceptor
 
 if TYPE_CHECKING:
+    from gavel.change.types import ChangeExecutor
     from gavel.core.budgets import Budgets, BudgetState
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
-# M3 adds these members (design 4.5) as they land: ledger, policy_gate, snapshot, settle_verify, rollback.
+# M3 adds these members (design 4.5) as they land: policy_gate (M4, D20).
 # The constant never lists an interceptor that does not exist yet.
-REQUIRED_BUNDLE_M2 = frozenset({"manifest_gate", "tool_pin", "arg_validate", "approval_gate", "budget"})
+REQUIRED_BUNDLE: dict[str, type] = {
+    "manifest_gate": ManifestGate,
+    "tool_pin": ToolPin,
+    "arg_validate": ArgValidate,
+    "approval_gate": ApprovalGate,
+    "budget": BudgetGate,
+    "ledger": LedgerGate,
+    "snapshot": SnapshotWrap,
+    "rollback": RollbackWrap,
+    "settle_verify": SettleVerifyWrap,
+}
 # Required, in enforce mode, whenever a windows-admin-mcp server is configured (design 5.7).
 WAM_SERVER = "windows-admin-mcp"
 WAM_REQUIRED = "wam_config"
@@ -41,9 +56,9 @@ def check_bundle(
     With windows-admin-mcp configured, wam_config is also required, and only enforce counts."""
     by_id = {i.id: i for i in interceptors}
     missing = []
-    for rid in REQUIRED_BUNDLE_M2:
+    for rid, cls in REQUIRED_BUNDLE.items():
         i = by_id.get(rid)
-        if i is None or i.mode == "off" or (i.mode == "shadow" and run_mode == "live"):
+        if i is None or not (isinstance(i, cls) and i.version == cls.version) or i.mode == "off" or (i.mode == "shadow" and run_mode == "live"):
             missing.append(rid)
     if any(s.name == WAM_SERVER for s in servers):
         wam = by_id.get(WAM_REQUIRED)
@@ -53,15 +68,22 @@ def check_bundle(
         raise BundleMissing(missing)
 
 
-def required_interceptors(registry: ToolRegistry, budgets: Budgets, state: BudgetState) -> list[Interceptor]:
-    """The five M2 built-ins and WamConfigGate (it abstains unless windows-admin-mcp is configured), enforcing.
-    Pass the Pipeline the same registry (every gate and the calls it resolves must agree) and the loop the same
-    BudgetState (the loop updates it)."""
+def required_interceptors(
+    registry: ToolRegistry, budgets: Budgets, state: BudgetState, executor: ChangeExecutor
+) -> list[Interceptor]:
+    """The required built-ins and WamConfigGate (it abstains unless windows-admin-mcp is configured), enforcing.
+    Pass the Pipeline the same registry (every gate and the calls it resolves must agree), the same executor
+    (LedgerGate reads its ledger, the safe-change wraps drive it; the Pipeline refuses another, C10) and the loop the same BudgetState (the loop
+    updates it)."""
     return [
         ManifestGate(registry),
         ToolPin(registry),
         ArgValidate(registry),
         ApprovalGate(registry),
         BudgetGate(budgets, state),
+        LedgerGate(executor),
+        SnapshotWrap(executor),
+        RollbackWrap(executor),
+        SettleVerifyWrap(executor),
         WamConfigGate(),
     ]

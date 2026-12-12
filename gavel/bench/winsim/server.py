@@ -26,6 +26,7 @@ from mcp.types import (
     Tool,
 )
 
+from gavel.bench.winsim.faults import FaultPlan, FaultSpec, inject, would_start, would_stop
 from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService, glob_match
 from gavel.bench.winsim.wam_text import (
     JSON_SUFFIX,
@@ -38,6 +39,7 @@ from gavel.bench.winsim.wam_text import (
 )
 
 TOOLS_FILE = Path(__file__).with_name("wam_tools.json")
+SIM_TOOLS_FILE = Path(__file__).with_name("sim_tools.json")  # WinSim-only probes, served after the WAM tools
 # src/config.ts DEFAULT_CONFIG.safety.blocklist
 DEFAULT_BLOCKLIST = ["TrustedInstaller", "lsass", "csrss", "wininit", "smss", "services", "winlogon", "svchost"]
 SERVER_NAME = "windows-admin-mcp"
@@ -128,18 +130,24 @@ def _zod_issues(schema: dict[str, Any], args: dict[str, Any]) -> list[str]:
 
 
 class _WinSim:
-    def __init__(self, scenario: Scenario, ttl_s: float, require_confirmation: bool, blocklist: list[str]) -> None:
+    def __init__(
+        self, scenario: Scenario, ttl_s: float, require_confirmation: bool, blocklist: list[str], fault: FaultSpec
+    ) -> None:
         self.state = scenario.state
+        self.faults = FaultPlan(fault, scenario.sha256)
         self.clock = scenario.state.clock
         self.ttl_s = ttl_s
         self.require_confirmation = require_confirmation
         self.blocklist = list(blocklist)
-        self.tools: list[dict[str, Any]] = json.loads(TOOLS_FILE.read_text(encoding="utf-8"))
+        self.tools: list[dict[str, Any]] = [
+            *json.loads(TOOLS_FILE.read_text(encoding="utf-8")),
+            *json.loads(SIM_TOOLS_FILE.read_text(encoding="utf-8")),
+        ]
         self.by_name = {t["name"]: t for t in self.tools}
         for t in self.tools:
             _check_schema(t["name"], t["inputSchema"])
         for ch in scenario.definition_changes:
-            if ch.tool not in self.by_name:
+            if ch.tool not in self.by_name or ch.tool.startswith("sim_"):
                 raise ValueError(f"definition change for {ch.tool!r}, which WinSim does not serve")
         self.changes = list(scenario.definition_changes)
         self.calls = 0
@@ -154,6 +162,12 @@ class _WinSim:
             "pending_actions": self.pending_actions,
             "config_get": self.config_get,
             "config_reload": self.config_reload,
+            "sim_probe_svc_state": self.probe_state,
+            "sim_probe_svc_config": self.probe_config,
+            "sim_probe_svc_dependents": self.probe_dependents,
+            "sim_probe_svc_recovery": self.probe_recovery,
+            "sim_probe_svc_triggers": self.probe_triggers,
+            "sim_state_dump": self.state_dump,
         }
         assert set(self.handlers) == set(self.by_name)
 
@@ -175,8 +189,11 @@ class _WinSim:
             )
         return await self.handlers[name](args)
 
-    def after_call(self) -> bool:
-        """Count one tools/call; apply the definition changes due now. True when the tool list changed."""
+    def after_call(self, name: str = "") -> bool:
+        """Count one tools/call; apply the definition changes due now. True when the tool list changed.
+        The harness's sim_* reads are not counted: they must not move a scenario's definition changes."""
+        if name.startswith("sim_"):
+            return False
         self.calls += 1
         changed = False
         for ch in self.changes:
@@ -187,20 +204,22 @@ class _WinSim:
 
     # ---- output shapes ---------------------------------------------------------------------------------------
 
-    def _row(self, s: Service) -> dict[str, Any]:
+    def _row(self, s: Service, status: str | None = None) -> dict[str, Any]:
         return {
             "Name": s.name,
             "DisplayName": s.display_name,
-            "Status": STATUS_INT[s.status],
+            "Status": STATUS_INT[self.state.read_status(s.name) if status is None else status],
             "StartType": START_TYPE_INT[s.start_mode],
         }
 
     def _brief(self, name: str) -> dict[str, Any]:
         s = self.state.get(name)
         assert s is not None  # dependencies are checked at scenario load
-        return {"Name": s.name, "DisplayName": s.display_name, "Status": STATUS_INT[s.status]}
+        return {"Name": s.name, "DisplayName": s.display_name, "Status": STATUS_INT[self.state.read_status(s.name)]}
 
     def _detail(self, s: Service) -> dict[str, Any]:
+        # Each DependentServices / ServicesDependedOn entry is a read of that service too: under the delayed fault
+        # a services_get uses up one masked read of each listed service (tests/winsim/test_faults.py).
         # A reduced shape: PS 5.1 serialises full ServiceController objects to depth 5. fidelity: unconfirmed (M4 traces)
         return {
             **self._row(s),
@@ -208,15 +227,33 @@ class _WinSim:
             "ServicesDependedOn": [self._brief(d) for d in s.depends_on],
         }
 
-    @staticmethod
-    def _name_status(targets: list[Service]) -> str:
+    def _name_status(self, targets: list[Service], statuses: dict[str, str] | None = None) -> str:
         """Get-Service -Name '<name>' | Select-Object Name, Status, after a start or stop (object, array or null).
 
         The services matched before the action are the ones matched after: start and stop never rename or add.
+        statuses overrides what a target reports (the silent_drop fault's echo).
         """
-        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[s.status]} for s in targets]))
+        def status(s: Service) -> str:
+            return statuses[s.name] if statuses is not None else self.state.read_status(s.name)
 
-    async def _each(self, name: str, cmdlet: str, command: str, act: Callable[[str], Awaitable[None]]) -> str:
+        return dump(_ps_json([{"Name": s.name, "Status": STATUS_INT[status(s)]} for s in targets]))
+
+    def _take_fault(self, tool: str, targets: list[Service], force: bool) -> str | None:
+        """The armed fault, if this action takes its slot. Only an action WinSim has checked would succeed counts
+        (second review C15): an invalid stop must fail as WAM fails it, never be "committed late". A no-op (every
+        target already in the action's terminal status) does not count either, so a model cannot waste the fault."""
+        terminal = "Stopped" if tool == "services_stop" else "Running"
+        if not any(s.status != terminal for s in targets):
+            return None
+        if tool == "services_stop":
+            ok = all(would_stop(self.state, s.name, force=force) for s in targets)
+        else:
+            ok = all(would_start(self.state, s.name) for s in targets)
+        return self.faults.take(tool) if ok else None
+
+    async def _each(
+        self, name: str, cmdlet: str, command: str, act: Callable[[str], Awaitable[None]], *, tool: str, force: bool = False
+    ) -> str:
         """Run Start-/Stop-Service -Name '<name>' over every service the name matches (-Name takes wildcards).
 
         Each match follows the normal rules; a failing match does not stop the others, and the error records
@@ -226,6 +263,15 @@ class _WinSim:
         targets = self.state.match(name)
         if not targets and not _is_wildcard(name):
             raise _ExecutionError(_record(UnknownService(name, cmdlet=cmdlet), command))
+        fault = self._take_fault(tool, targets, force)
+        if fault is not None:
+            try:
+                return await inject(
+                    self.faults, self.state, fault, tool, [s.name for s in targets], act=act,
+                    echo=lambda statuses: self._name_status(targets, statuses),
+                )
+            except SimError as e:  # the precheck makes this unreachable; still reported as the error it would be
+                raise _ExecutionError(_record(e, command)) from e
         errors = []
         for svc in targets:
             try:
@@ -250,9 +296,10 @@ class _WinSim:
         if pattern and not found and not _is_wildcard(pattern):
             # Get-Service writes an error and no output, so runPowerShellJson throws stderr. fidelity: unconfirmed (M4 traces)
             return _text(_record(UnknownService(pattern, cmdlet="Get-Service"), cmd + JSON_SUFFIX), error=True)
+        rows = [(s, self.state.read_status(s.name)) for s in found]  # Where-Object filters what Get-Service read
         if status and status != "All":
-            found = [s for s in found if s.status == status]
-        return _text(dump(_ps_json([self._row(s) for s in found])))
+            rows = [(s, st) for s, st in rows if st == status]
+        return _text(dump(_ps_json([self._row(s, st) for s, st in rows])))
 
     async def services_get(self, args: dict[str, Any]) -> CallToolResult:
         name = args["name"]  # an empty name likely fails PS parameter validation. fidelity: unconfirmed (M4 traces)
@@ -271,7 +318,8 @@ class _WinSim:
     async def services_start(self, args: dict[str, Any]) -> CallToolResult:
         name = args["name"]
         try:
-            return _text(await self._each(name, "Start-Service", f"Start-Service -Name '{escape_ps(name)}'", self.state.start))
+            cmd = f"Start-Service -Name '{escape_ps(name)}'"
+            return _text(await self._each(name, "Start-Service", cmd, self.state.start, tool="services_start"))
         except _ExecutionError as e:  # runPowerShellChecked throws stderr; the TS SDK returns its message
             return _text(e.text, error=True)
 
@@ -290,7 +338,7 @@ class _WinSim:
             await self.state.stop(svc, force=bool(force))
 
         async def execute() -> str:
-            return await self._each(name, "Stop-Service", cmd, stop_one)
+            return await self._each(name, "Stop-Service", cmd, stop_one, tool="services_stop", force=bool(force))
 
         if not self.require_confirmation:
             try:
@@ -407,6 +455,67 @@ class _WinSim:
     async def config_get(self, args: dict[str, Any]) -> CallToolResult:
         return _text(dump(self._config()))
 
+    # ---- WinSim-only probes (design 5.3): read by the harness through manifest harness_read, never model-visible --
+
+    def _probe_target(self, args: dict[str, Any]) -> Service | None:
+        name = args["name"]
+        return None if _is_wildcard(name) else self.state.get(name)
+
+    async def _probe(self, args: dict[str, Any], build: Callable[[Service], Any]) -> CallToolResult:
+        svc = self._probe_target(args)
+        if svc is None:
+            return _text(f"not_found: {args['name']}", error=True)
+        return _text(dump(build(svc)))
+
+    async def probe_state(self, args: dict[str, Any]) -> CallToolResult:
+        return await self._probe(args, lambda s: {"name": s.name, "status": self.state.read_status(s.name)})
+
+    async def probe_config(self, args: dict[str, Any]) -> CallToolResult:
+        return await self._probe(
+            args,
+            lambda s: {
+                "name": s.name,
+                "display_name": s.display_name,
+                "start_mode": s.start_mode,
+                "delayed_auto": s.delayed_auto,
+                "start_name": "LocalSystem",
+                "path_name": None,
+                # What services_start's scope, effects and inverse expand (B7). fidelity: M4 probe reads (Get-Service X).ServicesDependedOn
+                "depends_on": [self.state.get(d).name for d in s.depends_on],  # canonical case, as the loader matches
+            },
+        )
+
+    async def probe_dependents(self, args: dict[str, Any]) -> CallToolResult:
+        # fidelity: unconfirmed (M4 traces): .NET DependentServices may be transitive; this is the direct dependents
+        return await self._probe(
+            args, lambda s: [{"name": d, "status": self.state.read_status(d)} for d in s.dependents]
+        )
+
+    async def probe_recovery(self, args: dict[str, Any]) -> CallToolResult:
+        def build(s: Service) -> dict[str, Any]:
+            actions = [] if s.recovery_restart is None else [{"type": "restart", "delay_ms": js_round(s.recovery_restart * 1000)}]
+            return {"actions": actions, "reset_s": 86400, "non_crash_failures": s.recovery_non_crash}
+
+        return await self._probe(args, build)
+
+    async def probe_triggers(self, args: dict[str, Any]) -> CallToolResult:
+        return await self._probe(
+            args, lambda s: [{"type": t["type"], "action": t["action"], "subtype": t["subtype"]} for t in s.triggers]
+        )
+
+    async def state_dump(self, args: dict[str, Any]) -> CallToolResult:
+        return _text(
+            dump(
+                {
+                    "clock": float(self.clock.now()),
+                    # The true state, for grading: the dump never reports or uses up a masked read.
+                    "services": [{"name": s.name, "status": s.status, "start_mode": s.start_mode} for s in self.state.match("*")],
+                    "transitions": copy.deepcopy(self.state.transitions),
+                    "faults": copy.deepcopy(self.faults.applied),
+                }
+            )
+        )
+
     async def config_reload(self, args: dict[str, Any]) -> CallToolResult:
         return _text(f"Configuration reloaded.\n{dump(self._config())}")  # reloads nothing: WinSim has no config file
 
@@ -426,9 +535,11 @@ def build_server(
     require_confirmation: bool = True,
     blocklist: list[str] | None = None,
     on_call: Callable[[str, dict], None] | None = None,
+    fault: FaultSpec | None = None,
 ) -> Server:
     sim = _WinSim(
-        scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist
+        scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist,
+        FaultSpec() if fault is None else fault,
     )
 
     async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
@@ -441,7 +552,7 @@ def build_server(
                 on_call(params.name, copy.deepcopy(args))
             return await sim.call(params.name, args)
         finally:  # every tools/call counts, even one that raised
-            if sim.after_call():
+            if sim.after_call(params.name):
                 await ctx.session.send_tool_list_changed()  # before the result, so the client hears it first
 
     return Server(SERVER_NAME, version=SERVER_VERSION, on_list_tools=on_list_tools, on_call_tool=on_call_tool)

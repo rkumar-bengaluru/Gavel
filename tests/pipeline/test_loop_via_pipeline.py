@@ -8,14 +8,14 @@ import pytest
 from conftest import DirectPort, FakeAdapter, ScriptedApprovalPort, make_response
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.cli.main import main
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.ports import GovernedPort
 from gavel.intercept.builtin.model_cache import ModelCacheWrap
-from gavel.intercept.builtin.replay import ReplayWrap
-from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, required_interceptors
+from gavel.intercept.bundle import REQUIRED_BUNDLE, required_interceptors
 from gavel.intercept.contract import Deny, Halt, Hook, Kind, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ModelRefused, ModelUnavailable, ToolCallReq
@@ -46,14 +46,16 @@ def call(i, name="word_count", args=None, parse_error=None):
 
 def make_pipeline(log, adapter, budgets, state, *, extra=(), port=None, principal="tester", registry=None):
     registry = registry or local_registry()
+    ex = InProcessChangeExecutor(registry)
     return Pipeline(
-        [*required_interceptors(registry, budgets, state), *extra],
+        [*required_interceptors(registry, budgets, state, ex), *extra],
         log,
         Principal(user=principal, host="h", elevation="standard", session_id="s"),
         port or ScriptedApprovalPort([]),
         tools=FNS,
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
 
 
@@ -235,7 +237,7 @@ async def test_decisions_logged_per_call(tmp_path, profile):
     events = log.events
     dispatched = [e for e in events if e.kind == "tool.dispatched"]
     assert len(dispatched) == 3  # the call with invalid args is denied, never dispatched
-    tool_gates = REQUIRED_BUNDLE_M2 - {"budget"}
+    tool_gates = set(REQUIRED_BUNDLE) - {"budget", "snapshot", "rollback", "settle_verify"}  # the wraps skip reads
     for d in dispatched:
         before = [e for e in events[: d.seq] if e.kind == "decision.made"]
         ids = {e.payload["interceptor"].split("@")[0] for e in before if e.payload["args_hash"] == d.payload["args_hash"]}
@@ -317,7 +319,7 @@ async def test_missing_bundle_refuses_to_start(tmp_path, profile):
         await run("x", profile=profile, port=p, log=log, principal="tester")
     log.close()
     events, _ = read_events(log.run_dir / "events.jsonl")
-    assert events[-1].payload == {"status": "refused_to_start", "missing": sorted(REQUIRED_BUNDLE_M2)}
+    assert events[-1].payload == {"status": "refused_to_start", "missing": sorted(REQUIRED_BUNDLE)}
     assert "model.request" not in [e.kind for e in events]
 
 
@@ -327,9 +329,8 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     monkeypatch.setattr(cli_run, "required_interceptors", lambda *a, **k: [])
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
-    assert "refused to start: missing approval_gate, arg_validate, budget, manifest_gate, tool_pin" in (
-        capsys.readouterr().out
-    )
+    missing = "approval_gate, arg_validate, budget, ledger, manifest_gate, rollback, settle_verify, snapshot, tool_pin"
+    assert f"refused to start: missing {missing}" in capsys.readouterr().out
 
 
 def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
@@ -350,11 +351,11 @@ def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     gate = next(i for i in p.interceptors if i.id == "manifest_gate")
     assert gate.registry is p.registry
     assert p.registry.manifest(("toy", "word_count")).risk == "read"
-    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE_M2) | {"wam_config"}
+    assert {i.id for i in p.interceptors} == set(REQUIRED_BUNDLE) | {"wam_config"}
     assert type(p.approval_port).__name__ == "CLIApprovalPort"
 
 
-# --- replay through ReplayWrap ---------------------------------------------------------------
+# --- replay cut at the adapter and the transport (Task 2b) ---------------------------------------------------------
 
 
 def _boom(*a, **k):
@@ -376,7 +377,7 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     monkeypatch.setattr(FakeAdapter, "complete", _boom)
     from gavel.mcp import dispatch
 
-    monkeypatch.setattr(dispatch.Dispatcher, "call", _boom)
+    monkeypatch.setattr(dispatch.LocalToolTransport, "call", _boom)  # the RecordedTransport serves every route
     report = replay_exact(run_dir, tmp_path / "out")
     assert report.equal is True, report.first_diff
     replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
@@ -393,20 +394,19 @@ def _destructive_registry(servers=()):
 
 
 def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
-    """A destructive tool: approve; then edit, whose re-run chain escalates again and is approved. Replay
-    serves all three decisions and the same approval ids."""
+    """A destructive tool: edit, whose re-run chain escalates again and is approved. Replay serves both decisions
+    and the same approval ids. (One call: since Task 13a the unverifiable destructive call halts the run.)"""
     registry = _destructive_registry()
     monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
     script = [
-        make_response(tool_calls=[call(1, args={"text": "a b"})]),
         make_response(tool_calls=[call(2, args={"text": "x"})]),
         make_response("done"),
     ]
     port = ScriptedApprovalPort(
         [
-            ApprovalDecision("approve", "human:a"),
             ApprovalDecision("edit", "human:a", {"text": "p q r"}),
             ApprovalDecision("approve", "human:a"),
+            ApprovalDecision("reject", "human:a"),  # [h]alt on the post-execution card (Task 14)
         ]
     )
     log = EventLog.create(tmp_path / "RUN1", "RUN1")
@@ -424,31 +424,31 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
         )
     )
     log.close()
-    assert result.status == "completed"
+    # The destructive call has no settle spec: no finding, its entry stays open and 6.7 plans unknown for it
+    # (ledger_escalate), so the run halts for the human (Task 13a fix round 1).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
     texts = [e.payload["text"] for e in log.events if e.kind == "tool.result"]
-    assert texts == ['{"words": 2}', '{"words": 3}']
+    assert texts == ['{"words": 3}']
     resolved = [e.payload for e in log.events if e.kind == "approval.resolved"]
-    assert [r["action"] for r in resolved] == ["approve", "edit", "approve"]
-    assert resolved[1]["edited_args"] == {"text": "p q r"}
-    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 2
+    assert [r["action"] for r in resolved] == ["edit", "approve", "reject"]
+    post = [e.payload for e in log.events if e.kind == "approval.requested" and e.payload.get("kind")]
+    assert [(p["kind"], p["response"]) for p in post] == [("post_execution", "ledger_escalate")]
+    assert resolved[0]["edited_args"] == {"text": "p q r"}
+    assert len([e for e in log.events if e.kind == "tool.dispatched"]) == 1
 
     monkeypatch.setitem(TOOLS, "word_count", (TOOLS["word_count"][0], _boom))
     report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
     assert report.equal is True, report.first_diff
 
 
-def test_replay_wrap_is_outermost_and_inactive_live(tmp_path, profile):
-    w = ReplayWrap([], None)
-    assert (w.id, w.version, w.kind, w.priority) == ("replay", "1", Kind.WRAP, 0)
-    assert w.hooks == frozenset({Hook.WRAP_MODEL, Hook.WRAP_TOOL})
-    # In a live pipeline ReplayWrap passes straight through to the adapter and the dispatcher.
-    script = [make_response(tool_calls=[call(1, args={"text": "a"})]), make_response("ok")]
-    import asyncio
+def test_recorded_adapter_builds_no_payload(tmp_path, profile):
+    from gavel.core.blobs import BlobStore
+    from gavel.replay.recorded import RecordedAdapter
 
-    result, log, adapter = asyncio.run(go(tmp_path, profile, script, "pipeline", extra=[w]))
-    assert result.status == "completed"
-    assert len(adapter.requests) == 2
-    assert "tool.dispatched" in kinds(log)
+    a = RecordedAdapter([], BlobStore(tmp_path / "blobs"), profile)
+    assert a.profile is profile
+    with pytest.raises(RuntimeError):
+        a.build_payload(None)
 
 
 async def test_model_cache_wrap(tmp_path, profile):
@@ -534,14 +534,15 @@ async def test_shutdown_exception_after_halt_seals_log(tmp_path, profile, monkey
     monkeypatch.setattr(Pipeline, "agent_shutdown", boom)
     g = Gate("stuck", Hook.LOOP_TICK, Halt("stuck"))
     result, log, _ = await go(tmp_path, profile, [make_response("x")], "pipeline", extra=[g])
-    assert result.status == "errored"
+    assert result.status == "halted"  # Task 16: a shutdown failure no longer replaces the halt
     assert log.events[-1].kind == "run.finished"
-    assert log.events[-1].payload["error"] == "RuntimeError: shutdown broke"
+    assert log.events[-1].payload["reason"] == "stuck"
+    assert log.events[-1].payload["shutdown_error"] == "RuntimeError: shutdown broke"
     check_log(log)
 
 
 async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
-    w = ReplayWrap([], None)
+    w = ModelCacheWrap(ModelCache(tmp_path / "cache"), profile)
     _, log, _ = await go(tmp_path / "p", profile, [make_response("x")], "pipeline", extra=[w])
     fp = log.events[0].payload["fingerprint"]["config"]["port"]
     expected = sorted(
@@ -549,30 +550,30 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
             {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
-                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("wam_config", "gate", 10),
+                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("ledger", "gate", 40),
+                ("wam_config", "gate", 10), ("snapshot", "wrap", 20), ("rollback", "wrap", 30),
+                ("settle_verify", "wrap", 40),
             ]
         ),
         key=lambda d: (d["id"], d["version"]),
     )
-    assert fp["interceptors"] == expected  # ReplayWrap is policy-neutral, so live and replay match
+    assert fp["interceptors"] == expected  # ModelCacheWrap is policy-neutral, so cached and uncached runs match
     _, dlog, _ = await go(tmp_path / "d", profile, [make_response("x")], "direct")
     assert dlog.events[0].payload["fingerprint"]["config"]["port"]["interceptors"] == []
 
 
-async def test_replay_wrap_keeps_first_divergence():
-    from gavel.intercept.builtin.replay import ReplayDivergence
-    from gavel.intercept.contract import InterceptContext
+async def test_recorded_adapter_keeps_first_divergence(tmp_path, profile):
+    from gavel.core.blobs import BlobStore
+    from gavel.models.base import ModelRequest
+    from gavel.replay.exact import ReplayDivergence
+    from gavel.replay.recorded import RecordedAdapter
 
-    w = ReplayWrap([], None)
-    ctx = InterceptContext(
-        hook=Hook.WRAP_MODEL, run_id="r", step_id="step-1", seq=0, mode="replay",
-        principal=Principal("u", "h", "standard", "s"), actor="harness", on_behalf_of="u",
-        model_request={"a": 1}, attrs={"run_mode": "replay"},
-    )
+    a = RecordedAdapter([], BlobStore(tmp_path / "blobs"), profile)
+    req = ModelRequest.model_validate({"system": "s", "messages": [], "tools": [], "max_tokens": 1, "seed": None, "sampling": {}})
     for _ in range(2):
         with pytest.raises(ReplayDivergence):
-            await w.around(ctx, None)
-    assert w.divergence is not None and w.divergence.step == 1
+            await a.complete(req)
+    assert a.divergence is not None and a.divergence.step == 1
 
 
 # --- final review I2: the wall-clock budget starts at run start -------------------------------

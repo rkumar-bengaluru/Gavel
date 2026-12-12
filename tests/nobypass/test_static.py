@@ -10,6 +10,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+from conftest import manifest_field_reads
+
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "gavel"
 DISPATCH = "gavel/mcp/dispatch.py"
@@ -19,7 +22,8 @@ ALLOWED = {DISPATCH, PIPELINE, BATCH}  # batch.py uses only _execute and _ticket
 PRIVATE = {
     "call_tool", "_transport", "_key", "_dispatcher", "_ticket_mint", "_execute", "_mcp", "_sessions", "harness_read",
 }
-# harness_read: the Dispatcher's ticketless read; only Pipeline._run_harness_reads calls it (Task 12).
+# harness_read: the Dispatcher's ticketless read; only Pipeline._run_harness_reads calls it (Task 12). The
+# manifest field of the same name (owner decision 2) is read only in forms that cannot call (manifest_field_reads).
 # tickets.py is the HMAC mint: TicketMint keeps its own copy of the key as self._key (it signs with it, it
 # never reaches into the Pipeline or the Dispatcher). This exemption is for that one name, on self only.
 SELF_EXEMPT = {"gavel/intercept/tickets.py": {"_key"}}
@@ -29,9 +33,12 @@ GUARDED = {
     "Pipeline": PIPELINE,
     "ModelPathMixin": "gavel/intercept/model_path.py",
     "BatchMixin": BATCH,
+    "GateChainMixin": "gavel/intercept/gates.py",
+    "ApprovalMixin": "gavel/intercept/approvals.py",
+    "EventingMixin": "gavel/intercept/eventing.py",
     "Dispatcher": DISPATCH,
     "McpTransport": DISPATCH,
-    "RoutingTransport": DISPATCH,
+    "RoutingTransport": "gavel/mcp/transports.py",  # dispatch.py's overflow home (no session)
     "TicketMint": "gavel/intercept/tickets.py",
     "ToolLists": "gavel/intercept/tool_lists.py",  # holds the McpTransport lister (Task 13)
 }
@@ -56,9 +63,11 @@ def _is_self(node: ast.expr) -> bool:
 
 
 def _accesses(tree: ast.Module):
-    """(lineno, name, on_self) for every attribute access, including getattr(obj, "<name>")-style calls."""
+    """(lineno, name, on_self) for every attribute access, including getattr(obj, "<name>")-style calls, but
+    reads of the manifest's harness_read field."""
+    fields = manifest_field_reads(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
+        if isinstance(node, ast.Attribute) and id(node) not in fields:
             yield node.lineno, node.attr, _is_self(node.value)
         elif (
             isinstance(node, ast.Call)
@@ -154,10 +163,11 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
 
 
 def test_no_tool_transport_implementation_outside_dispatch():
-    """A class with the ToolTransport shape (async call(self, server, name, args)) lives only in dispatch.py."""
+    """A class with the ToolTransport shape (async call(self, server, name, args)) lives only in gavel/mcp/
+    (dispatch.py, and recorded.py's RecordedTransport, which only serves recorded results, Task 2b)."""
     bad = []
     for rel, tree in _sources():
-        if rel == DISPATCH:
+        if rel.startswith("gavel/mcp/"):
             continue
         for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
             for fn in cls.body:
@@ -166,6 +176,51 @@ def test_no_tool_transport_implementation_outside_dispatch():
                     if params[:4] == ["self", "server", "name", "args"]:
                         bad.append(f"{rel}:{fn.lineno}: {cls.name}.call")
     assert bad == []
+
+
+def test_every_tool_transport_takes_a_timeout():
+    """Second review C11: every ToolTransport-shaped call (in gavel/ and in the tests' fakes) takes the
+    keyword-only timeout_s the Dispatcher passes through RoutingTransport (its call deadline, design 5.8)."""
+    bad, found = [], []
+    files = [(rel, tree) for rel, tree in _sources()]
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        files.append((rel, ast.parse(path.read_text(encoding="utf-8"), filename=rel)))
+    for rel, tree in files:
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            for fn in cls.body:
+                if isinstance(fn, ast.AsyncFunctionDef) and fn.name == "call":
+                    if [a.arg for a in fn.args.args][:4] != ["self", "server", "name", "args"]:
+                        continue
+                    found.append(f"{rel}:{cls.name}")
+                    kw = {a.arg: d for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True)}
+                    default = kw.get("timeout_s")
+                    if "dispatched_seq" not in kw or not (isinstance(default, ast.Constant) and default.value is None):
+                        bad.append(f"{rel}:{fn.lineno}: {cls.name}.call")
+    assert bad == []
+    assert {"gavel/mcp/dispatch.py:McpTransport", "gavel/mcp/transports.py:RoutingTransport",
+            "gavel/mcp/transports.py:LocalToolTransport", "gavel/mcp/recorded.py:RecordedTransport",
+            "tests/conftest.py:RecordingTransport"} <= set(found)
+
+
+CONFIRM = "gavel/mcp/confirm.py"
+
+
+def test_confirm_flow_imports_no_mcp_and_holds_no_session():
+    """confirm.py parses WAM's texts and runs the confirm state machine over the Dispatcher's send_sub closure:
+    it imports no MCP name (the SDK or the rest of gavel.mcp) and never reaches a session or a transport."""
+    tree = dict(_sources())[CONFIRM]
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "no relative imports"
+            names = [node.module or ""]
+        for name in names:
+            assert not (name == "mcp" or name.startswith(("mcp.", "mcp_types", "gavel.mcp"))), name
+    accessed = {name for _, name, _ in _accesses(tree)}
+    assert not accessed & (PRIVATE | {"_session", "_specs", "_send", "_send_then_notify", "_dispatched"})
 
 
 def test_import_contract_covers_every_subpackage():
@@ -218,15 +273,40 @@ def test_no_tool_runner_outside_the_pipeline():
     assert tests == ["tests/conftest.py"]  # DirectPort only; test files define no other runner
 
 
-def test_batch_has_no_dispatcher_or_key():
-    """The batch barrier reaches the dispatch path only through self.run_wrap_tool and self._ticket_mint."""
-    assert (ROOT / BATCH).is_file()
-    tree = dict(_sources())[BATCH]
+def _assert_no_dispatcher_or_key(rel: str) -> None:
+    assert (ROOT / rel).is_file()
+    tree = dict(_sources())[rel]
     names = {name for _, name, _ in _accesses(tree)}
     assert not names & {"_dispatcher", "_key", "_transport", "call_tool", "harness_read"}
-    assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
     assert not any(isinstance(n, ast.Name) and n.id == "Dispatcher" for n in ast.walk(tree))
     assert not any(isinstance(n, ast.ImportFrom) and (n.module or "").startswith("gavel.mcp") for n in ast.walk(tree))
+
+
+def test_batch_has_no_dispatcher_or_key():
+    """The batch barrier reaches the dispatch path only through self.run_wrap_tool and self._ticket_mint."""
+    _assert_no_dispatcher_or_key(BATCH)
+    tree = dict(_sources())[BATCH]
+    assert {n for _, n, on_self in _accesses(tree) if on_self and n == "_ticket_mint"}
+
+
+@pytest.mark.parametrize(
+    "rel", ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py"]
+)
+def test_mixins_have_no_dispatcher_or_key(rel):
+    _assert_no_dispatcher_or_key(rel)
+
+
+CAPS = {
+    "gavel/intercept/pipeline.py": 300, "gavel/intercept/gates.py": 230, "gavel/intercept/approvals.py": 330,
+    "gavel/intercept/batch.py": 400, "gavel/intercept/model_path.py": 260, "gavel/intercept/eventing.py": 150,
+    "gavel/mcp/dispatch.py": 650, "gavel/core/loop.py": 299, "gavel/change/executor.py": 560,
+}
+
+
+def test_module_line_caps():
+    for rel, cap in CAPS.items():
+        n = len((ROOT / rel).read_text(encoding="utf-8").splitlines())
+        assert n <= cap, f"{rel} has {n} lines (cap {cap})"
 
 
 def test_dispatch_refused_lives_in_contract():
@@ -234,3 +314,20 @@ def test_dispatch_refused_lives_in_contract():
     from gavel.mcp import dispatch
 
     assert dispatch.DispatchRefused is contract.DispatchRefused
+
+
+RECORDED = "gavel/mcp/recorded.py"
+
+
+def test_recorded_transport_executes_nothing():
+    """Task 2b: replay's transport imports no MCP SDK, holds no session and runs no tool function; ReplayWrap
+    and its re-record stopgap are gone."""
+    tree = dict(_sources())[RECORDED]
+    names = {name for _, name, _ in _accesses(tree)}
+    assert not names & {"call_tool", "_sessions", "_tools", "_transport", "_key", "harness_read"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(("mcp", "gavel.tools.toy")), node.module
+            if node.module == "gavel.mcp.dispatch":
+                assert {a.name for a in node.names} == {"ServerError"}
+    assert not (PKG / "intercept" / "builtin" / "replay.py").exists()

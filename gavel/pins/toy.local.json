@@ -2,6 +2,24 @@
   "impl": "local",
   "server": "toy",
   "tools": {
-    "word_count": "6c5668d322f3905ba150094c6f92228d0897892314f013e63f21448f9c815a91"
+    "word_count": {
+      "definition": {
+        "annotations": null,
+        "description": "Count the whitespace-separated words in a piece of text.",
+        "inputSchema": {
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "name": "word_count"
+      },
+      "hash": "6c5668d322f3905ba150094c6f92228d0897892314f013e63f21448f9c815a91"
+    }
   }
 }

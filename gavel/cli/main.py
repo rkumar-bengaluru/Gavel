@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import gavel
-from gavel.tools.servers import IMPLS
+from gavel.tools.servers import IMPLS, WINSIM_FAULTS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,8 +26,14 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--impl", choices=sorted(IMPLS), default=None, help="run against this MCP server implementation")
     r.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
     r.add_argument("--seed", type=int, default=None, help="WinSim seed (default 7)")
+    r.add_argument("--fault", choices=WINSIM_FAULTS, default=None, help="inject this WinSim fault (needs --impl winsim)")
+    r.add_argument("--fault-slot", type=int, default=None, help="the eligible action the fault takes (default 1)")
+    r.add_argument("--toy", action="store_true", help="keep the toy server under --impl winsim (default: off there)")
     r.add_argument("task")
     r.set_defaults(subparser=r)
+    gr = sub.add_parser("grade", help="grade a bench run's final WinSim state")
+    gr.add_argument("run_dir")
+    gr.add_argument("--task", required=True)
     pr = sub.add_parser("prompt", help="inspect prompts")
     pr_sub = pr.add_subparsers(dest="prompt_command", metavar="<subcommand>", required=True)
     ps = pr_sub.add_parser("show", help="print the first request payload")
@@ -75,11 +81,22 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.impl is None and (args.scenario is not None or args.seed is not None):
             args.subparser.error("--scenario/--seed require --impl")
+        if args.impl != "winsim" and (args.fault is not None or args.fault_slot is not None):
+            args.subparser.error("--fault/--fault-slot require --impl winsim")
+        if args.fault_slot is not None and args.fault is None:
+            args.subparser.error("--fault-slot requires --fault")
+        if args.fault_slot is not None and args.fault_slot < 1:
+            args.subparser.error("--fault-slot must be >= 1")
         if (code := _check_scenario("gavel run", args.scenario)) is not None:
             return code
         return cli_run.cmd_run(
-            args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed
+            args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed,
+            fault=args.fault, fault_slot=args.fault_slot, toy=args.toy,
         )
+    if args.command == "grade":
+        from gavel.cli import grade as cli_grade
+
+        return cli_grade.cmd_grade(args.run_dir, args.task)
     if args.command == "prompt":
         from gavel.cli import run as cli_run
 

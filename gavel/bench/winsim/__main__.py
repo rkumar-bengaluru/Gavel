@@ -11,6 +11,7 @@ import yaml
 from mcp.server.stdio import stdio_server
 
 from gavel.bench.winsim.clock import RealClock
+from gavel.bench.winsim.faults import FAULTS, FaultSpec
 from gavel.bench.winsim.server import build_server, init_options
 from gavel.bench.winsim.state import load_scenario
 
@@ -28,6 +29,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--time-scale", type=float, default=1.0, help="multiplier for simulated latencies (0 = instant)")
     p.add_argument("--ttl-s", type=float, default=300.0, help="confirmationId lifetime in seconds")
     p.add_argument("--require-confirmation", type=_bool, default=True, metavar="true|false")
+    p.add_argument("--fault", choices=FAULTS, default="clean", help="the fault to inject (design 11.5)")
+    p.add_argument("--fault-slot", type=int, default=1, help="inject at this eligible action (1 = the first)")
     return p
 
 
@@ -36,9 +39,14 @@ def main(argv: list[str] | None = None) -> None:
     a = parser.parse_args(argv)
     if a.time_scale < 0 or a.ttl_s <= 0:
         parser.error("--time-scale must be >= 0 and --ttl-s > 0")
+    if a.fault_slot < 1:
+        parser.error("--fault-slot must be >= 1")
     try:
         scenario = load_scenario(a.scenario, clock=RealClock(a.time_scale), seed=a.seed)
-        server = build_server(scenario, confirmation_ttl_s=a.ttl_s, require_confirmation=a.require_confirmation)
+        server = build_server(
+            scenario, confirmation_ttl_s=a.ttl_s, require_confirmation=a.require_confirmation,
+            fault=FaultSpec(a.fault, a.fault_slot, a.seed),
+        )
     except (OSError, ValueError, yaml.YAMLError) as e:
         parser.error(f"scenario {a.scenario}: {e}")
 

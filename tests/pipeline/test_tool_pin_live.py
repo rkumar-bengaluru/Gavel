@@ -8,9 +8,10 @@ from pathlib import Path
 import yaml
 from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.events import EventLog
+from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Principal
@@ -19,7 +20,7 @@ from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.tools import MANIFEST_ROOT, TOOLS, local_registry
 from gavel.tools.manifest import ServerPin, load_manifests
-from gavel.tools.pins import load_pins
+from gavel.tools.pins import load_pinned_definitions, load_pins
 from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
 from gavel.tools.servers import ServerSpec, winsim_spec
 
@@ -51,10 +52,12 @@ async def _loop(run_dir: Path, spec: ServerSpec, script: list, registry: ToolReg
     state = BudgetState()
     log = EventLog.create(run_dir, run_dir.name)
     adapter = FakeAdapter(profile, script)
+    ex = InProcessChangeExecutor(reg)
     p = Pipeline(
-        required_interceptors(reg, Budgets(tokens=profile.token_budget), state), log, PRINCIPAL,
+        required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
         ScriptedApprovalPort([]), tools={n: fn for n, (_, fn) in TOOLS.items()}, registry=reg, servers=[spec],
         adapter=adapter,
+        executor=ex,
     )
     try:
         result = await asyncio.wait_for(
@@ -101,9 +104,11 @@ async def test_committed_pins_match_winsim():
     """The guard that keeps gavel/pins/ in sync with WinSim's tools/list and the toy tools."""
     live = await Pipeline.list_definitions(_spec())
     assert load_pins(SERVER, "winsim") == pins_from_definitions(live)
-    assert len(live) == 9
+    assert len(live) == 15
     toy = [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()]
     assert load_pins("toy", "local") == pins_from_definitions(toy)
+    assert load_pinned_definitions(SERVER, "winsim") == {(d.server, d.name): d for d in live}  # the stored definitions too
+    assert load_pinned_definitions("toy", "local") == {(d.server, d.name): d for d in toy}
 
 
 def test_registry_pins_come_from_files():
@@ -148,8 +153,9 @@ async def test_unpinned_tool_hidden_and_denied(tmp_path):
     status = {t["name"]: t["pin_status"] for t in win.payload["tools"]}
     assert status["services_get"] == "unpinned" and status["services_list"] == "ok"
     d = _decisions(log, "services_get")
-    assert d["manifest_gate@1"]["verdict"] == "Abstain"  # resolve() ignores pin status (rulings C9)
-    assert d["tool_pin@1"]["verdict"] == "Deny" and d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    # the structural floor refuses a non-ok pin before any gate runs (decision 6)
+    assert d["pipeline_floor@1"]["verdict"] == "Deny" and d["pipeline_floor@1"]["reason"] == "tool_definition_changed"
+    assert "tool_pin@1" not in d
     assert _model_calls(log) == []
 
 
@@ -180,7 +186,7 @@ async def test_list_changed_mid_run_denies(tmp_path):
     )
     assert relisted.seq < first_gate.seq
     d = _decisions(log, "services_get")
-    assert d["tool_pin@1"]["verdict"] == "Deny" and d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    assert d["pipeline_floor@1"]["verdict"] == "Deny" and d["pipeline_floor@1"]["reason"] == "tool_definition_changed"
     assert _model_calls(log) == ["services_list"]
     assert "services_get" in _offered(log, "step-2")  # offered before the change was applied
     assert "services_get" not in _offered(log, "step-3") and "services_list" in _offered(log, "step-3")
@@ -230,8 +236,9 @@ async def test_relist_failure_hides_the_server_tools(tmp_path):
     assert "services_list" in reg.visible()
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), log, PRINCIPAL,
-                 ScriptedApprovalPort([]), transport=t, registry=reg)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState(), ex), log, PRINCIPAL,
+                 ScriptedApprovalPort([]), transport=t, registry=reg, executor=ex)
     p.tool_lists.mark(SERVER)  # heard list_changed, but this pipeline never opened the server
     (r,) = await p.tool_batch([ToolCallReq(id="c1", name="services_list", args={})], step_id="step-1")
     ev = log.events[0]
@@ -248,10 +255,11 @@ async def test_relist_failure_hides_the_server_tools(tmp_path):
 
 
 def _write_first_registry(spec: ServerSpec) -> ToolRegistry:
-    """services_list as risk write (in memory), so the batch is sequential and its order deterministic."""
+    """services_list as a reversible risk write (in memory), so the batch is sequential and its order deterministic.
+    It has no settle spec: its entry stays open with response ledger_receipt (no halt; Task 13a)."""
     reg = local_registry([spec])
     k = (SERVER, "services_list")
-    reg.manifests[k] = reg.manifests[k].model_copy(update={"risk": "write"})
+    reg.manifests[k] = reg.manifests[k].model_copy(update={"risk": "write", "reversibility": "inverse_op"})
     return reg
 
 
@@ -272,7 +280,9 @@ async def _mid_batch_run(run_dir: Path, scenario: Path):
 async def test_change_heard_mid_batch_refuses_later_call(tmp_path):
     """Call 1 makes WinSim announce list_changed; call 2 of the same (sequential) batch never reaches it."""
     result, log, _ = await _mid_batch_run(tmp_path / "r1", _changing_scenario(tmp_path))
-    assert result.status == "completed"
+    # The reversible write has no settle spec: its entry stays open (ledger_receipt, no halt) and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8; Task 13a).
+    assert result.status == "halted" and log.events[-1].payload["reason"] == "unknown_outcomes_open"
     assert _model_calls(log) == ["services_list"]
     refusal = [e for e in log.events if e.kind == kinds.DECISION_MADE and e.payload["interceptor"] == "tool_list@1"]
     assert len(refusal) == 1 and refusal[0].step_id == "step-1"
@@ -283,39 +293,41 @@ async def test_change_heard_mid_batch_refuses_later_call(tmp_path):
     assert res["c2"].payload["origin"] == "harness" and res["c1"].payload["origin"] == "dispatched"
 
 
-async def test_replay_reproduces_tool_list_refusal(tmp_path):
-    """Replay has no notifications: the recorded refusal is served again, at the same call, from the log."""
-    from gavel.intercept.builtin.replay import ReplayWrap
+async def test_replay_reproduces_tool_list_refusal(tmp_path, monkeypatch):
+    """Replay has no notifications: the recorded refusal is served again, at the same call, from the log, and
+    the call before it reaches the real Dispatcher and the RecordedTransport, never WinSim."""
+    from gavel.mcp.recorded import RecordedTransport
+    from gavel.replay.exact import replay_exact
 
-    scenario = _changing_scenario(tmp_path)
-    _, rec, _ = await _mid_batch_run(tmp_path / "r1", scenario)
-    spec = _spec(scenario)
-    reg = _write_first_registry(spec)
-    reg.set_definitions(SERVER, [ToolDefinition(**d) for d in _startup_defs(rec)], impl="winsim")
-    log = EventLog.create(tmp_path / "replay")
-    wrap = ReplayWrap(rec.events, rec.blobs)
-    p = Pipeline(
-        [*required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), wrap], log, PRINCIPAL,
-        ScriptedApprovalPort([]), "replay", registry=reg, servers=[spec], recorded=rec.events, recorded_blobs=rec.blobs,
-    )
-    calls = list(BATCH_SCRIPT[0].tool_calls)
-    out = await p.tool_batch(calls, step_id="step-1")
-    assert [r.text for r in out][1] == "error: tool_list_changed" and out[0].origin == "dispatched"
-    assert wrap.divergence is None
+    _, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000C", _changing_scenario(tmp_path))
+    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
+    served = []
+    real = RecordedTransport.call
+
+    async def spy(self, server, name, args, *, dispatched_seq, timeout_s=None):
+        served.append((server, name))
+        return await real(self, server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
+
+    monkeypatch.setattr(RecordedTransport, "call", spy)
+    report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
+    assert report.equal, report.first_diff
+    assert (SERVER, "services_list") in served and (SERVER, "services_get") not in served
+    replayed, _ = read_events(tmp_path / "replay" / "events.jsonl")
     want = [e for e in rec.events if e.step_id == "step-1" and e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
-    got = [e for e in log.events if e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
+    got = [e for e in replayed if e.step_id == "step-1" and e.kind in (kinds.DECISION_MADE, kinds.TOOL_DISPATCHED)]
     strip = ("latency_ms",)
     assert [(e.kind, {k: v for k, v in e.payload.items() if k not in strip}) for e in got] == [
         (e.kind, {k: v for k, v in e.payload.items() if k not in strip}) for e in want
     ]
-    log.close()
 
 
 async def test_mid_batch_refusal_run_replays_equal(tmp_path, monkeypatch):
     from gavel.replay.exact import replay_exact
 
     result, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000B", _changing_scenario(tmp_path))
-    assert result.status == "completed"
+    # The reversible write has no settle spec: its entry stays open (ledger_receipt, no halt) and the Ledger gate
+    # stops the "done" claim (Task 12b, design 6.8; Task 13a).
+    assert result.status == "halted" and rec.events[-1].payload["reason"] == "unknown_outcomes_open"
     # Recorded with services_list as risk write (an in-memory bundle): the replay loads that same bundle.
     monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
     report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
@@ -346,7 +358,7 @@ def test_replay_refusal_matches_the_call_id(tmp_path):
 
     log = EventLog.create(tmp_path / "rec")
     deny = {"interceptor": "tool_list@1", "hook": "pre_tool_call", "verdict": "Deny", "reason": "tool_list_changed",
-            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": "h", "tool": "services_get"}
+            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": "h", "tool": "services_get", "call_id": "c2"}
     log.append(kinds.DECISION_MADE, deny, actor="harness", on_behalf_of="u", step_id="step-1")
     for cid, text in (("c1", "{}"), ("c2", "error: tool_list_changed")):
         log.append(kinds.TOOL_RESULT, {"call_id": cid, "name": "services_get", "text": text, "is_error": cid == "c2",
@@ -391,8 +403,9 @@ async def test_relist_with_extra_unpinned_tool(tmp_path):
 
     log = EventLog.create(tmp_path / "run")
     t = RecordingTransport()
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState()), log, PRINCIPAL,
-                 ScriptedApprovalPort([]), transport=t, registry=reg)
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=10**6), BudgetState(), ex), log, PRINCIPAL,
+                 ScriptedApprovalPort([]), transport=t, registry=reg, executor=ex)
     p.tool_lists = ToolLists(lister)
     p.tool_lists.mark(SERVER)
     (r,) = await p.tool_batch([ToolCallReq(id="c1", name="services_extra", args={})], step_id="step-1")
@@ -401,5 +414,5 @@ async def test_relist_with_extra_unpinned_tool(tmp_path):
     assert "services_extra" not in reg.visible() and "services_extra" not in [s.name for s in p.specs]
     assert r.is_error and t.calls == []
     d = _decisions(log, "services_extra")
-    assert d["tool_pin@1"]["reason"] == "tool_definition_changed"
+    assert d["pipeline_floor@1"]["reason"] == "tool_definition_changed"
     log.close()

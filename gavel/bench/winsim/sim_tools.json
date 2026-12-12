@@ -1,0 +1,96 @@
+[
+  {
+    "name": "sim_probe_svc_state",
+    "description": "WinSim only: a service's current status, as a string.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Exact service name (no wildcards)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "sim_probe_svc_config",
+    "description": "WinSim only: a service's start configuration and the services it depends on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Exact service name (no wildcards)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "sim_probe_svc_dependents",
+    "description": "WinSim only: the services that directly depend on a service, with their status.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Exact service name (no wildcards)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "sim_probe_svc_recovery",
+    "description": "WinSim only: a service's failure (recovery) actions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Exact service name (no wildcards)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "sim_probe_svc_triggers",
+    "description": "WinSim only: a service's start and stop triggers.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Exact service name (no wildcards)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "sim_state_dump",
+    "description": "WinSim only: the whole simulated state (clock, services, transitions, faults).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  }
+]

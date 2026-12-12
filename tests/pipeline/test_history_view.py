@@ -1,14 +1,12 @@
-"""Task 1: interceptors get a read-only history view; ReplayWrap re-records through the pipeline (4.3)."""
+"""Task 1: interceptors get a read-only history view; server-actor events go through the pipeline (4.3)."""
 
 from __future__ import annotations
 
 from gavel.core import kinds
 from gavel.core.events import EventLog
-from gavel.intercept.builtin.replay import ReplayWrap
-from gavel.intercept.contract import Hook, Kind, Principal, ToolCall
+from gavel.intercept.contract import Hook, Kind, Principal
 from gavel.intercept.history import HistoryView
 from gavel.intercept.pipeline import Pipeline
-from gavel.tools import local_registry
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 
@@ -85,35 +83,34 @@ async def test_history_reflects_new_events(tmp_path):
     assert view.blob(sha) == b"abc"
 
 
-async def test_replay_rerecord_goes_through_pipeline_append(tmp_path):
-    rec_log = EventLog.create(tmp_path / "rec")
-    manifest = local_registry().manifest(("toy", "word_count"))
-    args = {"text": "a"}
-    from gavel.core.canon import sha256_hex
+async def test_append_has_no_actor_overrides_and_append_as_is_server_only(tmp_path):
+    """Task 2b (C2): append writes harness events only; _append_as writes server-actor events, through the
+    same observers, always on behalf of the principal and in the run's mode."""
+    import pytest
 
-    rec_log.append(
-        kinds.TOOL_DISPATCHED,
-        {"tool": "word_count", "args_hash": sha256_hex(args)},
-        actor="dispatcher", on_behalf_of="u", step_id="step-1",
-    )
-    rec_log.append(
-        kinds.TOOL_RESULT,
-        {"call_id": "c1", "text": '{"words": 1}', "is_error": False},
-        actor="dispatcher", on_behalf_of="u", step_id="step-1",
-    )
-    wrap = ReplayWrap(rec_log.events, rec_log.blobs)
     obs = Obs()
     log = EventLog.create(tmp_path / "out")
-    p = Pipeline([obs, wrap], log, PRINCIPAL, None, "replay")
-    assert wrap._rerecord is not None
-    call = ToolCall(
-        id="c1", server=manifest.server, name="word_count", args=args,
-        args_hash=sha256_hex(args), manifest=manifest,
-    )
-    ctx = p._ctx(Hook.WRAP_TOOL, "step-1", tool=call)
-    out = await wrap.around(ctx, None)
-    assert out.transport.text == '{"words": 1}' and out.dispatched_seq == log.events[0].seq
-    assert kinds.TOOL_DISPATCHED in obs.seen
-    assert [e.kind for e in log.events] == [kinds.TOOL_DISPATCHED]
-    assert log.events[0].mode == "replay"
-    assert log.events[0].actor == "dispatcher"
+    p = Pipeline([obs], log, PRINCIPAL, None, "replay")
+    for kw in ({"actor": "x"}, {"on_behalf_of": "y"}, {"mode": "live"}):
+        with pytest.raises(TypeError):
+            await p.append(kinds.INPUT_RECEIVED, {"text": "x"}, **kw)
+    with pytest.raises(ValueError):
+        await p._append_as(kinds.TOOL_RESULT, {}, actor="harness")
+    ev = await p._append_as(kinds.TOOL_RESULT, {"purpose": "harness_read"}, actor="server:toy", parent_seq=None)
+    assert (ev.actor, ev.on_behalf_of, ev.mode) == ("server:toy", "u", "replay")
+    assert kinds.TOOL_RESULT in obs.seen
+    ev = await p.append(kinds.INPUT_RECEIVED, {"text": "x"})
+    assert (ev.actor, ev.on_behalf_of, ev.mode) == ("harness", "u", "replay")
+
+
+async def test_append_as_rejects_on_behalf_of_and_mode_overrides(tmp_path):
+    """Task 3 review: _append_as is the Dispatcher's general writer; no caller overrides the principal or mode."""
+    import pytest
+
+    log = EventLog.create(tmp_path / "out")
+    p = Pipeline([], log, PRINCIPAL, None, "replay")
+    for actor in (None, "server:toy"):
+        for kw in ({"on_behalf_of": "y"}, {"mode": "live"}):
+            with pytest.raises(TypeError):
+                await p._append_as(kinds.TOOL_RESULT, {}, actor=actor, **kw)
+    assert log.events == []

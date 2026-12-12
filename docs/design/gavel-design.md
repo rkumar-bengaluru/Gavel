@@ -610,7 +610,7 @@ recovery_tools: [services_get, services_start, gavel.rollback, escalate]
 on_outcome:
   verified: allow
   mismatch: rollback_then_escalate    # restore scope to snapshot, verify the restore, then ask the human
-  unknown:  escalate                  # no rollback while state is still moving
+  unknown:  ledger_escalate           # ledger open; no rollback while state is still moving
 ```
 
 **What "Stopped" means is derived, not hard-coded.** A service can report `Stopped` and then run again. The three causes behave differently, and the stability window is computed per call from the snapshot instead of a fixed 15 s:
@@ -670,7 +670,7 @@ recovery_tools: [scheduler_get, scheduler_list, gavel.rollback, escalate]
 on_outcome:
   verified: allow
   mismatch: escalate                  # the task still exists: nothing to roll back, show the human
-  unknown:  escalate
+  unknown:  ledger_escalate
 ```
 
 Deleting a task does not stop an instance that is already running, so `exists == false` alone would report "verified" while the task's action is still executing. v1 refuses delete-while-running at the dispatch precheck (re-checked at dispatch, since the task may start between preview and dispatch). A later version may add a `scheduler_stop` harness action (`Stop-ScheduledTask`) as an explicit, approved first step.
@@ -726,7 +726,7 @@ recovery_tools: [processes_get, processes_list, escalate]
 on_outcome:
   verified: allow
   mismatch: escalate
-  unknown:  escalate
+  unknown:  ledger_escalate
 ```
 
 ### 5.7 windows-admin-mcp tools hidden from the model

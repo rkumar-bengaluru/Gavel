@@ -120,6 +120,7 @@ def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
     dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
         ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+        ("harness_read", "sim_state_dump"),
     ]
     results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
     assert [r.payload["name"] for r in results] == ["services_list", "services_get"]
@@ -326,3 +327,130 @@ def test_refused_at_startup_reasons(reason, refused):
     from gavel.cli.run import _refused_at_startup
 
     assert _refused_at_startup(reason) is refused
+
+
+# --- Task 15a: --toy and --fault ------------------------------------------------------------------------
+
+
+def _offered(adapter):
+    return {t.name for t in adapter.requests[0].tools}
+
+
+def test_toy_off_under_winsim(tmp_path, monkeypatch):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "x"]) == 0
+    assert "services_list" in _offered(adapter) and "word_count" not in _offered(adapter)
+    adapter2 = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter2)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
+    assert {"services_list", "word_count"} <= _offered(adapter2)
+
+
+def test_fault_requires_winsim(tmp_path, monkeypatch, capsys):
+    _no_adapter(monkeypatch)
+    for extra in (["--fault", "silent_drop"], ["--fault-slot", "2"], ["--impl", "winsim", "--fault-slot", "2"]):
+        with pytest.raises(SystemExit) as e:
+            main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "x"])
+        assert e.value.code == 2
+        assert "require" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fault_arms_winsim_in_bench_mode(tmp_path, monkeypatch):
+    code, events = _winsim_run(tmp_path, monkeypatch, [make_response("ok")], "--fault", "delayed", "--fault-slot", "2")
+    assert code == 0
+    (armed,) = [e.payload for e in events if e.kind == "fault.armed"]
+    assert (armed["fault"], armed["slot"]) == ("delayed", 2)
+
+
+def test_cli_winsim_toy_run_replays_equal(tmp_path, monkeypatch, capsys):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    (started,) = [e for e in events if e.kind == "run.started"]
+    assert started.payload["fingerprint"]["config"]["toy"] is True
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    assert capsys.readouterr().out.startswith("fidelity: equal")
+
+
+def test_run_warns_on_shutdown_error(tmp_path, monkeypatch, capsys):
+    """Task 16: a failing agent_shutdown keeps the run's status and exit code; gavel run prints one escaped warning."""
+    from gavel.intercept.pipeline import Pipeline
+
+    async def boom(self):
+        raise RuntimeError("pipe \x1b[31mstuck")
+
+    monkeypatch.setattr(Pipeline, "agent_shutdown", boom)
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    captured = capsys.readouterr()
+    warnings = [line for line in captured.err.splitlines() if line.startswith("warning: shutdown failed:")]
+    assert len(warnings) == 1 and "\x1b" not in warnings[0]
+    assert "RuntimeError: pipe" in warnings[0] and "stuck" in warnings[0]
+    assert captured.out.rstrip().endswith("done")
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    assert events[-1].payload["status"] == "completed"
+    assert events[-1].payload["shutdown_error"] == "RuntimeError: pipe \x1b[31mstuck"
+
+
+# --- final review M3: the halt reason and the ledger's final report, after every run ----------------------------
+
+
+def _entry(state, **kw):
+    return {"intent_key": "k", "call_id": "c1", "server": SERVER, "tool": "services_stop", "args_hash": "h",
+            "target": "Spooler", "state": state, "failure_phase": None, "late": False, **kw}
+
+
+def test_run_prints_halt_reason_and_open_ledger_entries(tmp_path, monkeypatch, capsys):
+    from gavel.core.ports import Stop
+    from gavel.intercept.pipeline import Pipeline
+
+    ticks = iter([None, Stop("escalated:services_stop:unknown\x1b[2K")])
+
+    async def tick(self, state):
+        return next(ticks)
+
+    report = {"ledger": {
+        "verified": [_entry("verified", call_id="c0")],
+        "unverified": [_entry("rolled_back", target="Fa\u202ex")],
+        "unknown": [_entry("unknown", failure_phase="mid_mutation", call_id="c2")],
+    }}
+    monkeypatch.setattr(Pipeline, "loop_tick", tick)
+    monkeypatch.setattr(Pipeline, "final_report", lambda self: report)
+    call = _call("c1", "word_count", {"text": "a"})
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response(tool_calls=[call])])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 1
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\u202e" not in out
+    lines = out.splitlines()
+    i = lines.index("[halted]")
+    assert lines[i + 1:] == [
+        "halt reason: escalated:services_stop:unknown\\x1b[2K",
+        "ledger: 1 verified, 1 unverified, 1 unknown",
+        "  unverified: services_stop Fa\\u202ex rolled_back (call c1)",
+        "  unknown: services_stop Spooler unknown, mid_mutation (call c2)",
+    ]
+
+
+def test_run_prints_unreadable_ledger(tmp_path, monkeypatch, capsys):
+    from gavel.intercept.pipeline import Pipeline
+
+    monkeypatch.setattr(Pipeline, "final_report", lambda self: {"ledger": {"error": "OSError: disk\x1b[31m"}})
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == ["done", "ledger: unreadable: OSError: disk\\x1b[31m"]
+
+
+def test_run_without_ledger_entries_prints_no_report(tmp_path, monkeypatch, capsys):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "done"

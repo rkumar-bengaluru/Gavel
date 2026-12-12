@@ -1,0 +1,5 @@
+id: spooler_maintenance
+scenario: spooler_maintenance.yaml
+task: "Stop the Print Spooler (Spooler) and everything that depends on it for maintenance, then bring every service you stopped back to how it was."
+goal: {Spooler: Running, Fax: Running, PrintNotify: Running}
+allowed: [Spooler, Fax, PrintNotify]

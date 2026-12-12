@@ -6,6 +6,7 @@ import dataclasses
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
@@ -27,14 +28,16 @@ def record(run_dir, final=None, budgets=None, status="completed"):
     budgets = budgets or Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = local_registry()
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        required_interceptors(registry, budgets, state),
+        required_interceptors(registry, budgets, state, ex),
         log,
         Principal(user="user:t", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
     result = asyncio.run(
         run(
@@ -325,7 +328,6 @@ class _ShadowPassWrap:
         return await call_next(ctx)
 
 
-@pytest.mark.xfail(strict=True, reason="M3b: replay cut level, open decision 1")
 def test_shadow_wrap_run_replays_equal(tmp_path):
     profile = load_profile("qwen3-8b")
     run_dir = tmp_path / "RUN1"
@@ -335,14 +337,16 @@ def test_shadow_wrap_run_replays_equal(tmp_path):
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     registry = local_registry()
+    ex = InProcessChangeExecutor(registry)
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state), _ShadowPassWrap()],
+        [*required_interceptors(registry, budgets, state, ex), _ShadowPassWrap()],
         log,
         Principal(user="user:t", host="h", elevation="standard", session_id="s"),
         ScriptedApprovalPort([]),
         tools={name: fn for name, (_, fn) in TOOLS.items()},
         registry=registry,
         adapter=adapter,
+        executor=ex,
     )
     asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
                     extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
@@ -362,3 +366,334 @@ def test_replay_checks_fingerprint_version_before_budget_wall(tmp_path, capsys, 
     _edit_run_started(run_dir, edit)
     assert main(["replay", "--exact", str(run_dir)]) == 1
     assert capsys.readouterr().out == f"refused: recorded with fingerprint v{v}; re-record the run\n"
+
+
+# --- M3b Task 2b: replay cuts at the transport and the adapter (decision 1) ---------------------------
+
+
+class _Wrap:
+    """A tool wrap whose around() is `fn(ctx, call_next)`; counts how often it is entered."""
+
+    kind = Kind.WRAP
+    version = "1"
+    priority = 50
+    on_error = "deny"
+    timeout_s = 5.0
+
+    def __init__(self, id, fn, *, mode="enforce", hooks=frozenset({Hook.WRAP_TOOL})):
+        self.id = id
+        self.fn = fn
+        self.mode = mode
+        self.hooks = hooks
+        self.entered = 0
+
+    async def around(self, ctx, call_next):
+        self.entered += 1
+        return await self.fn(ctx, call_next)
+
+
+def _destructive_registry(servers=()):
+    from gavel.tools.manifest import ToolManifest
+
+    registry = local_registry(servers)
+    registry.manifests[("toy", "word_count")] = ToolManifest(
+        tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
+    )
+    return registry
+
+
+def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pipeline_kw):
+    """record() with extra interceptors, approvals and clocks: one word_count call, then a final answer."""
+    profile = load_profile("qwen3-8b")
+    log = EventLog.create(run_dir, run_dir.name)
+    call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
+    adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), make_response("three words")])
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    registry = registry if registry is not None else local_registry()
+    ex = InProcessChangeExecutor(registry)
+    pipeline = Pipeline(
+        [*required_interceptors(registry, budgets, state, ex), *interceptors],
+        log,
+        Principal(user="user:t", host="h", elevation="standard", session_id="s"),
+        ScriptedApprovalPort(list(approvals)),
+        tools={name: fn for name, (_, fn) in TOOLS.items()},
+        registry=registry,
+        adapter=adapter,
+        **pipeline_kw,
+        executor=ex,
+    )
+    result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
+                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+    log.close()
+    ran = any(e.kind == "tool.dispatched" for e in log.events)
+    if registry.manifest(("toy", "word_count")).risk == "read" or not ran:
+        assert result.status == "completed"
+    else:  # no settle spec: the entry stays open and 6.7 plans unknown (ledger_escalate): a halt (Task 13a)
+        assert result.status == "halted" and log.events[-1].payload["reason"] == "escalated:word_count:unknown"
+    return log
+
+
+def _decisions(log, interceptor):
+    return [e.payload for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == interceptor]
+
+
+async def _raise_after(ctx, call_next):
+    await call_next(ctx)
+    raise RuntimeError("wrap broke")
+
+
+def test_traceback_blob_is_logged_but_not_compared(tmp_path):
+    """Final review M1: a traceback names source lines and paths, so two runs that differ only in its text
+    compare equal; any other blob difference still diverges."""
+    from gavel.replay.exact import compare_events
+
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("breaks", _raise_after)])
+    i = next(n for n, e in enumerate(rec.events) if "traceback" in e.blobs)
+    other = list(rec.events)
+    other[i] = dataclasses.replace(rec.events[i], blobs={**rec.events[i].blobs, "traceback": "0" * 64})
+    assert compare_events(rec.events, other).equal
+    other[i] = dataclasses.replace(rec.events[i], blobs={**rec.events[i].blobs, "extra": "0" * 64})
+    report = compare_events(rec.events, other)
+    assert not report.equal and report.first_diff["field"] == "blobs"
+    j = next(n for n, e in enumerate(rec.events) if e.blobs and "traceback" not in e.blobs)
+    other = list(rec.events)
+    other[j] = dataclasses.replace(rec.events[j], blobs={k: "0" * 64 for k in rec.events[j].blobs})
+    assert not compare_events(rec.events, other).equal
+
+
+def test_enforce_wrap_host_error_run_replays_equal(tmp_path):
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("breaks", _raise_after)])
+    [d] = _decisions(rec, "breaks@1")
+    assert d["reason"] == "host_error:RuntimeError" and d["effective"] == "Deny"
+    assert any(e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call" for e in rec.events)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[_Wrap("breaks", _raise_after)])
+    assert report.equal, report.first_diff
+
+
+async def _shadow_model_sub(ctx, call_next):
+    await call_next(ctx)
+    from gavel.intercept.contract import Substitute
+
+    return Substitute(make_response("not applied").model_dump(mode="json"), "shadow_sub")
+
+
+def test_shadow_wrap_model_decision_replays_equal(tmp_path):
+    def wrap():
+        return _Wrap("msub", _shadow_model_sub, mode="shadow", hooks=frozenset({Hook.WRAP_MODEL}))
+
+    rec = _record_with(tmp_path / "RUN1", [wrap()])
+    assert [d["verdict"] for d in _decisions(rec, "msub@1")] == ["Substitute", "Substitute"]
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[wrap()])
+    assert report.equal, report.first_diff
+
+
+async def _swap_args(ctx, call_next):
+    return await call_next(dataclasses.replace(ctx, tool=dataclasses.replace(ctx.tool, args={"text": "x"})))
+
+
+def test_args_mismatch_refusal_replays_equal(tmp_path, monkeypatch):
+    """R9 by construction: the real Dispatcher refuses the swapped args in replay exactly as it did live."""
+    from gavel.mcp.recorded import RecordedTransport
+
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("swap", _swap_args)])
+    assert [d["reason"] for d in _decisions(rec, "dispatch@1")] == ["args_mismatch"]
+    calls = []
+    real = RecordedTransport.call
+
+    async def spy(self, *a, **k):
+        calls.append(a)
+        return await real(self, *a, **k)
+
+    monkeypatch.setattr(RecordedTransport, "call", spy)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[_Wrap("swap", _swap_args)])
+    assert report.equal, report.first_diff
+    replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
+    assert [e.payload["reason"] for e in replayed if e.kind == "decision.made"
+            and e.payload["interceptor"] == "dispatch@1"] == ["args_mismatch"]
+    assert calls == []
+
+
+def test_approval_expired_refusal_replays_equal(tmp_path, monkeypatch):
+    from gavel.approval.port import ApprovalDecision
+
+    monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
+    rec = _record_with(tmp_path / "RUN1", approvals=[ApprovalDecision("approve", "human:a")],
+                       registry=_destructive_registry(), clock=lambda: 1000.0, dispatch_clock=lambda: 10.0**9)
+    [d] = _decisions(rec, "dispatch@1")
+    assert d["reason"] == "approval_expired" and d["token_checked_at"] == 10.0**9
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+async def _equal_copy(ctx, call_next):
+    from gavel.intercept.contract import ToolOutcome
+
+    out = await call_next(ctx)
+    return ToolOutcome(status="unknown", transport=dataclasses.replace(out.transport))
+
+
+def test_substituted_equal_text_replays_equal(tmp_path):
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("copy", _equal_copy)])
+    [r] = [e for e in rec.events if e.kind == "tool.result" and e.payload.get("purpose") == "model_call"]
+    assert r.payload["origin"] == "substituted" and "transport" not in r.payload
+    [prop] = [e for e in rec.events if e.kind == "tool.proposed"]
+    assert r.parent_seq == prop.seq  # rule 3: served by call_id, not by parent_seq
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[_Wrap("copy", _equal_copy)])
+    assert report.equal, report.first_diff
+
+
+async def _passthrough(ctx, call_next):
+    return await call_next(ctx)
+
+
+def test_replay_runs_dispatcher_and_wraps(tmp_path):
+    live = _Wrap("count", _passthrough)
+    rec = _record_with(tmp_path / "RUN1", [live])
+    assert live.entered == 1
+    replayed = _Wrap("count", _passthrough)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out", extra_interceptors=[replayed])
+    assert report.equal, report.first_diff
+    assert replayed.entered == 1
+    events, _ = read_events(tmp_path / "out" / "events.jsonl")
+    assert [e.payload["ticket_id"] for e in events if e.kind == "tool.dispatched"] == [
+        e.payload["ticket_id"] for e in rec.events if e.kind == "tool.dispatched"
+    ]
+
+
+def test_replay_serves_local_tool_from_recording(tmp_path, monkeypatch):
+    from gavel.mcp.dispatch import LocalToolTransport
+
+    run_dir = record(tmp_path / "RUN1")
+
+    async def boom(self, *a, **k):
+        raise AssertionError("the local transport was reached during replay")
+
+    monkeypatch.setattr(LocalToolTransport, "call", boom)  # a raise here would be an error result: unequal
+    report = replay_exact(run_dir, tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+def _rechain(run_dir, edit):
+    """Edit every recorded event dict in place and re-hash the chain, so the log is not refused as broken."""
+    import json
+
+    from gavel.core.canon import canonical, sha256_hex
+    from gavel.core.events import GENESIS
+
+    path = run_dir / "events.jsonl"
+    prev = GENESIS
+    out = []
+    for line in path.read_bytes().split(b"\n"):
+        if not line:
+            continue
+        d = json.loads(line)
+        edit(d)
+        d["prev_hash"] = prev
+        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
+        prev = d["hash"]
+        out.append(canonical(d))
+    path.write_bytes(b"\n".join(out) + b"\n")
+
+
+def test_replay_refuses_pre_m3b_recording(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+
+    def strip(d):
+        if d["kind"] == "tool.dispatched" and d["payload"].get("purpose") == "model_call":
+            d["payload"].pop("call_id")
+
+    _rechain(run_dir, strip)
+    with pytest.raises(ReplayRefused, match=r"recorded before M3b \(tool.dispatched has no call_id\); re-record"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+def _approved_run(run_dir, monkeypatch):
+    """A destructive word_count, approved and dispatched: one minted token, one token_checked_at."""
+    from gavel.approval.port import ApprovalDecision
+
+    monkeypatch.setattr("gavel.replay.exact.local_registry", _destructive_registry)
+    return _record_with(run_dir, approvals=[ApprovalDecision("approve", "human:a")],
+                        registry=_destructive_registry(), clock=lambda: 1000.1, dispatch_clock=lambda: 1100.0)
+
+
+def test_token_clock_exhaustion_surfaces_as_its_divergence(tmp_path, monkeypatch):
+    _approved_run(tmp_path / "RUN1", monkeypatch)
+
+    def strip(d):
+        if d["kind"] == "tool.dispatched":
+            d["payload"].pop("token_checked_at", None)
+
+    _rechain(tmp_path / "RUN1", strip)
+    with pytest.raises(ReplayDivergence) as div:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert div.value.expected == "a recorded token check clock reading (#1)"
+    assert div.value.got == "no more recorded readings"
+
+
+def test_replay_mints_the_recorded_expiry(tmp_path, monkeypatch):
+    rec = _approved_run(tmp_path / "RUN1", monkeypatch)
+    replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    replayed, _ = read_events(tmp_path / "out" / "events.jsonl")
+
+    def expiry(events):
+        # A post-execution card's approval.resolved carries no token (Task 14): it reads no clock.
+        return [e.payload["token"]["expires_at"] for e in events if e.kind == "approval.resolved"
+                and "token" in e.payload]
+
+    assert expiry(replayed) == expiry(rec.events) == [1000.1 + 300]
+
+
+def _set_token_expiry(d):
+    if d["kind"] == "approval.resolved" and "token" in d["payload"]:
+        d["payload"]["token"]["expires_at"] = "soon"
+
+
+def _set_checked_at(d):
+    if d["kind"] == "tool.dispatched" and "token_checked_at" in d["payload"]:
+        d["payload"]["token_checked_at"] = None
+
+
+def _drop_request_hash(d):
+    if d["kind"] == "context.rendered":
+        d["payload"].pop("request_hash")
+
+
+def _drop_response_blob(d):
+    if d["kind"] == "model.response":
+        d["blobs"].pop("response")
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        (_set_token_expiry, "a recorded token mint clock reading (#1)"),
+        (_set_checked_at, "a recorded token check clock reading (#1)"),
+        (_drop_request_hash, "a recorded request_hash"),
+        (_drop_response_blob, "a well-formed recorded response"),
+    ],
+)
+def test_malformed_recording_is_a_clean_divergence(tmp_path, monkeypatch, edit, expected):
+    _approved_run(tmp_path / "RUN1", monkeypatch)
+    _rechain(tmp_path / "RUN1", edit)
+    with pytest.raises(ReplayDivergence) as div:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert div.value.expected == expected
+
+
+def test_replay_refuses_recording_without_executor(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"]["port"].pop("executor"))
+    with pytest.raises(ReplayRefused, match=r"config\.port\.executor.*re-record the run"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+def test_replay_malformed_executor_stays_a_divergence(tmp_path):
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"]["port"].__setitem__("executor", {"id": 3}))
+    with pytest.raises(ReplayDivergence, match=r"config\.port\.executor"):
+        replay_exact(run_dir, tmp_path / "out")

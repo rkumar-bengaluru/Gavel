@@ -26,16 +26,18 @@ class ToolDefinition:
     input_schema: dict
     annotations: dict | None = None
 
+    def pin_payload(self) -> dict:
+        """The pinned definition: {name, description, inputSchema, annotations}, absent annotations null (design 10.3)."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": self.input_schema,
+            "annotations": self.annotations,
+        }
+
     def pin_hash(self) -> str:
-        """sha256(JCS({name, description, inputSchema, annotations})), design 10.3; absent annotations are null."""
-        return sha256_hex(
-            {
-                "name": self.name,
-                "description": self.description,
-                "inputSchema": self.input_schema,
-                "annotations": self.annotations,
-            }
-        )
+        """sha256(JCS(pin_payload()))."""
+        return sha256_hex(self.pin_payload())
 
     @classmethod
     def from_spec(cls, server: str, spec: ToolSpec) -> ToolDefinition:
@@ -74,6 +76,10 @@ class ToolRegistry:
     def manifest(self, key: ToolKey) -> ToolManifest | None:
         """Any manifest, hidden ones included."""
         return self.manifests.get(key)
+
+    def harness_reads(self, at: str) -> list[ToolKey]:
+        """The tools the harness reads on its own behalf at `at` (manifest harness_read.at), sorted."""
+        return sorted(k for k, m in self.manifests.items() if m.harness_read is not None and m.harness_read.at == at)
 
     def _by_name(self) -> dict[str, list[ToolKey]]:
         """Model-visible tools that have a manifest and a definition, grouped by the name the model uses."""

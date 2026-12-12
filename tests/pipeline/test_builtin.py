@@ -1,15 +1,20 @@
 import pytest
 from conftest import registry_of
 
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
+from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.rollback import RollbackWrap
+from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
+from gavel.intercept.builtin.snapshot import SnapshotWrap
 from gavel.intercept.builtin.tool_pin import ToolPin
-from gavel.intercept.bundle import REQUIRED_BUNDLE_M2, BundleMissing, check_bundle
+from gavel.intercept.bundle import REQUIRED_BUNDLE, BundleMissing, check_bundle
 from gavel.intercept.contract import (
     DEFAULT_TIMEOUT_S,
     Deny,
@@ -53,14 +58,21 @@ def ctx_for(name, args, manifest=M_READ, hook=Hook.PRE_TOOL_CALL):
     )
 
 
-def all_five():
+def all_five(executor=None):
+    """The required bundle by hand (five M2 gates, since M3b Task 12b LedgerGate over `executor`, and since
+    Task 13a/13b the safe-change wraps over it)."""
     reg = registry_of([M_READ], [WORD_COUNT])
+    ex = executor if executor is not None else InProcessChangeExecutor(reg)
     return [
         ManifestGate(reg),
         ToolPin(reg),
         ArgValidate(reg),
         ApprovalGate(reg),
         BudgetGate(Budgets(tokens=100), BudgetState()),
+        LedgerGate(ex),
+        SnapshotWrap(ex),
+        RollbackWrap(ex),
+        SettleVerifyWrap(ex),
     ]
 
 
@@ -127,15 +139,16 @@ def test_builtin_attributes():
     for g in all_five():
         ids.add(g.id)
         assert g.version == "1" and g.mode == "enforce" and g.timeout_s == DEFAULT_TIMEOUT_S
-    assert ids == REQUIRED_BUNDLE_M2
+    assert ids == set(REQUIRED_BUNDLE)
     assert ArgValidate(ToolRegistry({}, {})).kind == Kind.TRANSFORM
     assert [g.priority for g in all_five()[:4]] == [10, 20, 30, 90]
 
 
 async def test_missing_bundle_refuses_to_start(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    items = [g for g in all_five() if g.id != "tool_pin"]
-    p = Pipeline(items, log, PRINCIPAL, None)
+    ex = InProcessChangeExecutor(ToolRegistry({}, {}))
+    items = [g for g in all_five(ex) if g.id != "tool_pin"]
+    p = Pipeline(items, log, PRINCIPAL, None, executor=ex)
     with pytest.raises(BundleMissing) as ei:
         await p.agent_startup()
     assert ei.value.missing == ["tool_pin"]
@@ -147,7 +160,8 @@ async def test_missing_bundle_refuses_to_start(tmp_path):
 
 async def test_full_bundle_starts(tmp_path):
     log = EventLog.create(tmp_path / "run")
-    await Pipeline(all_five(), log, PRINCIPAL, None).agent_startup()
+    ex = InProcessChangeExecutor(ToolRegistry({}, {}))
+    await Pipeline(all_five(ex), log, PRINCIPAL, None, executor=ex).agent_startup()
     assert log.last is None or log.last.kind != "run.finished"
 
 
@@ -172,3 +186,36 @@ def test_required_in_shadow_replay_ok():
     items[3].mode = "shadow"
     check_bundle(items, "replay")
     check_bundle(items, "bench")
+
+
+def test_bundle_rejects_impostor_with_required_id():
+    class Impostor:
+        id = "approval_gate"
+        version = "1"
+        mode = "enforce"
+
+    items = [g for g in all_five() if g.id != "approval_gate"] + [Impostor()]
+    with pytest.raises(BundleMissing) as ei:
+        check_bundle(items, "live")
+    assert ei.value.missing == ["approval_gate"]
+
+
+async def test_arg_validate_draft07_specific():
+    """ArgValidate validates with the schema's own draft: draft-07's if/then is enforced (an older draft ignores
+    both keywords), so an argument only `then` forbids is denied."""
+    schema = {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"force": {"type": "boolean"}, "n": {"type": "integer"}},
+        "if": {"properties": {"force": {"const": True}}, "required": ["force"]},
+        "then": {"properties": {"n": {"maximum": 5}}},
+    }
+    spec = ToolSpec(name="typed", description="d", input_schema=schema)
+    g = ArgValidate(registry_of([M_TYPED], [spec]))
+    assert await g.evaluate(ctx_for("typed", {"force": False, "n": 9}, M_TYPED)) is None  # `if` not met
+    assert await g.evaluate(ctx_for("typed", {"force": True, "n": 5}, M_TYPED)) is None
+    v = await g.evaluate(ctx_for("typed", {"force": True, "n": 9}, M_TYPED))  # only `then` forbids n=9
+    assert isinstance(v, Deny) and v.reason == "invalid_args"
+    draft4 = {**schema, "$schema": "http://json-schema.org/draft-04/schema#"}
+    g4 = ArgValidate(registry_of([M_TYPED], [ToolSpec(name="typed", description="d", input_schema=draft4)]))
+    assert await g4.evaluate(ctx_for("typed", {"force": True, "n": 9}, M_TYPED)) is None  # draft-04: no if/then

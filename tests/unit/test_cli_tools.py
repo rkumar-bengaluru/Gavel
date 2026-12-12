@@ -8,8 +8,10 @@ from pathlib import Path
 import pytest
 
 from gavel.cli.main import main
+from gavel.cli.tools import _diff
 from gavel.tools import pins
-from gavel.tools.pins import PinError, load_pins, write_pins
+from gavel.tools.pins import PinError, load_pinned_definitions, load_pins, write_pins
+from gavel.tools.registry import ToolDefinition
 
 SERVER = "windows-admin-mcp"
 
@@ -34,21 +36,76 @@ def _answer(monkeypatch, reply: str | None) -> list[str]:
     return asked
 
 
+def _defn(name: str, description: str = "d", annotations: dict | None = None) -> ToolDefinition:
+    return ToolDefinition(SERVER, name, description, {"type": "object"}, annotations)
+
+
 def test_write_and_load_pins_shape(pin_root):
-    path = write_pins(SERVER, "winsim", {(SERVER, "b"): "2" * 64, (SERVER, "a"): "1" * 64})
+    a, b = _defn("a"), _defn("b", annotations={"readOnlyHint": True})
+    path = write_pins(SERVER, "winsim", [b, a])
     assert path == pin_root / f"{SERVER}.winsim.json"
     text = path.read_text(encoding="utf-8")
     assert text.endswith("}\n") and not text.endswith("\n\n")
     doc = json.loads(text)
-    assert doc == {"server": SERVER, "impl": "winsim", "tools": {"a": "1" * 64, "b": "2" * 64}}
+    assert doc == {
+        "server": SERVER,
+        "impl": "winsim",
+        "tools": {n: {"hash": d.pin_hash(), "definition": d.pin_payload()} for n, d in (("a", a), ("b", b))},
+    }
     assert list(doc) == sorted(doc) and list(doc["tools"]) == ["a", "b"]  # sorted keys
-    assert load_pins(SERVER, "winsim") == {(SERVER, "a"): "1" * 64, (SERVER, "b"): "2" * 64}
+    assert load_pins(SERVER, "winsim") == {(SERVER, "a"): a.pin_hash(), (SERVER, "b"): b.pin_hash()}
     assert load_pins(SERVER, "absent") == {}  # no file: nothing pinned, every tool hidden
+
+
+def test_pin_file_stores_definitions(pin_root):
+    a = _defn("a", "desc", {"readOnlyHint": True})
+    write_pins(SERVER, "winsim", [a])
+    assert load_pinned_definitions(SERVER, "winsim") == {(SERVER, "a"): a}
+    assert load_pinned_definitions(SERVER, "absent") == {}
+
+
+def test_pin_hash_covers_definition(pin_root):
+    path = write_pins(SERVER, "winsim", [_defn("a", "old")])
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["tools"]["a"]["definition"]["description"] = "tampered"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(PinError, match="hash"):
+        load_pins(SERVER, "winsim")
+    with pytest.raises(PinError, match="hash"):
+        load_pinned_definitions(SERVER, "winsim")
+
+
+def test_pin_definition_name_must_match_key(pin_root):
+    path = write_pins(SERVER, "winsim", [_defn("a")])
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["tools"]["b"] = doc["tools"].pop("a")
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(PinError, match="name"):
+        load_pins(SERVER, "winsim")
+
+
+def test_hash_only_pin_file_refused(pin_root):
+    pin_root.mkdir()
+    (pin_root / f"{SERVER}.winsim.json").write_text(
+        json.dumps({"server": SERVER, "impl": "winsim", "tools": {"a": "1" * 64}}), encoding="utf-8"
+    )
+    with pytest.raises(PinError, match="re-pin with gavel tools pin --review"):
+        load_pins(SERVER, "winsim")
+
+
+def test_review_shows_real_diff():
+    out = _diff(SERVER, "a", _defn("a", "old"), _defn("a", "new"))
+    assert "-old" in out and "+new" in out
+    assert not any(line.startswith(("-", "+")) and "inputSchema" in line for line in out[2:])  # unchanged lines are context
+    gone = _diff(SERVER, "a", _defn("a", "old"), None)
+    assert "-old" in gone
+    fresh = _diff(SERVER, "a", None, _defn("a", "new"))
+    assert "+new" in fresh
 
 
 def test_write_pins_refuses_another_servers_keys(pin_root):
     with pytest.raises(PinError):
-        write_pins(SERVER, "winsim", {("toy", "a"): "1" * 64})
+        write_pins(SERVER, "winsim", [ToolDefinition("toy", "a", "d", {})])
 
 
 @pytest.mark.parametrize(
@@ -58,9 +115,10 @@ def test_write_pins_refuses_another_servers_keys(pin_root):
         {"server": SERVER, "impl": "wam", "tools": {}},
         {"server": SERVER, "impl": "winsim"},
         {"server": SERVER, "impl": "winsim", "tools": {"a": 5}},
-        {"server": SERVER, "impl": "winsim", "tools": {"a": "short"}},
+        {"server": SERVER, "impl": "winsim", "tools": {"a": {"hash": "short", "definition": {}}}},
+        {"server": SERVER, "impl": "winsim", "tools": {"a": {"hash": "1" * 64}}},
         {"server": SERVER, "impl": "winsim", "tools": {}, "extra": 1},
-        {"server": SERVER, "impl": "winsim", "tools": {"": "1" * 64}},
+        {"server": SERVER, "impl": "winsim", "tools": {"": {"hash": "1" * 64, "definition": {}}}},
         [1, 2],
     ],
 )
@@ -74,7 +132,7 @@ def test_load_pins_rejects_malformed(pin_root, doc):
 @pytest.mark.parametrize(
     "text",
     [
-        f'{{"server": "{SERVER}", "impl": "winsim", "tools": {{"a": "{"1" * 64}", "a": "{"2" * 64}"}}}}',
+        f'{{"server": "{SERVER}", "impl": "winsim", "tools": {{"a": {{}}, "a": {{}}}}}}',
         f'{{"server": "{SERVER}", "server": "{SERVER}", "impl": "winsim", "tools": {{}}}}',
     ],
 )
@@ -108,7 +166,7 @@ def test_pin_review_writes_only_on_yes(pin_root, monkeypatch, capsys):
     asked = _answer(monkeypatch, "y")
     assert main(ARGV) == 0 and asked == ["write pins? [y/N] "]
     written = load_pins(SERVER, "winsim")
-    assert len(written) == 9
+    assert len(written) == 15
 
     _answer(monkeypatch, None)  # unchanged: nothing to review, no question
     assert main(ARGV) == 0
@@ -121,16 +179,18 @@ def test_pin_review_writes_only_on_yes(pin_root, monkeypatch, capsys):
 
 
 def test_pin_review_shows_changed_tool_only(pin_root, monkeypatch, capsys):
+    import dataclasses
+
     _answer(monkeypatch, None)
     assert main([*ARGV, "--yes"]) == 0
-    current = load_pins(SERVER, "winsim")
-    write_pins(SERVER, "winsim", {**current, (SERVER, "services_get"): "0" * 64})
+    old = load_pinned_definitions(SERVER, "winsim")
+    write_pins(SERVER, "winsim", [dataclasses.replace(d, description="OLDTEXT") if d.name == "services_get" else d for d in old.values()])
     capsys.readouterr()
     _answer(monkeypatch, "n")
     assert main(ARGV) == 1
     out = capsys.readouterr().out
     assert "services_get" in out and "services_list" not in out
-    assert "0" * 64 in out
+    assert "-OLDTEXT" in out.splitlines()
 
 
 def test_pin_requires_review_and_known_impl(pin_root, monkeypatch, capsys):
@@ -177,3 +237,13 @@ def test_pin_review_escapes_server_text(pin_root, monkeypatch, capsys):
     assert "\x1b" not in out and "\u202e" not in out
     assert r"+erase\x1b[2K line" in out.splitlines()
     assert r"+\u202ereversed" in out.splitlines()
+
+
+def test_pin_review_repins_a_hash_only_file(pin_root, monkeypatch, capsys):
+    pin_root.mkdir()
+    path = pin_root / f"{SERVER}.winsim.json"
+    path.write_text(json.dumps({"server": SERVER, "impl": "winsim", "tools": {"services_get": "1" * 64}}), encoding="utf-8")
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0
+    assert "re-pin with gavel tools pin --review" in capsys.readouterr().out
+    assert len(load_pinned_definitions(SERVER, "winsim")) == 15

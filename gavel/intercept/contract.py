@@ -29,6 +29,16 @@ DEFAULT_TIMEOUT_S = 5.0
 APPROVAL_LABEL = "local approval (development mode, VM only)"
 
 
+class ReplayDivergence(Exception):
+    """Replay could not follow the recording (re-exported by gavel.replay.exact)."""
+
+    def __init__(self, step: int, expected: Any, got: Any) -> None:
+        super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")
+        self.step = step
+        self.expected = expected
+        self.got = got
+
+
 class Hook(StrEnum):
     AGENT_STARTUP = "agent_startup"
     INPUT = "input"
@@ -75,7 +85,16 @@ class ApprovalCard:
     args_hash: str
     reasons: tuple[str, ...]
     label: str
-    preview: dict | None = None
+    preview: dict | None = None  # a semantic transform's preview ({"transformed_args": ...}), shown as Preview
+    # Evidence-first (design 6.2, 9.6): built from probed facts and the manifest, never from model prose.
+    kind: Literal["pre_execution", "post_execution"] = "pre_execution"
+    risk: str = ""
+    reversibility: str | None = None
+    evidence: dict | None = None  # target, now, change, collateral, undo, provenance
+    agent_says: str | None = None  # the model's last text, shown as unverified
+    escalations: tuple[int, int] = (0, 0)  # (this card's number, the run's budget)
+    finding: dict | None = None  # post_execution: expected, observed, diff, settle, rollback, open_ledger, ...
+    options: tuple[str, ...] = ("approve", "edit", "reject")
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +253,9 @@ class TransportResult:
     is_error: bool
     raw: dict
     outcome: TransportOutcome = "returned"
+    # True when the harness wrote this result for the call (no server said it), e.g. the confirm flow's
+    # pending_action_mismatch: the model's tool.result then has origin "harness", never server:<name>.
+    harness: bool = False
 
 
 # A deeply nested result raises RecursionError from json.dumps: an error result, never a crash.
@@ -246,7 +268,7 @@ def result_text(x: Any) -> TransportResult:
         text = json.dumps(x, ensure_ascii=False)
     except _SERIALISE_ERRORS as exc:
         return TransportResult(f"error: result not serialisable: {type(exc).__name__}", True, {})
-    return TransportResult(text, False, x if isinstance(x, dict) else {})
+    return TransportResult(text, False, copy.deepcopy(x) if isinstance(x, dict) else {})
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +282,10 @@ class ToolOutcome:
     # The innermost layer sets both; a wrap that substitutes sets its own transport and no dispatched_seq.
     transport: TransportResult | None = None
     dispatched_seq: int | None = None
+    # The planned design 6.7 response (gavel.change.response.Response) and the receipt to the model (6.6), as
+    # RollbackWrap sets them (Task 13b; SettleVerifyWrap the no-settle response): the batch only hands them off.
+    response: str | None = None
+    receipt: dict | None = None
 
 
 class Interceptor(Protocol):

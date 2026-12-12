@@ -76,13 +76,18 @@ async def _run(
             try:
                 await port.agent_shutdown()
             except Exception as exc:  # noqa: BLE001 - the log is always sealed with run.finished
-                return finish("errored", error=f"{type(exc).__name__}: {exc}")
+                # The run's own status and reason stand; the shutdown failure is added beside them.
+                extra["shutdown_error"] = f"{type(exc).__name__}: {exc}"
         return finish(status, final, **extra)
 
     def finish(status: Status, final: str | None = None, **extra: Any) -> RunResult:
         if sealed:  # already sealed: report what the log says
             return sealed[0]
-        emit(kinds.RUN_FINISHED, {"status": status, "steps": state.steps, **extra})
+        try:  # the ledger's final report (B9), on every exit path: what was verified, unverified, unknown
+            report = dict(port.final_report())
+        except Exception as exc:  # noqa: BLE001 - a port that breaks its never-raises contract: say so
+            report = {"final_report_error": f"{type(exc).__name__}: {exc}"}
+        emit(kinds.RUN_FINISHED, {"status": status, "steps": state.steps, **extra, **report})
         sealed.append(RunResult(status, final, state.steps))
         log.sync()
         return sealed[0]
@@ -198,6 +203,9 @@ async def _run(
                         "origin": r.origin,
                         "purpose": "model_call",
                         "transport_outcome": r.transport_outcome,
+                        **({"transport": r.transport} if r.transport is not None else {}),
+                        **({"verification": r.verification} if r.verification is not None else {}),  # 6.9
+                        **({"response": r.response} if r.response is not None else {}),  # 6.7 (C17)
                     },
                     actor=r.actor,
                     step_id=step_id,

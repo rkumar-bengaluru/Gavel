@@ -11,17 +11,17 @@ from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
-from gavel.intercept.builtin.replay import ReplayDivergence
 from gavel.intercept.bundle import BundleMissing, check_bundle
-from gavel.intercept.contract import ACTOR, Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
+from gavel.policies import lists_hash
 from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
     from gavel.intercept.contract import Interceptor
-    from gavel.intercept.pipeline import GateResult
+    from gavel.intercept.gates import GateResult
     from gavel.intercept.tool_lists import ToolLists
     from gavel.models.base import ModelAdapter, ToolCallReq
     from gavel.tools.registry import ToolRegistry
@@ -65,10 +65,9 @@ class ModelPathMixin:
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
     tool_lists: ToolLists
-    # Replay: the first harness read the recording could not serve (it ends the run; replay_exact raises it).
-    replay_divergence: ReplayDivergence | None = None
-    _run_harness_reads: Callable[[], Awaitable[dict[str, dict]]]
+    _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
+    executor: Any
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -81,10 +80,10 @@ class ModelPathMixin:
     # --- lifecycle ----------------------------------------------------------------------
 
     async def agent_startup(self) -> None:
-        """Open the MCP servers, write manifest.loaded and tools.listed, refuse to start unless the required
-        bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
-        gates with their results as attrs["harness_reads"]. tools.listed goes straight to the log, as the
-        loop's own events do. A replay opens no server: the recording's definitions fill the registry, and the
+        """Open the MCP servers, write manifest.loaded, tools.listed and (for a server launched with a WinSim fault)
+        fault.armed, refuse to start unless the required bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
+        gates with their results as attrs["harness_reads"]. tools.listed goes through self.append, so
+        observers see it. A replay opens no server: the recording's definitions fill the registry, and the
         harness reads are served from the recording (RecordedTransport)."""
         if self.run_mode == "replay":
             self._load_recorded_servers()
@@ -93,10 +92,13 @@ class ModelPathMixin:
         events = [(kinds.MANIFEST_LOADED, self.registry.loaded_payload(), None)]
         for payload, defs in self.registry.listed():
             events.append((kinds.TOOLS_LISTED, payload, {"definitions": self.log.blobs.put_json(defs)}))
+        for s in self.servers:  # D10: from the launch facts, so a replay writes the same from the recorded ones
+            launch = dict(s.launch)
+            if launch.get("fault", "clean") != "clean":
+                armed = {"server": s.name, "fault": launch["fault"], "slot": launch.get("fault_slot"), "seed": launch.get("seed")}
+                events.append((kinds.FAULT_ARMED, armed, None))
         for kind, payload, blobs in events:
-            self.log.append(
-                kind, payload, actor=ACTOR, on_behalf_of=self.principal.user, mode=self._event_mode, blobs=blobs
-            )
+            await self.append(kind, payload, blobs=blobs)
         try:
             self.registry.check_unique()
         except DuplicateVisibleTool as exc:
@@ -109,11 +111,7 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
-        try:
-            reads = await self._run_harness_reads()
-        except ReplayDivergence as exc:
-            self.replay_divergence = exc
-            raise
+        reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
         await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
 
     def _load_recorded_servers(self) -> None:
@@ -147,12 +145,17 @@ class ModelPathMixin:
             "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
             "manifest_bundle_hash": self.registry.bundle_hash(),
             "pins_hash": self.registry.pins_hash(),
+            "policy_lists_hash": lists_hash(),
             "servers": [s.fingerprint() for s in self.servers],
+            "executor": self.executor.fingerprint(),
         }
 
     async def agent_shutdown(self) -> None:
+        """The harness reads declared for shutdown, then the agent_shutdown gates with them as
+        attrs["harness_reads"] (nothing left to stop; decisions are only logged), then close the servers."""
         try:
-            await self._gate(Hook.AGENT_SHUTDOWN)  # nothing left to stop; decisions are only logged
+            reads = await self._run_harness_reads("shutdown")
+            await self._gate(Hook.AGENT_SHUTDOWN, attrs={"harness_reads": reads})
         finally:
             await self.aclose()
 
@@ -173,7 +176,8 @@ class ModelPathMixin:
 
     async def run_wrap_model(self, ctx: InterceptContext, req: ModelRequest) -> ModelResponse:
         """Nest the model wraps (wraps.py); the innermost call_next is the adapter. A wrap may return a
-        ModelResponse or a Substitute holding a ModelResponse dump (ReplayWrap, ModelCacheWrap). A raising
+        ModelResponse or a Substitute holding a ModelResponse dump (ModelCacheWrap). In replay the adapter is the
+        RecordedAdapter, so every wrap runs as it did live. A raising
         enforce wrap halts the run with host_error:<Type>."""
 
         async def complete(_c: InterceptContext) -> ModelResponse:

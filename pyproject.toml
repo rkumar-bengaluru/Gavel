@@ -54,7 +54,7 @@ include_external_packages = true
 [[tool.importlinter.contracts]]
 name = "Only the pipeline imports the dispatcher, directly or via gavel.mcp (design 4.10)"
 type = "forbidden"
-source_modules = ["gavel.approval", "gavel.bench", "gavel.cli", "gavel.core", "gavel.intercept", "gavel.models", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.tools"]
+source_modules = ["gavel.approval", "gavel.bench", "gavel.change", "gavel.cli", "gavel.core", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.tools", "gavel.verify"]
 forbidden_modules = ["gavel.mcp"]
 ignore_imports = ["gavel.intercept.pipeline -> gavel.mcp.dispatch"]
 allow_indirect_imports = true
@@ -62,7 +62,7 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "Nothing imports the MCP SDK outside gavel.mcp.dispatch (design 4.10)"
 type = "forbidden"
-source_modules = ["gavel.approval", "gavel.cli", "gavel.core", "gavel.intercept", "gavel.models", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.tools"]
+source_modules = ["gavel.approval", "gavel.change", "gavel.cli", "gavel.core", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.tools", "gavel.verify"]
 forbidden_modules = ["mcp", "mcp_types"]
 allow_indirect_imports = true
 

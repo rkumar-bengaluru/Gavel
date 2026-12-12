@@ -2,7 +2,7 @@ tool: services_stop
 server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}  # definition hash: gavel/pins/ (design 10.3)
 category: services
-model_visible: false  # visible in M3b once the safe-change loop exists
+model_visible: true  # visible in M3b: the safe-change loop exists (Task 15b)
 risk: destructive
 reversibility: inverse_op
 idempotent: true                      # stopping a Stopped service changes nothing
@@ -14,10 +14,10 @@ args_policy:
 native_gate: confirm_id               # Gavel calls confirm_action itself, only with a valid ticket
 preview:
   probes: [svc_state, svc_config, svc_dependents]
-  render: |
+  render: |                          # plain {placeholder} fields only (plan D17)
     Stop service {name} ({display_name}). Status now: {status}. Start mode: {start_mode}.
-    Running dependents: {running_dependents or "none"}.
-    {if force: "-Force will also stop: {running_dependents}" else: "Will fail if running dependents exist."}
+    Running dependents: {running_dependents}.
+    {force_note}
 snapshot:
   probes: [svc_state, svc_config, svc_dependents]
   scope: ["service:{name}", "service:{d} for d in dependents"]
@@ -42,4 +42,4 @@ recovery_tools: [services_get, services_start, gavel.rollback, escalate]
 on_outcome:
   verified: allow
   mismatch: rollback_then_escalate    # restore scope to snapshot, verify the restore, then ask the human
-  unknown:  escalate                  # no rollback while state is still moving
+  unknown:  ledger_escalate           # ledger open; no rollback while state is still moving (6.7)

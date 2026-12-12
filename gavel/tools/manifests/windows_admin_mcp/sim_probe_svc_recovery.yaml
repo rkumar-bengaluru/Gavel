@@ -1,0 +1,7 @@
+tool: sim_probe_svc_recovery
+server: windows-admin-mcp
+category: services
+model_visible: false  # WinSim-only probe, read by the harness (owner decision 2)
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
+harness_read: {at: probe, args: {name: '^[A-Za-z0-9_.\-]{1,256}$'}}

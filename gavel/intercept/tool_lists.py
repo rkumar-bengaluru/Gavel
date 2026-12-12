@@ -55,24 +55,13 @@ class ToolLists:
         self._refusals = self._recorded_refusals()
 
     def _recorded_refusals(self) -> set[tuple[str | None, str]]:
-        """(step_id, call_id) of each call the recording refused. The refusal's decision.made carries no call_id,
-        so the call is the one whose model_call tool.result, in that step, is the refusal's harness-made answer to
-        the same tool. Matching by call_id, never by (tool, args_hash), tells apart two calls a human edit made
-        identical."""
-        denied = {
-            (e.step_id, e.payload.get("tool"))
-            for e in self.recorded
-            if e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == REFUSAL_ID
-        }
+        """(step_id, call_id) of each call the recording refused: the tool_list@1 decisions carry their call_id."""
         return {
             (e.step_id, e.payload["call_id"])
             for e in self.recorded
-            if e.kind == kinds.TOOL_RESULT
+            if e.kind == kinds.DECISION_MADE
+            and e.payload.get("interceptor") == REFUSAL_ID
             and isinstance(e.payload.get("call_id"), str)
-            and e.payload.get("purpose") == "model_call"
-            and e.payload.get("origin") == "harness"
-            and e.payload.get("text") == f"error: {REFUSAL_REASON}"
-            and (e.step_id, e.payload.get("name")) in denied
         }
 
     def mark(self, server: str) -> None:

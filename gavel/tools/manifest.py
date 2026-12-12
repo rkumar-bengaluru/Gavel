@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Hashable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from gavel.core.canon import sha256_hex
+from gavel.policies import list_name
 
 ToolKey = tuple[str, str]  # (server, tool)
 
@@ -18,11 +21,164 @@ class ManifestError(Exception):
     """A manifest file is unreadable, invalid, misnamed or duplicates another."""
 
 
+_STRICT = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery", "svc_triggers"]
+
+
 class ServerPin(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    model_config = _STRICT
 
     package: str
     commit: str
+
+
+class ArgPolicy(BaseModel):
+    """One argument's constraints (design 5.2). `deny` names a policy list, `@lists/<name>`, and nothing else."""
+
+    model_config = _STRICT
+
+    required: bool = False
+    type: str | None = None
+    pattern: str | None = None
+    no_wildcards: bool = False
+    deny: str | None = None
+    default: Any = None
+    escalate_if_true: str | None = None
+
+    @field_validator("deny")
+    @classmethod
+    def _deny_is_list_ref(cls, v: str | None) -> str | None:
+        if v is not None and not list_name(v):
+            raise ValueError(f"deny {v!r} must be '@lists/<name>'")
+        return v
+
+
+class ProbePlan(BaseModel):
+    """preview and snapshot: which probes to run, the preview's render template, the snapshot's scope."""
+
+    model_config = _STRICT
+
+    probes: list[ProbeName]
+    render: str | None = None
+    scope: list[str] = []
+
+
+class Effect(BaseModel):
+    """One expected_effect or invariant row: exactly one of equals, unchanged or absent."""
+
+    model_config = _STRICT
+
+    resource: str
+    field: str
+    equals: str | int | bool | None = None
+    unchanged: bool | None = None
+    absent: bool | None = None
+    when: Literal["force", "not force"] | None = None
+
+    @model_validator(mode="after")
+    def _one_comparator(self) -> Effect:
+        if sum(v is not None for v in (self.equals, self.unchanged, self.absent)) != 1:
+            raise ValueError("an effect needs exactly one of equals, unchanged or absent")
+        return self
+
+
+class Verifier(BaseModel):
+    model_config = _STRICT
+
+    probes: list[ProbeName]
+
+
+def _finite(v: float, what: str, *, positive: bool = False) -> None:
+    if not math.isfinite(v) or v < 0 or (positive and v == 0):
+        raise ValueError(f"{what} must be a finite {'positive' if positive else 'non-negative'} number, got {v!r}")
+
+
+class Poll(BaseModel):
+    """Settle never loops forever: every interval is positive and the backoff never shrinks it (Task 11)."""
+
+    model_config = _STRICT
+
+    initial_ms: int
+    backoff: float = 1.0
+    max_ms: int | None = None
+
+    @model_validator(mode="after")
+    def _bounded(self) -> Poll:
+        _finite(self.initial_ms, "poll.initial_ms", positive=True)
+        _finite(self.backoff, "poll.backoff", positive=True)
+        if self.backoff < 1:
+            raise ValueError(f"poll.backoff must be at least 1, got {self.backoff!r}")
+        if self.max_ms is not None:
+            _finite(self.max_ms, "poll.max_ms", positive=True)
+        return self
+
+
+class Settle(BaseModel):
+    """A .inf or NaN deadline or window would loop forever or skip the window: refused at load (Task 11)."""
+
+    model_config = _STRICT
+
+    consistency: Literal["strong", "eventual"]
+    poll: Poll
+    deadline_s: float
+    pending: list[str]
+    terminal: list[str]
+    stability: Literal["derived"] | float = 5.0
+    trigger_window_s: float = 120.0
+
+    @model_validator(mode="after")
+    def _finite_times(self) -> Settle:
+        _finite(self.deadline_s, "settle.deadline_s")
+        _finite(self.trigger_window_s, "settle.trigger_window_s")
+        if not isinstance(self.stability, str):
+            _finite(self.stability, "settle.stability")
+        return self
+
+
+class InverseStep(BaseModel):
+    model_config = _STRICT
+
+    tool: str
+    args: dict[str, str]
+    for_each: str | None = None
+
+
+class OnOutcome(BaseModel):
+    """The response per outcome, as declared. ToolManifest checks it against the 6.7 table the code applies
+    (gavel.change.response.plan_response, certainty exact): a disagreement is a load error, never a silent
+    override either way. unknown names the code's response exactly (ledger_receipt: ledger open, receipt)."""
+
+    model_config = _STRICT
+
+    verified: Literal["allow"]
+    mismatch: Literal["receipt", "rollback_then_receipt", "rollback_then_escalate", "escalate"]
+    unknown: Literal["receipt", "ledger_receipt", "ledger_escalate"]
+
+    def as_responses(self) -> dict[str, str]:
+        """The declaration in the code's 6.7 response names (rollback_then_X is rollback_X)."""
+        return {"verified": self.verified, "mismatch": self.mismatch.replace("rollback_then_", "rollback_"),
+                "unknown": self.unknown}
+
+
+class HarnessRead(BaseModel):
+    """The harness may read this tool on its own behalf (owner decision 2): when, and with which args, each
+    a str that must fullmatch its regex. Only Dispatcher.harness_read honours it."""
+
+    model_config = _STRICT
+
+    at: Literal["startup", "probe", "shutdown"]
+    args: dict[str, str] = {}
+
+    @field_validator("args")
+    @classmethod
+    def _patterns_compile(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, pattern in v.items():
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"harness_read arg {name!r}: bad pattern: {exc}") from exc
+        return v
 
 
 class ToolManifest(BaseModel):
@@ -39,18 +195,48 @@ class ToolManifest(BaseModel):
     reversibility: Literal["snapshot_restore", "inverse_op", "compensate", "irreversible"] | None = None
     idempotent: bool | None = None
     retry_safe: Literal["idempotent", "keyed", "verify_first", "never"] | None = None
-    args_policy: dict = {}
+    args_policy: dict[str, ArgPolicy] = {}
     native_gate: Literal["confirm_id", "none"] = "none"
-    # Design 5.4 safe-change fields, loosely typed until M3b tightens them.
-    preview: dict | list | None = None
-    snapshot: dict | list | None = None
-    expected_effect: dict | list | None = None
-    invariants: dict | list | None = None
-    verifier: dict | list | None = None
-    settle: dict | list | None = None
-    inverse: dict | list | None = None
-    recovery_tools: dict | list | None = None
-    on_outcome: dict | list | None = None
+    # Design 5.4 safe-change fields.
+    preview: ProbePlan | None = None
+    snapshot: ProbePlan | None = None
+    expected_effect: list[Effect] = []
+    invariants: list[Effect] = []
+    verifier: Verifier | None = None
+    settle: Settle | None = None
+    inverse: list[InverseStep] | None = None
+    recovery_tools: list[str] = []
+    on_outcome: OnOutcome | None = None
+    harness_read: HarnessRead | None = None
+
+    @model_validator(mode="after")
+    def _harness_read_is_hidden_read(self) -> ToolManifest:
+        if self.harness_read is not None and (self.risk != "read" or self.model_visible is not False):
+            raise ValueError("harness_read is only for a hidden read (risk: read, model_visible: false)")
+        return self
+
+    @model_validator(mode="after")
+    def _verified_change_has_snapshot(self) -> ToolManifest:
+        """A mutating tool that is verified must also be snapshotted: without the capture there is no collateral
+        or invariant check, so the 6.7 "mismatch, heuristic" row could never fire (fail at load, not at run)."""
+        if self.risk != "read" and (self.settle is not None or self.verifier is not None) and self.snapshot is None:
+            raise ValueError(f"{self.tool}: a mutating tool that declares settle or verifier must declare snapshot")
+        return self
+
+    @model_validator(mode="after")
+    def _on_outcome_agrees_with_table(self) -> ToolManifest:
+        """A declared on_outcome must be the 6.7 response the code applies for this risk and reversibility
+        (final review M2): the code never reads on_outcome, so a disagreement would be documentation that lies."""
+        if self.on_outcome is None:
+            return self
+        from gavel.change.response import plan_response  # lazily: gavel.change imports this module
+
+        for outcome, declared in self.on_outcome.as_responses().items():
+            applied = plan_response(self.risk, self.reversibility, outcome, "exact")
+            if declared != applied:
+                raise ValueError(f"{self.tool}: on_outcome.{outcome} is {declared!r}, but the 6.7 table the code "
+                                 f"applies (risk {self.risk}, reversibility {self.reversibility}) gives {applied!r}")
+        return self
 
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
