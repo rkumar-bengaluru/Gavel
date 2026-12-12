@@ -44,6 +44,13 @@ def _pairs(d: dict) -> str:
     return "; ".join(f"{k} = {v}" for k, v in d.items()) or "none"
 
 
+def _diff(items: list) -> str:
+    """The finding's diff (design 9.6), one `path: expected -> observed` per item; the row escapes it."""
+    shown = [f"{d.get('path')}: {d.get('expected')} -> {d.get('observed')}" if isinstance(d, dict) else str(d)
+             for d in items]
+    return "; ".join(shown) or "none"
+
+
 class CLIApprovalPort:
     def __init__(self, console: Console, input_fn: Callable[[str], str] | None = None) -> None:
         self.console = console
@@ -93,6 +100,7 @@ class CLIApprovalPort:
                   f"({escape_text(f.get('certainty'))})")
         self._row("Expected", _pairs(f.get("expected") or {}))
         self._row("Observed", _pairs(f.get("observed") or {}))
+        self._row("Diff", _diff(f.get("diff") or []))
         self._row("Settle", f.get("settle", ""))
         self._row("Rollback", f.get("rollback", ""))
         entries = f.get("open_ledger") or []

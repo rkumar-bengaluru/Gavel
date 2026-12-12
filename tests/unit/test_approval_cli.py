@@ -79,11 +79,12 @@ def _post_card() -> ApprovalCard:
 
 def test_post_execution_card_lines_and_keys():
     lines = _render(_post_card())
-    assert lines[:8] == [
+    assert lines[:9] == [
         f"[{APPROVAL_LABEL}]",
         "ESCALATION  services_stop  outcome mismatch (exact)",
         "Expected   service:Spooler.status = Stopped",
         "Observed   service:Spooler.status = Running",
+        "Diff       service:Spooler.status: Stopped -> Running",
         "Settle     3 polls over 41 s; last Running",
         "Rollback   ran, verified",
         "Open ledger services_stop Fax dispatched",
@@ -154,3 +155,34 @@ def test_collateral_without_force_arg_and_settle_seconds_format():
     card = build_escalation_card(call, ToolOutcome(status="mismatch", finding=f, response="escalate"), [], 1, 5,
                                  elapsed_s=41.0)
     assert card.finding["settle"] == "3 polls over 41.0 s; last Stopped"
+
+
+def test_post_execution_card_shows_heuristic_collateral_diff_escaped():
+    """Final review I1: design 9.6 asks for the finding's expected-versus-observed diff. A heuristic (collateral)
+    finding has no expected effects, so the Diff row is the only place its changes show; every item is escaped."""
+    from gavel.approval.cards import build_escalation_card
+    from gavel.intercept.contract import Finding, ToolCall, ToolOutcome
+    from gavel.tools.manifest import ToolManifest
+
+    m = ToolManifest(tool="services_start", server="s", risk="write", model_visible=True, category="c",
+                     reversibility="inverse_op")
+    call = ToolCall(id="c1", server="s", name="services_start", args={"name": "Fax"},
+                    args_hash=sha256_hex({"name": "Fax"}), manifest=m)
+    diff = [{"path": "service:Fax.start_mode", "expected": "Automatic", "observed": "Manual"},
+            {"path": "service:Sp\u202eooler.status", "expected": "Running", "observed": "Stopped\x1b[2K"}]
+    f = Finding(detector="d", certainty="heuristic", severity="error", expected={}, observed={}, diff=diff,
+                settle_attempts=2, outcome="mismatch", recovery_tools=[], rollback_available=True)
+    card = build_escalation_card(call, ToolOutcome(status="mismatch", finding=f, response="receipt_escalate"), [], 1, 5)
+    lines = _render(card)
+    out = "\n".join(lines)
+    assert "\u202e" not in out and "\x1b" not in out
+    assert "Expected   none" in lines and "Observed   none" in lines
+    assert ("Diff       service:Fax.start_mode: Automatic -> Manual; "
+            "service:Sp\\u202eooler.status: Running -> Stopped\\x1b[2K") in lines
+
+
+def test_post_execution_card_diff_none_without_items():
+    card = _post_card()
+    card = _card(card.args, kind="post_execution", options=("approve", "reject"), evidence=None,
+                 finding=card.finding | {"diff": []})
+    assert "Diff       none" in _render(card)

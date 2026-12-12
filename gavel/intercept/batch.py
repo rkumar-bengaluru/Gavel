@@ -254,11 +254,13 @@ class BatchMixin:
         seq, tr = produced
         await self.executor.abandon(ctx.step_id, call.id)
         m = call.manifest
-        response = plan_response(m.risk, m.reversibility, "unknown", "exact")
+        # A read gets no receipt, so it claims no 6.7 response; what the server answered is kept when known.
+        response = None if m.risk == "read" else plan_response(m.risk, m.reversibility, "unknown", "exact")
         result = ToolResult(
             call_id=call.id, name=call.name, text=f"error: {reason} (the call was dispatched; its outcome is unknown)",
             is_error=True, origin="harness", dispatched_seq=seq, approval_id=approval_id,
             transport_outcome=tr.outcome if tr is not None else None,
+            transport={"text": tr.text, "is_error": tr.is_error, "outcome": tr.outcome} if tr is not None else None,
         )
         outcome = ToolOutcome(status="unknown", error=reason, response=response)
         return await self._hand_off(call, outcome, result, None if m.risk == "read" else "unknown", ctx)

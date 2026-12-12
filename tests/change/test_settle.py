@@ -326,7 +326,8 @@ class FakeWam:
         async def act(c):
             raise AssertionError
 
-        ex.bind(ExecutorPorts(read=self.read, act=act, append=self.append, put_blob=sha256_hex, origin_run_id="r"))
+        ex.bind(ExecutorPorts(read=self.read, act=act, append=self.append, put_blob=sha256_hex,
+                              put_bytes=lambda b: sha256_hex(b.decode()), origin_run_id="r"))
         return ex
 
 

@@ -101,6 +101,8 @@ def _comparable(e: Event) -> dict[str, Any]:
         # expires_at reads the clock; run_id is the replay log's own id (the envelope run_id is ignored too).
         payload["token"] = {k: v for k, v in payload["token"].items() if k not in ("expires_at", "run_id")}
     d["payload"] = payload
+    if "traceback" in d["blobs"]:  # names source lines and paths: logged, never compared
+        d["blobs"] = {k: v for k, v in d["blobs"].items() if k != "traceback"}
     return d
 
 

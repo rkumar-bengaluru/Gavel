@@ -110,13 +110,15 @@ class ExecutorPorts:
 
     read: a probe read (Dispatcher.harness_read, reason "probe"). act(call, *, step_id, rollback_of): a harness
     action (a rollback action of rollback_of, Task 13b) under a rollback ticket, through the executor's dispatch.
-    append: Pipeline.append. put_blob: the run's BlobStore.put_json (returns the blob's sha256).
+    append: Pipeline.append. put_blob: the run's BlobStore.put_json (returns the blob's sha256). put_bytes: its
+    BlobStore.put, for raw text such as a traceback (stored as wraps and gates store one).
     origin_run_id: the run id intent keys use (the recorded one in replay, D9)."""
 
     read: Callable[[ToolKey, dict], Awaitable[TransportResult]]
     act: HarnessAction
     append: Callable[..., Awaitable[Event | None]]
     put_blob: Callable[[Any], str]
+    put_bytes: Callable[[bytes], str]
     origin_run_id: str
 
 

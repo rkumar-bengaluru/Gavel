@@ -318,6 +318,9 @@ async def test_wrong_result_type_is_invalid_result(tmp_path, profile):
     assert (d.payload["verdict"], d.payload["reason"], d.payload["effective"]) == (
         "Deny", "host_error:invalid_result", "Deny",
     )
+    # Final review M4: a read has no receipt, so no 6.7 response is claimed; what the server answered is kept.
+    assert res.response is None and res.verification is None
+    assert res.transport == {"text": TRANSPORT_TEXT, "is_error": False, "outcome": "returned"}
 
     async def bad_dump(ctx, call_next):
         return Substitute({"text": 1}, "broken")

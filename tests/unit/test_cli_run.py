@@ -397,3 +397,60 @@ def test_run_warns_on_shutdown_error(tmp_path, monkeypatch, capsys):
     events, _ = read_events(run_dir / "events.jsonl")
     assert events[-1].payload["status"] == "completed"
     assert events[-1].payload["shutdown_error"] == "RuntimeError: pipe \x1b[31mstuck"
+
+
+# --- final review M3: the halt reason and the ledger's final report, after every run ----------------------------
+
+
+def _entry(state, **kw):
+    return {"intent_key": "k", "call_id": "c1", "server": SERVER, "tool": "services_stop", "args_hash": "h",
+            "target": "Spooler", "state": state, "failure_phase": None, "late": False, **kw}
+
+
+def test_run_prints_halt_reason_and_open_ledger_entries(tmp_path, monkeypatch, capsys):
+    from gavel.core.ports import Stop
+    from gavel.intercept.pipeline import Pipeline
+
+    ticks = iter([None, Stop("escalated:services_stop:unknown\x1b[2K")])
+
+    async def tick(self, state):
+        return next(ticks)
+
+    report = {"ledger": {
+        "verified": [_entry("verified", call_id="c0")],
+        "unverified": [_entry("rolled_back", target="Fa\u202ex")],
+        "unknown": [_entry("unknown", failure_phase="mid_mutation", call_id="c2")],
+    }}
+    monkeypatch.setattr(Pipeline, "loop_tick", tick)
+    monkeypatch.setattr(Pipeline, "final_report", lambda self: report)
+    call = _call("c1", "word_count", {"text": "a"})
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response(tool_calls=[call])])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 1
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\u202e" not in out
+    lines = out.splitlines()
+    i = lines.index("[halted]")
+    assert lines[i + 1:] == [
+        "halt reason: escalated:services_stop:unknown\\x1b[2K",
+        "ledger: 1 verified, 1 unverified, 1 unknown",
+        "  unverified: services_stop Fa\\u202ex rolled_back (call c1)",
+        "  unknown: services_stop Spooler unknown, mid_mutation (call c2)",
+    ]
+
+
+def test_run_prints_unreadable_ledger(tmp_path, monkeypatch, capsys):
+    from gavel.intercept.pipeline import Pipeline
+
+    monkeypatch.setattr(Pipeline, "final_report", lambda self: {"ledger": {"error": "OSError: disk\x1b[31m"}})
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == ["done", "ledger: unreadable: OSError: disk\\x1b[31m"]
+
+
+def test_run_without_ledger_entries_prints_no_report(tmp_path, monkeypatch, capsys):
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "done"

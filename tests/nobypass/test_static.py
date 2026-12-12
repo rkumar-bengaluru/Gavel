@@ -299,7 +299,7 @@ def test_mixins_have_no_dispatcher_or_key(rel):
 CAPS = {
     "gavel/intercept/pipeline.py": 300, "gavel/intercept/gates.py": 230, "gavel/intercept/approvals.py": 330,
     "gavel/intercept/batch.py": 400, "gavel/intercept/model_path.py": 260, "gavel/intercept/eventing.py": 150,
-    "gavel/mcp/dispatch.py": 650, "gavel/core/loop.py": 299,
+    "gavel/mcp/dispatch.py": 650, "gavel/core/loop.py": 299, "gavel/change/executor.py": 560,
 }
 
 

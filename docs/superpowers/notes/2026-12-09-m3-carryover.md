@@ -83,3 +83,23 @@ From the M3a reviews and the ledger (`.superpowers/sdd/2026-12-10-gavel-m3a/prog
 - **Small items.** The WAM capture script hard-codes `wam_commit` without checking the fork's HEAD (T0). **[M4]** ~~`exact.py` checks v1 after `budget:wall`, and its v != 2 message says v1 (T3).~~ (fixed in the final review fix wave, M8) ~~The draft-07 ArgValidate test is not draft-specific (T8).~~ **[M3b T7]** ~~The test fixture actor is `"dispatcher"`, not `"harness"` (T1).~~ **[M3b T1]** ~~The toy server stays on under `--impl winsim` (T14).~~ **[M3b T15a]**
 - **Residual escaping (final re-review).** ~~`gavel replay` prints `note: environment differs ...` raw (`cli/run.py`); the notes carry recording-supplied fingerprint values, so wrap them in `escape_text`.~~ **[M3b T2b]** ~~The approval card (`gavel/approval/cli.py`) prints `Args` and `Preview` with `json.dumps(ensure_ascii=False)`, which leaves C1 controls and bidi overrides (model-chosen text) raw; route them through `escape_text` too.~~ **[M3b T14]** ~~`escape_text` does not double backslashes, so a literal `\x1b` and an escaped ESC look alike outside `log show` (cosmetic).~~ **Won't fix** (M3b: cosmetic; `log show` already disambiguates)
 - ~~**`pipeline.py` is at its 520-line cap** after M3a. M3b must move code out before adding any.~~ **[M3b T1]**
+
+## M3b deferred (from the ledger)
+
+Carried from the M3b final whole-branch review (`.superpowers/sdd/2026-12-10-gavel-m3b/final-fix-wave.md`, "Carry list"), so they outlive the gitignored ledger. Each lands at the milestone in its tag.
+
+- **Verifier needs settle (R7).** The manifest validator should require `settle` whenever `verifier` is set, so a verified tool always declares how long to wait. **[M4]**
+- **RecordedTransport harness-origin fallback.** `gavel/mcp/recorded.py` (about lines 136-140) still falls back for harness-origin results; remove it once raw post-dispatch result logging is complete. **[M3c]**
+- **WamConfigGate abstains when `config_get` loses `harness_read`.** A manifest edit that drops `harness_read` from `config_get` makes the gate abstain (fail open). Key it on "WAM configured" instead. **[M4]** (before real WAM)
+- **`write_pins` collapses duplicate names.** Two tools of the same name from one server silently become one pin; refuse duplicate names from one server at list time. **[M4]**
+- **`check_bundle` accepts subclasses.** A subclass of a required interceptor passes the bundle check. **[M8]**
+- **`services_start` restore never verifies.** Its inverse stops only `{name}`, while its snapshot and `expected_effect` include `depends_on`, so the restore never verifies (fail closed, but noisy). **[M4]**
+- **`settle.poll` clock order.** It reads the clock before `read_scope`; an exception that is not a `ProbeError` leaves a clock reading unlogged (`gavel/change/settle.py`, about lines 115-118). **[M3c]**
+- **Property oracle accepts any halt.** `_check_safe_change` passes on any halt; tighten it to `escalated:*` or `unknown_outcomes_open`. **[M3c]**
+- **Approval card "(after transform)" marker.** Mark card values that a transform interceptor changed. **[before any third-party transform interceptor]**
+- **Post-execution no_port and budget decisions use hook `pre_tool_call`.** Log them under their own hook, and add a replay test of a budget or no-port halt. **[M3c]**
+- **`dispatch.py` headroom.** It is at 636 of its 650-line cap; move code out before the real-WAM work. **[M4]**
+- **Cleanup: duplicated lookups.** The case-insensitive scope-row lookup is written three times (`executor._scope_row`, `executor._effect_facts`, `snapshot._snapshot_running`); `Ledger.open_for_target` duplicates `open_on_target`. **[Cleanup]**
+- **Package cycle `gavel.change` <-> `gavel.intercept`.** Add an import-linter contract when the Broker executor lands. **[M8]**
+- **Missing `config.toy` defaults to toy-on.** Affects only branch-local recordings. **Won't fix**
+- **Live checker limits.** It cannot judge a run in which the model re-issues the faulted call, and `verdicts()` lumps checker exceptions together with Gavel faults. **[Live checker]**

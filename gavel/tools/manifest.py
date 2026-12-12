@@ -145,11 +145,20 @@ class InverseStep(BaseModel):
 
 
 class OnOutcome(BaseModel):
+    """The response per outcome, as declared. ToolManifest checks it against the 6.7 table the code applies
+    (gavel.change.response.plan_response, certainty exact): a disagreement is a load error, never a silent
+    override either way. unknown names the code's response exactly (ledger_receipt: ledger open, receipt)."""
+
     model_config = _STRICT
 
     verified: Literal["allow"]
     mismatch: Literal["receipt", "rollback_then_receipt", "rollback_then_escalate", "escalate"]
-    unknown: Literal["receipt", "escalate"]
+    unknown: Literal["receipt", "ledger_receipt", "ledger_escalate"]
+
+    def as_responses(self) -> dict[str, str]:
+        """The declaration in the code's 6.7 response names (rollback_then_X is rollback_X)."""
+        return {"verified": self.verified, "mismatch": self.mismatch.replace("rollback_then_", "rollback_"),
+                "unknown": self.unknown}
 
 
 class HarnessRead(BaseModel):
@@ -212,6 +221,21 @@ class ToolManifest(BaseModel):
         or invariant check, so the 6.7 "mismatch, heuristic" row could never fire (fail at load, not at run)."""
         if self.risk != "read" and (self.settle is not None or self.verifier is not None) and self.snapshot is None:
             raise ValueError(f"{self.tool}: a mutating tool that declares settle or verifier must declare snapshot")
+        return self
+
+    @model_validator(mode="after")
+    def _on_outcome_agrees_with_table(self) -> ToolManifest:
+        """A declared on_outcome must be the 6.7 response the code applies for this risk and reversibility
+        (final review M2): the code never reads on_outcome, so a disagreement would be documentation that lies."""
+        if self.on_outcome is None:
+            return self
+        from gavel.change.response import plan_response  # lazily: gavel.change imports this module
+
+        for outcome, declared in self.on_outcome.as_responses().items():
+            applied = plan_response(self.risk, self.reversibility, outcome, "exact")
+            if declared != applied:
+                raise ValueError(f"{self.tool}: on_outcome.{outcome} is {declared!r}, but the 6.7 table the code "
+                                 f"applies (risk {self.risk}, reversibility {self.reversibility}) gives {applied!r}")
         return self
 
     def hash(self) -> str:

@@ -57,6 +57,36 @@ def _server_start_error(error: str) -> str | None:
     return f"server failed to start: {escape_text(error.removeprefix(_SERVER_START))}"
 
 
+def _entry_line(kind: str, e: object) -> str:
+    if not isinstance(e, dict):
+        return f"  {kind}: {escape_text(e)}"
+    state = e.get("state")
+    if e.get("failure_phase"):
+        state = f"{state}, {e.get('failure_phase')}"
+    shown = "{} {} {} (call {})".format(e.get("tool"), e.get("target"), state, e.get("call_id"))
+    return f"  {kind}: {escape_text(shown)}"
+
+
+def _report_lines(finished: dict) -> list[str]:
+    """After every run (final review M3): the halt reason, then the ledger's final report (6.9, B9) as run.finished
+    logged it: the counts, then each entry whose change is not verified in place. All of it escaped."""
+    lines: list[str] = []
+    if finished.get("status") not in (None, "completed") and isinstance(finished.get("reason"), str):
+        lines.append(f"halt reason: {escape_text(finished['reason'])}")
+    if "final_report_error" in finished:
+        return [*lines, f"ledger: unreadable: {escape_text(finished['final_report_error'])}"]
+    ledger = finished.get("ledger")
+    if not isinstance(ledger, dict):
+        return lines  # no ledger entry this run
+    if "error" in ledger:
+        return [*lines, f"ledger: unreadable: {escape_text(ledger['error'])}"]
+    groups = {k: ledger.get(k) if isinstance(ledger.get(k), list) else [] for k in ("verified", "unverified", "unknown")}
+    lines.append("ledger: " + ", ".join(f"{len(v)} {k}" for k, v in groups.items()))
+    for kind in ("unverified", "unknown"):
+        lines.extend(_entry_line(kind, e) for e in groups[kind])
+    return lines
+
+
 def _servers(
     impl: str | None, scenario: str | None, seed: int | None, fault: str | None = None, fault_slot: int | None = None,
 ) -> list[ServerSpec]:
@@ -137,6 +167,8 @@ def cmd_run(
         print(f"warning: shutdown failed: {escape_text(shutdown_error)}", file=sys.stderr)
     print(run_dir)
     print(escape_lines(result.final_text) if result.final_text is not None else f"[{result.status}]")
+    for line in _report_lines(last):
+        print(line)
     return EXIT_CODES[result.status]
 
 

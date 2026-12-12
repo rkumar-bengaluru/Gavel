@@ -355,7 +355,11 @@ async def test_executor_state_keyed_by_step(tmp_path):
     ledger = r.executor.ledger
     assert ledger.entry(d1.intent_key).state == "dispatched"
     assert ledger.entry(d2.intent_key).state == "unknown"
-    steps = {e.payload["intent_key"]: e.step_id for e in r.events(kinds.LEDGER_OPENED)}
+    # Final review M9: an abandoned (dispatched, then a wrap failed) entry records where it failed.
+    (gone,) = [e.payload for e in r.events(kinds.LEDGER_ADVANCED) if e.payload["intent_key"] == d2.intent_key
+               and e.payload["to"] == "unknown"]
+    assert gone["failure_phase"] == "mid_mutation"
+    steps ={e.payload["intent_key"]: e.step_id for e in r.events(kinds.LEDGER_OPENED)}
     assert steps == {d1.intent_key: "step-1", d2.intent_key: "step-2"}
 
 
@@ -387,7 +391,8 @@ class _Ports:
         async def nope(*a, **kw):
             raise AssertionError("no I/O")
 
-        ex.bind(ExecutorPorts(read=nope, act=nope, append=self.append, put_blob=sha256_hex, origin_run_id="r"))
+        ex.bind(ExecutorPorts(read=nope, act=nope, append=self.append, put_blob=sha256_hex,
+                              put_bytes=lambda b: sha256_hex(b.decode()), origin_run_id="r"))
         return ex
 
 
@@ -596,6 +601,10 @@ async def test_post_dispatch_wrap_failure_recorded_as_ran(tmp_path):
     assert res.dispatched_seq == dispatched.seq and res.transport_outcome == "returned"
     assert res.text == "error: host_error:RuntimeError (the call was dispatched; its outcome is unknown)"
     assert res.approval_id is not None
+    # Final review M4: what the server answered is kept on the result (and logged), as for any shown-other result.
+    assert res.response == "ledger_escalate"
+    assert res.transport is not None and res.transport["outcome"] == "returned"
+    assert set(res.transport) == {"text", "is_error", "outcome"} and isinstance(res.transport["text"], str)
     (entry,) = r.executor.ledger.report()["unknown"]
     assert entry["state"] == "unknown"
     assert r.pipeline.halted == "escalated:services_stop:unknown"

@@ -326,7 +326,7 @@ class InProcessChangeExecutor:
         key = self._keys.get((step_id, call_id))
         entry = self.ledger.entry(key) if key is not None else None
         if key is not None and entry is not None and entry.state in OPEN and entry.state != "unknown":
-            await self.ledger.advance(key, "unknown")
+            await self.ledger.advance(key, "unknown", failure_phase="mid_mutation")
 
     async def _close(self, dispatched: DispatchResult, finding: Finding) -> None:
         """Reconcile the dispatch's entry with the finding, if it is still open (never one that is not)."""
@@ -504,7 +504,7 @@ class InProcessChangeExecutor:
                 "reason": f"host_error:{type(exc).__name__}", "latency_ms": 0, "mode": "enforce", "effective": "Deny",
                 "args_hash": call.args_hash, "tool": call.name, "call_id": call.id, "stage": stage,
                 "error": f"{type(exc).__name__}: {exc}",
-            }, step_id=step_id, blobs={"traceback": ports.put_blob(tb)})
+            }, step_id=step_id, blobs={"traceback": ports.put_bytes(tb.encode("utf-8"))})
 
     async def receipt(
         self, call: ToolCall, finding: Finding, rb: RollbackResult | None, *, step_id: str | None

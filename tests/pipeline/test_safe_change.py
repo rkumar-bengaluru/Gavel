@@ -339,7 +339,6 @@ def test_rollback_without_reversible_snapshot_escalates(risk):
 
 _ON_MISMATCH = {"rollback_then_receipt": "rollback_receipt", "rollback_then_escalate": "rollback_escalate",
                 "receipt": "receipt", "escalate": "escalate"}
-_ON_UNKNOWN = {"receipt": ("receipt", "ledger_receipt"), "escalate": ("escalate", "ledger_escalate")}
 
 
 def test_on_outcome_matches_table():
@@ -349,7 +348,7 @@ def test_on_outcome_matches_table():
         oc = m.on_outcome
         assert plan_response(m.risk, m.reversibility, "verified", "exact") == "allow" == oc.verified
         assert plan_response(m.risk, m.reversibility, "mismatch", "exact") == _ON_MISMATCH[oc.mismatch], m.tool
-        assert plan_response(m.risk, m.reversibility, "unknown", "exact") in _ON_UNKNOWN[oc.unknown], m.tool
+        assert plan_response(m.risk, m.reversibility, "unknown", "exact") == oc.unknown, m.tool  # exact (M2)
 
 
 # --- the result, the bundle and shadow ---------------------------------------------------------------------------
@@ -433,6 +432,7 @@ def test_verified_mutating_manifest_needs_snapshot(field):
     shipped["settle"] = shipped["verifier"] = None  # neither: allowed (the both-absent pass-through)
     ToolManifest.model_validate(shipped)
     shipped["risk"] = "read"
+    shipped["on_outcome"] = None  # a destructive tool's on_outcome is not a read's (final review M2)
     shipped.update(settle=load_manifests(MANIFEST_ROOT)[(WAM, STOP)].settle.model_dump())
     ToolManifest.model_validate(shipped)  # a read is never snapshotted
 

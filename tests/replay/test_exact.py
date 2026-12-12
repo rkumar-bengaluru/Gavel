@@ -443,6 +443,25 @@ async def _raise_after(ctx, call_next):
     raise RuntimeError("wrap broke")
 
 
+def test_traceback_blob_is_logged_but_not_compared(tmp_path):
+    """Final review M1: a traceback names source lines and paths, so two runs that differ only in its text
+    compare equal; any other blob difference still diverges."""
+    from gavel.replay.exact import compare_events
+
+    rec = _record_with(tmp_path / "RUN1", [_Wrap("breaks", _raise_after)])
+    i = next(n for n, e in enumerate(rec.events) if "traceback" in e.blobs)
+    other = list(rec.events)
+    other[i] = dataclasses.replace(rec.events[i], blobs={**rec.events[i].blobs, "traceback": "0" * 64})
+    assert compare_events(rec.events, other).equal
+    other[i] = dataclasses.replace(rec.events[i], blobs={**rec.events[i].blobs, "extra": "0" * 64})
+    report = compare_events(rec.events, other)
+    assert not report.equal and report.first_diff["field"] == "blobs"
+    j = next(n for n, e in enumerate(rec.events) if e.blobs and "traceback" not in e.blobs)
+    other = list(rec.events)
+    other[j] = dataclasses.replace(rec.events[j], blobs={k: "0" * 64 for k in rec.events[j].blobs})
+    assert not compare_events(rec.events, other).equal
+
+
 def test_enforce_wrap_host_error_run_replays_equal(tmp_path):
     rec = _record_with(tmp_path / "RUN1", [_Wrap("breaks", _raise_after)])
     [d] = _decisions(rec, "breaks@1")

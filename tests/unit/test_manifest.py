@@ -136,7 +136,7 @@ def test_manifest_typed_safe_change_fields():
     assert start.verifier.probes == ["svc_state", "svc_dependents"]
     assert start.recovery_tools == ["services_get", "services_stop", "gavel.rollback", "escalate"]
     assert (start.on_outcome.verified, start.on_outcome.mismatch, start.on_outcome.unknown) == (
-        "allow", "rollback_then_receipt", "receipt",
+        "allow", "rollback_then_receipt", "ledger_receipt",
     )
     cfg = ms[("windows-admin-mcp", "config_get")]
     assert cfg.harness_read is not None and (cfg.harness_read.at, cfg.harness_read.args) == ("startup", {})
@@ -199,3 +199,45 @@ def test_harness_read_manifest_must_be_hidden_read():
                {"at": "probe", "extra": 1}):
         with pytest.raises(ValidationError):
             ToolManifest(**hidden, harness_read=hr)
+
+
+# --- final review M2: on_outcome must agree with the 6.7 table the code applies -----------------------------------
+
+WRITE_REV = {**BASE, "risk": "write", "reversibility": "inverse_op"}
+
+
+def _oc(mismatch, unknown):
+    return {"verified": "allow", "mismatch": mismatch, "unknown": unknown}
+
+
+def test_on_outcome_agreeing_with_the_table_loads():
+    for over, oc in (
+        (WRITE_REV, _oc("rollback_then_receipt", "ledger_receipt")),
+        ({**WRITE_REV, "risk": "destructive"}, _oc("rollback_then_escalate", "ledger_escalate")),
+        ({**WRITE_REV, "reversibility": "irreversible"}, _oc("escalate", "ledger_escalate")),
+        ({**WRITE_REV, "reversibility": None}, _oc("escalate", "ledger_escalate")),
+        (BASE, _oc("receipt", "receipt")),
+    ):
+        assert ToolManifest(**over, on_outcome=oc).on_outcome.unknown == oc["unknown"]
+
+
+def test_on_outcome_disagreeing_with_the_table_is_a_load_error(tmp_path):
+    for over, oc in (
+        (WRITE_REV, _oc("rollback_then_receipt", "receipt")),  # the code applies ledger_receipt
+        (WRITE_REV, _oc("rollback_then_escalate", "ledger_receipt")),  # the code rolls back, then receipts
+        ({**WRITE_REV, "risk": "destructive"}, _oc("rollback_then_escalate", "escalate")),
+        ({**WRITE_REV, "reversibility": "irreversible"}, _oc("rollback_then_receipt", "ledger_receipt")),
+        (BASE, _oc("escalate", "receipt")),
+    ):
+        with pytest.raises(ValidationError, match="on_outcome"):
+            ToolManifest(**over, on_outcome=oc)
+    write(tmp_path, "one", "t", yaml_of(risk="write", reversibility="inverse_op",
+                                        on_outcome=_oc("rollback_then_receipt", "receipt")))
+    with pytest.raises(ManifestError, match=r"(?s)t\.yaml.*on_outcome"):
+        load_manifests(tmp_path)
+
+
+def test_shipped_on_outcome_agrees_with_code():
+    ms = load_manifests(MANIFEST_ROOT)
+    assert ms[("windows-admin-mcp", "services_start")].on_outcome.unknown == "ledger_receipt"
+    assert ms[("windows-admin-mcp", "services_stop")].on_outcome.unknown == "ledger_escalate"

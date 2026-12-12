@@ -42,4 +42,4 @@ recovery_tools: [services_get, services_start, gavel.rollback, escalate]
 on_outcome:
   verified: allow
   mismatch: rollback_then_escalate    # restore scope to snapshot, verify the restore, then ask the human
-  unknown:  escalate                  # no rollback while state is still moving
+  unknown:  ledger_escalate           # ledger open; no rollback while state is still moving (6.7)

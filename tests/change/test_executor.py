@@ -182,7 +182,8 @@ async def test_bind_once_and_unbound_fails_closed(tmp_path):
     async def nope(*a, **k):
         raise AssertionError
 
-    ports = ExecutorPorts(read=nope, act=nope, append=nope, put_blob=lambda obj: "x", origin_run_id="r")
+    ports = ExecutorPorts(read=nope, act=nope, append=nope, put_blob=lambda obj: "x", put_bytes=lambda b: "x",
+                          origin_run_id="r")
     ex.bind(ports)
     with pytest.raises(RuntimeError):
         ex.bind(ports)

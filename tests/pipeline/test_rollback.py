@@ -400,7 +400,9 @@ async def test_harness_error_read_gets_no_receipt(tmp_path):
         (res,) = await r.batch(("services_get", {"name": "Spooler"}))
     finally:
         await r.pipeline.aclose()
-    assert res.response == "receipt" and res.verification is None
+    # Final review M4: no receipt exists for a read, so no 6.7 response is claimed; the server's answer is kept.
+    assert res.response is None and res.verification is None
+    assert res.transport is not None and res.transport["outcome"] == "returned"
     assert r.events(kinds.RECEIPT_EMITTED) == []
 
 
@@ -528,7 +530,7 @@ async def test_receipt_failure_never_weakens_response(tmp_path, case):
     assert (rec.payload["stage"], rec.payload["reason"], rec.payload["verdict"]) == (
         "receipt", "host_error:RuntimeError", "Deny")
     assert rec.payload["error"] == "RuntimeError: append failed"
-    assert "append failed" in r.log.blobs.get_json(rec.blobs["traceback"])
+    assert "append failed" in r.log.blobs.get(rec.blobs["traceback"]).decode("utf-8")  # raw text (M1)
     assert (res.verification, res.response) == ("mismatch", planned)
     assert r.pipeline.halted == f"escalated:{req[0]}:mismatch"
 
@@ -672,6 +674,9 @@ async def test_ledger_close_failure_writes_unverified_completion_and_halts(tmp_p
     assert r.pipeline.halted == "escalated:services_stop:mismatch"
     (rec,) = _failure_records(r)
     assert rec.payload["stage"] == "rollback" and rec.seq > done.seq
+    # Final review M1: the traceback blob is the raw text, as wraps.py and gates.py store it (not a JSON string).
+    tb = r.log.blobs.get(rec.blobs["traceback"]).decode("utf-8")
+    assert tb.startswith("Traceback (most recent call last):") and "RuntimeError: ledger broke" in tb
 
 
 async def test_closes_precede_rollback_completed(tmp_path):

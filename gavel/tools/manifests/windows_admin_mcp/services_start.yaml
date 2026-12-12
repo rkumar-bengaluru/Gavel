@@ -30,4 +30,4 @@ recovery_tools: [services_get, services_stop, gavel.rollback, escalate]
 on_outcome:
   verified: allow
   mismatch: rollback_then_receipt     # a reversible write: restore, verify the restore, tell the model (6.7)
-  unknown:  receipt
+  unknown:  ledger_receipt            # ledger open; receipt; re-issue blocked (6.7)
