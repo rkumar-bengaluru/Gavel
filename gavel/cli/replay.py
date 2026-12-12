@@ -4,17 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from gavel.cli.escape import escape_text
 from gavel.core.ulid import new_ulid
+
+if TYPE_CHECKING:
+    from gavel.replay.cut_point import CutPointReport
 
 
 def _step_number(step_id: str | None) -> str:
     return step_id.removeprefix("step-") if isinstance(step_id, str) else "?"
 
 
-def _line(run_id: str, report) -> str:
-    div = report.divergence
+def _line(report: CutPointReport) -> str:
+    div, run_id = report.divergence, report.run_id
     if div is None:
         text = f"run {escape_text(run_id)}: no divergence ({report.calls} calls)"
     elif div.kind == "trajectory":
@@ -51,8 +55,12 @@ def cmd_replay_cut_point(run_dirs: Sequence[str], policies: str) -> int:
             print(f"run {escape_text(src.name)}: refused: {escape_text(exc)}")
             refused = True
             continue
+        except Exception as exc:  # noqa: BLE001  fail closed per run: no traceback, exit 2 (not 1) for a crash
+            print(f"run {escape_text(src.name)}: refused: {escape_text(f'{type(exc).__name__}: {exc}')}")
+            refused = True
+            continue
         if report.warning:
             print(f"run {escape_text(report.run_id)}: warning: {escape_text(report.warning)}")
-        print(_line(report.run_id, report))
+        print(_line(report))
         diverged = diverged or report.divergence is not None
     return 2 if refused else 1 if diverged else 0

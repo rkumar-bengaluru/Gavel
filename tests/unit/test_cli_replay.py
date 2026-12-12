@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
+import yaml
+from scenario.harness import fake_model, human, run_scenario
 
 from gavel.cli.main import main
+from gavel.policies import shipped_lists
 from gavel.replay.cut_point import CutPointReport, Divergence
 from gavel.replay.source import ReplayRefused
 
@@ -23,7 +27,7 @@ def fake(monkeypatch, tmp_path):
     def replay(run_dir, out_dir, policy, *, run_id=None):
         assert ".cutpoint-" in Path(out_dir).name and Path(out_dir).parent == Path(run_dir).parent
         out = outcomes[Path(run_dir).name]
-        if isinstance(out, Exception):
+        if isinstance(out, BaseException):
             raise out
         return out
 
@@ -75,10 +79,62 @@ def test_warning_printed_before_result(fake, tmp_path, capsys):
 
 def test_cut_point_line_escapes_args(fake, tmp_path, capsys):
     (tmp_path / "e").mkdir()
-    fake["e"] = _report("e", _div(args="x\x1b[31m\u202e", tool="t\x1b"))
+    fake["e"] = _report(
+        "e", _div(args="x\x1b[31m\u202e", tool="t\x1b", recorded="a\x07", new="b\u202e"), warning="w\x1b")
     assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), str(tmp_path / "e")]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        r"run e: warning: w\x1b",
+        r"run e: step 12 `t\x1b x\x1b[31m\u202e`: recorded a\x07, new b\u202e",
+    ]
+
+
+def test_step_unknown_prints_question_mark(fake, tmp_path, capsys):
+    (tmp_path / "s").mkdir()
+    fake["s"] = _report("s", _div(step_id=None))
+    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), str(tmp_path / "s")]) == 1
+    assert capsys.readouterr().out.startswith("run s: step ? `services_stop")
+
+
+def test_one_runs_crash_does_not_stop_the_batch(fake, tmp_path, capsys):
+    for n in ("boom", "ok"):
+        (tmp_path / n).mkdir()
+    fake.update({"boom": OSError("disk\x1b gone"), "ok": _report("ok")})
+    runs = [str(tmp_path / "boom"), str(tmp_path / "ok")]
+    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), *runs]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        r"run boom: refused: OSError: disk\x1b gone", "run ok: no divergence (3 calls)"]
+
+
+def test_keyboard_interrupt_stops_the_batch(fake, tmp_path):
+    (tmp_path / "k").mkdir()
+    fake["k"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), str(tmp_path / "k")])
+
+
+def test_policies_rejected_with_exact(tmp_path):
+    with pytest.raises(SystemExit) as e:
+        main(["replay", "--exact", "--policies", str(tmp_path), str(tmp_path / "a")])
+    assert e.value.code == 2
+
+
+def test_end_to_end_no_divergence_then_spooler_deny(tmp_path, capsys):
+    run = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    lists = {k: list(v) for k, v in shipped_lists().lists.items()}
+    (shipped / "lists.yaml").write_text(yaml.safe_dump(lists), encoding="utf-8")
+    assert main(["replay", "--cut-point", "policy", "--policies", str(shipped), str(run)]) == 0
+    assert re.fullmatch(rf"run {run.name}: no divergence \(\d+ calls\)", capsys.readouterr().out.strip())
+    strict = tmp_path / "strict"
+    strict.mkdir()
+    lists["critical_services"] = [*lists["critical_services"], "Spooler"]
+    (strict / "lists.yaml").write_text(yaml.safe_dump(lists), encoding="utf-8")
+    assert main(["replay", "--cut-point", "policy", "--policies", str(strict), str(run)]) == 1
     out = capsys.readouterr().out
-    assert "\x1b" not in out and "\u202e" not in out
+    pattern = (rf"run {run.name}: step \d+ `services_stop \{{.*Spooler.*\}}`: "
+               r"recorded .+, new Deny \(pipeline_floor@1: .+\)")
+    assert re.fullmatch(pattern, out.strip()), out
 
 
 def test_bad_policy_dir_refused_before_runs(tmp_path, capsys):
