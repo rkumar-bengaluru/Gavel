@@ -79,6 +79,9 @@ class GateChainMixin:
     interceptors: tuple[Interceptor, ...]
     log: Any
     append: Any
+    recorded_timeouts: dict[tuple[Any, ...], frozenset[int]]  # replay (plan C9): occurrences that timed out live
+    _evaluations: dict[tuple[Any, ...], int]
+    served_timeouts: int
 
     def _chain(self, hook: Hook) -> list[Interceptor]:
         picked = [
@@ -176,7 +179,18 @@ class GateChainMixin:
             call = dataclasses.replace(call, args=new_args, args_hash=sha256_hex(new_args))
             restarts += 1
 
+    def _served_timeout(self, i: Interceptor, ctx: InterceptContext) -> bool:
+        """Count this evaluation of its key (hook, step_id, call_id, interceptor); True if that occurrence timed
+        out live (plan C9): replay re-emits the recorded Deny without awaiting the gate."""
+        key = (ctx.hook.value, ctx.step_id, ctx.tool.id if ctx.tool else None, f"{i.id}@{i.version}")
+        n = self._evaluations[key] = self._evaluations.get(key, -1) + 1
+        served = n in self.recorded_timeouts.get(key, ())
+        self.served_timeouts += served
+        return served
+
     async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
+        if self._served_timeout(i, ctx):
+            return Deny("host_error:timeout"), 0, None
         timeout = _timeout(i)
         start = time.perf_counter()
         tb: str | None = None

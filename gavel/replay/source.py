@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from gavel.approval.port import ApprovalDecision
 from gavel.change.replay import ReplayChangeExecutor
@@ -24,14 +24,17 @@ from gavel.core.loop import run
 from gavel.core.render import RENDER_POLICY
 from gavel.core.ulid import new_ulid
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import ApprovalCard, Interceptor, Principal, ReplayDivergence
+from gavel.intercept.contract import ApprovalCard, Interceptor, Mode, Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
 from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
 from gavel.tools.registry import ToolRegistry
 from gavel.tools.servers import IMPLS, ServerSpec
 
-__all__ = ["ENVELOPE_IGNORED", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable", "prepare", "run_replay"]
+__all__ = [
+    "ENVELOPE_IGNORED", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable", "prepare",
+    "recorded_timeouts", "run_replay",
+]
 
 
 class ReplayRefused(Exception):
@@ -92,6 +95,7 @@ class Source:
 class Replayed:
     events: list[Event]
     divergence: ReplayDivergence | None  # the first boundary the recording could not serve, in exact replay's order
+    served_timeouts: int = 0  # recorded gate timeouts served as replay boundaries, not re-evaluated (plan C9)
 
 
 ENVELOPE_IGNORED = {"ts", "run_id", "hash", "prev_hash", "mode"}
@@ -120,14 +124,22 @@ def comparable(e: Event) -> dict[str, Any]:
 
 
 def _source(run_dir: Path) -> tuple[list[Event], str | None]:
-    """The recorded events, refusing a broken chain (design 3.2). A truncated log (a crashed run) replays
-    its valid prefix with a warning, so it stays inspectable (4.7)."""
-    report = verify_log(run_dir / "events.jsonl")
+    """The recorded events, refusing a broken chain (design 3.2) and a sealed log with any byte after its
+    run.finished line. A truncated log (a crashed run, never sealed) replays its valid prefix with a warning, so
+    it stays inspectable (4.7)."""
+    path = run_dir / "events.jsonl"
+    report = verify_log(path)
     if report.status == "broken":
         raise ReplayRefused(f"source log broken at seq {report.first_bad_seq}: {report.reason}")
-    recorded, _ = read_events(run_dir / "events.jsonl")
+    recorded, _ = read_events(path)
     if not recorded:
         raise ReplayRefused(f"source log has no events: {report.reason or 'empty'}")
+    fin = next((e for e in recorded if e.kind == kinds.RUN_FINISHED), None)
+    if fin is not None:  # the log is sealed: nothing may follow the seal, newline or not
+        raw = path.read_bytes()
+        extra = len(raw) - len(b"\n".join(raw.split(b"\n")[: fin.seq + 1])) - 1
+        if extra > 0:
+            raise ReplayRefused(f"bytes after run.finished: {extra} bytes follow seq {fin.seq}")
     if report.status == "intact":
         return recorded, None
     return recorded, f"source log truncated after {len(recorded)} events: {report.reason}"
@@ -219,6 +231,50 @@ def prepare(run_dir: Path) -> Source:
     return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on)
 
 
+def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:
+    """Plan C9: per key (hook, step_id, call_id, interceptor), the 0-based occurrence indices (counting every
+    decision.made with that key) whose reason is host_error:timeout. Replay serves each as a boundary."""
+    counts: dict[tuple[Any, ...], int] = {}
+    out: dict[tuple[Any, ...], set[int]] = {}
+    for e in recorded:
+        if e.kind != kinds.DECISION_MADE:
+            continue
+        key = (e.payload.get("hook"), e.step_id, e.payload.get("call_id"), e.payload.get("interceptor"))
+        n = counts[key] = counts.get(key, -1) + 1
+        if e.payload.get("reason") == "host_error:timeout":
+            out.setdefault(key, set()).add(n)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def _apply_recorded_modes(config: dict, members: Sequence[Interceptor], extras: Sequence[Interceptor]) -> None:
+    """Give each built member its recorded mode from config.port.interceptors. ReplayRefused for a member whose
+    recorded version differs, or a recorded id replay cannot build (not built in, not among the extras)."""
+    rows = config["port"].get("interceptors", [])
+    if not isinstance(rows, list):
+        raise ReplayRefused("malformed run: config.port.interceptors is not a list")
+    by_id = {i.id: i for i in members}
+    extra_ids = {i.id for i in extras}
+    unknown = []
+    for row in rows:
+        rid = _field(row, "id", "a recorded interceptor")
+        version = _field(row, "version", f"recorded interceptor {rid}")
+        mode = _field(row, "mode", f"recorded interceptor {rid}")
+        member = by_id.get(rid)
+        if member is None:
+            if rid not in extra_ids:
+                unknown.append(rid)
+            continue
+        if version != member.version:
+            raise ReplayRefused(f"recorded with {rid}@{version}; replay builds {rid}@{member.version}")
+        if mode not in get_args(Mode):
+            raise ReplayRefused(f"malformed run: recorded interceptor {rid} has mode {mode!r}")
+        member.mode = mode
+    if unknown:
+        raise ReplayRefused(
+            f"recorded with interceptors replay cannot build: {', '.join(sorted(unknown))}; "
+            "pass them as extra_interceptors")
+
+
 def run_replay(
     src: Source,
     out_dir: Path,
@@ -229,14 +285,18 @@ def run_replay(
     executor_factory: Callable[[ToolRegistry, Sequence[Event]], ReplayChangeExecutor] = ReplayChangeExecutor,
 ) -> Replayed:
     """Re-run the recorded loop through the default `gavel run` pipeline over `registry`, in mode "replay"; the
-    replay log is out_dir (named run_id). Returns its events and the first divergence a boundary reported."""
+    replay log is out_dir (named run_id). Returns its events, the first divergence a boundary reported and the
+    recorded gate timeouts it served (C9). The built-in members take their recorded modes; ReplayRefused, before
+    out_dir is made, for a recorded interceptor replay cannot build."""
     recorded = src.recorded
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12).
     executor = executor_factory(registry, recorded)
-    log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
+    members = required_interceptors(registry, budgets, state, executor)
+    _apply_recorded_modes(src.config, members, extra_interceptors)
+    log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     recorded_blobs = BlobStore(src.run_dir / "blobs")
     adapter = RecordedAdapter(recorded, recorded_blobs, src.profile)
     approvals = ReplayApprovalPort(recorded)
@@ -246,7 +306,7 @@ def run_replay(
     # every wrap and the real Dispatcher run as they did live; the RecordedAdapter serves the model responses
     # and one RecordedTransport every transport call, local and MCP. No server is launched and no tool runs.
     pipeline = Pipeline(
-        [*required_interceptors(registry, budgets, state, executor), *extra_interceptors],
+        [*members, *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
         approvals,
@@ -261,6 +321,7 @@ def run_replay(
         recorded_blobs=recorded_blobs,
         origin_run_id=recorded[0].run_id,
         executor=executor,
+        recorded_timeouts=recorded_timeouts(recorded),  # C9: served, not awaited
     )
     try:
         asyncio.run(
@@ -291,4 +352,4 @@ def run_replay(
         if d is not None:
             divergence = d
             break
-    return Replayed(list(log.events), divergence)
+    return Replayed(list(log.events), divergence, pipeline.served_timeouts)

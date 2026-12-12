@@ -253,6 +253,5 @@ def replay_cut_point(run_dir: Path, out_dir: Path, policy: PolicyBundle, *, run_
         registry.set_definitions("toy", [], impl="local")
     replayed = run_replay(src, Path(out_dir), registry, run_id=run_id)
     d, key = _find(src.recorded, replayed.events, replayed.divergence)
-    served_timeouts = 0  # recorded gate timeouts become boundaries in Task 7 (C9)
     return CutPointReport(src.recorded[0].run_id, _calls_before(src.recorded, d, key), d, Path(out_dir),
-                          served_timeouts, src.warning)
+                          replayed.served_timeouts, src.warning)
