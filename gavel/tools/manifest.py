@@ -157,8 +157,13 @@ class OnOutcome(BaseModel):
 
     def as_responses(self) -> dict[str, str]:
         """The declaration in the code's 6.7 response names (rollback_then_X is rollback_X)."""
-        return {"verified": self.verified, "mismatch": self.mismatch.replace("rollback_then_", "rollback_"),
+        return {"verified": self.verified, "mismatch": _response_name(self.mismatch),
                 "unknown": self.unknown}
+
+
+def _response_name(declared: str) -> str:
+    """A declared on_outcome name in the code's 6.7 response names (rollback_then_X is rollback_X)."""
+    return declared.replace("rollback_then_", "rollback_")
 
 
 class HarnessRead(BaseModel):
@@ -245,7 +250,7 @@ def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: M
 
     problems = []
     for outcome, declared in on_outcome.items():
-        shown = declared.replace("rollback_then_", "rollback_")
+        shown = _response_name(declared)
         applied = plan_response(risk, reversibility, outcome, "exact")
         if shown != applied:
             problems.append(f"on_outcome.{outcome} is {declared!r}, but the 6.7 table the code applies "

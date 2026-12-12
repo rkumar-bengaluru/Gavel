@@ -17,7 +17,6 @@ from typing import Any
 from rich.console import Console
 
 from gavel.approval.port import ApprovalDecision
-from gavel.change.response import REVERSIBLE
 from gavel.cli.escape import escape, escape_text
 from gavel.intercept.contract import ApprovalCard
 
@@ -33,8 +32,6 @@ def _json(value: Any) -> str:
 def _reversibility(value: str | None) -> str:
     if value == "inverse_op":
         return "reversible by inverse"
-    if value in REVERSIBLE:
-        return "reversible by " + value.replace("_", " ")
     if value is None:  # the manifest does not say (the validator allows None): never claim either way
         return "reversibility unknown"
     return "irreversible"

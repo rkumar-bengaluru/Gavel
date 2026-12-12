@@ -7,6 +7,7 @@ import asyncio
 import threading
 import time
 
+import pytest
 from rich.console import Console
 
 from gavel.approval.cli import CLIApprovalPort
@@ -186,3 +187,10 @@ def test_post_execution_card_diff_none_without_items():
     card = _card(card.args, kind="post_execution", options=("approve", "reject"), evidence=None,
                  finding=card.finding | {"diff": []})
     assert "Diff       none" in _render(card)
+
+
+@pytest.mark.parametrize("rev", ["snapshot_restore", "compensate"])
+def test_card_renders_non_inverse_reversibility_as_irreversible(rev):
+    args = {"name": "x"}
+    lines = _render(_card(args, reversibility=rev))
+    assert "[destructive, irreversible]" in lines[1]

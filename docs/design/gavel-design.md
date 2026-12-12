@@ -824,7 +824,7 @@ Fork policy (open question 15.4): propose upstream PRs for the small fixes (the 
 ### 6.3 Snapshot
 
 - Probes capture every resource in the manifest's `snapshot.scope`, including collateral resources (dependents). Results are stored as blobs referenced from `snapshot.taken`.
-- The inverse is **derived before execution** from the snapshot (POLAR `arXiv:2610.08082`). If the manifest says `inverse_op` or `snapshot_restore` but the inverse cannot be built (for example, the export failed), the call is re-classified as irreversible for this instance and re-gated.
+- The inverse is **derived before execution** from the snapshot (POLAR `arXiv:2610.08082`). If the manifest says `inverse_op` (or `snapshot_restore`, from M4; until then it uses the irreversible column, see 6.7) but the inverse cannot be built (for example, the export failed), the call is re-classified as irreversible for this instance and re-gated.
 - One capture serves the preview, the verification baseline, the collateral diff and rollback (paper_repo_analysis Q3).
 
 ### 6.4 Execute: non-interactive PowerShell, timeouts, encoding
