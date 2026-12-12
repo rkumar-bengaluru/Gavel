@@ -18,7 +18,8 @@ Response = Literal[
 ESCALATING: frozenset[str] = frozenset(
     {"rollback_escalate", "receipt_escalate", "escalate", "ledger_escalate", "halt_escalate"}
 )
-REVERSIBLE = ("inverse_op", "snapshot_restore", "compensate")
+# Until M4 (scheduler XML restore) only inverse_op counts as reversible (owner decision, 2026-12-12).
+REVERSIBLE = ("inverse_op",)
 
 # Columns: a reversible write, a reversible destructive call, an irreversible one (risk read is answered first).
 _MISMATCH_EXACT: dict[str, Response] = {"write": "rollback_receipt", "destructive": "rollback_escalate",

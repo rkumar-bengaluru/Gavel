@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -227,19 +227,30 @@ class ToolManifest(BaseModel):
     def _on_outcome_agrees_with_table(self) -> ToolManifest:
         """A declared on_outcome must be the 6.7 response the code applies for this risk and reversibility
         (final review M2): the code never reads on_outcome, so a disagreement would be documentation that lies."""
-        if self.on_outcome is None:
-            return self
-        from gavel.change.response import plan_response  # lazily: gavel.change imports this module
-
-        for outcome, declared in self.on_outcome.as_responses().items():
-            applied = plan_response(self.risk, self.reversibility, outcome, "exact")
-            if declared != applied:
-                raise ValueError(f"{self.tool}: on_outcome.{outcome} is {declared!r}, but the 6.7 table the code "
-                                 f"applies (risk {self.risk}, reversibility {self.reversibility}) gives {applied!r}")
+        if self.on_outcome is not None:
+            problems = on_outcome_disagreements(self.risk, self.reversibility, self.on_outcome.model_dump())
+            if problems:
+                raise ValueError(f"{self.tool}: " + "; ".join(problems))
         return self
 
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
+
+
+def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: Mapping[str, str]) -> list[str]:
+    """The keys of a declared on_outcome that differ from the 6.7 response the code applies (exact certainty) for
+    this risk and reversibility; [] means it agrees. rollback_then_X is read as rollback_X, as
+    OnOutcome.as_responses does."""
+    from gavel.change.response import plan_response  # lazily: gavel.change imports this module
+
+    problems = []
+    for outcome, declared in on_outcome.items():
+        shown = declared.replace("rollback_then_", "rollback_")
+        applied = plan_response(risk, reversibility, outcome, "exact")
+        if shown != applied:
+            problems.append(f"on_outcome.{outcome} is {declared!r}, but the 6.7 table the code applies "
+                            f"(risk {risk}, reversibility {reversibility}) gives {applied!r}")
+    return problems
 
 
 class _StrictLoader(yaml.SafeLoader):

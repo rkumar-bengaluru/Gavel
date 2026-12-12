@@ -296,12 +296,22 @@ def test_response_table(outcome, certainty, column, expected):
     risk, rev = COLUMNS[column]
     assert plan_response(risk, rev, outcome, certainty) == expected
     if column == "irreversible":  # every non-reversible reversibility, and a write, is the same column
-        for risk2, rev2 in itertools.product(("write", "destructive"), (None, "irreversible")):
+        for risk2, rev2 in itertools.product(("write", "destructive"),
+                                             (None, "irreversible", "snapshot_restore", "compensate")):
             assert plan_response(risk2, rev2, outcome, certainty) == expected
-    if column != "read":
-        for rev2 in ("inverse_op", "snapshot_restore", "compensate"):
-            assert plan_response(risk, rev2 if rev is not None and rev != "irreversible" else rev, outcome,
-                                 certainty) == expected
+    if column in ("write_reversible", "destructive_reversible"):  # only inverse_op is reversible (6.7)
+        assert plan_response(risk, "inverse_op", outcome, certainty) == expected
+
+
+@pytest.mark.parametrize("rev", ["snapshot_restore", "compensate", None, "irreversible"])
+def test_non_inverse_reversibility_uses_irreversible_column(rev):
+    assert plan_response("destructive", rev, "mismatch", "exact") == "escalate"
+    assert plan_response("write", rev, "mismatch", "exact") == "escalate"
+
+
+def test_inverse_op_is_reversible():
+    assert plan_response("destructive", "inverse_op", "mismatch", "exact") == "rollback_escalate"
+    assert plan_response("write", "inverse_op", "mismatch", "exact") == "rollback_receipt"
 
 
 @pytest.mark.parametrize(("column", "expected"), [("write_reversible", "halt_escalate"),

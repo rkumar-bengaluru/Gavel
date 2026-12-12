@@ -908,6 +908,8 @@ Following SilentGuard's Eq. 2 (withhold on exact checks, warn on heuristic ones)
 | unknown | receipt | ledger open; receipt; re-issue blocked | ledger open; **escalate** | ledger open; **escalate** |
 | rollback's own verification fails | n/a | **Halt** + escalate | **Halt** + escalate | n/a |
 
+Until M4 (scheduler XML restore), only `reversibility: inverse_op` counts as reversible here; `snapshot_restore` and `compensate` use the irreversible column (owner decision, 2026-12-12).
+
 - Default for reversible `write` mismatches: auto-rollback without asking (open question 15.7). The bench measures escalate-only against rollback (governance report, Stage 6).
 - Harness repair is never reported as verified unless its own read-back passes. SilentGuard's auto-repair returned 102 wrong answers, 49 of them marked verified.
 - Detection is not repair. On Qwen3-4B, read-back had no effect on success (+0.004, p = 1.000) although it detected the faults. Harness-side rollback is the one response that does not depend on the model's repair skill. That it helps small models most is an inference to test, not a measured result.
