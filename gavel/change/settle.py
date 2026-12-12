@@ -138,7 +138,8 @@ class _Settle:
         return kind, diff, t
 
     async def finish(self, outcome: str, certainty: str, diff: list[dict], snap: SnapshotRef | None) -> Finding:
-        changed = also_changed(self.effects, snap.scope if snap else {}, self.effects[0][0])             if outcome == "verified" and self.effects else []
+        primary = self.effects[0][0] if self.effects else ""  # the call's target: the first expanded expected_effect
+        changed = also_changed(self.effects, snap.scope if snap else {}, primary) if outcome == "verified" else []
         await self.append(kinds.VERIFICATION_COMPLETED, {
             "call_id": self.call.id, "outcome": outcome, "certainty": certainty, "attempts": self.attempts,
             "diff": diff, "elapsed_s": self.last_t - self.t0, "clock_reads": self._taken(),

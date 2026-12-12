@@ -21,13 +21,18 @@ def also_changed(
     use the canonical service name, effect resources expand from the call args); values compare as str."""
     rows = {k.casefold(): v for k, v in before.items()}
     out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
     for res, e in effects:
         if res.casefold() == primary.casefold() or e.equals is None:
             continue
-        row = rows.get(res.casefold())
+        key = (res.casefold(), e.field)
+        row = rows.get(key[0])
+        if key in seen:
+            continue
         if row is None or e.field not in row:
             continue
         was = row[e.field]
         if str(was) != str(e.equals):
+            seen.add(key)
             out.append({"resource": res, "field": e.field, "from": str(was), "to": str(e.equals)})
     return out
