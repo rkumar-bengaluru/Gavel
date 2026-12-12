@@ -172,6 +172,26 @@ def test_derived_and_non_run_entries_are_skipped_without_affecting_exit(fake, tm
     ]
 
 
-def test_skip_line_escapes_name(fake, tmp_path, capsys):
-    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), str(tmp_path / "a\x1bb")]) == 0
-    assert capsys.readouterr().out == r"run a\x1bb: skipped: not a run folder" + "\n"
+def test_missing_run_path_is_refused_and_escaped(fake, tmp_path, capsys):
+    """A mistyped run path is refused (exit 2), never skipped: a typo must not pass a CI gate."""
+    (tmp_path / "ok").mkdir()
+    fake["ok"] = _report("ok")
+    args = [str(tmp_path / "ok"), str(tmp_path / "a\x1bb")]
+    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), *args]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        "run ok: no divergence (3 calls)",
+        r"run a\x1bb: refused: no such run folder",
+    ]
+
+
+def test_nothing_replayed_is_refused(fake, tmp_path, capsys):
+    """Every argument skipped means nothing was checked: exit 2, not a pass."""
+    (tmp_path / "ok.replay-01ABC").mkdir()
+    (tmp_path / "ok.jsonl").write_text("x", encoding="utf-8")
+    args = [str(tmp_path / "ok.replay-01ABC"), str(tmp_path / "ok.jsonl")]
+    assert main(["replay", "--cut-point", "policy", "--policies", str(tmp_path), *args]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        "run ok.replay-01ABC: skipped: derived replay output",
+        "run ok.jsonl: skipped: not a run folder",
+        "refused: no run was replayed",
+    ]

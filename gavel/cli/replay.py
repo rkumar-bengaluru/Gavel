@@ -34,7 +34,8 @@ def _line(report: CutPointReport) -> str:
 
 
 def _skip_reason(src: Path) -> str | None:
-    """A `runs/*` glob also matches replay output dirs and stray files; those are skipped, not refused."""
+    """A `runs/*` glob also matches replay output dirs and stray files; those are skipped, not refused. A path that
+    does not exist is not skipped (the caller refuses it): a typo must never pass."""
     if not src.is_dir():
         return "not a run folder"
     if ".replay-" in src.name or ".cutpoint-" in src.name:
@@ -54,12 +55,18 @@ def cmd_replay_cut_point(run_dirs: Sequence[str], policies: str) -> int:
         print(f"refused: policy: {escape_text(exc)}")
         return 2
     refused = diverged = False
+    replayed = 0
     for run_dir in run_dirs:
         src = Path(run_dir).resolve()
+        if not src.exists():
+            print(f"run {escape_text(src.name)}: refused: no such run folder")
+            refused = True
+            continue
         skip = _skip_reason(src)
         if skip:
             print(f"run {escape_text(src.name)}: skipped: {skip}")
             continue
+        replayed += 1
         replay_id = new_ulid()
         out_dir = src.parent / f"{src.name}.cutpoint-{replay_id}"
         try:
@@ -76,4 +83,7 @@ def cmd_replay_cut_point(run_dirs: Sequence[str], policies: str) -> int:
             print(f"run {escape_text(report.run_id)}: warning: {escape_text(report.warning)}")
         print(_line(report))
         diverged = diverged or report.divergence is not None
+    if replayed == 0 and not refused:  # every argument skipped: nothing was checked, so this is no pass
+        print("refused: no run was replayed")
+        refused = True
     return 2 if refused else 1 if diverged else 0
