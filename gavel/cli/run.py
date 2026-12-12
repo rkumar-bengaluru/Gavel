@@ -6,6 +6,7 @@ import asyncio
 import getpass
 import json
 import socket
+import sys
 import tempfile
 from pathlib import Path
 
@@ -132,6 +133,8 @@ def cmd_run(
         return 1
     if result.status == "errored" and (line := _server_start_error(last.get("error", ""))) is not None:
         print(line)
+    if isinstance(shutdown_error := last.get("shutdown_error"), str):  # the status stands; say the shutdown failed
+        print(f"warning: shutdown failed: {escape_text(shutdown_error)}", file=sys.stderr)
     print(run_dir)
     print(escape_lines(result.final_text) if result.final_text is not None else f"[{result.status}]")
     return EXIT_CODES[result.status]

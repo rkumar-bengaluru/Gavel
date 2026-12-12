@@ -375,3 +375,25 @@ def test_cli_winsim_toy_run_replays_equal(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert main(["replay", "--exact", str(run_dir)]) == 0
     assert capsys.readouterr().out.startswith("fidelity: equal")
+
+
+def test_run_warns_on_shutdown_error(tmp_path, monkeypatch, capsys):
+    """Task 16: a failing agent_shutdown keeps the run's status and exit code; gavel run prints one escaped warning."""
+    from gavel.intercept.pipeline import Pipeline
+
+    async def boom(self):
+        raise RuntimeError("pipe \x1b[31mstuck")
+
+    monkeypatch.setattr(Pipeline, "agent_shutdown", boom)
+    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    captured = capsys.readouterr()
+    warnings = [line for line in captured.err.splitlines() if line.startswith("warning: shutdown failed:")]
+    assert len(warnings) == 1 and "\x1b" not in warnings[0]
+    assert "RuntimeError: pipe" in warnings[0] and "stuck" in warnings[0]
+    assert captured.out.rstrip().endswith("done")
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    assert events[-1].payload["status"] == "completed"
+    assert events[-1].payload["shutdown_error"] == "RuntimeError: pipe \x1b[31mstuck"

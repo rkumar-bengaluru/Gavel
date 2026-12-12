@@ -5,7 +5,8 @@ For each of the six faults: up to three attempts, WinSim seeds 7, 8 and 9, again
 (time_scale 1), the scripted human approving every pre-execution card and halting at every post-execution one. A
 live model may never make the faulted call, or make another eligible call first (which takes the fault's slot):
 such an attempt is recorded and the next seed tried. The first attempt whose fault fires on its D12 call must hold
-its row (tests/scenario/rows.py, the same checker as the scripted test, with the model's own plan of writes).
+its row (tests/scenario/rows.py, the same checker as the scripted test, with the model's own plan of writes). Its
+two sides are judged apart and both recorded: gavel_side (check_gavel_side) and goal (check_goal); both must pass.
 Every attempt must replay exactly (`gavel replay --exact`) and verify intact (`gavel log verify`).
 
 Runs land in runs/<run_id> under the repo (gitignored); every attempt is printed and appended to
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import pytest
 from scenario.harness import FAULTS, PROFILE_NAME, TASK, human, run_scenario
-from scenario.rows import _dump, _events, _of, check_row, fault_hit_its_call
+from scenario.rows import fault_hit_its_call, payloads, run_events, state_dump, verdicts
 
 from gavel.bench.grade import final_state, grade, initial_state
 from gavel.cli.logview import cmd_verify
@@ -52,16 +53,16 @@ def ollama_serves_qwen3() -> None:
 
 def _summary(run_dir: Path, fault: str, seed: int, hit: bool) -> dict:
     """One attempt: the run id, what the model did (its writes in order), how the run ended and its grade."""
-    events = _events(run_dir)
-    (fin,) = _of(events, kinds.RUN_FINISHED)
-    dump = _dump(events)
+    events = run_events(run_dir)
+    (fin,) = payloads(events, kinds.RUN_FINISHED)
+    dump = state_dump(events)
     g = grade(TASK, initial_state(TASK.scenario), final_state(dump))
     return {
         "fault": fault,
         "seed": seed,
         "run_id": run_dir.name,
         "faulted_call_made": hit,
-        "writes": [(p["tool"], p["target"]) for p in _of(events, kinds.LEDGER_OPENED)],
+        "writes": [(p["tool"], p["target"]) for p in payloads(events, kinds.LEDGER_OPENED)],
         "faults": [(f.get("tool"), f.get("targets")) for f in dump.get("faults") or []],
         "status": fin["status"],
         "reason": fin.get("reason"),
@@ -81,7 +82,9 @@ def test_scenario_live(fault):
         )
         replayed, verified = cmd_replay_exact(str(run_dir)), cmd_verify(str(run_dir))
         hit = fault_hit_its_call(run_dir, fault)
-        attempt = _summary(run_dir, fault, seed, hit) | {"replay_exact": replayed, "log_verify": verified}
+        # Both sides of the row, judged apart: Gavel's (whatever the model achieved) and the goal (the model's).
+        judged = verdicts(run_dir, fault, planned_writes=None) if hit else {"gavel_side": "n/a", "goal": "n/a"}
+        attempt = _summary(run_dir, fault, seed, hit) | judged | {"replay_exact": replayed, "log_verify": verified}
         attempts.append(attempt)
         print(f"\nM3B-LIVE {json.dumps(attempt)}", flush=True)
         ATTEMPTS_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +93,6 @@ def test_scenario_live(fault):
         assert replayed == 0, f"{run_dir.name}: gavel replay --exact was not equal"
         assert verified == 0, f"{run_dir.name}: gavel log verify was not intact"
         if hit:
-            check_row(run_dir, fault, planned_writes=None)
+            assert judged == {"gavel_side": "pass", "goal": "pass"}, f"{run_dir.name}: {judged}"
             return
     pytest.fail(f"{fault}: the model never made the faulted call in seeds {SEEDS}: {attempts}")

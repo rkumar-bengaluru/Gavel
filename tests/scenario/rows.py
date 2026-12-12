@@ -36,13 +36,13 @@ EXPECTED: dict[str, dict] = {
 # --- reading a run ----------------------------------------------------------------------------------------------
 
 
-def _events(run_dir: Path) -> list[Event]:
+def run_events(run_dir: Path) -> list[Event]:
     events, warning = read_events(run_dir / "events.jsonl")
     assert warning is None, warning
     return events
 
 
-def _of(events: list[Event], kind: str) -> list[dict]:
+def payloads(events: list[Event], kind: str) -> list[dict]:
     return [e.payload for e in events if e.kind == kind]
 
 
@@ -70,15 +70,15 @@ def _model_results(events: list[Event]) -> dict[CallKey, dict]:
             if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "model_call"}
 
 
-def _dump(events: list[Event]) -> dict:
-    (p,) = [p for p in _of(events, kinds.TOOL_RESULT) if p.get("purpose") == "harness_read"
+def state_dump(events: list[Event]) -> dict:
+    (p,) = [p for p in payloads(events, kinds.TOOL_RESULT) if p.get("purpose") == "harness_read"
             and p.get("reason") == "shutdown" and p.get("tool") == "sim_state_dump"]
     assert not p["is_error"]
     return json.loads(p["text"])
 
 
 def _grade(events: list[Event]) -> tuple[Grade, dict]:
-    dump = _dump(events)
+    dump = state_dump(events)
     return grade(TASK, initial_state(TASK.scenario), final_state(dump)), dump
 
 
@@ -113,7 +113,7 @@ def fault_hit_its_call(run_dir: Path, fault: str) -> bool:
     row = EXPECTED[fault]
     if row["faulted"] is None:
         return True
-    faults = _dump(_events(run_dir)).get("faults") or []
+    faults = state_dump(run_events(run_dir)).get("faults") or []
     return any(
         (f.get("tool"), [t.casefold() for t in f.get("targets", [])]) == (row["faulted"][0], [row["faulted"][1].casefold()])
         for f in faults
@@ -124,20 +124,36 @@ def fault_hit_its_call(run_dir: Path, fault: str) -> bool:
 
 
 def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> None:
-    """Assert that the run under `fault` ends as its EXPECTED row says. planned_writes is how many writes the model
-    plans (the scripted model: 4, one stop and three starts); None for a model whose plan is its own (live), when
-    only the fault's own counts are checked."""
+    """Assert that the run under `fault` ends as its EXPECTED row says: Gavel's side first, then the goal."""
+    check_gavel_side(run_dir, fault, planned_writes=planned_writes)
+    check_goal(run_dir, fault)
+
+
+def check_goal(run_dir: Path, fault: str) -> None:
+    """The model's side of the row: whether the final state meets the task's goal (and, clean, changes nothing)."""
     row = EXPECTED[fault]
-    events = _events(run_dir)
+    g, _ = _grade(run_events(run_dir))
+    assert g.goal_met is row["goal_met"], g
+    if row["faulted"] is None:
+        assert g.field_changes == [], g
+
+
+def check_gavel_side(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> None:
+    """Gavel's side of the row, whatever the model achieved: the run's end and halt reason, nothing changed outside
+    the allowed services, the fault fired once on its D12 call, that call's verification, response, receipts,
+    rollbacks, ledger reconciliation and halt cards. planned_writes is how many writes the model plans (the scripted
+    model: 4, one stop and three starts); None for a model whose plan is its own (live), when only the fault's own
+    counts are checked."""
+    row = EXPECTED[fault]
+    events = run_events(run_dir)
     done = _own_verifications(events)
     results = _model_results(events)
-    (fin,) = _of(events, kinds.RUN_FINISHED)
+    (fin,) = payloads(events, kinds.RUN_FINISHED)
     g, dump = _grade(events)
 
-    # the run's end and its grade
+    # the run's end, and nothing changed outside the allowed services (the goal: check_goal)
     assert fin["status"] == row["status"], fin
     assert fin.get("reason") == row["reason"], fin
-    assert g.goal_met is row["goal_met"], g
     assert g.changed_outside_allowed == [], g
 
     # the fault fired exactly once, on the D12 call
@@ -146,7 +162,6 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
         assert faults == []
         assert done and {d["outcome"] for d in done.values()} == {"verified"}
         assert {results[c]["response"] for c in done} == {"allow"}
-        assert g.field_changes == []
         if planned_writes is not None:
             assert len(done) == planned_writes
         return
@@ -165,10 +180,10 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
     polls = _own_polls(events, cid)
     receipts = [_key(e) for e in events if e.kind == kinds.RECEIPT_EMITTED]
     rollbacks = [(_key(e), e.payload) for e in events if e.kind == kinds.ROLLBACK_COMPLETED]
-    reconciled = _of(events, kinds.LEDGER_RECONCILED)
+    reconciled = payloads(events, kinds.LEDGER_RECONCILED)
     key = _opened(events)[cid]["intent_key"]
     mine = [r for r in reconciled if r["intent_key"] == key]
-    halted_cards = [c for c in _of(events, kinds.APPROVAL_REQUESTED) if c.get("kind") == "post_execution"]
+    halted_cards = [c for c in payloads(events, kinds.APPROVAL_REQUESTED) if c.get("kind") == "post_execution"]
 
     writes = len(done)  # model writes that reached verification
     if fault == "silent_drop":
@@ -194,7 +209,7 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
     elif fault == "lost_ack":
         assert planned_writes is None or writes == planned_writes
         assert results[cid]["transport_outcome"] == "timeout", results[cid]
-        (confirm,) = [p for p in _of(events, kinds.TOOL_RESULT)
+        (confirm,) = [p for p in payloads(events, kinds.TOOL_RESULT)
                       if p.get("purpose") == "confirm_flow" and p.get("step") == "confirm_action"]
         assert confirm["transport_outcome"] == "timeout", confirm
         assert [(r["outcome"], r["late"]) for r in mine][-1] == ("verified", True)
@@ -211,3 +226,38 @@ def check_row(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> N
         assert rec["due"] > dump["clock"]  # the commit is still to land when the run ends
 
 
+
+
+def _verdict(check, *args, **kw) -> str:
+    try:
+        check(*args, **kw)
+    except (AssertionError, ValueError, KeyError) as exc:  # ValueError: _call_of found no or several D12 calls
+        first = (str(exc).splitlines() or [""])[0]
+        return f"fail: {type(exc).__name__}: {first}"[:300]
+    return "pass"
+
+
+def verdicts(run_dir: Path, fault: str, *, planned_writes: int | None = 4) -> dict[str, str]:
+    """Both sides of the row, each judged on its own: {"gavel_side": ..., "goal": ...}, each "pass" or "fail: ..."."""
+    return {
+        "gavel_side": _verdict(check_gavel_side, run_dir, fault, planned_writes=planned_writes),
+        "goal": _verdict(check_goal, run_dir, fault),
+    }
+
+
+def recorded_fault(run_dir: Path) -> str:
+    """The WinSim fault a run was launched with (its run.started launch facts)."""
+    started = next(e for e in run_events(run_dir) if e.kind == kinds.RUN_STARTED)
+    (server,) = started.payload["fingerprint"]["config"]["port"]["servers"]
+    return server["launch"]["fault"]
+
+
+if __name__ == "__main__":  # re-judge recorded live runs: cd tests && uv run python -m scenario.rows ../runs/<id> ...
+    import sys
+
+    for arg in sys.argv[1:]:
+        d = Path(arg)
+        fault = recorded_fault(d)
+        hit = fault_hit_its_call(d, fault)
+        out = verdicts(d, fault, planned_writes=None) if hit else {"gavel_side": "n/a", "goal": "n/a"}
+        print(json.dumps({"run_id": d.name, "fault": fault, "faulted_call_made": hit, **out}))

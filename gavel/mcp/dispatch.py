@@ -297,7 +297,13 @@ async def _watched(
 ) -> AsyncIterator[tuple[Any, Any]]:
     """The supervisor's watch on a session's receive loop: every message the server sends passes through a
     relay, and when its read stream ends (EOF on stdout, whether or not the process lives) the server is
-    marked exited at once. The session then sees the end too, and fails every call in flight."""
+    marked exited at once. The session then sees the end too, and fails every call in flight.
+
+    on_eof also fires when the relay ends any other way: a normal close and a cancellation (close()) both mark
+    the server exited. An exception the relay does not catch tears down this task group and with it the
+    supervisor, which marks every server exited (fail closed). Only a real EOF reaches the relay: on Windows the
+    venv python.exe launcher keeps its own copy of the child's stdout, so a child behind it that closes stdout
+    gives no EOF (carryover, M4)."""
     async with streams as (read, write):
         send, relayed = anyio.create_memory_object_stream[Any](0)
 
