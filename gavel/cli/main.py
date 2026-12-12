@@ -40,8 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--profile", required=True)
     ps.add_argument("--task", default="<task>")
     rp = sub.add_parser("replay", help="replay a recorded run")
-    rp.add_argument("--exact", action="store_true", required=True, help="exact replay with fidelity check")
-    rp.add_argument("run_dir")
+    mode = rp.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--exact", action="store_true", help="exact replay with fidelity check (one run)")
+    mode.add_argument("--cut-point", choices=["policy"], help="re-run the interceptor decisions under --policies")
+    rp.add_argument("--policies", default=None, help="policy dir (lists.yaml and/or manifests/) for --cut-point")
+    rp.add_argument("run_dirs", nargs="+", metavar="RUN")
+    rp.set_defaults(subparser=rp)
     tl = sub.add_parser("tools", help="manage tool definition pins")
     tl_sub = tl.add_subparsers(dest="tools_command", metavar="<subcommand>", required=True)
     tp = tl_sub.add_parser("pin", help="review a server's live tools/list against its pin file")
@@ -102,9 +106,19 @@ def main(argv: list[str] | None = None) -> int:
 
         return cli_run.cmd_prompt_show(args.profile, args.task)
     if args.command == "replay":
-        from gavel.cli import run as cli_run
+        if args.exact and len(args.run_dirs) != 1:
+            args.subparser.error("--exact takes exactly one run")
+        if args.exact and args.policies is not None:
+            args.subparser.error("--policies requires --cut-point")
+        if args.cut_point and args.policies is None:
+            args.subparser.error("--cut-point requires --policies")
+        if args.exact:
+            from gavel.cli import run as cli_run
 
-        return cli_run.cmd_replay_exact(args.run_dir)
+            return cli_run.cmd_replay_exact(args.run_dirs[0])
+        from gavel.cli import replay as cli_replay
+
+        return cli_replay.cmd_replay_cut_point(args.run_dirs, args.policies)
     if args.command == "tools":
         from gavel.cli import tools as cli_tools
 

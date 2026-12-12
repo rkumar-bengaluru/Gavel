@@ -1339,7 +1339,7 @@ class PolicyDecider(Protocol):
 
 ### 11.2 Cut-point replay for policy regression
 
-- `gavel replay --cut-point policy --policies new.yaml runs/*` serves every model and tool event from the log and re-executes only the interceptor decisions (the cut points). It reports each decision that diverges from the recorded one: "step 12 `services_stop Spooler`: recorded Allow (auto), new Escalate (R-x)".
+- `gavel replay --cut-point policy --policies DIR runs/*` (DIR holds `lists.yaml` and/or `manifests/`) serves every model and tool event from the log and re-executes only the interceptor decisions (the cut points). It reports each decision that diverges from the recorded one: "step 12 `services_stop Spooler`: recorded Allow (auto), new Escalate (R-x)".
 - Downstream of a divergence, the recorded trajectory is no longer valid (the model would have seen a different result). The report marks the first divergence per run and stops comparing that run after it.
 - Chronicle `arXiv:2609.20625` is the template (23 μs per crossing, zero model calls, caught all 6 incidents tested). The Self-Healing Harness `arXiv:2609.24130` (55% of replay-rejected fixes broke a previously working case) is the motivation for gating every policy change on this replay in CI.
 
