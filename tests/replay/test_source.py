@@ -197,6 +197,52 @@ def test_malformed_recorded_mode_refused(tmp_path):
         replay_exact(tmp_path / "RUN1", tmp_path / "out")
 
 
+def _edit_rows(run_dir: Path, fn) -> None:
+    def edit(dicts):
+        port = dicts[0]["payload"]["fingerprint"]["config"]["port"]
+        port["interceptors"] = fn(port["interceptors"])
+        return dicts
+
+    _rechain(run_dir, edit)
+
+
+def test_required_member_recorded_off_refused(tmp_path):
+    _record(tmp_path / "RUN1")
+    _edit_rows(tmp_path / "RUN1", lambda rows: [dict(r, mode="off") if r["id"] == "ledger" else r for r in rows])
+    with pytest.raises(ReplayRefused) as info:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert str(info.value) == "malformed run: required interceptor ledger recorded off"
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_required_member_recorded_off_has_no_traceback(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    _record(tmp_path / "RUN1")
+    _edit_rows(tmp_path / "RUN1", lambda rows: [dict(r, mode="off") if r["id"] == "ledger" else r for r in rows])
+    assert main(["replay", "--exact", str(tmp_path / "RUN1")]) == 1
+    out = capsys.readouterr().out
+    assert out == "refused: malformed run: required interceptor ledger recorded off\n"
+
+
+def test_recorded_rows_missing_required_member_refused(tmp_path):
+    _record(tmp_path / "RUN1")
+    _edit_rows(tmp_path / "RUN1", lambda rows: [r for r in rows if r["id"] != "snapshot"])
+    with pytest.raises(ReplayRefused) as info:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert str(info.value) == "malformed run: recorded rows lack required interceptor snapshot"
+    assert not (tmp_path / "out").exists()
+
+
+def test_duplicate_recorded_interceptor_refused(tmp_path):
+    _record(tmp_path / "RUN1")
+    _edit_rows(tmp_path / "RUN1", lambda rows: [*rows, next(r for r in rows if r["id"] == "budget")])
+    with pytest.raises(ReplayRefused) as info:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert str(info.value) == "malformed run: duplicate recorded interceptor budget"
+    assert not (tmp_path / "out").exists()
+
+
 # --- recorded gate timeouts (C9) -----------------------------------------------------------------------------------
 
 

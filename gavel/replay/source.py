@@ -23,7 +23,7 @@ from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.render import RENDER_POLICY
 from gavel.core.ulid import new_ulid
-from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.bundle import REQUIRED_BUNDLE, required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Mode, Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
@@ -137,6 +137,7 @@ def _source(run_dir: Path) -> tuple[list[Event], str | None]:
     fin = next((e for e in recorded if e.kind == kinds.RUN_FINISHED), None)
     if fin is not None:  # the log is sealed: nothing may follow the seal, newline or not
         raw = path.read_bytes()
+        # fin.seq is its line index: verify_log guarantees 0-based contiguous seqs (a gap is "broken").
         extra = len(raw) - len(b"\n".join(raw.split(b"\n")[: fin.seq + 1])) - 1
         if extra > 0:
             raise ReplayRefused(f"bytes after run.finished: {extra} bytes follow seq {fin.seq}")
@@ -233,7 +234,9 @@ def prepare(run_dir: Path) -> Source:
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:
     """Plan C9: per key (hook, step_id, call_id, interceptor), the 0-based occurrence indices (counting every
-    decision.made with that key) whose reason is host_error:timeout. Replay serves each as a boundary."""
+    decision.made with that key) whose reason is host_error:timeout. Replay serves each as a boundary. A gate that
+    itself returned Deny("host_error:timeout") is served too: its evaluate is skipped in replay, with the same
+    recorded verdict."""
     counts: dict[tuple[Any, ...], int] = {}
     out: dict[tuple[Any, ...], set[int]] = {}
     for e in recorded:
@@ -247,16 +250,20 @@ def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozen
 
 
 def _apply_recorded_modes(config: dict, members: Sequence[Interceptor], extras: Sequence[Interceptor]) -> None:
-    """Give each built member its recorded mode from config.port.interceptors. ReplayRefused for a member whose
-    recorded version differs, or a recorded id replay cannot build (not built in, not among the extras)."""
+    """Give each built member its recorded mode from config.port.interceptors. ReplayRefused (before out_dir is
+    made) for a duplicate row, a required member missing or recorded off, a member whose recorded version
+    differs, or a recorded id replay cannot build (not built in, not among the extras)."""
     rows = config["port"].get("interceptors", [])
     if not isinstance(rows, list):
         raise ReplayRefused("malformed run: config.port.interceptors is not a list")
     by_id = {i.id: i for i in members}
     extra_ids = {i.id for i in extras}
-    unknown = []
+    unknown, seen = [], set()
     for row in rows:
         rid = _field(row, "id", "a recorded interceptor")
+        if rid in seen:
+            raise ReplayRefused(f"malformed run: duplicate recorded interceptor {rid}")
+        seen.add(rid)
         version = _field(row, "version", f"recorded interceptor {rid}")
         mode = _field(row, "mode", f"recorded interceptor {rid}")
         member = by_id.get(rid)
@@ -268,7 +275,11 @@ def _apply_recorded_modes(config: dict, members: Sequence[Interceptor], extras: 
             raise ReplayRefused(f"recorded with {rid}@{version}; replay builds {rid}@{member.version}")
         if mode not in get_args(Mode):
             raise ReplayRefused(f"malformed run: recorded interceptor {rid} has mode {mode!r}")
+        if mode == "off" and rid in REQUIRED_BUNDLE:  # check_bundle would refuse it after out_dir is made
+            raise ReplayRefused(f"malformed run: required interceptor {rid} recorded off")
         member.mode = mode
+    if lacking := [rid for rid in REQUIRED_BUNDLE if rid not in seen]:
+        raise ReplayRefused(f"malformed run: recorded rows lack required interceptor {', '.join(lacking)}")
     if unknown:
         raise ReplayRefused(
             f"recorded with interceptors replay cannot build: {', '.join(sorted(unknown))}; "
