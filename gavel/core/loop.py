@@ -13,7 +13,7 @@ from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.fingerprint import collect_fingerprint
 from gavel.core.ports import GovernedPort, PipelineHalted
-from gavel.core.render import load_system_prompt, render
+from gavel.core.render import RENDER_POLICY, load_system_prompt, render
 from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, request_hash
 from gavel.models.profiles import ModelProfile, profile_hash
 
@@ -101,7 +101,7 @@ async def _run(
     _, prompt_sha = load_system_prompt()
     config = {
         "system_prompt_hash": prompt_sha,
-        "render_policy": "v1",
+        "render_policy": RENDER_POLICY,
         "model_id": profile.model,
         "provider": profile.provider,
         "sampling": profile.sampling,

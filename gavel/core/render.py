@@ -1,4 +1,7 @@
-"""Render policy v1: the model request as a pure function of the event log (§8)."""
+"""Render policy v2: the model request as a pure function of the event log (§8.1).
+
+v2 adds the Gavel notes (gavel/core/notes.py): one user message after a step's receipts. A log without a verified
+call that left a note renders exactly as v1 did."""
 
 from __future__ import annotations
 
@@ -10,9 +13,11 @@ from importlib import resources
 from gavel.core.blobs import BlobStore
 from gavel.core.canon import sha256_bytes, sha256_hex
 from gavel.core.events import Event
+from gavel.core.notes import gavel_notes
 from gavel.models.base import Message, ModelRequest, ToolCallReq, ToolSpec
 from gavel.models.profiles import ModelProfile
 
+RENDER_POLICY = "v2"
 SYSTEM_PROMPT_PATH = resources.files("gavel.prompts.system").joinpath("v1.md")
 
 
@@ -20,7 +25,7 @@ SYSTEM_PROMPT_PATH = resources.files("gavel.prompts.system").joinpath("v1.md")
 class RenderedRequest:
     request: ModelRequest
     message_hashes: tuple[str, ...]
-    render_policy: str = "v1"
+    render_policy: str = RENDER_POLICY
 
 
 def load_system_prompt() -> tuple[str, str]:
@@ -38,10 +43,11 @@ def render(
     if first is None:
         raise ValueError("no input.received event")
     messages: list[Message] = [Message(role="user", text=first.payload["text"])]
-    # Receipts (design 6.6): a new user turn after the last tool message of their step, in log order. A log
-    # without receipt.emitted renders exactly as before (render_policy stays v1).
+    # Receipts (design 6.6): a new user turn after the last tool message of their step, in log order. Then that
+    # step's Gavel notes (plan C6), all in one user turn.
     receipts: dict[str | None, list[Event]] = {}
     last_tool: dict[str | None, int] = {}
+    notes = gavel_notes(events)
     for e in events:
         if e.kind == "receipt.emitted":
             receipts.setdefault(e.step_id, []).append(e)
@@ -68,6 +74,8 @@ def render(
             if last_tool.get(e.step_id) == e.seq:
                 messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
                              for r in receipts.get(e.step_id, [])]
+                if e.step_id in notes:
+                    messages.append(Message(role="user", text="\n".join(notes[e.step_id])))
     request = ModelRequest(
         system=load_system_prompt()[0],
         messages=tuple(messages),

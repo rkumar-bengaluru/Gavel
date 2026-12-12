@@ -302,12 +302,18 @@ async def test_receipt_rendered_as_new_user_turn_after_tool_result(tmp_path):
     assert result.status == "completed", r.log.events[-1].payload
     (emitted,) = r.events(kinds.RECEIPT_EMITTED)
     msgs = render(r.log.events, PROFILE, [], r.log.blobs).request.messages
-    assert [m.role for m in msgs] == ["user", "assistant", "tool", "assistant", "tool", "user", "assistant"]
-    assert msgs[4].tool_call_id == "c1" and msgs[4].text == [
+    # step-1's force stop also stopped the Spooler's dependents: render v2's also-changed note follows its result
+    assert [m.role for m in msgs] == ["user", "assistant", "tool", "user", "assistant", "tool", "user", "assistant"]
+    assert msgs[3].text == ("Gavel note: your services_stop call (c1) also changed: service:Fax status Running -> "
+                            "Stopped; service:PrintNotify status Running -> Stopped.")
+    assert msgs[5].tool_call_id == "c1" and msgs[5].text == [
         e.payload for e in r.events(kinds.TOOL_RESULT) if e.payload.get("purpose") == "model_call"][-1]["text"]
-    assert msgs[5].text == json.dumps(emitted.payload["receipt"], ensure_ascii=False)
+    assert msgs[6].text == json.dumps(emitted.payload["receipt"], ensure_ascii=False)
     # the third request the model saw ends with the receipt turn
     assert [m.role for m in r.pipeline.adapter.requests[2].messages][-2:] == ["tool", "user"]
+    # and the model really got the also-changed note during the run: the second request ends with it
+    sent = r.pipeline.adapter.requests[1].messages
+    assert [m.role for m in sent][-2:] == ["tool", "user"] and sent[-1].text == msgs[3].text
 
 
 async def test_receipt_wording_state_oriented(tmp_path):

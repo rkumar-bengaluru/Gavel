@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import socket
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from gavel.core.events import EventLog
 from gavel.core.loop import run
 from gavel.core.ulid import new_ulid
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import Principal
+from gavel.intercept.contract import Mode, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
@@ -87,9 +88,10 @@ def human() -> HumanPort:
 
 def run_scenario(
     root: Path, fault: str, *, adapter: Any, approvals: Any, inproc: bool = True, seed: int = 7, slot: int = 1,
-    call_timeout_s: float = 0.5,
+    call_timeout_s: float = 0.5, modes: Mapping[str, Mode] = {}, profile_name: str = PROFILE_NAME,
 ) -> Path:
-    """Run the task under `fault` (armed at `slot`) and return the run dir (runs/<run_id> under root)."""
+    """Run the task under `fault` (armed at `slot`) and return the run dir (runs/<run_id> under root). `modes`
+    sets required members' modes by id (bench mode allows shadow, design 4.9)."""
     # In process, WinSim runs on a ManualClock: its sleeps cost no real time, which is time_scale 0 (the same launch
     # fact, with the same shape, that `gavel run` records; out of process the server sleeps in real time, 1.0).
     spec = winsim_spec(TASK.scenario, seed, time_scale=0.0 if inproc else 1.0, fault=fault, fault_slot=slot,
@@ -99,15 +101,20 @@ def run_scenario(
         clock = ManualClock()
         scenario = load_scenario(TASK.scenario, clock=clock, seed=seed)
         spec = dataclasses.replace(spec, inproc=build_server(scenario, fault=FaultSpec(fault, slot, seed)))
+    profile = load_profile(profile_name)
     registry = local_registry([spec])
     registry.set_definitions("toy", [], impl="local")  # --impl winsim without --toy
     run_id = new_ulid()
     log = EventLog.create(Path(root) / "runs" / run_id, run_id)
-    budgets = Budgets(tokens=PROFILE.token_budget)
+    budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     executor = InProcessChangeExecutor(registry, clock=clock) if clock is not None else InProcessChangeExecutor(registry)
+    interceptors = required_interceptors(registry, budgets, state, executor)
+    assert set(modes) <= {i.id for i in interceptors}, modes
+    for i in interceptors:
+        i.mode = modes.get(i.id, i.mode)  # type: ignore[misc]
     pipeline = Pipeline(
-        required_interceptors(registry, budgets, state, executor),
+        interceptors,
         log,
         Principal(user=PRINCIPAL, host=socket.gethostname(), elevation="standard", session_id=run_id),
         approvals,
@@ -120,8 +127,8 @@ def run_scenario(
     )
     try:
         asyncio.run(run(
-            TASK.task, profile=PROFILE, port=pipeline, log=log, principal=PRINCIPAL, budgets=budgets,
-            budget_state=state, extra_fingerprint={"profile_name": PROFILE_NAME, "toy": False},
+            TASK.task, profile=profile, port=pipeline, log=log, principal=PRINCIPAL, budgets=budgets,
+            budget_state=state, extra_fingerprint={"profile_name": profile_name, "toy": False},
         ))
     finally:
         log.close()

@@ -824,7 +824,7 @@ Fork policy (open question 15.4): propose upstream PRs for the small fixes (the 
 ### 6.3 Snapshot
 
 - Probes capture every resource in the manifest's `snapshot.scope`, including collateral resources (dependents). Results are stored as blobs referenced from `snapshot.taken`.
-- The inverse is **derived before execution** from the snapshot (POLAR `arXiv:2610.08082`). If the manifest says `inverse_op` or `snapshot_restore` but the inverse cannot be built (for example, the export failed), the call is re-classified as irreversible for this instance and re-gated.
+- The inverse is **derived before execution** from the snapshot (POLAR `arXiv:2610.08082`). If the manifest says `inverse_op` (or `snapshot_restore`, from M4; until then it uses the irreversible column, see 6.7) but the inverse cannot be built (for example, the export failed), the call is re-classified as irreversible for this instance and re-gated.
 - One capture serves the preview, the verification baseline, the collateral diff and rollback (paper_repo_analysis Q3).
 
 ### 6.4 Execute: non-interactive PowerShell, timeouts, encoding
@@ -907,6 +907,8 @@ Following SilentGuard's Eq. 2 (withhold on exact checks, warn on heuristic ones)
 | mismatch, heuristic (collateral only) | receipt | receipt + escalate | escalate | escalate |
 | unknown | receipt | ledger open; receipt; re-issue blocked | ledger open; **escalate** | ledger open; **escalate** |
 | rollback's own verification fails | n/a | **Halt** + escalate | **Halt** + escalate | n/a |
+
+Until M4 (scheduler XML restore), only `reversibility: inverse_op` counts as reversible here; `snapshot_restore` and `compensate` use the irreversible column (owner decision, 2026-12-12).
 
 - Default for reversible `write` mismatches: auto-rollback without asking (open question 15.7). The bench measures escalate-only against rollback (governance report, Stage 6).
 - Harness repair is never reported as verified unless its own read-back passes. SilentGuard's auto-repair returned 102 wrong answers, 49 of them marked verified.
@@ -1048,7 +1050,14 @@ A short smoke suite on Gavel's own tools when a new model or quantization is add
 
 ### 8.1 Render is a pure function of the log (`pre_model_call`)
 
-`render(events, profile) -> messages` is deterministic and versioned (`render_policy: v1`). It never mutates stored history. The OpenCode prune pattern and Scroll `arXiv:2608.21690` are the precedents. Replay re-renders and diffs.
+`render(events, profile) -> messages` is deterministic and versioned (`render_policy: v2`). It never mutates stored history. The OpenCode prune pattern and Scroll `arXiv:2608.21690` are the precedents. Replay re-renders and diffs.
+
+**Gavel notes (v2).** After a step's last model `tool` message and after that step's receipts (§6.6), render adds one `user` message holding that step's Gavel notes, one per line, in log order. A note comes only from a model call (`tool.result` purpose `model_call`) whose own `verification` is `verified`, and from the last `verification.completed` of the same `(step_id, call_id)` that is neither `shadow` nor `rollback`. The step is part of the key because Ollama reuses `call_0` in every response. Two notes exist, with this exact text:
+
+- When the call's `tool.result` has `is_error` and the logged `effects` is non-empty, so the change took effect late (after a timeout, say): `Gavel note: your {tool} call ({call_id}) returned an error, but Gavel checked the machine afterwards and the change took effect: {effects}. It does not need to be repeated.` `{effects}` is the logged `effects` joined with `"; "`, each as `{resource} {field} = {equals}`. An absent-type effect (`equals` null) renders as `absent`.
+- When the logged `also_changed` is non-empty (other resources the change touched, from the snapshot): `Gavel note: your {tool} call ({call_id}) also changed: {items}.` `{items}` is `also_changed` joined with `"; "`, each as `{resource} {field} {from} -> {to}`.
+
+A log with no such call renders exactly as v1 did. Replay refuses a recording whose fingerprint `config.render_policy` is not `v2` ("recorded with render policy v1 (before M3c); re-record the run").
 
 ### 8.2 Cache-stable layout
 
@@ -1330,7 +1339,8 @@ class PolicyDecider(Protocol):
 
 ### 11.2 Cut-point replay for policy regression
 
-- `gavel replay --cut-point policy --policies new.yaml runs/*` serves every model and tool event from the log and re-executes only the interceptor decisions (the cut points). It reports each decision that diverges from the recorded one: "step 12 `services_stop Spooler`: recorded Allow (auto), new Escalate (R-x)".
+- `gavel replay --cut-point policy --policies DIR runs/*` (DIR holds `lists.yaml` and/or `manifests/`) serves every model and tool event from the log and re-executes only the interceptor decisions (the cut points). It reports each decision that diverges from the recorded one: "step 12 `services_stop Spooler`: recorded Allow (auto), new Escalate (R-x)".
+- Cut-point replay is given no extra interceptors, so it refuses a recording that used interceptors outside the built-in bundle (it names them).
 - Downstream of a divergence, the recorded trajectory is no longer valid (the model would have seen a different result). The report marks the first divergence per run and stops comparing that run after it.
 - Chronicle `arXiv:2609.20625` is the template (23 μs per crossing, zero model calls, caught all 6 incidents tested). The Self-Healing Harness `arXiv:2609.24130` (55% of replay-rejected fixes broke a previously working case) is the motivation for gating every policy change on this replay in CI.
 

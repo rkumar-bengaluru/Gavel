@@ -15,7 +15,6 @@ from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
-from gavel.policies import lists_hash
 from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
@@ -124,8 +123,9 @@ class ModelPathMixin:
         return task
 
     async def loop_tick(self, state: BudgetState) -> Stop | None:
-        """Stop(reason) for a merged Halt or Deny (BudgetGate halts with "budget:<name>"), else None."""
-        stop = await self._gate(Hook.LOOP_TICK, attrs={"budget_state": state})
+        """Stop(reason) for a merged Halt or Deny (BudgetGate halts with "budget:<name>"), else None. The decisions
+        carry the id of the step they gate (plan C8)."""
+        stop = await self._gate(Hook.LOOP_TICK, f"step-{state.steps + 1}", attrs={"budget_state": state})
         return Stop(stop.reason) if stop is not None else None
 
     async def output(self, text: str) -> str:
@@ -145,7 +145,7 @@ class ModelPathMixin:
             "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
             "manifest_bundle_hash": self.registry.bundle_hash(),
             "pins_hash": self.registry.pins_hash(),
-            "policy_lists_hash": lists_hash(),
+            "policy_lists_hash": self.registry.lists.hash(),
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
         }

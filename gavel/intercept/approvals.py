@@ -22,6 +22,7 @@ from gavel.intercept.contract import (
     ApprovalToken,
     Deny,
     Escalate,
+    Hook,
     InterceptContext,
     ToolCall,
     ToolOutcome,
@@ -63,7 +64,8 @@ class ApprovalMixin:
         self, call: ToolCall, escalations: Sequence[Escalate], ctx: InterceptContext
     ) -> tuple[Verdict, ApprovalToken | None, ToolCall]:
         """Ask the human; mint a hash-bound token on approve, re-run the full chain on edit (design 4.7)."""
-        if self.approval_port is None:
+        if self.approval_port is None:  # logged, so a replay knows the run had no port (plan C10)
+            await self._append_deny("no_approval_port@1", "no_approval_port", call.args_hash, ctx, call.name, call.id)
             return Deny("no_approval_port"), None, call
         semantic = [e for e in escalations if e.reason.startswith("semantic_transform:")]
         if len(semantic) > 1:
@@ -200,12 +202,13 @@ class ApprovalMixin:
             return  # the run is already stopping: nothing more to ask
         halt = f"escalated:{call.name}:{outcome.status}"
         if self.approval_port is None or self.escalations_requested >= self.max_escalations:
-            # Nobody can be asked: halt, recorded as the pre-execution path records it, with a reason that is not a
-            # human's [h]alt.
+            # Nobody can be asked: halt, recorded as the pre-execution path records it but under post_tool_call,
+            # with a reason that is not a human's [h]alt.
             no_port = self.approval_port is None
             interceptor, reason = ("no_approval_port@1", "no_approval_port") if no_port else (
                 "escalation_budget@1", "escalation_budget")
-            await self._append_deny(interceptor, reason, call.args_hash, ctx, call.name, call.id)
+            await self._append_deny(interceptor, reason, call.args_hash, ctx, call.name, call.id,
+                                    hook=Hook.POST_TOOL_CALL)
             self.halted = f"{halt}:{'no_port' if no_port else 'budget_exhausted'}"
             return
         self.escalations_requested += 1

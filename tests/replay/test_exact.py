@@ -175,7 +175,7 @@ def _fake_log(run_dir, events):
 
 
 def _fp(**config):
-    return {"fingerprint": {"v": 2, "config": config, "environment": {}}}
+    return {"fingerprint": {"v": 2, "config": {"render_policy": "v2", **config}, "environment": {}}}
 
 
 @pytest.mark.parametrize(
@@ -295,9 +295,28 @@ def test_replay_compares_config(tmp_path, capsys):
     from gavel.cli.main import main
 
     run_dir = record(tmp_path / "RUN1")
-    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v0"))
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(sampling={"temperature": 0.5}))
     assert main(["replay", "--exact", str(run_dir)]) == 1
     assert "fidelity: DIFFERENT" in capsys.readouterr().out
+
+
+def test_exact_replay_refuses_render_v1_recording(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
+    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M3c\); re-record the run"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+@pytest.mark.parametrize("value", ["v0", "v3", None])
+def test_exact_replay_refusal_names_any_render_policy_but_v2(tmp_path, value):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy=value))
+    with pytest.raises(ReplayRefused, match=f"recorded with render policy {value} "):
+        replay_exact(run_dir, tmp_path / "out")
 
 
 def test_replay_refuses_v1_fingerprint(tmp_path, capsys):
@@ -697,3 +716,132 @@ def test_replay_malformed_executor_stays_a_divergence(tmp_path):
     _edit_run_started(run_dir, lambda fp: fp["config"]["port"].__setitem__("executor", {"id": 3}))
     with pytest.raises(ReplayDivergence, match=r"config\.port\.executor"):
         replay_exact(run_dir, tmp_path / "out")
+
+
+# --- M3c Task 8: post-execution decision hook, no-port replay, no harness-origin fallback --------------------
+
+
+def _risk_registry(risk):
+    def build(servers=()):
+        from gavel.tools.manifest import ToolManifest
+
+        registry = local_registry(servers)
+        registry.manifests[("toy", "word_count")] = ToolManifest(
+            tool="word_count", server="toy", risk=risk, model_visible=True, category="text"
+        )
+        return registry
+
+    return build
+
+
+def _record_calls(run_dir, monkeypatch, risk, calls, port):
+    """Record one batch of word_count calls under a `risk` manifest (no settle spec, no reversibility), then a
+    final answer; replay builds the same registry."""
+    build = _risk_registry(risk)
+    monkeypatch.setattr("gavel.replay.exact.local_registry", build)
+    profile = load_profile("qwen3-8b")
+    log = EventLog.create(run_dir, run_dir.name)
+    reqs = [ToolCallReq(id=f"c{i}", name="word_count", args={"text": t}, raw_args=None, parse_error=None)
+            for i, t in enumerate(calls)]
+    adapter = FakeAdapter(profile, [make_response(tool_calls=reqs), make_response("done")])
+    budgets = Budgets(tokens=profile.token_budget)
+    state = BudgetState()
+    registry = build()
+    ex = InProcessChangeExecutor(registry)
+    pipeline = Pipeline(
+        required_interceptors(registry, budgets, state, ex), log,
+        Principal(user="user:t", host="h", elevation="standard", session_id="s"), port,
+        tools={name: fn for name, (_, fn) in TOOLS.items()}, registry=registry, adapter=adapter, executor=ex,
+    )
+    result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
+                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+    log.close()
+    return result, log
+
+
+def test_post_exec_no_port_decision_hook(tmp_path, monkeypatch):
+    """An irreversible write passes pre-execution with no card, runs, and its unknown outcome escalates
+    (ledger_escalate): with no port the run halts, and the decision is logged under post_tool_call."""
+    result, log = _record_calls(tmp_path / "RUN1", monkeypatch, "write", ["a b c"], None)
+    assert result.status == "halted"
+    assert log.events[-1].payload["reason"] == "escalated:word_count:unknown:no_port"
+    [d] = _decisions(log, "no_approval_port@1")
+    assert d["hook"] == "post_tool_call" and d["reason"] == "no_approval_port" and d["call_id"] == "c0"
+    assert any(e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call" for e in log.events)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+def test_pre_exec_no_port_run_replays_equal(tmp_path, monkeypatch):
+    """Plan C10: a destructive call with no port is denied before it runs, the Deny is logged, and the run
+    replays with no port (a replay port would ask, and reject)."""
+    result, log = _record_calls(tmp_path / "RUN1", monkeypatch, "destructive", ["a b c"], None)
+    assert result.status == "completed"
+    [d] = _decisions(log, "no_approval_port@1")
+    assert d["hook"] == "pre_tool_call" and d["reason"] == "no_approval_port" and d["tool"] == "word_count"
+    assert not any(e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call" for e in log.events)
+    assert not any(e.kind == "approval.requested" for e in log.events)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+def test_budget_exhausted_post_exec_halt_replays_equal(tmp_path, monkeypatch):
+    """Three destructive calls in one batch: three pre-execution cards and two post-execution ones use the five
+    escalations; the third post-execution card finds none left and halts, logged under post_tool_call."""
+    from gavel.approval.port import ApprovalDecision
+
+    port = ScriptedApprovalPort([ApprovalDecision("approve", "human:a")] * 5)
+    result, log = _record_calls(tmp_path / "RUN1", monkeypatch, "destructive", ["a", "b", "c"], port)
+    assert result.status == "halted"
+    assert log.events[-1].payload["reason"] == "escalated:word_count:unknown:budget_exhausted"
+    [d] = _decisions(log, "escalation_budget@1")
+    assert d["hook"] == "post_tool_call" and d["call_id"] == "c2"
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+def test_harness_origin_without_transport_record_diverges(tmp_path, monkeypatch):
+    """The send began and the transport answer was lost (the inner layer raised after the send): the model's
+    result is harness-made with no transport outcome. Replay cannot serve that seq: a divergence naming it."""
+    from gavel.mcp.dispatch import Dispatcher
+
+    real = Dispatcher._send
+
+    async def lost(self, *a, **k):
+        await real(self, *a, **k)
+        raise RuntimeError("connection lost after the send")
+
+    with monkeypatch.context() as m:
+        m.setattr(Dispatcher, "_send", lost)
+        _, log = _record_calls(tmp_path / "RUN1", monkeypatch, "write", ["a b c"], None)
+    [r] = [e for e in log.events if e.kind == "tool.result" and e.payload.get("purpose") == "model_call"]
+    assert r.payload["origin"] == "harness" and r.payload.get("transport_outcome") is None
+    assert "transport" not in r.payload
+    seq = r.parent_seq
+    assert log.events[seq].kind == "tool.dispatched"
+    with pytest.raises(ReplayDivergence) as exc:
+        replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert f"seq {seq}" in str(exc.value.expected)
+
+
+def test_cli_exact_notes_served_gate_timeouts(tmp_path, capsys, monkeypatch):
+    from gavel.cli.run import cmd_replay_exact
+    from gavel.replay.exact import FidelityReport
+
+    monkeypatch.setattr("gavel.replay.exact.replay_exact",
+                        lambda *a, **k: FidelityReport(True, None, 5, served_timeouts=2))
+    assert cmd_replay_exact(str(tmp_path / "RUN1")) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "note: 2 recorded gate timeouts served, not re-evaluated", "fidelity: equal (5 events)"]
+    monkeypatch.setattr("gavel.replay.exact.replay_exact", lambda *a, **k: FidelityReport(True, None, 5))
+    assert cmd_replay_exact(str(tmp_path / "RUN1")) == 0
+    assert capsys.readouterr().out == "fidelity: equal (5 events)\n"
+
+
+def test_render_policy_refusal_beats_budget_wall(tmp_path, capsys):
+    from gavel.cli.main import main
+
+    run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
+    _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
+    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M3c); re-record the run\n"

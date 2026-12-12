@@ -389,7 +389,7 @@ class InProcessChangeExecutor:
             if kind == kinds.VERIFICATION_COMPLETED:
                 self._elapsed[(step_id, call.id)] = payload["elapsed_s"]  # the receipt's "over <s> s" (6.6)
                 if shadow:  # an observation only: it closes nothing
-                    payload = {**payload, "shadow": True}
+                    payload = {**payload, "shadow": True, "also_changed": []}
             return await ports.append(kind, payload, step_id=step_id, **kw)
 
         finding = await settle_and_verify(

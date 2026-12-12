@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Literal
 
 from gavel.core.canon import sha256_hex
 from gavel.models.base import ToolSpec
+from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.tools.manifest import ToolKey, ToolManifest
 
 
@@ -50,13 +52,33 @@ def pins_from_definitions(defs: Iterable[ToolDefinition]) -> dict[ToolKey, str]:
     return {(d.server, d.name): d.pin_hash() for d in defs}
 
 
+def validate_policy_refs(
+    registry: ToolRegistry, *, sources: Mapping[ToolKey, Path] | None = None, default_source: Path | None = None
+) -> None:
+    """Every `deny: "@lists/<name>"` must name an existing list (PolicyError, at Pipeline construction).
+    A bundle load passes the overlay files (`sources`) and lists.yaml (`default_source`) so a failure names the file."""
+    lists = registry.lists.lists
+    for key, m in registry.manifests.items():
+        for arg, pol in m.args_policy.items():
+            ref = pol.deny
+            if ref is None:
+                continue
+            name = list_name(ref)
+            if name is None or name not in lists:
+                src = (sources or {}).get(key, default_source)
+                raise PolicyError(f"{src}: " * (src is not None) + f"{key[0]}/{key[1]} arg '{arg}': deny {ref!r} names no known list")
+
+
 class ToolRegistry:
-    def __init__(self, manifests: dict[ToolKey, ToolManifest], pins: Mapping[ToolKey, str]) -> None:
+    def __init__(
+        self, manifests: dict[ToolKey, ToolManifest], pins: Mapping[ToolKey, str], lists: PolicyLists | None = None
+    ) -> None:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
                 raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
+        self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time
         self.definitions: dict[ToolKey, ToolDefinition] = {}
         self.impls: dict[str, str] = {}
         self.missing_pin_files: set[str] = set()  # configured servers with no pin file: all their tools unpinned

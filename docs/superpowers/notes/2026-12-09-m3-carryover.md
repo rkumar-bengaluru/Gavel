@@ -6,6 +6,8 @@ Marks (added by the M3a plan, `docs/superpowers/plans/2026-12-10-gavel-m3a.md`):
 
 M3b (`docs/superpowers/plans/2026-12-10-gavel-m3b.md`, "Carryover mapping"): **[M3b Tn]** means task n of the M3b plan closed the item; M3b Task 16 struck them. An item still open carries the milestone it moves to (**[M3c]**, **[M4]**, **[M5]**, **[M8]**).
 
+M3c (`docs/superpowers/plans/2026-12-12-gavel-m3c.md`): **[M3c Tn]** means task n of the M3c plan closed the item; Task 10 struck them. No **[M3c]** item remains open. See "Added by M3c" for what M3c moved on.
+
 ## Must land before a named point
 
 | Item | Must land before |
@@ -23,15 +25,15 @@ M3b (`docs/superpowers/plans/2026-12-10-gavel-m3b.md`, "Carryover mapping"): **[
 - ~~**Double prompt on a destructive semantic transform.** Approving it prompts twice, and the first token is logged unused. Reuse the token when the re-chain escalates only for reasons already on the approved card.~~ **[M3b T14]**
 - ~~**Re-prompt after approval.** A non-semantic transform after approval gives a Deny `approval_mismatch` rather than a new prompt. Consider re-prompting.~~ **[M3b T14]** (decided: no re-prompt, D19)
 - ~~**Floor refusal text.** "Tool 'x' is not available." omits the list of available tools that ManifestGate gives. Use the same message, visible tools only. **[M3a T8]**~~
-- **Ctrl+C at an approval prompt** may hang up to 300 s on the non-daemon `to_thread(input)`. Unverified; check in a real console. **[M3b T14] pending owner real-console check** (the fix landed in Task 14; the check is the owner's, see "M3b evidence" in the M3b plan)
-- **Gate timeouts are timing-dependent.** Record them as boundaries or declare them non-replayable, as was done for `budget:wall`. **[M3c]**
+- **Ctrl+C at an approval prompt** may hang up to 300 s on the non-daemon `to_thread(input)`. Unverified; check in a real console. **[M3b T14] still pending (owner)**: the real-console check has not been reported at M3c close. The fix landed in Task 14; the check is the owner's, see "M3b evidence" in the M3b plan.
+- ~~**Gate timeouts are timing-dependent.** Record them as boundaries or declare them non-replayable, as was done for `budget:wall`.~~ **[M3c T7]** (C9: recorded as replay boundaries)
 - ~~**A raising wrap** gives only error text: no `decision.made` Deny and no traceback blob. In `wrap_model` it errors the run. **[M3a T5]**~~
 - **Envelope gaps:**
   - ~~`tool.dispatched` lacks `intent_key`;~~ **[M3b T12a]**
   - ~~`tool.result.parent_seq` points at `tool.proposed`, not `tool.dispatched`; **[M3a T7]**~~
   - ~~`tool.result` lacks `approval_id`. **[M3a T7]**~~
 - ~~**Result-actor matching.** `Pipeline._result_actor` matches on (tool, args_hash). Switch to ticket_id once `intent_key` lets identical calls run in parallel. **[M3a T7]**~~
-- **Bytes after the seal.** A sealed log with bytes after `run.finished` and no trailing newline replays equal with a warning. Refuse it. **[M3c]**
+- ~~**Bytes after the seal.** A sealed log with bytes after `run.finished` and no trailing newline replays equal with a warning. Refuse it.~~ **[M3c T7]**
 - ~~**Manifests in the fingerprint.** The fingerprint lacks the manifest bundle hash (§3.5). **[M3a T8]**~~
 - ~~**Layering.** `core/loop.py` imports `intercept.contract` (Deny, Halt), a core→intercept inversion. **[M3a T2]**~~
 - **Bundle and pins.**
@@ -44,10 +46,10 @@ M3b (`docs/superpowers/plans/2026-12-10-gavel-m3b.md`, "Carryover mapping"): **[
   - ~~Refusal envelopes carry the forged ticket's step_id and approval_id.~~ **[M3b T6]**
   - ~~The `transport=` kwarg must not be used for the MCP session (§4.10). **[M3a T11]**~~
 - **Replay.**
-  - Positional tool matching is fragile under async transports. **[M3c]** (see the M3a plan's "Open decisions for M3b"; M3b Task 2b keys transport results by seq, which removes it for tools; model responses stay positional)
+  - ~~Positional tool matching is fragile under async transports.~~ **Won't fix** (M3c C7). M3b Task 2b keys transport results by seq, which removed it for tools. Model responses stay positional, which is safe: a run's model calls are strictly sequential and `RecordedAdapter` checks every request against the recorded `context.rendered.request_hash`, so a misalignment is a named divergence.
   - ~~`ModelCacheWrap` ignores `mode`. **[M3a T5]**~~
-  - `loop_tick` decisions have `step_id=None`. **[M3c]**
-  - Derive the required `extra_interceptors` from the recorded fingerprint. **[M3c]**
+  - ~~`loop_tick` decisions have `step_id=None`.~~ **[M3c T8]**
+  - ~~Derive the required `extra_interceptors` from the recorded fingerprint.~~ **[M3c T7]**
 - **Startup and shutdown.** ~~`aclose` on every exit path **[M3a T2]**. `KeyboardInterrupt` or `CancelledError` during startup/input leaves the log unsealed **[M3a T2, ruling R4]**.~~ ~~A shutdown failure overwrites the halt reason.~~ **[M3b T16]** (`run.finished` keeps status and reason and adds `shutdown_error`)
 - **No-bypass checks are cooperative.** The AST check cannot see dynamic access (`vars()`, computed getattr); the runtime MAC layer covers it. The `run_batch` and ToolTransport-shape checks go by name. **[M8]**
 - ~~**Size.** `intercept/pipeline.py` is about 650 lines. Split out `batch.py` when M3 touches it. **[M3a T6]**~~
@@ -76,30 +78,40 @@ From the M3a reviews and the ledger (`.superpowers/sdd/2026-12-10-gavel-m3a/prog
 - ~~**`decision.made` lacks `call_id` (T14).** Decisions carry tool and args_hash only. Task 15 matches recorded `tool_list@1` refusals by call_id through the refused call's `tool.result`; a `call_id` on `decision.made` would make that direct.~~ **[M3b T2a]**
 - ~~**Observer/wrap await gap (T13).** Between `ToolLists.refuses` and the send, an observer or wrap await can let a `list_changed` arrive that this call does not see.~~ **[M3b T3]**
 - **Re-list clashes (T13).** A clash found on a mid-run re-list does not rewrite the other server's `tools.listed`. **[M4]** (with the second-server revisit)
-- **Late `verified` not shown to the model (M3b Task 16 live runs).** In lost_ack the model sees only `error: tool call timed out after 10 s` for a stop the ledger then verified late (render policy v1 renders only the tool text), so qwen3:8b re-issued the stop. Decide whether, and how, a late verified outcome is rendered to the model after a timeout (a render-policy change). **[M3c]**
-- **A forced `services_stop` result names only its target (M3b Task 16 live runs).** `services_stop {force: true}` stops the running dependents too, but its result names only the service asked for, so the model does not learn that Fax and PrintNotify stopped; with qwen3:8b this is what leaves the goal unmet. Decide whether the result (WinSim, and what Gavel passes on from WAM) names the dependents it stopped. **[M3c]**
+- ~~**Late `verified` not shown to the model (M3b Task 16 live runs).** In lost_ack the model sees only `error: tool call timed out after 10 s` for a stop the ledger then verified late (render policy v1 renders only the tool text), so qwen3:8b re-issued the stop. Decide whether, and how, a late verified outcome is rendered to the model after a timeout (a render-policy change).~~ **[M3c T3]** (render v2 late-verification note; C6)
+- **A forced `services_stop` result names only its target (M3b Task 16 live runs).** `services_stop {force: true}` stops the running dependents too, but its result names only the service asked for, so the model does not learn that Fax and PrintNotify stopped; with qwen3:8b this is what leaves the goal unmet. Decide whether the result (WinSim, and what Gavel passes on from WAM) names the dependents it stopped. **[M3c T2, T3]** (decided: the result is unchanged; Gavel logs the other resources a verified change touched (T2) and renders them to the model as a note (T3). Live qwen3:8b still ignored the note in `clean` at seed 7, see "M3c evidence".)
 - ~~**Pin files store hashes only (R23).** A changed pin cannot show what changed; decide whether to store definitions (plan, open decision 4).~~ **[M3b T4]** (decision 4)
 - ~~**Pipeline internals (T1, T2).** `Pipeline.append` accepts `actor`/`on_behalf_of`/`mode` overrides (internal-only: restrict or document). ReplayWrap silently skips re-recording if unbound. `pipeline.py` imports ReplayWrap (layering). `tools.listed` takes `on_behalf_of` from the pipeline principal, not `run()`'s. `DirectPort`'s default token budget is `10**9`, not the profile's.~~ **[M3b T1, T2b]**
 - **Small items.** The WAM capture script hard-codes `wam_commit` without checking the fork's HEAD (T0). **[M4]** ~~`exact.py` checks v1 after `budget:wall`, and its v != 2 message says v1 (T3).~~ (fixed in the final review fix wave, M8) ~~The draft-07 ArgValidate test is not draft-specific (T8).~~ **[M3b T7]** ~~The test fixture actor is `"dispatcher"`, not `"harness"` (T1).~~ **[M3b T1]** ~~The toy server stays on under `--impl winsim` (T14).~~ **[M3b T15a]**
 - **Residual escaping (final re-review).** ~~`gavel replay` prints `note: environment differs ...` raw (`cli/run.py`); the notes carry recording-supplied fingerprint values, so wrap them in `escape_text`.~~ **[M3b T2b]** ~~The approval card (`gavel/approval/cli.py`) prints `Args` and `Preview` with `json.dumps(ensure_ascii=False)`, which leaves C1 controls and bidi overrides (model-chosen text) raw; route them through `escape_text` too.~~ **[M3b T14]** ~~`escape_text` does not double backslashes, so a literal `\x1b` and an escaped ESC look alike outside `log show` (cosmetic).~~ **Won't fix** (M3b: cosmetic; `log show` already disambiguates)
 - ~~**`pipeline.py` is at its 520-line cap** after M3a. M3b must move code out before adding any.~~ **[M3b T1]**
 
+## Added by M3c (2026-12-12)
+
+M3c marks: **[M3c Tn]** means task n of `docs/superpowers/plans/2026-12-12-gavel-m3c.md` closed the item; Task 10 struck them.
+
+- **Re-reconcile an `unknown` entry in a later batch (M3b D20, C11).** In M3 an `unknown` entry stays open: the Ledger gate denies an identical intent and the output gate halts the run (fail closed). Re-running the verifier on it lands with crash-restart reconcile and the persisted ledger. **[M4]**
+- **Re-gate when no inverse can be built (M3b open decision 8, C12).** It stays a refusal (fail closed). Revisit with scheduler XML restore. **[M4]**
+- **FaultInject wrap and `fault.applied` (M3b open decision 9, C12).** **[M5]**
+
 ## M3b deferred (from the ledger)
 
 Carried from the M3b final whole-branch review (`.superpowers/sdd/2026-12-10-gavel-m3b/final-fix-wave.md`, "Carry list"), so they outlive the gitignored ledger. Each lands at the milestone in its tag.
 
 - **Verifier needs settle (R7).** The manifest validator should require `settle` whenever `verifier` is set, so a verified tool always declares how long to wait. **[M4]**
-- **RecordedTransport harness-origin fallback.** `gavel/mcp/recorded.py` (about lines 136-140) still falls back for harness-origin results; remove it once raw post-dispatch result logging is complete. **[M3c]**
+- ~~**RecordedTransport harness-origin fallback.** `gavel/mcp/recorded.py` (about lines 136-140) still falls back for harness-origin results; remove it once raw post-dispatch result logging is complete.~~ **[M3c T8]**
 - **WamConfigGate abstains when `config_get` loses `harness_read`.** A manifest edit that drops `harness_read` from `config_get` makes the gate abstain (fail open). Key it on "WAM configured" instead. **[M4]** (before real WAM)
 - **`write_pins` collapses duplicate names.** Two tools of the same name from one server silently become one pin; refuse duplicate names from one server at list time. **[M4]**
 - **`check_bundle` accepts subclasses.** A subclass of a required interceptor passes the bundle check. **[M8]**
 - **`services_start` restore never verifies.** Its inverse stops only `{name}`, while its snapshot and `expected_effect` include `depends_on`, so the restore never verifies (fail closed, but noisy). **[M4]**
-- **`settle.poll` clock order.** It reads the clock before `read_scope`; an exception that is not a `ProbeError` leaves a clock reading unlogged (`gavel/change/settle.py`, about lines 115-118). **[M3c]**
-- **Property oracle accepts any halt.** `_check_safe_change` passes on any halt; tighten it to `escalated:*` or `unknown_outcomes_open`. **[M3c]**
+- ~~**`settle.poll` clock order.** It reads the clock before `read_scope`; an exception that is not a `ProbeError` leaves a clock reading unlogged (`gavel/change/settle.py`, about lines 115-118).~~ **[M3c T8]**
+- ~~**Property oracle accepts any halt.** `_check_safe_change` passes on any halt; tighten it to `escalated:*` or `unknown_outcomes_open`.~~ **[M3c T8]**
 - **Approval card "(after transform)" marker.** Mark card values that a transform interceptor changed. **[before any third-party transform interceptor]**
-- **Post-execution no_port and budget decisions use hook `pre_tool_call`.** Log them under their own hook, and add a replay test of a budget or no-port halt. **[M3c]**
+- ~~**Post-execution no_port and budget decisions use hook `pre_tool_call`.** Log them under their own hook, and add a replay test of a budget or no-port halt.~~ **[M3c T8]**
 - **`dispatch.py` headroom.** It is at 636 of its 650-line cap; move code out before the real-WAM work. **[M4]**
 - **Cleanup: duplicated lookups.** The case-insensitive scope-row lookup is written three times (`executor._scope_row`, `executor._effect_facts`, `snapshot._snapshot_running`); `Ledger.open_for_target` duplicates `open_on_target`. **[Cleanup]**
 - **Package cycle `gavel.change` <-> `gavel.intercept`.** Add an import-linter contract when the Broker executor lands. **[M8]**
 - **Missing `config.toy` defaults to toy-on.** Affects only branch-local recordings. **Won't fix**
 - **Live checker limits.** It cannot judge a run in which the model re-issues the faulted call, and `verdicts()` lumps checker exceptions together with Gavel faults. **[Live checker]**
+- **The C10 port marker is inferred, not recorded.** It is read from a `no_approval_port@1` decision, so a port-less run with no escalation replays with a port, and a new escalation in cut-point shows Escalate where live would show Deny (no_approval_port). Fix: add a fingerprint field for port presence. **[M4]**
+- **Exit codes differ between replay modes.** Exact replay exits 1 on a refusal, while cut-point exits 2. Align them. **[M4]**

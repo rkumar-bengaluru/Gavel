@@ -1,11 +1,20 @@
 import json
+import re
+from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from gavel.core.canon import sha256_hex
 from gavel.tools import MANIFEST_ROOT
-from gavel.tools.manifest import ManifestError, ServerPin, ToolManifest, load_manifests
+from gavel.tools.manifest import (
+    ManifestError,
+    ServerPin,
+    ToolManifest,
+    load_manifests,
+    on_outcome_disagreements,
+)
 
 BASE = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "read"}
 
@@ -241,3 +250,26 @@ def test_shipped_on_outcome_agrees_with_code():
     ms = load_manifests(MANIFEST_ROOT)
     assert ms[("windows-admin-mcp", "services_start")].on_outcome.unknown == "ledger_receipt"
     assert ms[("windows-admin-mcp", "services_stop")].on_outcome.unknown == "ledger_escalate"
+
+
+SPEC = Path(__file__).resolve().parents[2] / "docs" / "design" / "gavel-design.md"
+
+
+def _spec_yaml_blocks_with(key):
+    text = SPEC.read_text(encoding="utf-8")
+    blocks = re.findall(r"^```yaml\n(.*?)^```", text, flags=re.DOTALL | re.MULTILINE)
+    return [yaml.safe_load(b) for b in blocks if re.search(rf"^{key}:", b, flags=re.MULTILINE)]
+
+
+def test_spec_worked_examples_agree_with_the_table():
+    blocks = _spec_yaml_blocks_with("on_outcome")
+    assert len(blocks) == 3
+    for b in blocks:
+        assert on_outcome_disagreements(b["risk"], b.get("reversibility"), b["on_outcome"]) == [], b
+
+
+def test_on_outcome_disagreements_names_each_key():
+    ok = {"verified": "allow", "mismatch": "rollback_then_escalate", "unknown": "ledger_escalate"}
+    assert on_outcome_disagreements("destructive", "inverse_op", ok) == []
+    bad = on_outcome_disagreements("destructive", "snapshot_restore", ok)
+    assert len(bad) == 1 and "mismatch" in bad[0]

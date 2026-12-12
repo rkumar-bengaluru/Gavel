@@ -12,7 +12,8 @@ import time
 
 import pytest
 
-from gavel.core.events import verify_log
+from gavel.core import kinds
+from gavel.core.events import read_events, verify_log
 from gavel.mcp.dispatch import McpTransport
 from gavel.replay.exact import replay_exact
 from scenario.harness import FAULTS, fake_model, human, run_scenario
@@ -50,6 +51,26 @@ def test_scenario_replays_exactly(tmp_path, fault, monkeypatch):
     monkeypatch.setattr(McpTransport, "open", refuse)
     report = replay_exact(run_dir, tmp_path / "replay")
     assert report.equal, report.first_diff
+
+
+def test_lost_ack_late_note_reaches_the_model(tmp_path):
+    """Render v2 end to end: the lost ack makes the stop an error the model sees, settle/verify then finds the
+    change took effect, and the model's next request ends with the Gavel notes saying so (owner decision 1)."""
+    adapter = fake_model()
+    run_dir = run_scenario(tmp_path, "lost_ack", adapter=adapter, approvals=human())
+    events, _ = read_events(run_dir / "events.jsonl")
+    (stop,) = [e for e in events if e.kind == kinds.TOOL_RESULT and e.payload.get("name") == "services_stop"
+               and e.payload.get("purpose") == "model_call"]
+    assert (stop.step_id, stop.payload["call_id"]) == ("step-2", "t2")
+    assert stop.payload["is_error"] is True and stop.payload["verification"] == "verified"
+    late = ("Gavel note: your services_stop call (t2) returned an error, but Gavel checked the machine afterwards "
+            "and the change took effect: service:Spooler status = Stopped; service:Fax status = Stopped; "
+            "service:PrintNotify status = Stopped. It does not need to be repeated.")
+    also = ("Gavel note: your services_stop call (t2) also changed: service:Fax status Running -> Stopped; "
+            "service:PrintNotify status Running -> Stopped.")
+    last = adapter.requests[2].messages[-1]  # step-3's request: the one right after the faulted stop
+    assert (last.role, last.text) == ("user", late + "\n" + also)
+    assert all("Gavel note" not in m.text for r in adapter.requests[:2] for m in r.messages)
 
 
 def test_scenario_suite_is_fast(wall_times):

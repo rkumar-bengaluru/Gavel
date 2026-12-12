@@ -28,7 +28,7 @@ from gavel.intercept.contract import (
     result_text,
 )
 from gavel.intercept.eventing import EventingMixin
-from gavel.intercept.floor import floor_refusal, validate_policy_refs
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
@@ -36,7 +36,7 @@ from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
-from gavel.tools.registry import ToolDefinition, ToolRegistry
+from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
@@ -86,6 +86,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         recorded: Sequence[Event] | None = None, recorded_blobs: Any = None,  # replay: the recording, its BlobStore
         origin_run_id: str | None = None,  # replay: the recorded run id, for intent keys (Task 12a)
         executor: ChangeExecutor | None = None,  # live/bench default InProcessChangeExecutor; replay_exact the replay one
+        recorded_timeouts: Mapping[tuple[Any, ...], frozenset[int]] | None = None,  # replay: gates.py, plan C9
     ) -> None:
         """tools.listed (startup and mid-run) is written through self.append, so observers see it; its
         on_behalf_of is this Pipeline's principal.user, which cmd_run and replay_exact build from the same
@@ -95,6 +96,9 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self.principal = principal
         self.approval_port = approval_port
         self.run_mode = run_mode
+        if recorded_timeouts and run_mode != "replay":
+            raise ValueError("recorded_timeouts serves a recording: replay only (plan C9)")
+        self.recorded_timeouts, self._evaluations, self.served_timeouts = dict(recorded_timeouts or {}), {}, 0
         # The envelope allows live|replay|shadow: a bench run is recorded as live.
         self._event_mode = "live" if run_mode == "bench" else run_mode
         self.clock = clock
