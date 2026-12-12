@@ -548,16 +548,16 @@ Probes are the independent read path, the analogue of STFR's `independent_get`. 
 |---|---|---|
 | `svc_state(name)` | `{name, status}` as a string | `(Get-Service X).Status.ToString()` |
 | `svc_config(name)` | `{start_mode, delayed_auto, start_name, path_name}` | `Get-CimInstance Win32_Service` (+ registry `Start`/`DelayedAutostart`) |
-| `svc_dependents(name)` | `[{name, status}]` | `(Get-Service X).DependentServices` |
-| `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0 | `Get-WinEvent @{LogName='System'; Id=...; StartTime=t0}` |
-| `svc_recovery(name)` | `{actions: [{type, delay_ms}], reset_s, non_crash_failures: bool}` | `sc.exe qfailure X` + `sc.exe qfailureflag X` (parsed; text format to be confirmed on PS 5.1 and 7) |
-| `svc_triggers(name)` | `[{type, action, subtype}]` (trigger-start / trigger-stop) | `sc.exe qtriggerinfo X` |
-| `task_running_instances(path, name)` | `[{instance_guid, current_action, engine_pid}]` | `Schedule.Service` COM `GetRunningTasks` filtered by path (to be confirmed) |
-| `task_exists(path, name)` | bool | `Get-ScheduledTask -TaskName X -TaskPath P -ErrorAction SilentlyContinue` |
+| `svc_dependents(name)` | `[{name, status}]` | `(Get-Service X).get_DependentServices()`, called as a method: property access swallows the access-denied a standard user gets for some services (e.g. RpcSs) and reads as "no dependents" (M4a) |
+| `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0 | `Get-WinEvent @{LogName='System'; ProviderName='Service Control Manager'; Id=...; StartTime=t0}`, matched on the service's DisplayName (the events' first parameter) |
+| `svc_recovery(name)` | `{actions: [{type, delay_ms}], reset_s, non_crash_failures: bool}` | registry `HKLM:\SYSTEM\CurrentControlSet\Services\X`: the `FailureActions` REG_BINARY (`SERVICE_FAILURE_ACTIONS`: reset period in seconds, then `(type, delay_ms)` DWORD pairs; type 0–3 = `none`, `restart`, `reboot`, `run_command`) and `FailureActionsOnNonCrashFailures` (M4a C5: `sc.exe` text is localised) |
+| `svc_triggers(name)` | `[{type, action, subtype}]` (trigger-start / trigger-stop) | registry `...\Services\X\TriggerInfo\<n>` subkeys: `Type`, `Action` (1 = `start`, 2 = `stop`) and `GUID` (the subtype) (M4a C5) |
+| `task_running_instances(path, name)` | `[{instance_guid, current_action, engine_pid}]` | `Schedule.Service` COM `GetRunningTasks(1)` filtered by full path (confirmed on PS 5.1 and 7, M4a) |
+| `task_exists(path, name)` | bool | `Get-ScheduledTask -TaskName X -TaskPath P`; only the "not found" fault (`CmdletizationQuery_NotFound`) means false, any other fault fails (M4a) |
 | `task_export_xml(path, name)` | XML blob | `Export-ScheduledTask` |
 | `task_info(path, name)` | `{state, last_run, last_result, next_run}` | `Get-ScheduledTaskInfo` |
 | `proc_snapshot(pid or name)` | `[{pid, name, path, cmdline, start_time, parent_pid, owner}]` | `Get-CimInstance Win32_Process` |
-| `proc_alive(pid, start_time)` | bool | `Get-Process -Id` plus start-time match (PID-reuse guard) |
+| `proc_alive(pid, start_time)` | bool | `Win32_Process` `CreationDate` for the pid plus start-time match in ticks (PID-reuse guard; the clock `proc_snapshot` reports, and readable for other users' processes, unlike `Get-Process` `StartTime`, M4a) |
 
 WinSim implements the same probe interface over its in-memory state, so every interceptor runs unchanged against the simulator.
 
