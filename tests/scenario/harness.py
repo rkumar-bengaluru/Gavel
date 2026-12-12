@@ -88,7 +88,7 @@ def human() -> HumanPort:
 
 def run_scenario(
     root: Path, fault: str, *, adapter: Any, approvals: Any, inproc: bool = True, seed: int = 7, slot: int = 1,
-    call_timeout_s: float = 0.5, modes: Mapping[str, Mode] = {},
+    call_timeout_s: float = 0.5, modes: Mapping[str, Mode] = {}, profile_name: str = PROFILE_NAME,
 ) -> Path:
     """Run the task under `fault` (armed at `slot`) and return the run dir (runs/<run_id> under root). `modes`
     sets required members' modes by id (bench mode allows shadow, design 4.9)."""
@@ -101,11 +101,12 @@ def run_scenario(
         clock = ManualClock()
         scenario = load_scenario(TASK.scenario, clock=clock, seed=seed)
         spec = dataclasses.replace(spec, inproc=build_server(scenario, fault=FaultSpec(fault, slot, seed)))
+    profile = load_profile(profile_name)
     registry = local_registry([spec])
     registry.set_definitions("toy", [], impl="local")  # --impl winsim without --toy
     run_id = new_ulid()
     log = EventLog.create(Path(root) / "runs" / run_id, run_id)
-    budgets = Budgets(tokens=PROFILE.token_budget)
+    budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()
     executor = InProcessChangeExecutor(registry, clock=clock) if clock is not None else InProcessChangeExecutor(registry)
     interceptors = required_interceptors(registry, budgets, state, executor)
@@ -126,8 +127,8 @@ def run_scenario(
     )
     try:
         asyncio.run(run(
-            TASK.task, profile=PROFILE, port=pipeline, log=log, principal=PRINCIPAL, budgets=budgets,
-            budget_state=state, extra_fingerprint={"profile_name": PROFILE_NAME, "toy": False},
+            TASK.task, profile=profile, port=pipeline, log=log, principal=PRINCIPAL, budgets=budgets,
+            budget_state=state, extra_fingerprint={"profile_name": profile_name, "toy": False},
         ))
     finally:
         log.close()
