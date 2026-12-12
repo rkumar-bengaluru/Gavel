@@ -266,6 +266,7 @@ def _import_from_module(rel: str, node: ast.ImportFrom) -> str:
 
 def _runner_violations(rel: str, tree: ast.Module) -> list[str]:
     """M4a Task 1: Gavel's PowerShell runs only inside gavel/windows/ (the gavel-probes server process)."""
+    # A tripwire, not a complete check: it catches the plain imports and literal spawns, not every indirection.
     if rel.startswith(WINDOWS):
         return []
     bad, sub_modules, sub_funcs = [], set(), set()

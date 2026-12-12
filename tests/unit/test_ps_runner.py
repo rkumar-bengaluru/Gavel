@@ -121,6 +121,31 @@ def test_params_never_interpolated():
     assert "ConvertTo-Json -InputObject @(& {" in script and "-Depth 6 -Compress" in script
 
 
+def test_params_decode_and_error_check_are_inside_the_try():
+    """Fix round 1: a params decode failure and a non-terminating error both land in the catch (gavel_error)."""
+    script = _decode(encoded_command("echo", {"x": 1}))
+    try_at, catch_at = script.index("try {"), script.index("} catch {")
+    decode_at = script.index("$GavelParams = ")
+    clear_at, body_at = script.index("$Error.Clear()"), script.index("$GavelParams\n", decode_at + 1)
+    check_at = script.index("if ($Error.Count) { throw $Error[0] }")
+    assert try_at < decode_at < clear_at < body_at < check_at < catch_at
+    assert script.index("[Console]::Out.Write($GavelOut)") > check_at
+
+
+def test_script_bom_never_reaches_the_template(tmp_path):
+    (tmp_path / "bom.ps1").write_bytes(b"\xef\xbb\xbf'body'")
+    script = _decode(encoded_command("bom", {}, scripts_root=tmp_path))
+    assert "﻿" not in script and "'body'" in script
+
+
+def test_command_line_over_the_windows_limit_is_refused(fake):
+    with pytest.raises(ValueError, match="32767"):
+        run("echo", {"x": "a" * 20000}, timeout_s=5)
+    assert fake.instances == []
+    run("echo", {"x": "a" * 1000}, timeout_s=5)
+    assert len(fake.instances) == 1
+
+
 def test_prelude_is_verbatim():
     assert PRELUDE == (
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "

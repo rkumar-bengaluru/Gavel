@@ -32,13 +32,19 @@ PRELUDE = (
 )
 SHELL_ARGS = ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]
 _KILL_WAIT_S = 10.0
+MAX_COMMAND_LINE = 32767  # Windows' CreateProcess limit, terminating NUL included
 
+# The decode and the $Error check sit inside the try, so a decode failure and a non-terminating error (from a
+# function that ignores the caller's $ErrorActionPreference) each become a gavel_error line, never a success.
+# A script that means to tolerate an error must use -ErrorAction Ignore, which does not record it in $Error.
 _TEMPLATE = """{prelude}
-$GavelParams = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{blob}')) | ConvertFrom-Json
 try {{
+$GavelParams = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{blob}')) | ConvertFrom-Json
+$Error.Clear()
 $GavelOut = ConvertTo-Json -InputObject @(& {{
 {body}
 }}) -Depth 6 -Compress
+if ($Error.Count) {{ throw $Error[0] }}
 [Console]::Out.Write($GavelOut)
 }} catch {{
 $GavelErr = [ordered]@{{type = $_.Exception.GetType().FullName; id = [string]$_.FullyQualifiedErrorId;
@@ -69,7 +75,7 @@ def _script_path(script_id: str, scripts_root: Path | None) -> Path:
 
 
 def _script(script_id: str, params: Mapping[str, object], scripts_root: Path | None) -> str:
-    body = _script_path(script_id, scripts_root).read_text(encoding="utf-8")
+    body = _script_path(script_id, scripts_root).read_text(encoding="utf-8-sig")  # a BOM never enters the template
     blob = base64.b64encode(rfc8785.dumps(dict(params))).decode("ascii")
     return _TEMPLATE.format(prelude=PRELUDE, blob=blob, body=body)
 
@@ -171,9 +177,12 @@ def run(
     exe = _shell_path(shell, pwsh_path)
     if exe is None:
         return PsResult(None, "unavailable", None, "", None)
+    argv = [exe, *SHELL_ARGS, command]
+    if len(subprocess.list2cmdline(argv)) >= MAX_COMMAND_LINE:
+        raise ValueError(f"command line for {script_id!r} exceeds the Windows limit of {MAX_COMMAND_LINE} characters")
     try:
         proc = subprocess.Popen(
-            [exe, *SHELL_ARGS, command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:

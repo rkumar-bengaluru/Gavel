@@ -4,6 +4,7 @@ started and stopped is the timeout test's own child tree."""
 from __future__ import annotations
 
 import ctypes
+import time
 from pathlib import Path
 
 import pytest
@@ -51,11 +52,37 @@ def test_missing_objects_are_not_found(shell, script_id):
     assert r.value is None
 
 
+def _poll(predicate, bound_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + bound_s
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def test_timeout_kills_the_tree(shell, tmp_path):
     pid_file = tmp_path / "pid"
     r = run("tree_sleep", {"pid_file": str(pid_file)}, timeout_s=3, scripts_root=SCRIPTS, **shell)
     assert r.fault == "timeout" and r.value is None
-    assert not _alive(int(pid_file.read_text(encoding="utf-8")))
+    assert _poll(lambda: pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip().isdigit())
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _poll(lambda: not _alive(pid))
+
+
+def test_non_terminating_error_is_a_fault(shell):
+    """A function that ignores the caller's ErrorActionPreference writes a non-terminating error and returns a
+    value: that must be a fault, never a success (fails closed through $Error)."""
+    r = run("non_terminating", {}, timeout_s=30, scripts_root=SCRIPTS, **shell)
+    assert r.fault == "script_error" and r.value is None, r
+    assert r.error is not None and r.error["id"].startswith("GavelNonTerminating"), r
+
+
+def test_params_decode_failure_is_a_gavel_error(shell):
+    """Keys differing only in case cannot be decoded by ConvertFrom-Json: the failure is a gavel_error line."""
+    r = run("echo", {"a": 1, "A": 2}, timeout_s=30, **shell)
+    assert r.fault == "script_error" and r.value is None, r
+    assert r.error is not None and r.error["type"] and r.error["id"], r
 
 
 def test_single_object_and_empty_are_arrays(shell):
