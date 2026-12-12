@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from gavel.intercept.builtin.manifest_gate import unavailable_text
-from gavel.policies import PolicyError, folded_list, list_name, load_lists
+from gavel.policies import PolicyError, list_name
 
 if TYPE_CHECKING:
     from gavel.intercept.contract import ToolCall
@@ -27,7 +27,7 @@ def _wildcard(arg: str, name: str) -> tuple[str, str]:
 
 def validate_policy_refs(registry: ToolRegistry) -> None:
     """Every `deny: "@lists/<name>"` must name an existing list (PolicyError, at Pipeline construction)."""
-    lists = load_lists()
+    lists = registry.lists.lists
     for key, m in registry.manifests.items():
         for arg, pol in m.args_policy.items():
             ref = pol.deny
@@ -71,11 +71,11 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
             return _wildcard(arg, name)
     for arg in guarded:
         ref = policy[arg].deny
-        if ref is not None and _protected(call.args[arg], ref):
+        if ref is not None and _protected(call.args[arg], ref, registry):
             v = call.args[arg]
             return "critical_target", f"'{v}' is a protected system service; Gavel will not run '{name}' on it."
     return None
 
 
-def _protected(value: str, ref: str) -> bool:
-    return value.strip().casefold() in folded_list(list_name(ref) or "")  # unknown lists never get past construction
+def _protected(value: str, ref: str, registry: ToolRegistry) -> bool:
+    return value.strip().casefold() in registry.lists.folded(list_name(ref) or "")  # unknown lists never get past construction

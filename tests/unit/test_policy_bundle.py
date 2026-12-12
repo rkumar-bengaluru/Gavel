@@ -1,0 +1,122 @@
+"""The injectable policy bundle (M3c Task 4): replacement lists and manifest overlays, validated at load."""
+
+import re
+
+import pytest
+import yaml
+
+from gavel.policies import PolicyError, PolicyLists, shipped_lists
+from gavel.tools import MANIFEST_ROOT, local_registry
+from gavel.tools.manifest import load_manifests
+from gavel.tools.policy import PolicyBundle, load_policy_bundle
+
+SHIPPED_LISTS_HASH = "e035295016357ece0f3a3902b0d20d6f873711b01838ff5f41dbdd2ad586a905"  # lists_hash() at base 74a7b87
+SERVER = "windows-admin-mcp"
+KEY = (SERVER, "services_list")
+SHIPPED_YAML = MANIFEST_ROOT / "windows_admin_mcp" / "services_list.yaml"
+
+
+def _write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _overlay_text(**changes):
+    raw = yaml.safe_load(SHIPPED_YAML.read_text(encoding="utf-8")) | changes
+    return yaml.safe_dump(raw)
+
+
+def _dir(tmp_path, lists=None, overlay=None):
+    root = tmp_path / "policy"
+    root.mkdir()
+    if lists is not None:
+        _write(root / "lists.yaml", yaml.safe_dump(lists))
+    if overlay is not None:
+        _write(root / "manifests" / "windows_admin_mcp" / "services_list.yaml", overlay)
+    return root
+
+
+def _bad(tmp_path, bad):
+    root = tmp_path / "policy"
+    ok = {"critical_services": ["lsass"]}
+    if bad == "empty_dir":
+        root.mkdir()
+    elif bad == "malformed_lists":
+        _write(root / "lists.yaml", "critical_services: lsass\n")
+    elif bad == "unknown_tool_overlay":
+        _write(root / "manifests" / "windows_admin_mcp" / "no_such_tool.yaml",
+               _overlay_text(tool="no_such_tool"))
+    elif bad == "stray_file":
+        _dir(tmp_path, lists=ok)
+        _write(root / "notes.txt", "x")
+    elif bad == "invalid_manifest":
+        _write(root / "manifests" / "windows_admin_mcp" / "services_list.yaml", _overlay_text(risk="bogus"))
+    elif bad == "stray_in_manifests":
+        _dir(tmp_path, overlay=_overlay_text())
+        _write(root / "manifests" / "windows_admin_mcp" / "README.md", "x")
+    elif bad == "lists_missing_referenced_list":
+        _write(root / "lists.yaml", yaml.safe_dump({"other": ["x"]}))
+    return root
+
+
+def _expected_path(bad):
+    return {
+        "empty_dir": "no lists.yaml and no manifests/",
+        "malformed_lists": re.escape("lists.yaml"),
+        "unknown_tool_overlay": "no_such_tool",
+        "stray_file": "notes.txt",
+        "invalid_manifest": "services_list.yaml",
+        "stray_in_manifests": "README.md",
+        "lists_missing_referenced_list": "lists.yaml",
+    }[bad]
+
+
+def test_lists_only_bundle(tmp_path):
+    b = load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler", "lsass"]}))
+    assert b.manifests == {} and "spooler" in b.lists.folded("critical_services")
+
+
+def test_overlay_replaces_shipped_manifest(tmp_path):
+    shipped = load_manifests(MANIFEST_ROOT)[KEY]
+    assert shipped.risk == "read"
+    b = load_policy_bundle(_dir(tmp_path, overlay=_overlay_text(risk="destructive")))
+    assert b.lists is shipped_lists() or b.lists == shipped_lists()  # no lists.yaml: the shipped lists
+    assert set(b.manifests) == {KEY}
+    assert local_registry(policy=b).manifest(KEY).risk == "destructive"
+    assert local_registry().manifest(KEY).risk == "read"
+
+
+@pytest.mark.parametrize("bad", ["empty_dir", "malformed_lists", "unknown_tool_overlay", "stray_file",
+                                 "invalid_manifest", "stray_in_manifests", "lists_missing_referenced_list"])
+def test_bad_policy_dir_refused_naming_path(tmp_path, bad):
+    with pytest.raises(PolicyError, match=_expected_path(bad)):
+        load_policy_bundle(_bad(tmp_path, bad))
+
+
+def test_stray_directory_in_manifests_refused(tmp_path):
+    root = _dir(tmp_path, overlay=_overlay_text())
+    (root / "manifests" / "windows_admin_mcp" / "sub").mkdir()
+    with pytest.raises(PolicyError, match="sub"):
+        load_policy_bundle(root)
+
+
+def test_bundle_changes_the_hashes(tmp_path):
+    b = load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler"]}, overlay=_overlay_text(risk="write")))
+    base, merged = local_registry(), local_registry(policy=b)
+    assert merged.lists.hash() != base.lists.hash() and merged.bundle_hash() != base.bundle_hash()
+
+
+def test_policy_lists_load_error_names_file(tmp_path):
+    p = tmp_path / "x.yaml"
+    p.write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(PolicyError, match=re.escape(p.name)):
+        PolicyLists.load(p)
+
+
+def test_shipped_policy_hashes_unchanged():
+    assert local_registry().lists.hash() == SHIPPED_LISTS_HASH
+    assert shipped_lists().hash() == SHIPPED_LISTS_HASH
+
+
+def test_bundle_is_a_value_type():
+    assert PolicyBundle(PolicyLists({"a": ("b",)}), {}).lists.folded("a") == {"b"}

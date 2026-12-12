@@ -12,7 +12,7 @@ from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import DispatchRefused, Hook, Kind, Principal, ToolCall, Transform
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
-from gavel.policies import PolicyError, load_lists
+from gavel.policies import PolicyError, PolicyLists, shipped_lists
 from gavel.tools import MANIFEST_ROOT
 from gavel.tools.manifest import ToolManifest, load_manifests
 
@@ -175,7 +175,7 @@ async def test_services_start_of_critical_name_is_not_floor_denied(tmp_path):
 
 
 def test_critical_services_list_is_the_design_list():
-    assert load_lists()["critical_services"] == (
+    assert shipped_lists().lists["critical_services"] == (
         "TrustedInstaller", "lsass", "csrss", "wininit", "smss", "services", "winlogon", "svchost",
         "EventLog", "RpcSs", "DcomLaunch", "BFE", "MpsSvc", "WinDefend",
     )
@@ -192,3 +192,25 @@ def test_unknown_policy_list_refuses_to_build(tmp_path):
 def test_fingerprint_carries_policy_lists_hash(tmp_path):
     log = EventLog.create(tmp_path / "run")
     assert len(Pipeline([], log, PRINCIPAL, None).fingerprint()["policy_lists_hash"]) == 64
+
+
+def test_floor_denies_from_registry_lists():
+    from gavel.intercept.floor import floor_refusal
+    from gavel.tools import local_registry
+    from gavel.tools.policy import PolicyBundle
+
+    reg = registry_of([visible("services_stop")])
+    m = visible("services_stop")
+    call = ToolCall(id="c", server=m.server, name=m.tool, args={"name": "Spooler"}, args_hash="h", manifest=m)
+    assert floor_refusal(call, reg) is None  # Spooler is not on the shipped list
+    reg.lists = local_registry(policy=PolicyBundle(PolicyLists({"critical_services": ("Spooler",)}), {})).lists
+    refusal = floor_refusal(call, reg)
+    assert refusal is not None and refusal[0] == "critical_target"
+
+
+def test_fingerprint_lists_hash_follows_registry_lists(tmp_path):
+    log = EventLog.create(tmp_path / "run")
+    reg = registry_of([])
+    reg.lists = PolicyLists({"critical_services": ("Spooler",)})
+    fp = Pipeline([], log, PRINCIPAL, None, registry=reg).fingerprint()
+    assert fp["policy_lists_hash"] == reg.lists.hash() != shipped_lists().hash()

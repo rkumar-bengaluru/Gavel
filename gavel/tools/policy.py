@@ -1,0 +1,64 @@
+"""An injectable policy bundle (plan C2): replacement named lists plus manifest overlays, for replay."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from gavel.intercept.floor import validate_policy_refs
+from gavel.policies import PolicyError, PolicyLists, shipped_lists
+from gavel.tools.manifest import ManifestError, ToolKey, ToolManifest, load_manifests
+
+LISTS_FILE = "lists.yaml"
+MANIFESTS_DIR = "manifests"
+
+
+@dataclass(frozen=True)
+class PolicyBundle:
+    lists: PolicyLists
+    manifests: Mapping[ToolKey, ToolManifest]  # overlays only: each replaces the shipped manifest with its key
+
+
+def _refuse_strays(root: Path) -> None:
+    entries = sorted(root.iterdir())
+    for e in entries:
+        if not (e.name == LISTS_FILE and e.is_file()) and not (e.name == MANIFESTS_DIR and e.is_dir()):
+            raise PolicyError(f"{e}: not part of a policy dir (only {LISTS_FILE} and {MANIFESTS_DIR}/)")
+    mroot = root / MANIFESTS_DIR
+    if not mroot.is_dir():
+        return
+    for d in sorted(mroot.iterdir()):
+        if not d.is_dir():
+            raise PolicyError(f"{d}: manifests/ holds only <server-dir>/<tool>.yaml")
+        for f in sorted(d.iterdir()):
+            if not (f.is_file() and f.suffix == ".yaml"):
+                raise PolicyError(f"{f}: manifests/<dir>/ holds only <tool>.yaml files")
+
+
+def load_policy_bundle(path: Path) -> PolicyBundle:
+    """Load and validate a policy dir. Every failure is a PolicyError naming the offending path."""
+    from gavel.tools import MANIFEST_ROOT, local_registry  # lazily: gavel.tools imports this package's types
+
+    root = Path(path)
+    if not root.is_dir():
+        raise PolicyError(f"{root}: policy dir not found")
+    lists_path = root / LISTS_FILE
+    if not lists_path.exists() and not (root / MANIFESTS_DIR).exists():
+        raise PolicyError(f"{root}: policy dir has no lists.yaml and no manifests/")
+    _refuse_strays(root)
+    lists = PolicyLists.load(lists_path) if lists_path.exists() else shipped_lists()
+    try:
+        overlays = load_manifests(root / MANIFESTS_DIR) if (root / MANIFESTS_DIR).is_dir() else {}
+    except ManifestError as exc:
+        raise PolicyError(str(exc)) from exc
+    shipped = load_manifests(MANIFEST_ROOT)
+    for key in sorted(overlays):
+        if key not in shipped:
+            raise PolicyError(f"{root / MANIFESTS_DIR}: overlay {key[0]}/{key[1]} is not in the shipped bundle")
+    bundle = PolicyBundle(lists, overlays)
+    try:
+        validate_policy_refs(local_registry(policy=bundle))
+    except PolicyError as exc:
+        raise PolicyError(f"{lists_path if lists_path.exists() else root}: {exc}") from exc
+    return bundle

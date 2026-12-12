@@ -15,7 +15,6 @@ from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
-from gavel.policies import lists_hash
 from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
@@ -145,7 +144,7 @@ class ModelPathMixin:
             "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
             "manifest_bundle_hash": self.registry.bundle_hash(),
             "pins_hash": self.registry.pins_hash(),
-            "policy_lists_hash": lists_hash(),
+            "policy_lists_hash": self.registry.lists.hash(),
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
         }
