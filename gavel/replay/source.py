@@ -23,7 +23,7 @@ from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.render import RENDER_POLICY
 from gavel.core.ulid import new_ulid
-from gavel.intercept.bundle import REQUIRED_BUNDLE, required_interceptors
+from gavel.intercept.bundle import REQUIRED_BUNDLE, WAM_REQUIRED, WAM_SERVER, required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Mode, Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
@@ -249,14 +249,18 @@ def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozen
     return {k: frozenset(v) for k, v in out.items()}
 
 
-def _apply_recorded_modes(config: dict, members: Sequence[Interceptor], extras: Sequence[Interceptor]) -> None:
+def _apply_recorded_modes(
+    config: dict, members: Sequence[Interceptor], extras: Sequence[Interceptor], servers: Sequence[ServerSpec],
+) -> None:
     """Give each built member its recorded mode from config.port.interceptors. ReplayRefused (before out_dir is
     made) for a duplicate row, a required member missing or recorded off, a member whose recorded version
-    differs, or a recorded id replay cannot build (not built in, not among the extras)."""
+    differs, or a recorded id replay cannot build (not built in, not among the extras). With windows-admin-mcp
+    among the servers, wam_config is required in enforce (check_bundle, design 5.7)."""
     rows = config["port"].get("interceptors", [])
     if not isinstance(rows, list):
         raise ReplayRefused("malformed run: config.port.interceptors is not a list")
     by_id = {i.id: i for i in members}
+    required = {*REQUIRED_BUNDLE, *((WAM_REQUIRED,) if any(s.name == WAM_SERVER for s in servers) else ())}
     extra_ids = {i.id for i in extras}
     unknown, seen = [], set()
     for row in rows:
@@ -275,10 +279,11 @@ def _apply_recorded_modes(config: dict, members: Sequence[Interceptor], extras: 
             raise ReplayRefused(f"recorded with {rid}@{version}; replay builds {rid}@{member.version}")
         if mode not in get_args(Mode):
             raise ReplayRefused(f"malformed run: recorded interceptor {rid} has mode {mode!r}")
-        if mode == "off" and rid in REQUIRED_BUNDLE:  # check_bundle would refuse it after out_dir is made
-            raise ReplayRefused(f"malformed run: required interceptor {rid} recorded off")
+        if rid in required and (mode == "off" or (rid == WAM_REQUIRED and mode != "enforce")):
+            # check_bundle would refuse it after out_dir is made (shadow is allowed in replay, except wam_config)
+            raise ReplayRefused(f"malformed run: required interceptor {rid} recorded {mode}")
         member.mode = mode
-    if lacking := [rid for rid in REQUIRED_BUNDLE if rid not in seen]:
+    if lacking := [rid for rid in [*REQUIRED_BUNDLE, WAM_REQUIRED] if rid in required and rid not in seen]:
         raise ReplayRefused(f"malformed run: recorded rows lack required interceptor {', '.join(lacking)}")
     if unknown:
         raise ReplayRefused(
@@ -306,7 +311,7 @@ def run_replay(
     budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     members = required_interceptors(registry, budgets, state, executor)
-    _apply_recorded_modes(src.config, members, extra_interceptors)
+    _apply_recorded_modes(src.config, members, extra_interceptors, src.servers)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     recorded_blobs = BlobStore(src.run_dir / "blobs")
     adapter = RecordedAdapter(recorded, recorded_blobs, src.profile)

@@ -243,6 +243,23 @@ def test_duplicate_recorded_interceptor_refused(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize(("edit", "message"), [
+    (lambda rows: [r for r in rows if r["id"] != "wam_config"], "recorded rows lack required interceptor wam_config"),
+    (lambda rows: [dict(r, mode="off") if r["id"] == "wam_config" else r for r in rows],
+     "required interceptor wam_config recorded off"),
+    (lambda rows: [dict(r, mode="shadow") if r["id"] == "wam_config" else r for r in rows],
+     "required interceptor wam_config recorded shadow"),
+])
+def test_wam_config_not_enforced_with_wam_server_refused(tmp_path, edit, message):
+    """With windows-admin-mcp configured, check_bundle needs wam_config in enforce: refused before out_dir."""
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    _edit_rows(run_dir, edit)
+    with pytest.raises(ReplayRefused) as info:
+        replay_exact(run_dir, tmp_path / "out")
+    assert str(info.value) == f"malformed run: {message}"
+    assert not (tmp_path / "out").exists()
+
+
 # --- recorded gate timeouts (C9) -----------------------------------------------------------------------------------
 
 
