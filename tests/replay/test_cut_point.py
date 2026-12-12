@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from scenario.harness import fake_model, human, run_scenario
+from scenario.harness import FAULTS, fake_model, human, run_scenario
 
 from gavel.core import kinds
 from gavel.core.events import Event, read_events
@@ -125,7 +125,7 @@ def test_unchanged_policy_reports_no_divergence(tmp_path):
     assert (r.replay_dir / "events.jsonl").is_file()
 
 
-@pytest.mark.parametrize("fault", ["silent_drop", "lost_ack", "late_commit"])
+@pytest.mark.parametrize("fault", [f for f in FAULTS if f != "clean"])
 def test_unchanged_policy_no_divergence_under_faults(tmp_path, fault):
     run = _record(tmp_path, fault)
     r = replay_cut_point(run, tmp_path / "cp", _policy(tmp_path, lists=SHIPPED_LISTS))
@@ -190,8 +190,9 @@ def test_only_first_divergence_reported(tmp_path):
     assert r.calls == 1
 
 
-def test_trajectory_divergence_when_a_recorded_result_was_edited(tmp_path):
-    """A recorded non-decision event that replay cannot reproduce is a trajectory divergence, never 'none'."""
+def test_trajectory_divergence_when_recorded_prompt_pin_was_edited(tmp_path):
+    """A recorded non-decision event (prompt.pinned.id edited to v0) that replay cannot reproduce is a trajectory
+    divergence naming the field and both values, never 'none'."""
     run = _record(tmp_path, "clean")
 
     def edit(d):
@@ -202,7 +203,7 @@ def test_trajectory_divergence_when_a_recorded_result_was_edited(tmp_path):
     r = replay_cut_point(run, tmp_path / "cp", _policy(tmp_path, lists=SHIPPED_LISTS))
     d = r.divergence
     assert d.kind == "trajectory" and d.seq == 1
-    assert d.recorded == d.new == "prompt.pinned.id"
+    assert (d.recorded, d.new) == ('prompt.pinned.id="v0"', 'prompt.pinned.id="v1"')
     assert r.calls == 0
 
 
@@ -268,3 +269,30 @@ def test_end_of_shorter_stream_inside_a_call_is_a_decision_divergence():
     rec = [_decision(0, "manifest_gate@1", "Abstain"), _decision(1, "approval_gate@1", "Escalate", reason="r")]
     d, _ = _find(rec, rec[:1], None)
     assert (d.kind, d.seq, d.recorded, d.new) == ("decision", 1, "Escalate (approval_gate@1: r)", "Allow (auto)")
+
+
+def test_trajectory_values_are_cut_to_80_characters(tmp_path):
+    run = _record(tmp_path, "clean")
+
+    def edit(d):
+        if d["kind"] == kinds.PROMPT_PINNED:
+            d["payload"]["id"] = "x" * 200
+
+    _rewrite_events(run, edit)
+    d = replay_cut_point(run, tmp_path / "cp", _policy(tmp_path, lists=SHIPPED_LISTS)).divergence
+    assert len(d.recorded) == 80 and d.recorded.startswith('prompt.pinned.id="xxx') and d.recorded.endswith("…")
+    assert d.new == 'prompt.pinned.id="v1"'
+
+
+def test_truncated_source_carries_its_warning(tmp_path):
+    """A crashed recording (a torn last line) replays its valid prefix; the report says so, which explains why
+    the replay runs past the recording's end."""
+    run = _record(tmp_path, "clean")
+    path = run / "events.jsonl"
+    data = path.read_bytes()
+    path.write_bytes(data[: data.rstrip(b"\n").rfind(b"\n") + 20])  # the last event torn mid-line
+    r = replay_cut_point(run, tmp_path / "cp", _policy(tmp_path, lists=SHIPPED_LISTS))
+    assert r.warning is not None and r.warning.startswith("source log truncated after ")
+    assert r.divergence is not None and r.divergence.recorded == "end of log"
+    clean = replay_cut_point(_record(tmp_path / "b", "clean"), tmp_path / "cp2", _policy(tmp_path, lists=SHIPPED_LISTS))
+    assert clean.warning is None

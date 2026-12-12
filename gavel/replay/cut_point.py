@@ -18,8 +18,7 @@ from typing import Any, Literal
 from gavel.core import kinds
 from gavel.core.events import Event
 from gavel.intercept.contract import ReplayDivergence
-from gavel.replay.exact import _comparable
-from gavel.replay.source import ReplayRefused, prepare, run_replay
+from gavel.replay.source import ReplayRefused, comparable, prepare, run_replay
 from gavel.tools import local_registry
 from gavel.tools.policy import PolicyBundle
 
@@ -61,6 +60,7 @@ class CutPointReport:
     divergence: Divergence | None
     replay_dir: Path
     served_timeouts: int  # recorded gate timeouts served as replay boundaries (C9)
+    warning: str | None = None  # the source log was truncated (a crashed run): only its valid prefix replayed
 
 
 def _cut(text: str) -> str:
@@ -105,7 +105,7 @@ def call_outcomes(events: Sequence[Event]) -> list[CallOutcome]:
 
 def _cut_comparable(e: Event) -> dict[str, Any]:
     """Exact replay's comparison minus the fields that differ only because the policy changed (C4)."""
-    d = _comparable(e)
+    d = comparable(e)
     payload = d["payload"]
     if e.kind == kinds.RUN_STARTED and isinstance(payload.get("fingerprint"), dict):
         fp = copy.deepcopy(payload["fingerprint"])
@@ -164,16 +164,30 @@ def _proposed_args(key: tuple[str | None, str] | None, *streams: Sequence[Event]
 
 
 def _field_text(a: Event | None, b: Event | None) -> tuple[str, str]:
-    """`<kind>` when the kinds differ, else `<kind>.<first differing field>` (payload keys one level down)."""
+    """`<kind>` when the kinds differ, else `<kind>.<first differing field>=<value>` on each side (payload keys
+    one level down; the value as compact JSON, `(absent)` for a missing key), cut to 80 characters."""
     if a is None or b is None or a.kind != b.kind:
         return _cut(a.kind if a is not None else "end of log"), _cut(b.kind if b is not None else "end of log")
     da, db = _cut_comparable(a), _cut_comparable(b)
     field = next((f for f in da if da[f] != db.get(f)), "")
+    va, vb = da.get(field, _ABSENT), db.get(field, _ABSENT)
     if field == "payload":
         pa, pb = da["payload"], db["payload"]
-        field = next((k for k in [*pa, *(k for k in pb if k not in pa)] if pa.get(k, ...) != pb.get(k, ...)), field)
-    text = _cut(f"{a.kind}.{field}")
-    return text, text
+        key = next((k for k in [*pa, *(k for k in pb if k not in pa)] if pa.get(k, _ABSENT) != pb.get(k, _ABSENT)),
+                   None)
+        if key is not None:
+            field, va, vb = f"payload.{key}", pa.get(key, _ABSENT), pb.get(key, _ABSENT)
+    name = field.removeprefix("payload.")
+    return _cut(f"{a.kind}.{name}={_compact(va)}"), _cut(f"{b.kind}.{name}={_compact(vb)}")
+
+
+_ABSENT = object()
+
+
+def _compact(v: Any) -> str:
+    if v is _ABSENT:
+        return "(absent)"
+    return json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def _tool_of(e: Event | None) -> str | None:
@@ -241,4 +255,4 @@ def replay_cut_point(run_dir: Path, out_dir: Path, policy: PolicyBundle, *, run_
     d, key = _find(src.recorded, replayed.events, replayed.divergence)
     served_timeouts = 0  # recorded gate timeouts become boundaries in Task 7 (C9)
     return CutPointReport(src.recorded[0].run_id, _calls_before(src.recorded, d, key), d, Path(out_dir),
-                          served_timeouts)
+                          served_timeouts, src.warning)

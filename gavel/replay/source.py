@@ -31,7 +31,7 @@ from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
 from gavel.tools.registry import ToolRegistry
 from gavel.tools.servers import IMPLS, ServerSpec
 
-__all__ = ["ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "prepare", "run_replay"]
+__all__ = ["ENVELOPE_IGNORED", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable", "prepare", "run_replay"]
 
 
 class ReplayRefused(Exception):
@@ -92,6 +92,31 @@ class Source:
 class Replayed:
     events: list[Event]
     divergence: ReplayDivergence | None  # the first boundary the recording could not serve, in exact replay's order
+
+
+ENVELOPE_IGNORED = {"ts", "run_id", "hash", "prev_hash", "mode"}
+
+
+def comparable(e: Event) -> dict[str, Any]:
+    """An event as exact replay compares it: no timestamps, ids, hashes, clock readings or tracebacks."""
+    d = {k: v for k, v in e.to_dict().items() if k not in ENVELOPE_IGNORED}
+    payload = dict(d["payload"])
+    if e.kind == kinds.RUN_STARTED and isinstance(payload.get("fingerprint"), dict):
+        # Config only: where the run happened (environment) is noted, never compared.
+        payload["fingerprint"] = {
+            k: v for k, v in payload["fingerprint"].items() if k not in ("environment", "fingerprint_hash")
+        }
+    if e.kind == kinds.BUDGET_TICK:
+        payload.pop("elapsed_ms", None)
+    if e.kind in (kinds.DECISION_MADE, kinds.APPROVAL_RESOLVED):
+        payload.pop("latency_ms", None)
+    if e.kind == kinds.APPROVAL_RESOLVED and isinstance(payload.get("token"), dict):
+        # expires_at reads the clock; run_id is the replay log's own id (the envelope run_id is ignored too).
+        payload["token"] = {k: v for k, v in payload["token"].items() if k not in ("expires_at", "run_id")}
+    d["payload"] = payload
+    if "traceback" in d["blobs"]:  # names source lines and paths: logged, never compared
+        d["blobs"] = {k: v for k, v in d["blobs"].items() if k != "traceback"}
+    return d
 
 
 def _source(run_dir: Path) -> tuple[list[Event], str | None]:

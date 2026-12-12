@@ -12,7 +12,14 @@ from gavel.change.replay import ReplayChangeExecutor
 from gavel.core import kinds
 from gavel.core.events import Event
 from gavel.intercept.contract import Interceptor, ReplayDivergence
-from gavel.replay.source import ReplayApprovalPort, ReplayRefused, first_event, prepare, run_replay
+from gavel.replay.source import (
+    ReplayApprovalPort,
+    ReplayRefused,
+    comparable,
+    first_event,
+    prepare,
+    run_replay,
+)
 from gavel.tools import local_registry
 
 __all__ = [
@@ -34,33 +41,9 @@ class FidelityReport:
     notes: tuple[str, ...] = ()  # environment differences between the recording and this replay
 
 
-_ENVELOPE_IGNORED = {"ts", "run_id", "hash", "prev_hash", "mode"}
-
-
-def _comparable(e: Event) -> dict[str, Any]:
-    d = {k: v for k, v in e.to_dict().items() if k not in _ENVELOPE_IGNORED}
-    payload = dict(d["payload"])
-    if e.kind == kinds.RUN_STARTED and isinstance(payload.get("fingerprint"), dict):
-        # Config only: where the run happened (environment) is noted, never compared.
-        payload["fingerprint"] = {
-            k: v for k, v in payload["fingerprint"].items() if k not in ("environment", "fingerprint_hash")
-        }
-    if e.kind == kinds.BUDGET_TICK:
-        payload.pop("elapsed_ms", None)
-    if e.kind in (kinds.DECISION_MADE, kinds.APPROVAL_RESOLVED):
-        payload.pop("latency_ms", None)
-    if e.kind == kinds.APPROVAL_RESOLVED and isinstance(payload.get("token"), dict):
-        # expires_at reads the clock; run_id is the replay log's own id (the envelope run_id is ignored too).
-        payload["token"] = {k: v for k, v in payload["token"].items() if k not in ("expires_at", "run_id")}
-    d["payload"] = payload
-    if "traceback" in d["blobs"]:  # names source lines and paths: logged, never compared
-        d["blobs"] = {k: v for k, v in d["blobs"].items() if k != "traceback"}
-    return d
-
-
 def compare_events(recorded: Sequence[Event], replayed: Sequence[Event]) -> FidelityReport:
     for a, b in zip(recorded, replayed, strict=False):
-        da, db = _comparable(a), _comparable(b)
+        da, db = comparable(a), comparable(b)
         for field in da:
             if da[field] != db[field]:
                 diff = {"seq": a.seq, "field": field, "recorded": da[field], "replayed": db[field]}
