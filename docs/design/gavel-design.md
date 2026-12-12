@@ -1478,10 +1478,11 @@ gavel/
     manifest.py          # schema + loader + validator for manifests
     manifests/windows_admin_mcp/*.yaml
     lint.py              # description linter, overlays
-  windows/
-    ps.py                # PowerShell runner (6.4)
+  windows/               # standalone like bench/ (imports no core, intercept or mcp); M4a
+    ps.py                # PowerShell runner (6.4); imported only inside windows/ (tools/servers.py: scripts_sha256)
+    host.py              # is_elevated() via shell32 (ctypes only, no PowerShell); importable anywhere
     probes.py            # probe functions (5.3)
-    scripts/*.ps1        # fixed probe and harness-action scripts, hashed
+    scripts/*.ps1        # fixed probe and harness-action scripts, hashed (scripts_sha256)
     broker/              # elevated broker (M8)
   verify/
     effects.py  contract.py  collateral.py  normalise.py
@@ -1505,6 +1506,8 @@ gavel/
                          # bench | models qualify
 tests/
   unit/  pipeline/  nobypass/  winsim/  replay/  windows_vm/   (windows_vm marked, skipped by default)
+  windows_host/          # real PowerShell and WAM on this machine, read-only, never elevated (M4a);
+                         # marked windows_host, deselected by default; test-only scripts in windows_host/scripts/
 docs/design/
 ```
 
