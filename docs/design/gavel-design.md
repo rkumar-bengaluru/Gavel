@@ -741,7 +741,7 @@ on_outcome:
 | `config_get` | hidden; harness-only | Called at `agent_startup` to assert `requireConfirmation: true` and an absolute audit path |
 | `pending_actions` | hidden; harness-only | Used by `Dispatch` to cross-check the WAM token |
 | `audit_query` | hidden | WAM's log is incomplete (6 writers unaudited; silent stop at 50 MB). Gavel's log is authoritative |
-| `scheduler_create` | **hidden until fixed** (open question 15.6) | input-validation defect (details withheld pending private report to the maintainer); ungated and unaudited; can create persistence with `-RunLevel Highest` |
+| `scheduler_create` | **hidden** (open question 15.6) | The audited build had an input-validation defect (details withheld pending private report to the maintainer) and was ungated and unaudited. The pinned fork (M4a, 13afa1b) contains the fix and now asks for confirmation and audits the call, but 15.6 also requires Gavel's argument validator (`PolicyGate`, M4b), and the tool can create persistence with `-RunLevel Highest`. So it stays hidden |
 | `services_bulk`, `scheduler_bulk` | hidden in v1 (open question 15.5) | `Start` always fails; `Stop`/`Restart` always force; no blocklist; patterns match across `\Microsoft\Windows\`; the preview is not re-resolved at confirm time |
 | `network_ping`, `network_check_port`, `network_dns` | **hidden until M8** (owner, 2026-12-12; M4a Task 8) | Each sends traffic to a host the model chooses, and a DNS name can carry data out. Gavel's egress rule and taint gate arrive in M8. `network_connections` (local only) stays visible |
 
@@ -755,7 +755,7 @@ The remaining read-only tools are visible with `risk: read` (their manifests are
 | `services_bulk` `Start` always fails (invalid `-Force`) | Bulk tools hidden; if enabled, `action: Start` is denied | `pre_tool_call` |
 | `AutomaticDelayedStart` fails under PS 5.1 | `services_set_startup` policy excludes it; delayed-auto later as a harness action (`sc.exe config X start= delayed-auto`) | `pre_tool_call` |
 | No `execFile` timeout | Every MCP call gets a deadline (manifest `settle.deadline_s` plus margin). On expiry: outcome `unknown`, ledger entry, reconcile by probe; WAM restarted if unresponsive | `wrap_tool` |
-| Enum integers in JSON | The verifier never trusts the echo; probes call `.ToString()`; a normaliser maps ints to names for display (ServiceControllerStatus 1–7, ScheduledTask State 0–4; values recalled from docs in the audit, confirm before hard-coding) | `post_tool_call` |
+| Enum integers in JSON | The verifier never trusts the echo; probes call `.ToString()`; a normaliser maps ints to names for display (ServiceControllerStatus 1–7, ScheduledTask State 0–4; values recalled from docs in the audit, confirm before hard-coding). Open (M4a Task 8): `processes_get` returns `PriorityClass` as a raw `ProcessPriorityClass` int, and no display table names it yet | `post_tool_call` |
 | Object / one-element array / null output split | Result normaliser always yields a list | `post_tool_call` |
 | No encoding handling | Probes force UTF-8; WAM text output goes through a mojibake detector that flags (not fixes) suspicious sequences | `post_tool_call` |
 | Audit gaps (6 ungated writers unaudited; silent stop at 50 MB) | Gavel's log is authoritative; WAM `audit.path` set absolute; WAM audit tail optionally mirrored into Gavel's log as `server:` events | `agent_shutdown` |

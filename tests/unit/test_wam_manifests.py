@@ -64,7 +64,7 @@ def test_visible_read_set_is_21():
 def test_hidden_tools_per_spec_5_7():
     ms = _manifests()
     reasons = {
-        "scheduler_create": "# hidden until fixed (5.7, open question 15.6): input-validation defect",
+        "scheduler_create": "# hidden (5.7, open question 15.6): needs Gavel's argument validator (PolicyGate, M4b)",
         "services_bulk": "# hidden in v1 (5.7, open question 15.5): Start always fails; Stop/Restart always force",
         "scheduler_bulk": "# hidden in v1 (5.7, open question 15.5): patterns match across \\Microsoft\\Windows\\",
         "network_ping": "# hidden until M8 (5.7, Owner answer 2): sends traffic to a host the model chooses",
@@ -74,6 +74,8 @@ def test_hidden_tools_per_spec_5_7():
     for tool, reason in reasons.items():
         risk = "read" if tool in NETWORK_EGRESS else "destructive"
         assert (ms[tool].model_visible, ms[tool].risk) == (False, risk), tool
+        # WAM asks for confirmation on the three destructive tools (fork diagnostics/index.ts, scheduler/index.ts).
+        assert ms[tool].native_gate == ("none" if tool in NETWORK_EGRESS else "confirm_id"), tool
         assert re.search(rf"^model_visible: false\s+{re.escape(reason)}$", _raw(tool), re.MULTILINE), tool
 
 
@@ -88,7 +90,8 @@ def test_display_keys_as_wam_spells_them():
         "scheduler_get": Display(enums={"State": "task_state"}),
         "system_changes": Display(enums={"State": "task_state"}),  # newScheduledTasks[].State
         **{t: Display(as_list=True) for t in ("processes_list", "processes_ports", "events_query", "events_logs_list",
-                                              "events_sources_list", "network_connections", "scheduler_history")},
+                                              "events_sources_list", "events_summary", "network_connections",
+                                              "scheduler_history")},
     }
     assert {t: m.display for t, m in ms.items() if m.display is not None} == expected
     # A TCP State is not a task state: the views never name it as one.

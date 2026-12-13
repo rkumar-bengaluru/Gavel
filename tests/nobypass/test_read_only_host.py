@@ -523,3 +523,16 @@ async def test_streams_refuses_mislabelled_winsim(tmp_path, make):
 def test_dispatch_under_600_lines():
     path = Path(__file__).resolve().parents[2] / "gavel" / "mcp" / "dispatch.py"
     assert len(path.read_text(encoding="utf-8").splitlines()) <= 600
+
+
+async def test_network_egress_tools_refused(tmp_path):
+    """Task 8 (Owner answer 2): network_ping, network_check_port and network_dns stay in C2's WAM_READ_TOOLS, so
+    only model_visible hides them. A model call to each is refused with a decision.made deny and never sent."""
+    calls = [("network_ping", {"host": "127.0.0.1"}), ("network_check_port", {"host": "127.0.0.1", "port": 80}),
+             ("network_dns", {"name": "localhost"})]
+    sent, log, reqs = await _batch(calls, tmp_path / "run")
+    assert not {name for _, name, _ in sent} & {n for n, _ in calls}
+    denied = {e.payload["call_id"]: e.payload for e in log.events if e.kind == kinds.DECISION_MADE
+              and e.payload.get("call_id") in {r.id for r in reqs}}
+    assert {(i, d["interceptor"], d["effective"], d["reason"], d["tool"]) for i, d in denied.items()} == {
+        (r.id, "pipeline_floor@1", "Deny", "read_only_host", r.name) for r in reqs}
