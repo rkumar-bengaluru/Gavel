@@ -21,7 +21,8 @@ WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "sc
 PROBES_SERVER_NAME = "gavel-probes"
 READ_ONLY_IMPLS = frozenset({"wam", "probes"})  # a real machine behind them: read-only host mode (M4a C1)
 WINSIM_MODULE = "gavel.bench.winsim"
-# The gavel-probes server's whole env (M4a C4): never PATH, PSModulePath, NODE_OPTIONS or POWERSHELL_EXE.
+# The gavel-probes server's spec env (M4a C4): never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. The MCP
+# SDK's stdio_client merges these over get_default_environment() (PATH, APPDATA, USERPROFILE, ... on win32).
 PROBES_ENV_KEYS = ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
 Shell = Literal["powershell", "pwsh"]
 
@@ -118,6 +119,7 @@ def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> Se
         if not path:
             raise ValueError("pwsh not found: pass pwsh_path or put pwsh on PATH")
         argv += ("--pwsh-path", path)
+    # A key absent from the parent is omitted, not invented: PowerShell then fails to start (fail closed).
     env = (("PYTHONUTF8", "1"), *((k, os.environ[k]) for k in PROBES_ENV_KEYS if k in os.environ))
     return ServerSpec(
         name=PROBES_SERVER_NAME,

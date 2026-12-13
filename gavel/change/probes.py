@@ -118,7 +118,8 @@ class McpProbes:
         return value
 
     async def probe(self, name: str, args: dict) -> Any:
-        """One of the seven non-service probes (GENERIC_PROBES), its JSON value as the server returned it."""
+        """One of the seven non-service probes (GENERIC_PROBES), its JSON value as the server returned it.
+        Not shape-checked here: gavel-probes checks each value against its ProbeSpec shape first."""
         if name not in GENERIC_PROBES:
             raise ValueError(f"not a generic probe: {name!r}")
         value, _ = await self._text(name, json.dumps(args, sort_keys=True, ensure_ascii=False), dict(args))

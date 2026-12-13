@@ -15,6 +15,7 @@ from gavel.tools.manifest import (
     load_manifests,
     on_outcome_disagreements,
 )
+from gavel.tools.servers import PROBES_SERVER_NAME
 
 BASE = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "read"}
 
@@ -149,8 +150,8 @@ def test_manifest_typed_safe_change_fields():
     )
     cfg = ms[("windows-admin-mcp", "config_get")]
     assert cfg.harness_read is not None and (cfg.harness_read.at, cfg.harness_read.args) == ("startup", {})
-    wam_reads = [k for k, m in ms.items() if m.harness_read is not None and k[0] == "windows-admin-mcp"]
-    assert [k for k in wam_reads if not k[1].startswith("sim_")] == [("windows-admin-mcp", "config_get")]
+    other_reads = [k for k, m in ms.items() if m.harness_read is not None and k[0] != PROBES_SERVER_NAME]
+    assert [k for k in other_reads if not k[1].startswith("sim_")] == [("windows-admin-mcp", "config_get")]
     dump = ms[("windows-admin-mcp", "sim_state_dump")]
     assert dump.harness_read is not None and (dump.harness_read.at, dump.harness_read.args) == ("shutdown", {})
 

@@ -110,8 +110,10 @@ print(json.dumps(out))
 
 
 def test_cdxml_module_and_pwsh_resolve_under_the_stripped_env(shell):
-    """The server's env is exactly probes_spec's (no PATH, no PSModulePath): the ScheduledTasks CDXML cmdlets
-    still load, and the resolved pwsh still starts (Task 1 review)."""
+    """With env exactly probes_spec's (no PSModulePath, NODE_OPTIONS or POWERSHELL_EXE), the ScheduledTasks
+    CDXML cmdlets still load and the resolved pwsh still starts (Task 1 review). This is stricter than
+    production, where stdio_client also merges get_default_environment() (PATH, APPDATA, ...): the safe
+    direction."""
     env = dict(probes_spec(**shell).env)
     proc = subprocess.run(
         [sys.executable, "-c", _STRIPPED_CHILD, shell["shell"], shell["pwsh_path"] or "", str(SCRIPTS)],

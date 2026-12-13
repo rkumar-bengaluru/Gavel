@@ -3,7 +3,8 @@
 The probe reads need nothing here: they are harness reads, which replay's RecordedTransport serves through the
 real Dispatcher like every other transport call; the recorded servers (`servers`) pick the probe server live
 used (M4a Task 3). What the executor adds is its clock: every reading it took live is logged (`clock_reads` of
-settle.polled and verification.completed, Task 11) and served back in order, and `sleep` returns at once. Its authority and fingerprint are the recorded config.port.executor.
+settle.polled and verification.completed, Task 11) and served back in order, and `sleep` returns at once.
+Its authority and fingerprint are the recorded config.port.executor.
 """
 
 from __future__ import annotations
