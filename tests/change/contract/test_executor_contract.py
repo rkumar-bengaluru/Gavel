@@ -167,15 +167,21 @@ def test_snapshot_covers_manifest_scope(backend):
         assert row["status"] == "Running"
 
 
+def harness_state(r: Run) -> dict[str, str]:
+    """Each service's status in the run's shutdown sim_state_dump."""
+    return {s["name"]: s["status"] for s in state_dump(r.events)["services"]}
+
+
 def test_dispatch_without_token_refused(backend):
     """The approved services_stop reaches executor.dispatch with no token: refused before anything is sent; its
-    ledger entry closes cancelled (pre_dispatch) and Spooler is never stopped. The executor keys the call's intent
-    on the token it is handed, so a missing token cannot ride on the approved ticket: the Dispatcher refuses the
-    entry as another call's (intent_key_mismatch)."""
+    ledger entry closes cancelled (pre_dispatch) and Spooler is never stopped. Which refusal an implementation
+    gives is its own: the in-process one keys the intent on the token it is handed, so the Dispatcher refuses the
+    entry as another call's (intent_key_mismatch); one that forwards the missing token is refused approval_mismatch."""
     r = backend.run(tokenless=True)
     call_id = r.stop_id()
     (deny,) = r.of(kinds.DECISION_MADE, interceptor="dispatch@1", tool=STOP)
-    assert (deny["reason"], deny["effective"], deny["call_id"]) == ("intent_key_mismatch", "Deny", call_id)
+    assert (deny["effective"], deny["call_id"]) == ("Deny", call_id)
+    assert deny["reason"] in {"intent_key_mismatch", "approval_mismatch"}
     assert deny["ticket_approval_id"] is not None  # the human approved it; only the token is missing
     assert r.of(kinds.TOOL_DISPATCHED, tool=STOP) == []
     (opened,) = r.of(kinds.LEDGER_OPENED, call_id=call_id)
@@ -188,14 +194,9 @@ def test_dispatch_without_token_refused(backend):
     assert harness_state(r)["Spooler"] == "Running"
 
 
-def harness_state(r: Run) -> dict[str, str]:
-    """Each service's status in the run's shutdown sim_state_dump."""
-    return {s["name"]: s["status"] for s in state_dump(r.events)["services"]}
-
-
 # fault -> the stop's verification.completed (outcome, certainty) and whether its ledger entry reconciles late.
-# The plan's text pairs lost_ack with unknown; the binding D12 row (and design 6.8 post_commit_pre_ack) is a late
-# verified: the stop commits and only its answer is lost. late_commit is the fault whose outcome is unknown.
+# lost_ack is a late verified (the D12 row, design 6.8 post_commit_pre_ack): the stop commits and only its answer
+# is lost. late_commit is the fault whose outcome is unknown.
 VERIFY = {
     "clean": ("verified", "exact", False),
     "silent_drop": ("mismatch", "exact", False),
