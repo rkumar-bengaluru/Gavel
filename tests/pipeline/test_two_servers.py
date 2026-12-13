@@ -38,8 +38,8 @@ SCHEMA = {"type": "object"}
 
 
 class Stub(Server):
-    """gavel-probes stand-in. `probe_echo` answers "echo"; calling `probe_relist` adds a `services_list` (WinSim's
-    name) to its tool list and announces list_changed. `end()` closes its stream (EOF); `crash()` raises inside
+    """gavel-probes stand-in. `probe_echo` answers "echo"; each call to `probe_relist` adds a `services_list`
+    (WinSim's name) to its tool list, or removes it again, and announces list_changed. `end()` closes its stream (EOF); `crash()` raises inside
     the supervisor's task group."""
 
     def __init__(self) -> None:
@@ -53,8 +53,11 @@ class Stub(Server):
 
         async def on_call_tool(ctx, params):
             self.calls.append(params.name)
-            if params.name == "probe_relist" and "services_list" not in self.tools:
-                self.tools.append("services_list")
+            if params.name == "probe_relist":
+                if "services_list" in self.tools:
+                    self.tools.remove("services_list")
+                else:
+                    self.tools.append("services_list")
                 await ctx.session.send_tool_list_changed()
             return CallToolResult(content=[TextContent(type="text", text="echo")])
 
@@ -121,6 +124,27 @@ async def test_one_server_eof_marks_only_it_exited():
         await asyncio.wait_for(t.close(), NO_HANG_S)
 
 
+async def test_one_server_eof_leaves_the_other_tools_listed(tmp_path):
+    """Through the Pipeline: the probe server's EOF logs no tools.listed for WAM, and WAM's tools stay offered."""
+    stub = Stub()
+    wam, probes = _wam(), _probes(stub)
+    reg = _registry(wam, probes)
+    log = EventLog.create(tmp_path / "run")
+    p = _pipeline(log, reg, [wam, probes])
+    try:
+        await asyncio.wait_for(p.agent_startup(), NO_HANG_S)
+        startup = _listed(log, WAM)
+        stub.end()
+        await _until(lambda: p._mcp.exited(PROBES))
+        (r,) = await p.tool_batch([ToolCallReq(id="c1", name="services_get", args={"name": "Spooler"})], step_id="step-1")
+        assert not r.is_error
+        assert _listed(log, WAM) == startup and len(startup) == 1  # untouched by the other server's EOF
+        assert reg.resolve("services_get") is not None and "services_get" in reg.visible()
+    finally:
+        await asyncio.wait_for(p.aclose(), NO_HANG_S)
+        log.close()
+
+
 async def test_supervisor_crash_marks_all_exited():
     stub = Stub()
     t = McpTransport()
@@ -165,7 +189,9 @@ def _listed(log: EventLog, server: str):
     return [e for e in log.events if e.kind == kinds.TOOLS_LISTED and e.payload["server"] == server]
 
 
-async def _clash_run(run_dir: Path):
+async def _clash_run(run_dir: Path, *, unclash: bool = False):
+    """step-1 makes the stub offer services_list (a clash, applied at step-2); with unclash, step-3 removes it
+    again (applied at step-4)."""
     wam_calls: list[str] = []
     stub = Stub()
     wam, probes = _wam(wam_calls), _probes(stub)
@@ -178,6 +204,10 @@ async def _clash_run(run_dir: Path):
         (r1,) = await p.tool_batch([ToolCallReq(id="c1", name="probe_relist", args={})], step_id="step-1")
         assert r1.text == "echo" and not r1.is_error
         (r2,) = await p.tool_batch([ToolCallReq(id="c2", name="services_list", args={})], step_id="step-2")
+        if unclash:
+            (r3,) = await p.tool_batch([ToolCallReq(id="c3", name="probe_relist", args={})], step_id="step-3")
+            assert r3.text == "echo" and not r3.is_error
+            await p.tool_batch([], step_id="step-4")
     finally:
         await asyncio.wait_for(p.aclose(), NO_HANG_S)
         log.close()
@@ -201,19 +231,38 @@ async def test_relist_clash_rewrites_other_servers_tools_listed(tmp_path):
     assert "services_list" not in wam_calls and stub.calls == ["probe_relist"]
 
 
-async def test_relist_clash_rewrite_replays_equal(tmp_path):
-    """Replay applies the recorded tools.listed of the step (the rewrite among them) and invents none."""
-    rec, _, _, _, _, (wam, probes) = await _clash_run(tmp_path / "rec")
+async def _replays_equal(tmp_path: Path, rec: EventLog, wam: ServerSpec, probes: ServerSpec, steps: list[str]) -> None:
+    """Replay applies the recorded tools.listed of each step (the rewrites among them) and invents none."""
     reg = _registry(wam, probes)
     for change in [e for e in rec.events if e.kind == kinds.TOOLS_LISTED and e.step_id is None]:
         defs = [ToolDefinition(**d) for d in rec.blobs.get_json(change.blobs["definitions"])]
         reg.set_definitions(change.payload["server"], defs, impl=change.payload["impl"])
     log = EventLog.create(tmp_path / "replay")
     p = _pipeline(log, reg, [wam, probes], "replay", recorded=rec.events, recorded_blobs=rec.blobs)
-    await p.tool_batch([], step_id="step-2")
-    want = [e for e in rec.events if e.kind == kinds.TOOLS_LISTED and e.step_id == "step-2"]
-    assert len(want) == 2
+    for step in steps:
+        await p.tool_batch([], step_id=step)
+    want = [e for e in rec.events if e.kind == kinds.TOOLS_LISTED and e.step_id is not None]
     assert [(e.kind, e.step_id, e.payload, e.blobs) for e in log.events] == [
         (e.kind, e.step_id, e.payload, e.blobs) for e in want
     ]
     log.close()
+
+
+async def test_relist_clash_rewrite_replays_equal(tmp_path):
+    rec, _, _, _, _, (wam, probes) = await _clash_run(tmp_path / "rec")
+    assert len([e for e in rec.events if e.kind == kinds.TOOLS_LISTED and e.step_id == "step-2"]) == 2
+    await _replays_equal(tmp_path, rec, wam, probes, ["step-1", "step-2"])
+
+
+async def test_relist_clash_removed_rewrites_both(tmp_path):
+    """A later re-list that drops the clashing name re-logs the other server too: both last tools.listed name no
+    clash, and the run replays equal."""
+    rec, reg, _, stub, _, (wam, probes) = await _clash_run(tmp_path / "rec", unclash=True)
+    probes_listed, wam_listed = _listed(rec, PROBES), _listed(rec, WAM)
+    assert [e.step_id for e in probes_listed] == [None, "step-2", "step-4"]
+    assert [e.step_id for e in wam_listed] == [None, "step-2", "step-4"]
+    assert probes_listed[-1].payload["clashes"] == [] and wam_listed[-1].payload["clashes"] == []
+    assert wam_listed[-1].seq == probes_listed[-1].seq + 1
+    assert reg.resolve("services_list") == ((WAM, "services_list"), reg.manifests[(WAM, "services_list")])
+    assert stub.calls == ["probe_relist", "probe_relist"]
+    await _replays_equal(tmp_path, rec, wam, probes, ["step-1", "step-2", "step-3", "step-4"])
