@@ -35,6 +35,19 @@ def test_list_stays_a_list_and_object_is_left_without_as_list():
     assert json.loads(apply_view(ResultView({}, True), '[{"a":1}]')) == [{"a": 1}]
     assert json.loads(apply_view(ResultView({}, False), '{"a":1}')) == {"a": 1}
     assert apply_view(ResultView({}, False), "null") == "null"
+    assert apply_view(ResultView({}, True), "[]") == "[]"
+
+
+def test_as_list_leaves_scalars():
+    v = ResultView({}, as_list=True)
+    assert apply_view(v, '"just text"') == '"just text"'
+    assert apply_view(v, "42") == "42"
+    assert apply_view(v, "1.5") == "1.5"
+
+
+def test_enum_key_with_null_or_float_left():
+    v = ResultView({"Status": STATUS}, as_list=False)
+    assert json.loads(apply_view(v, '{"Status":null,"X":{"Status":4.0}}')) == {"Status": None, "X": {"Status": 4.0}}
 
 
 def test_non_json_text_unchanged():
@@ -84,7 +97,7 @@ def test_mojibake_detector():
                              "may be garbled.]")
 
 
-def _log(tmp_path, text, name="services_list", is_error=False, purpose=None):
+def _log(tmp_path, text, name="services_list", is_error=False, purpose=None, origin=None):
     log = EventLog.create(tmp_path)
     log.append("input.received", {"text": "t"}, actor="harness", on_behalf_of="user")
     blob = log.blobs.put_json({"provider_blocks": None})
@@ -96,6 +109,8 @@ def _log(tmp_path, text, name="services_list", is_error=False, purpose=None):
     payload = {"call_id": "c1", "name": name, "text": text, "is_error": is_error}
     if purpose:
         payload["purpose"] = purpose
+    if origin:
+        payload["origin"] = origin
     log.append("tool.result", payload, actor="server:s", on_behalf_of="user")
     return log
 
@@ -126,6 +141,22 @@ def test_render_leaves_error_results_unviewed(tmp_path):
     views = {"services_list": ResultView({"Status": STATUS}, as_list=True)}
     log = _log(tmp_path, '{"error":"x","Status":4}', is_error=True)
     assert _tool_texts(log, views) == ['{"error":"x","Status":4}']
+
+
+def test_render_leaves_substituted_results_unviewed_but_flags_mojibake(tmp_path):
+    views = {"services_list": ResultView({"Status": STATUS}, as_list=True)}
+    log = _log(tmp_path / "a", '{"Status":4}', origin="substituted")
+    assert _tool_texts(log, views) == ['{"Status":4}']
+    log = _log(tmp_path / "b", '{"Status":4}', origin="dispatched")
+    assert json.loads(_tool_texts(log, views)[0]) == [{"Status": "Running"}]
+    log = _log(tmp_path / "c", "SpÃ¶oler", origin="substituted")
+    assert _tool_texts(log, views) == ["SpÃ¶oler\n" + MOJIBAKE_LINE]
+
+
+def test_render_views_default_is_none(tmp_path):
+    log = _log(tmp_path, '{"Status":4}')
+    assert [m.text for m in render(log.events, PROFILE, [], log.blobs).request.messages if m.role == "tool"] == [
+        '{"Status":4}']
 
 
 def test_views_for_reads_manifest_display():

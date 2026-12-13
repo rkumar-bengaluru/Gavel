@@ -41,7 +41,7 @@ def render(
     tools: Sequence[ToolSpec],
     blobs: BlobStore,
     *,
-    views: Mapping[str, ResultView] = {},  # read only: tool name -> its view (gavel/tools/display.py)
+    views: Mapping[str, ResultView] | None = None,  # tool name -> its view (gavel/tools/display.py)
 ) -> RenderedRequest:
     first = next((e for e in events if e.kind == "input.received"), None)
     if first is None:
@@ -73,7 +73,7 @@ def render(
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             messages.append(
-                Message(role="tool", text=_shown(p, views), tool_call_id=p["call_id"], is_error=p["is_error"])
+                Message(role="tool", text=_shown(p, views or {}), tool_call_id=p["call_id"], is_error=p["is_error"])
             )
             if last_tool.get(e.step_id) == e.seq:
                 messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
@@ -94,7 +94,8 @@ def render(
 
 
 def _shown(p: dict, views: Mapping[str, ResultView]) -> str:
-    """A model-call result as the model sees it: an error as it came, a result through its tool's view; then the
-    mojibake line if it looks mis-decoded."""
-    text = p["text"] if p["is_error"] else apply_view(views.get(p.get("name", "")), p["text"])
+    """A model-call result as the model sees it: an error or a substituted result (a wrap's text, not the server's)
+    as it came, a server result through its tool's view; then the mojibake line if it looks mis-decoded."""
+    raw = p["is_error"] or p.get("origin") == "substituted"
+    text = p["text"] if raw else apply_view(views.get(p.get("name", "")), p["text"])
     return f"{text}\n{MOJIBAKE_LINE}" if looks_mojibake(text) else text

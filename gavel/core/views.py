@@ -31,15 +31,18 @@ def looks_mojibake(text: str) -> bool:
 
 def apply_view(view: ResultView | None, text: str) -> str:
     """The viewed text: `text` unchanged when there is no view or it is not JSON; else the JSON with enum ints named
-    at any depth (an unknown int is left as it is), an object or null made a list under as_list, laid out as WAM
+    at any depth (an unknown int is left as it is), an object made [object] and null made [] under as_list (a
+    string or number is left as it is), laid out as WAM
     lays it out (indent 2, non-ASCII kept) so line-based reads still work. Anything that cannot be re-encoded as
     UTF-8 or is nested too deeply to walk is shown raw."""
     if view is None:
         return text
     try:
         obj = _name_enums(json.loads(text), view.enums)
-        if view.as_list and not isinstance(obj, list):
-            obj = [] if obj is None else [obj]
+        if view.as_list and obj is None:
+            obj = []
+        elif view.as_list and isinstance(obj, dict):
+            obj = [obj]
         out = json.dumps(obj, ensure_ascii=False, indent=2)
         out.encode("utf-8")
     except (ValueError, RecursionError):  # JSONDecodeError and UnicodeEncodeError are ValueErrors
