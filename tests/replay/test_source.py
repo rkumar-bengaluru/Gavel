@@ -9,15 +9,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response, rechain
 from scenario.harness import fake_model, human, run_scenario
 
 from gavel.change.executor import InProcessChangeExecutor
 from gavel.change.replay import ReplayChangeExecutor
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.canon import canonical, sha256_hex
-from gavel.core.events import GENESIS, EventLog, read_events
+from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
 from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.bundle import required_interceptors
@@ -43,17 +42,7 @@ def _policy(tmp_path: Path):
     return load_policy_bundle(root)
 
 
-def _rechain(run_dir: Path, edit) -> None:
-    """Edit the recorded event dicts (edit returns the new list) and re-hash the chain."""
-    path = run_dir / "events.jsonl"
-    dicts = [json.loads(line) for line in path.read_bytes().split(b"\n") if line]
-    prev, out = GENESIS, []
-    for d in edit(dicts):
-        d["prev_hash"] = prev
-        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
-        prev = d["hash"]
-        out.append(canonical(d))
-    path.write_bytes(b"\n".join(out) + b"\n")
+_rechain = rechain  # edit the recorded event dicts (edit returns the new list), re-hash the chain
 
 
 class _Gate:
@@ -401,7 +390,7 @@ def test_portless_run_without_escalation_replays_portless(tmp_path):
     assert not any(e.kind == kinds.DECISION_MADE and e.payload["interceptor"] == "no_approval_port@1" for e in events)
     assert replay_exact(run_dir, tmp_path / "out").equal
     _policy(tmp_path)  # the policy root, with the shipped lists
-    raw =yaml.safe_load((MANIFEST_ROOT / "windows_admin_mcp" / "services_list.yaml").read_text(encoding="utf-8"))
+    raw = yaml.safe_load((MANIFEST_ROOT / "windows_admin_mcp" / "services_list.yaml").read_text(encoding="utf-8"))
     path = tmp_path / "policy" / "manifests" / "windows_admin_mcp" / "services_list.yaml"
     path.parent.mkdir(parents=True)
     path.write_text(yaml.safe_dump(raw | {"risk": "destructive"}), encoding="utf-8")

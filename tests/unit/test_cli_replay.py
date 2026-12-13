@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from conftest import edit_fingerprint
 from scenario.harness import fake_model, human, run_scenario
 
 from gavel.cli.main import main
@@ -201,25 +202,8 @@ def test_nothing_replayed_is_refused(fake, tmp_path, capsys):
 
 
 def _rechain_run_started(run: Path, edit) -> None:
-    """Edit run.started's fingerprint config and re-hash the chain (so the log is not refused as broken)."""
-    import json
-
-    from gavel.core.canon import canonical, sha256_hex
-    from gavel.core.events import GENESIS
-
-    path = run / "events.jsonl"
-    prev, out = GENESIS, []
-    for line in path.read_bytes().split(b"\n"):
-        if not line:
-            continue
-        d = json.loads(line)
-        if d["kind"] == "run.started":
-            edit(d["payload"]["fingerprint"]["config"])
-        d["prev_hash"] = prev
-        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
-        prev = d["hash"]
-        out.append(canonical(d))
-    path.write_bytes(b"\n".join(out) + b"\n")
+    """Edit run.started's fingerprint config and re-chain the log."""
+    edit_fingerprint(run, lambda fp: edit(fp["config"]))
 
 
 def test_exact_replay_refusal_exits_2(tmp_path, capsys):
@@ -257,3 +241,16 @@ def test_exact_replay_crash_exits_2_without_traceback(tmp_path, capsys, monkeypa
     monkeypatch.setattr("gavel.replay.exact.replay_exact", boom)
     assert main(["replay", "--exact", str(tmp_path / "RUN1")]) == 2
     assert capsys.readouterr().out == r"refused: OSError: disk\x1b gone" + "\n"
+
+
+@pytest.mark.parametrize("executor", [
+    None, "inprocess", {}, {"id": 7, "authority": "gavel"}, {"id": "inprocess"},
+    {"id": "inprocess", "authority": "root"},
+])
+def test_exact_replay_malformed_executor_row_exits_2(tmp_path, capsys, executor):
+    """Fix round 1: a malformed config.port.executor is refused by prepare (2), never a divergence (1)."""
+    run = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    _rechain_run_started(run, lambda config: config["port"].update(executor=executor))
+    assert main(["replay", "--exact", str(run)]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("refused: malformed run: config.port.executor ") and out.count("\n") == 1

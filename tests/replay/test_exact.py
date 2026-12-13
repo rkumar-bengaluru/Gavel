@@ -4,7 +4,7 @@ import asyncio
 import dataclasses
 
 import pytest
-from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from conftest import FakeAdapter, ScriptedApprovalPort, edit_fingerprint, make_response
 
 from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
@@ -248,28 +248,7 @@ def test_cli_replay_dir_name_is_replay_run_id(tmp_path, capsys):
 # --- T3: replay compares config, notes environment ----------------------------------------------
 
 
-def _edit_run_started(run_dir, fn):
-    """Edit the recorded run.started payload and re-chain the whole log (pre-flight C2)."""
-    import json
-
-    from gavel.core.canon import canonical, sha256_hex
-    from gavel.core.events import GENESIS
-
-    path = run_dir / "events.jsonl"
-    prev = GENESIS
-    out = []
-    for i, line in enumerate(path.read_bytes().split(b"\n")):
-        if not line:
-            continue
-        d = json.loads(line)
-        if i == 0:
-            assert d["kind"] == "run.started"
-            fn(d["payload"]["fingerprint"])
-        d["prev_hash"] = prev
-        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
-        prev = d["hash"]
-        out.append(canonical(d))
-    path.write_bytes(b"\n".join(out) + b"\n")
+_edit_run_started = edit_fingerprint  # edit run.started's fingerprint, re-chain the log (pre-flight C2)
 
 
 def test_replay_ignores_environment_but_notes_it(tmp_path, capsys):
@@ -729,11 +708,16 @@ def test_replay_refuses_recording_without_executor(tmp_path):
         replay_exact(run_dir, tmp_path / "out")
 
 
-def test_replay_malformed_executor_stays_a_divergence(tmp_path):
+def test_replay_malformed_executor_refused(tmp_path):
+    """M4a Task 12 fix round 1: prepare refuses a malformed executor row before anything runs (it was a
+    ReplayDivergence raised while building the executor, so exact replay exited 1, not 2)."""
+    from gavel.replay.exact import ReplayRefused
+
     run_dir = record(tmp_path / "RUN1")
     _edit_run_started(run_dir, lambda fp: fp["config"]["port"].__setitem__("executor", {"id": 3}))
-    with pytest.raises(ReplayDivergence, match=r"config\.port\.executor"):
+    with pytest.raises(ReplayRefused, match=r"^malformed run: config\.port\.executor "):
         replay_exact(run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
 
 
 # --- M3c Task 8: post-execution decision hook, no-port replay, no harness-origin fallback --------------------

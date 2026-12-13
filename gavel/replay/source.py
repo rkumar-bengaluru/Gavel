@@ -238,6 +238,10 @@ def prepare(run_dir: Path) -> Source:
     port = config.get("port")
     if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
         raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
+    executor = port["executor"]  # what ReplayChangeExecutor reads (_recorded_executor), checked before anything runs
+    if not isinstance(executor, dict) or not isinstance(executor.get("id"), str) \
+            or executor.get("authority") not in ("gavel", "broker"):
+        raise ReplayRefused("malformed run: config.port.executor needs a string id and authority gavel or broker")
     artifacts = port.get("artifacts")  # written by every M4a recording (C10); a pre-M4a one is refused above (C9)
     if not isinstance(artifacts, bool):
         raise ReplayRefused("malformed run: config.port.artifacts is not a boolean")

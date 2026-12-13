@@ -24,6 +24,34 @@ def wait_until(pred, timeout: float, interval: float = 0.05) -> None:
     raise TimeoutError("condition not met in time")
 
 
+def rechain(run_dir, edit) -> None:
+    """Edit a recorded log's event dicts (edit takes the list and returns the new one) and re-hash the chain, so
+    the edited log is not refused as broken."""
+    from gavel.core.canon import canonical
+    from gavel.core.events import GENESIS
+
+    path = run_dir / "events.jsonl"
+    dicts = [json.loads(line) for line in path.read_bytes().split(b"\n") if line]
+    prev, out = GENESIS, []
+    for d in edit(dicts):
+        d["prev_hash"] = prev
+        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
+        prev = d["hash"]
+        out.append(canonical(d))
+    path.write_bytes(b"\n".join(out) + b"\n")
+
+
+def edit_fingerprint(run_dir, fn) -> None:
+    """Apply fn to run.started's fingerprint (the first event) and re-chain the log."""
+
+    def edit(dicts):
+        assert dicts[0]["kind"] == "run.started"
+        fn(dicts[0]["payload"]["fingerprint"])
+        return dicts
+
+    rechain(run_dir, edit)
+
+
 def manifest_field_reads(tree) -> set[int]:
     """ids of the `.harness_read` Attribute nodes that read the manifest field (owner decision 2), not the
     Dispatcher's method of the same name: `x.harness_read.at`, `x.harness_read.args`, and
