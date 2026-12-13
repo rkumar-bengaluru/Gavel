@@ -98,6 +98,11 @@ M3c marks: **[M3c Tn]** means task n of `docs/superpowers/plans/2026-12-12-gavel
 
 - **Worked-example preview templates (M4a Task 9).** The `preview.render` text of `processes_kill` and `scheduler_delete` is the design 5.5/5.6 text verbatim. It is outside the D17 grammar (`{xml.Actions}`, `{for p in procs: ...}`), so it fails closed today. Rewrite it in plain D17 `{field}` form when these tools are enforced. **[M4b]**
 - **`@lists/critical_processes` (M4a Task 9).** `processes_kill` names it in `args_rules.deny_resolved_names`, but `gavel/policies/lists.yaml` has no such list yet. Add the list, and make `validate_policy_refs` also check `args_rules.deny_resolved_names`. **[M4b]**
+- **`scheduler_get` fork defect (M4a Task 14).** On real WAM (pin 13afa1b) its multi-line script ends in an empty pipe element (`| ConvertTo-Json`). The result is ParserError `EmptyPipeElement`, so the tool always fails. Before M4b, either fix it in the fork and bump the pin, or hide the tool. **[M4b]**
+- **WinSim `services_get` dependents shape (M4a Task 14).** On real WAM, the `DependentServices`/`ServicesDependedOn` entries are full serialised ServiceController objects. Their identity key is `ServiceName`, they have no `Name` key, and they are cut at `ConvertTo-Json -Depth 5`: deeper levels become the string `"System.ServiceProcess.ServiceController"`. WinSim's `{Name, DisplayName, Status}` does not match this. **[M4b]**
+- **WinSim null `StartType` (M4a Task 14).** Real `services_list` can report `"StartType": null` (McmSvc on the laptop). WinSim should be able to emit it. **[M4b]**
+- **WinSim `[{}]` empty results (M4a Task 14).** Real `service_restarts`, `system_changes` and `system_health` serialise an empty result set as `[{}]`. WinSim should do the same for these tools. **[M4b]**
+- **WAM error-reporting gap (M4a Task 14).** On the laptop, non-elevated, `events_logs_list`, `events_sources_list` and `scheduler_history` fail with "Command failed: <command>" and no stderr, so the cause is not visible. Fix it in the fork (report the exit code or stderr), or document it as a known limit. **[M4b]**
 
 ## M3b deferred (from the ledger)
 

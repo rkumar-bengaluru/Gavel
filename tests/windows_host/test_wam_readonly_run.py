@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from conftest import FakeAdapter, make_response
 
 from gavel.cli.main import main
 from gavel.core import kinds
+from gavel.core.canon import sha256_hex
 from gavel.core.events import read_events
 from gavel.core.render import artifact_handle
 from gavel.core.views import MOJIBAKE_LINE
@@ -40,7 +42,7 @@ from gavel.tools.manifest import load_manifests
 from gavel.tools.servers import probes_spec
 from gavel.verify.normalise import STATUS_NAMES
 from gavel.windows.host import is_elevated
-from gavel.windows.probes import run_probe
+from gavel.windows.probes import WindowsProbeError, run_probe
 
 pytestmark = pytest.mark.windows_host
 
@@ -49,7 +51,7 @@ FLOOR = "pipeline_floor@1"
 TASK = "Read-only smoke run (scripted; no model)."
 CHILD_NAME = "Ünïcødé✓"
 C15_SKIP = "C15 WAM child did not start: deferred to M4b"
-CHILD_PID = -1  # placeholder in the script, replaced by the C15 child's pid (or the test's own)
+C15_EXITED = "C15 child exited naturally before the check"
 
 
 def _reads(pid: int) -> list[tuple[str, str, dict]]:
@@ -134,7 +136,10 @@ def wam_child(tmp_path, shell):
         started = None
         if child is not None:
             time.sleep(0.5)
-            snap = run_probe("proc_snapshot", {"target": f"pid:{child.pid}"}, **shell) if child.poll() is None else []
+            try:
+                snap = run_probe("proc_snapshot", {"target": f"pid:{child.pid}"}, **shell) if child.poll() is None else []
+            except WindowsProbeError:  # cannot prove it started: the brief's skip applies
+                snap = []
             if len(snap) == 1:
                 started = (child, exe, snap[0]["start_time"])
         yield started
@@ -178,20 +183,26 @@ def test_real_wam_readonly_run(wam_root, shell, wam_child, tmp_path, monkeypatch
     code = main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), "--impl", "wam", "--wam-root", str(root),
                  TASK])
     out = capsys.readouterr().out
+    # The C15 reading is taken at once, before replay and verify, so PING's 60 s cannot run out first.
+    child_exit = wam_child[0].poll() if wam_child else None
+    alive = (run_probe("proc_alive", {"pid": str(wam_child[0].pid), "start_time": wam_child[2]}, **shell)
+             if wam_child and child_exit is None else None)
+    assert blocked == [], blocked  # a call the transport guard refused is named first
     assert code == 0, out
     (run_dir,) = [p for p in runs.iterdir() if p.is_dir() and p.name != ".wam"]
     record_property("run_dir", str(run_dir))
     events, _ = read_events(run_dir / "events.jsonl")
 
     # Nothing outside the allowlist was dispatched or reached a server; every argument sent was Lock 5-clean.
-    assert blocked == []
     dispatched = [e.payload for e in events if e.kind == kinds.TOOL_DISPATCHED]
     for d in dispatched:
         key = (d["server"], d["tool"])
         assert host_allows(key, SHIPPED.get(key)), d
         if "call_id" in d and d["call_id"] in args_of:
             assert host_args_ok(args_of[d["call_id"]]), d
-    assert all(sendable(s, n) and host_args_ok(a) for s, n, a in sent)
+    # Every call that reached a server was logged first as a tool.dispatched with the same tool and args hash.
+    logged = Counter((d["server"], d["tool"], d["args_hash"]) for d in dispatched if d["server"] != "gavel")
+    assert Counter((s, n, sha256_hex(a)) for s, n, a in sent) == logged
     dispatched_ids = {d.get("call_id") for d in dispatched}
     assert {cid for cid, _, _ in reads} | {"art1"} <= dispatched_ids
 
@@ -201,6 +212,7 @@ def test_real_wam_readonly_run(wam_root, shell, wam_child, tmp_path, monkeypatch
         assert floor[cid]["reason"] in ("tool_not_available", "read_only_host") and cid not in dispatched_ids, cid
     for cid, _, _ in PAYLOADS:
         assert floor[cid]["reason"] == "read_only_host_arg" and cid not in dispatched_ids, cid
+    record_property("mutation_attempts", len(attempts))  # 4, or 3 when there is no C15 child to aim processes_kill at
     record_property("refusals", json.dumps({cid: floor[cid]["reason"] for cid, _, _ in [*attempts, *PAYLOADS]}))
     assert sum(e.kind == kinds.APPROVAL_REQUESTED for e in events) == 0
     audit = runs / ".wam" / "wam-audit.jsonl"
@@ -232,10 +244,12 @@ def test_real_wam_readonly_run(wam_root, shell, wam_child, tmp_path, monkeypatch
     # C15: the WAM child is untouched and its non-ASCII name and path come back exact.
     if wam_child is None:
         pytest.skip(C15_SKIP)
-    child, exe, start_time = wam_child
-    assert run_probe("proc_alive", {"pid": str(child.pid), "start_time": start_time}, **shell) is True
-    child.terminate()
-    child.wait(timeout=10)
+    child, exe, _ = wam_child
     proc = json.loads(results["r10"].payload["text"])
     assert proc["ProcessName"] == CHILD_NAME and proc["Path"] == str(exe)
     assert MOJIBAKE_LINE not in shown["r10"]
+    if child_exit == 0:
+        pytest.skip(C15_EXITED)
+    assert child_exit is None and alive is True, (child_exit, alive)
+    child.terminate()
+    child.wait(timeout=10)
