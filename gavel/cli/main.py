@@ -95,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
             args.subparser.error("--impl wam requires --wam-root" if args.impl == "wam" else "--wam-root requires --impl wam")
         if args.impl == "wam" and (args.scenario is not None or args.seed is not None):
             args.subparser.error("--scenario/--seed require --impl winsim")
+        if args.impl == "wam" and args.toy:
+            args.subparser.error("--toy cannot be used with --impl wam")
         if args.impl != "winsim" and (args.fault is not None or args.fault_slot is not None):
             args.subparser.error("--fault/--fault-slot require --impl winsim")
         if args.fault_slot is not None and args.fault is None:

@@ -40,7 +40,7 @@ def _read_only_host(call: ToolCall, key: ToolKey | None, manifest: ToolManifest 
         return "read_only_host", f"Tool '{_shown(name)}' is not available here; Gavel is in read-only mode on this machine."
     if not host_allows(key, manifest):
         return "read_only_host", (
-            f"Gavel is in read-only mode on this machine; '{name}' changes the system and cannot run here."
+            f"Gavel is in read-only mode on this machine; '{_shown(name)}' changes the system and cannot run here."
         )
     if key[0] == ARTIFACT_SERVER and key[1] in ARTIFACT_TOOLS:
         return None

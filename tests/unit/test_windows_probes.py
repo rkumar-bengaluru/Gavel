@@ -210,16 +210,22 @@ def test_scripts_are_read_only():
             assert re.search(method, text) is None, (name, method)
 
 
-# State-changing .NET and COM methods (ServiceController, Process, RegistryKey, Task Scheduler), case-insensitive.
-METHODS = (r"(?i)\.Stop\(", r"(?i)\.Start\(", r"(?i)\.Pause\(", r"(?i)\.Continue\(", r"(?i)\.Kill\(",
-           r"(?i)SetValue", r"(?i)DeleteValue", r"(?i)DeleteSubKey", r"(?i)CreateSubKey",
-           r"(?i)OpenSubKey\([^)\r\n]*\$true", r"(?i)\.Run\(", r"(?i)RegisterTaskDefinition", r"(?i)DeleteTask",
-           r"(?i)\.RunEx\(", r"(?i)\.Delete\(")
+# State-changing .NET and COM methods (ServiceController, Process, RegistryKey, Task Scheduler, File, Environment),
+# case-insensitive, called on an instance (`.Start(`) or statically (`[Process]::Start(`).
+METHODS = (r"(?i)(\.|::)Stop\(", r"(?i)(\.|::)Start\(", r"(?i)(\.|::)Pause\(", r"(?i)(\.|::)Continue\(",
+           r"(?i)(\.|::)Kill\(", r"(?i)SetValue", r"(?i)DeleteValue", r"(?i)DeleteSubKey", r"(?i)CreateSubKey",
+           r"(?i)OpenSubKey\([^)\r\n]*\$true", r"(?i)(\.|::)Run\(", r"(?i)RegisterTaskDefinition", r"(?i)DeleteTask",
+           r"(?i)(\.|::)RunEx\(", r"(?i)(\.|::)Delete\(", r"(?i)::(Move|Copy|Write\w*|Append\w*)\(",
+           r"(?i)::SetEnvironmentVariable\(")
 
 
 def test_read_only_scan_catches_state_changing_methods():
     hits = ["$s.Stop()", "$s.start()", "$p.Kill()", "$k.SetValue('a', 1)", "$k.OpenSubKey('x', $true)",
-            "$k.CreateSubKey('x')", "$f.DeleteTask('t', 0)", "$f.RegisterTaskDefinition()", "$t.Run($null)"]
+            "$k.CreateSubKey('x')", "$f.DeleteTask('t', 0)", "$f.RegisterTaskDefinition()", "$t.Run($null)",
+            "[System.Diagnostics.Process]::Start('x')", "[System.IO.File]::Delete('x')",
+            "[Microsoft.Win32.Registry]::SetValue('k', 'v', 1)", "[IO.Directory]::Delete('d', $true)",
+            "[System.Diagnostics.Process]::GetProcessById(1).Kill()", "[Environment]::SetEnvironmentVariable('a', 'b')",
+            "[System.IO.File]::WriteAllText('x', 'y')", "[System.IO.File]::Move('a', 'b')"]
     for text in hits:
         assert any(re.search(m, text) for m in METHODS), text
     for text in ("$k.OpenSubKey('TriggerInfo')", "$scheduler.Connect()", "$x.ToString('o')"):

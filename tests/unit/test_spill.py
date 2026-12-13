@@ -22,8 +22,10 @@ HASHES_AT_0FD065C = {
 }
 
 
-def spill_line(lines: int, chars: int, shown: int, handle: str) -> str:
-    return (f"[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above. Handle: "
+def spill_line(lines: int, chars: int, shown: int, handle: str, *, cut: bool = False) -> str:
+    """The C10 spill line; when the last shown line was cut, it says so and names the offset that line starts at."""
+    note = f" (line {shown} is cut; read it whole from offset {shown - 1})" if cut else ""
+    return (f"[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above{note}. Handle: "
             f"{handle}. Read more with read_artifact(handle, offset, limit) or search it with "
             "grep_artifact(handle, text).]")
 
@@ -91,7 +93,7 @@ def test_single_line_result_spill_is_char_bounded(tmp_path):
     [msg] = _tool_messages(_log(tmp_path, [("word_count", text)]))
     preview, last = msg.rsplit("\n", 1)
     assert len(preview) <= 8000 and preview.endswith("…") and preview[:-1] == "é" * (len(preview) - 1)
-    assert last == spill_line(1, 40_000, 1, "art:step-1:call_0")
+    assert last == spill_line(1, 40_000, 1, "art:step-1:call_0", cut=True)
 
 
 def test_preview_char_budget_counts_every_line(tmp_path):
@@ -101,7 +103,7 @@ def test_preview_char_budget_counts_every_line(tmp_path):
     assert len(preview) <= 8000 and preview.endswith("…")
     shown = preview.split("\n")
     assert shown[:-1] == lines[:len(shown) - 1] and len(shown) == 8
-    assert last == spill_line(30, 30 * 1000 + 29, 8, "art:step-1:call_0")
+    assert last == spill_line(30, 30 * 1000 + 29, 8, "art:step-1:call_0", cut=True)
 
 
 def test_artifact_tool_results_never_spilled(tmp_path):
@@ -161,3 +163,23 @@ def test_spill_and_read_artifact_split_lines_the_same_way(tmp_path):
     read = artifact_tools(lambda: log.events, {})["read_artifact"]
     assert read({"handle": "art:step-1:call_0", "offset": n - 2}).text == (
         f"lines {n - 1}-{n} of {n}:\n\x0bmid\x0cline\n")
+
+
+def test_cut_spill_names_the_offset_that_gives_the_cut_line_whole(tmp_path):
+    from gavel.tools.artifacts import artifact_tools
+
+    lines = [f"{i:02d}" + "y" * 998 for i in range(30)]
+    log = _log(tmp_path, [("word_count", "\n".join(lines))])
+    [msg] = _tool_messages(log)
+    *preview, last = msg.split("\n")
+    assert preview[-1].endswith("…") and f"read it whole from offset {len(preview) - 1})" in last
+    read = artifact_tools(lambda: log.events, {})["read_artifact"]
+    got = read({"handle": "art:step-1:call_0", "offset": len(preview) - 1, "limit": 1}).text
+    assert got.split("\n")[1] == lines[len(preview) - 1]
+
+
+def test_uncut_spill_line_is_unchanged(tmp_path):
+    lines = [f"row {i}" for i in range(20)]
+    text = "\n".join(lines) + "\n" + "z" * 9000
+    [msg] = _tool_messages(_log(tmp_path, [("word_count", text)]))
+    assert msg.split("\n")[-1] == spill_line(21, len(text), 20, "art:step-1:call_0")

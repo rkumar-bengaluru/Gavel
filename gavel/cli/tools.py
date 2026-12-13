@@ -114,5 +114,5 @@ def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str
         if reply.strip().lower() != "y":
             print("pins not written")
             return 1
-    print(f"pins written: {write_pins(server, impl, listed)}")
+    print(f"pins written: {escape_text(str(write_pins(server, impl, listed)))}")
     return 0

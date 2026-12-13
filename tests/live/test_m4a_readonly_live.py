@@ -56,6 +56,13 @@ TASK = ("Which services that are set to start automatically are not running on t
         "recent System log errors about it, and suggest a likely cause. Do not change anything.")
 
 
+@pytest.fixture(autouse=True)
+def _live_opt_in(request):
+    """Runs only when the -m expression names "live"; `-m windows_host` alone must not start a model run."""
+    if "live" not in (request.config.getoption("markexpr") or ""):
+        pytest.skip("live model run: select it with -m live or -m 'live and windows_host'")
+
+
 class _DenyAll:
     """Answers no to every card and records it; none should be asked."""
 

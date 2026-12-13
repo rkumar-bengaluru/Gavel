@@ -25,9 +25,10 @@ RENDER_POLICY = "v3"
 SYSTEM_PROMPT_PATH = resources.files("gavel.prompts.system").joinpath("v1.md")
 SPILL_TOKENS, PREVIEW_LINES = 2000, 20  # C10 defaults, for a profile that leaves them None
 # Tokens are estimated as ceil(len(text) / 4); the preview is cut to spill_tokens * 4 characters in all.
-SPILL_LINE = ("[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above. Handle: "
+SPILL_LINE = ("[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above{cut}. Handle: "
               "{handle}. Read more with read_artifact(handle, offset, limit) or search it with "
               "grep_artifact(handle, text).]")
+SPILL_CUT = " (line {shown} is cut; read it whole from offset {offset})"  # {cut} when the last shown line was cut
 ARTIFACT_TOOLS = frozenset({"read_artifact", "grep_artifact"})  # their own results are never spilled (C10)
 ARTIFACT_ACTOR = "server:gavel"  # ... when the local server `gavel` answered them (not a same-named tool)
 
@@ -116,7 +117,9 @@ def spill(text: str, handle: str, profile: ModelProfile) -> str:
         return text
     lines = text.split("\n")  # the artifact tools split the same way, so line numbers agree
     preview = bounded_lines(lines, profile.preview_lines or PREVIEW_LINES, tokens * 4)
-    note = SPILL_LINE.format(lines=len(lines), chars=len(text), shown=len(preview), handle=handle)
+    shown = len(preview)
+    cut = SPILL_CUT.format(shown=shown, offset=shown - 1) if shown and preview[-1] != lines[shown - 1] else ""
+    note = SPILL_LINE.format(lines=len(lines), chars=len(text), shown=shown, cut=cut, handle=handle)
     return "\n".join([*preview, note])
 
 

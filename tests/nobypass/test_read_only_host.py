@@ -35,6 +35,7 @@ from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import DispatchRefused, Principal, ToolCall
 from gavel.intercept.floor import floor_refusal
 from gavel.intercept.pipeline import Pipeline
+from gavel.intercept.tickets import DispatchTicket
 from gavel.mcp.dispatch import McpTransport
 from gavel.mcp.limits import ServerError
 from gavel.models.base import ToolCallReq
@@ -271,6 +272,34 @@ async def test_transport_boundary_sends_nothing_unsendable(tmp_path):
             tr = await p._dispatcher._send(server, name, args, dispatched_seq=0)
             assert tr.is_error and tr.text == f"error: {reason or 'read_only_host'}"
         assert sent == before
+    finally:
+        await p.aclose()
+        log.close()
+
+
+async def test_transport_boundary_refusal_is_logged_as_a_decision(tmp_path, monkeypatch):
+    """A drift past _check (forged here: _check always passes) is refused at _send, and the refusal is a logged
+    decision.made under the call's tool.dispatched, not only an error result."""
+    log = EventLog.create(tmp_path / "run")
+    p = _pipeline(log, _specs())
+    sent = _record(p)
+    try:
+        await p.agent_startup()
+        before = list(sent)
+        d = p._dispatcher
+        monkeypatch.setattr(d, "_check", lambda *a, **k: None)
+        call = ToolCall.from_req(ToolCallReq(id="c9", name="services_stop", args={"name": "Spooler"}),
+                                 SHIPPED[(WAM, "services_stop")])
+        ticket = DispatchTicket("t9", log.run_id, None, WAM, "services_stop", "x", None, "model_call", "forged")
+        result, seq = await d.call(ticket, call, None, step_id=None)
+        assert result.is_error  # the confirm flow may still read (pending_actions); the write never leaves
+        assert not {n for _, n, _ in sent[len(before):]} & WAM_MUTATING
+        tail = [e for e in log.events if e.seq >= seq]
+        assert tail[0].kind == kinds.TOOL_DISPATCHED
+        refusals = [e for e in tail if e.kind == kinds.DECISION_MADE]
+        assert [(e.payload["interceptor"], e.payload["reason"], e.payload["tool"], e.payload["effective"])
+                for e in refusals] == [("dispatch@1", "read_only_host", "services_stop", "Deny")]
+        assert refusals[0].parent_seq == seq
     finally:
         await p.aclose()
         log.close()

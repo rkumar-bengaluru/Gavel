@@ -314,6 +314,17 @@ def test_cmd_pin_winsim_is_not_refused_elevated(pin_root, monkeypatch):
     assert main([*ARGV, "--yes"]) == 0 and [s.impl for s in specs] == ["winsim"]
 
 
+def test_cmd_pin_written_path_is_escaped(pin_root, monkeypatch, capsys):
+    from gavel.cli import tools as cli_tools
+
+    _listing(monkeypatch, [_defn("services_get")])
+    monkeypatch.setattr(cli_tools, "write_pins", lambda *a, **k: Path("C:/p\x1b[2Jins.json"))
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "pins written: " in out and "\\x1b[2Jins.json" in out
+
+
 def test_run_impl_choices_exclude_probes(capsys):
     with pytest.raises(SystemExit) as e:
         main(["run", "--profile", "qwen3-8b", "--task", "t", "--impl", "probes"])

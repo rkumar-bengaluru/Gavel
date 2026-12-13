@@ -240,6 +240,16 @@ def test_floor_read_only_host_messages():
         "will not pass to PowerShell here (quotes, $, backtick or non-ASCII)."))
 
 
+def test_floor_read_only_host_message_shows_a_known_name_safely():
+    from gavel.intercept.floor import floor_refusal
+
+    odd = ToolManifest(tool="stöp\x1b", server="gavel", risk="write", model_visible=True, category="c")
+    reg = registry_of([odd])
+    reg.mark_read_only_host()
+    assert floor_refusal(_ro_call(odd, {}), reg) == ("read_only_host", (
+        "Gavel is in read-only mode on this machine; 'st?p?' changes the system and cannot run here."))
+
+
 def test_floor_read_only_host_arg_spares_only_the_artifact_tools():
     from gavel.intercept.floor import floor_refusal
 

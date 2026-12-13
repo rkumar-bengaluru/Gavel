@@ -562,6 +562,12 @@ class Dispatcher:
         if server in self._read_only and not (sendable(server, name) and host_args_ok(args)):
             # The transport boundary (Lock 3): every sub-call path, the confirm flow's included, ends here.
             reason = "read_only_host" if not sendable(server, name) else "read_only_host_arg"
+            await self._write(  # a drift past _check, made visible under the tool.dispatched it was sent under
+                kinds.DECISION_MADE,
+                {"interceptor": INTERCEPTOR_ID, "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,
+                 "latency_ms": 0, "mode": "enforce", "effective": "Deny", "server": server, "tool": name},
+                parent_seq=dispatched_seq,
+            )
             return TransportResult(f"error: {reason}", True, {}, "protocol_error")
         try:
             result = await self._transport.call(server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)

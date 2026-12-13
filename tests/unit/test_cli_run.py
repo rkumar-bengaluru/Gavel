@@ -511,6 +511,7 @@ def test_impl_wam_requires_wam_root(tmp_path, capsys):
         ([*WAM_ROOT, str(tmp_path), "--fault", "crash_after_start"], "--fault/--fault-slot require --impl winsim"),
         ([*WAM_ROOT, str(tmp_path), "--scenario", "x.yaml"], "--scenario/--seed require --impl winsim"),
         ([*WAM_ROOT, str(tmp_path), "--seed", "3"], "--scenario/--seed require --impl winsim"),
+        ([*WAM_ROOT, str(tmp_path), "--toy"], "--toy cannot be used with --impl wam"),
     ]:
         with pytest.raises(SystemExit) as e:
             main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), *argv, "t"])
