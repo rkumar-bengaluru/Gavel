@@ -273,3 +273,123 @@ def test_on_outcome_disagreements_names_each_key():
     assert on_outcome_disagreements("destructive", "inverse_op", ok) == []
     bad = on_outcome_disagreements("destructive", "snapshot_restore", ok)
     assert len(bad) == 1 and "mismatch" in bad[0]
+
+
+# --- M4a Task 9: the worked-example manifests (design 5.5, 5.6) and the C11 fields ------------------------------
+
+WAM = "windows-admin-mcp"
+
+
+def _spec_block(tool):
+    """The YAML block of design 5.5 (scheduler_delete) or 5.6 (processes_kill)."""
+    [block] = [b for b in _spec_yaml_blocks_with("tool") if b["tool"] == tool]
+    return ToolManifest.model_validate(block)
+
+
+def _shipped(tool):
+    return load_manifests(MANIFEST_ROOT)[(WAM, tool)]
+
+
+def _norm(m, field):
+    return m.model_dump(mode="json")[field]
+
+
+def test_worked_examples_match_spec_blocks():
+    for tool in ("scheduler_delete", "processes_kill"):
+        spec, shipped = _spec_block(tool), _shipped(tool)
+        for f in ("risk", "reversibility", "idempotent", "retry_safe", "native_gate", "expected_effect", "verifier",
+                  "settle", "on_outcome", "dispatch_precheck", "inverse"):
+            assert _norm(shipped, f) == _norm(spec, f), (tool, f)
+        # The whole block, verbatim: only server_pin (C8) is added.
+        assert shipped.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit="13afa1b")
+        assert shipped.model_copy(update={"server_pin": None}) == spec, tool
+
+
+def test_worked_example_fields_are_typed():
+    sd, pk = _shipped("scheduler_delete"), _shipped("processes_kill")
+    assert sd.dispatch_precheck.probes == ["task_running_instances"]
+    assert sd.dispatch_precheck.require == {"running_instances": 0}
+    assert sd.args_policy["taskPath"].escalate_if_matches == r"^\\Microsoft\\Windows\\"
+    [step] = sd.inverse
+    assert (step.tool, step.harness_action) == (None, "task_restore_xml")
+    assert step.args == {"xml": "@snapshot.task_export_xml", "path": "{taskPath}", "name": "{taskName}"}
+    assert step.caveat.startswith("stored credentials are lost")
+    assert pk.inverse is None and pk.compensate.offer_to_human == "relaunch {path} {cmdline}"
+    assert pk.transform.name_to_pids is True and pk.args_policy["pid"].min == 5
+    assert pk.dispatch_precheck.probes == ["proc_alive"] and pk.dispatch_precheck.require == {}
+    assert (pk.args_rules.one_of, pk.args_rules.deny_resolved_names, pk.args_rules.max_targets) == (
+        ["pid", "name"], "@lists/critical_processes", 5)
+
+
+def test_args_rules_lifted_out_of_args_policy():
+    pk = _shipped("processes_kill")
+    assert set(pk.args_policy) == {"pid", "name", "force"}  # argument names only
+    m = ToolManifest(**BASE, args_policy={"pid": {"type": "integer"}, "one_of": ["pid", "name"], "max_targets": 3,
+                                          "deny_resolved_names": "@lists/x"})
+    assert set(m.args_policy) == {"pid"}
+    assert (m.args_rules.one_of, m.args_rules.max_targets, m.args_rules.deny_resolved_names) == (
+        ["pid", "name"], 3, "@lists/x")
+    assert ToolManifest(**BASE, args_policy={"pid": {}}).args_rules is None
+    again = ToolManifest.model_validate(m.model_dump())  # a dump round-trips
+    assert again == m
+    for bad in ({"args_policy": {"one_of": ["a"]}, "args_rules": {"max_targets": 1}},  # declared twice
+                {"args_policy": {"deny_resolved_names": "critical_processes"}},  # not @lists/<name>
+                {"args_policy": {"max_targets": "5"}}, {"args_policy": {"one_of": "pid"}},
+                {"args_rules": {"surprise": 1}}):
+        with pytest.raises(ValidationError):
+            ToolManifest(**BASE, **bad)
+
+
+def test_inverse_step_needs_exactly_one_of_tool_or_harness_action():
+    from gavel.tools.manifest import InverseStep
+
+    assert InverseStep(tool="services_start", args={}).harness_action is None
+    assert InverseStep(harness_action="task_restore_xml", args={}, caveat="c").tool is None
+    for kw in ({}, {"tool": "t", "harness_action": "a"}):
+        with pytest.raises(ValidationError, match="exactly one of tool or harness_action"):
+            InverseStep(args={}, **kw)
+
+
+def test_verifier_requires_settle():
+    over = {**BASE, "risk": "destructive", "snapshot": {"probes": ["svc_state"]}, "verifier": {"probes": ["svc_state"]}}
+    with pytest.raises(ValidationError, match="t: verifier needs settle"):
+        ToolManifest(**over)
+    settle = {"consistency": "strong", "poll": {"initial_ms": 200}, "deadline_s": 5, "pending": [], "terminal": []}
+    assert ToolManifest(**over, settle=settle).verifier is not None
+    with pytest.raises(ValidationError, match="r: verifier needs settle"):  # a read too: nothing to poll with
+        ToolManifest(**{**BASE, "tool": "r", "verifier": {"probes": ["svc_state"]}})
+
+
+def test_unenforced_names_each_field_present():
+    assert ToolManifest(**BASE).unenforced() == []
+    assert _shipped("services_stop").unenforced() == [] and _shipped("services_start").unenforced() == []
+    assert _shipped("processes_kill").unenforced() == [
+        "args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
+        "compensate", "dispatch_precheck", "transform"]
+    assert _shipped("scheduler_delete").unenforced() == [
+        "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
+    m = ToolManifest(**BASE, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
+    assert m.unenforced() == ["args_policy.n.min", "transform"]
+    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced()]
+    assert sorted(m.tool for m in shipped) == ["processes_kill", "scheduler_delete"]
+
+
+def test_escalate_if_matches_must_compile():
+    with pytest.raises(ValidationError):
+        ToolManifest(**BASE, args_policy={"n": {"escalate_if_matches": "("}})
+
+
+def test_shipped_manifests_still_load_and_agree_with_6_7():
+    ms = load_manifests(MANIFEST_ROOT)
+    for tool in ("scheduler_delete", "processes_kill"):
+        m = ms[(WAM, tool)]
+        assert on_outcome_disagreements(m.risk, m.reversibility, m.on_outcome.model_dump()) == [], tool
+    test_spec_worked_examples_agree_with_the_table()
+
+
+def test_design_records_c11_and_m4b():
+    text = SPEC.read_text(encoding="utf-8")
+    s57 = text[text.index("### 5.7 "):text.index("### 5.8 ")]
+    assert "C11" in s57 and "`scheduler_delete`" in s57 and "`processes_kill`" in s57 and "until M4b" in s57
+    s67 = text[text.index("### 6.7 "):text.index("### 6.8 ")]
+    assert "Until M4b (scheduler XML restore)" in s67 and "Until M4 (" not in s67

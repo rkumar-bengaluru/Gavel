@@ -31,6 +31,7 @@ M4A = {
     "service_restarts", "processes_list", "processes_get", "processes_ports", "scheduler_list", "scheduler_get",
     "scheduler_history", "scheduler_create", "services_bulk", "scheduler_bulk", "network_ping", "network_check_port",
     "network_dns",
+    "scheduler_delete", "processes_kill",  # M4a Task 9: the 5.5/5.6 worked examples, hidden by C11
 }
 ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN | SIM | M4A
 
@@ -100,8 +101,8 @@ def test_start_manifest_mirrors_stop():
     assert (start.category, start.risk, start.model_visible) == ("services", "write", True)
     assert (start.reversibility, start.idempotent, start.retry_safe) == ("inverse_op", True, "verify_first")
     assert start.native_gate == "none"
-    assert [i.model_dump() for i in start.inverse] == [{"tool": "services_stop", "args": {"name": "{name}"},
-                                                      "for_each": None}]
+    assert [i.model_dump() for i in start.inverse] == [{"tool": "services_stop", "harness_action": None,
+                                                      "args": {"name": "{name}"}, "for_each": None, "caveat": None}]
     assert start.settle == stop.settle.model_copy(update={"pending": ["StartPending"], "terminal": ["Running", "Stopped"]})
 
 

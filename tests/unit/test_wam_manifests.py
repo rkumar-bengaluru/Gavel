@@ -19,8 +19,10 @@ WAM_PIN_FILE = ROOT / "gavel" / "pins" / "windows-admin-mcp.wam.json"
 NETWORK_EGRESS = {"network_ping", "network_check_port", "network_dns"}  # Owner answer 2: hidden until M8
 HARNESS_READS = {"config_get", "pending_actions", "audit_query"}
 VISIBLE_READS = WAM_READ_TOOLS - NETWORK_EGRESS - HARNESS_READS
+# Hidden for want of a manifest (5.7). Task 9 shipped scheduler_delete and processes_kill (hidden by C11).
 WITHOUT_MANIFEST = {"services_restart", "services_set_startup", "scheduler_enable", "scheduler_disable",
-                    "scheduler_run", "scheduler_delete", "processes_kill"}
+                    "scheduler_run"}
+UNENFORCED = {"scheduler_delete", "processes_kill"}  # model_visible: true, hidden by unenforced fields (C11)
 MUTATION = re.compile(r"Start-Service|Stop-Service|Restart-Service|Set-Service|Stop-Process|Register-|Unregister-"
                       r"|Enable-Scheduled|Disable-Scheduled|Start-Scheduled")
 
@@ -52,7 +54,8 @@ def test_visible_read_set_is_21():
     ms = _manifests()
     visible = {t for t, m in ms.items() if m.model_visible}
     assert len(VISIBLE_READS) == 21
-    assert visible - {"services_start", "services_stop"} == VISIBLE_READS
+    assert visible - {"services_start", "services_stop"} - UNENFORCED == VISIBLE_READS
+    assert {t for t in visible if ms[t].unenforced()} == UNENFORCED
     for tool in VISIBLE_READS:
         m = ms[tool]
         assert (m.risk, m.native_gate, m.inverse, m.args_policy) == ("read", "none", None, {}), tool

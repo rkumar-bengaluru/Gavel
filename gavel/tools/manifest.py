@@ -23,7 +23,12 @@ class ManifestError(Exception):
 
 _STRICT = ConfigDict(frozen=True, extra="forbid", strict=True)
 
-ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery", "svc_triggers"]
+# The service probes, and the task and process probes the 5.5/5.6 worked examples name (gavel-probes reads them all).
+ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery", "svc_triggers", "task_info",
+                    "task_export_xml", "task_running_instances", "task_exists", "proc_snapshot", "proc_alive"]
+# The keys of a manifest's args_policy that are rules over the arguments, not argument names (5.6): lifted into
+# args_rules at load, so every args_policy loop still sees only arguments.
+_RULE_KEYS = ("one_of", "deny_resolved_names", "max_targets")
 
 
 class ServerPin(BaseModel):
@@ -45,13 +50,69 @@ class ArgPolicy(BaseModel):
     deny: str | None = None
     default: Any = None
     escalate_if_true: str | None = None
+    min: int | None = None  # unenforced in M4a (C11)
+    escalate_if_matches: str | None = None  # unenforced in M4a (C11)
 
     @field_validator("deny")
     @classmethod
     def _deny_is_list_ref(cls, v: str | None) -> str | None:
-        if v is not None and not list_name(v):
-            raise ValueError(f"deny {v!r} must be '@lists/<name>'")
+        return _list_ref("deny", v)
+
+    @field_validator("escalate_if_matches")
+    @classmethod
+    def _pattern_compiles(cls, v: str | None) -> str | None:
+        if v is not None:
+            try:
+                re.compile(v)
+            except re.error as exc:
+                raise ValueError(f"escalate_if_matches: bad pattern: {exc}") from exc
         return v
+
+
+def _list_ref(what: str, v: str | None) -> str | None:
+    if v is not None and not list_name(v):
+        raise ValueError(f"{what} {v!r} must be '@lists/<name>'")
+    return v
+
+
+class ArgsRules(BaseModel):
+    """Rules over the arguments together (5.6), lifted out of args_policy at load. All unenforced in M4a (C11)."""
+
+    model_config = _STRICT
+
+    one_of: list[str] = []
+    deny_resolved_names: str | None = None
+    max_targets: int | None = None
+
+    @field_validator("deny_resolved_names")
+    @classmethod
+    def _deny_is_list_ref(cls, v: str | None) -> str | None:
+        return _list_ref("deny_resolved_names", v)
+
+
+class DispatchPrecheck(BaseModel):
+    """Probes re-run at dispatch and the facts they must show (5.5, 5.6). Unenforced in M4a (C11)."""
+
+    model_config = _STRICT
+
+    probes: list[str]
+    require: dict[str, Any] = {}
+
+
+class ManifestTransform(BaseModel):
+    """A semantic argument transform (5.6). Unenforced in M4a (C11)."""
+
+    model_config = _STRICT
+
+    name_to_pids: bool = False
+
+
+class Compensate(BaseModel):
+    """What the human is offered when there is no inverse (5.6). Unenforced in M4a (C11)."""
+
+    model_config = _STRICT
+
+    offer_to_human: str
 
 
 class ProbePlan(BaseModel):
@@ -137,11 +198,21 @@ class Settle(BaseModel):
 
 
 class InverseStep(BaseModel):
+    """One inverse action: a tool call or a harness action (5.5; harness actions are M4b, so unenforced, C11)."""
+
     model_config = _STRICT
 
-    tool: str
+    tool: str | None = None
+    harness_action: str | None = None
     args: dict[str, str]
     for_each: str | None = None
+    caveat: str | None = None
+
+    @model_validator(mode="after")
+    def _tool_or_harness_action(self) -> InverseStep:
+        if (self.tool is None) == (self.harness_action is None):
+            raise ValueError("an inverse step needs exactly one of tool or harness_action")
+        return self
 
 
 class OnOutcome(BaseModel):
@@ -211,6 +282,7 @@ class ToolManifest(BaseModel):
     idempotent: bool | None = None
     retry_safe: Literal["idempotent", "keyed", "verify_first", "never"] | None = None
     args_policy: dict[str, ArgPolicy] = {}
+    args_rules: ArgsRules | None = None
     native_gate: Literal["confirm_id", "none"] = "none"
     # Design 5.4 safe-change fields.
     preview: ProbePlan | None = None
@@ -219,11 +291,28 @@ class ToolManifest(BaseModel):
     invariants: list[Effect] = []
     verifier: Verifier | None = None
     settle: Settle | None = None
+    dispatch_precheck: DispatchPrecheck | None = None
+    transform: ManifestTransform | None = None
     inverse: list[InverseStep] | None = None
+    compensate: Compensate | None = None
     recovery_tools: list[str] = []
     on_outcome: OnOutcome | None = None
     harness_read: HarnessRead | None = None
     display: Display | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_args_rules(cls, data: Any) -> Any:
+        """Move the rule keys of args_policy into args_rules, so args_policy holds argument names only."""
+        if not isinstance(data, Mapping) or not isinstance(data.get("args_policy"), Mapping):
+            return data
+        policy = dict(data["args_policy"])
+        rules = {k: policy.pop(k) for k in _RULE_KEYS if k in policy}
+        if not rules:
+            return data
+        if data.get("args_rules") is not None:
+            raise ValueError(f"args rules declared both in args_policy ({', '.join(rules)}) and in args_rules")
+        return {**data, "args_policy": policy, "args_rules": rules}
 
     @model_validator(mode="after")
     def _harness_read_is_hidden_read(self) -> ToolManifest:
@@ -240,6 +329,13 @@ class ToolManifest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _verifier_needs_settle(self) -> ToolManifest:
+        """A verifier with no settle spec has no deadline or poll to read it with (after the snapshot check)."""
+        if self.verifier is not None and self.settle is None:
+            raise ValueError(f"{self.tool}: verifier needs settle")
+        return self
+
+    @model_validator(mode="after")
     def _on_outcome_agrees_with_table(self) -> ToolManifest:
         """A declared on_outcome must be the 6.7 response the code applies for this risk and reversibility
         (final review M2): the code never reads on_outcome, so a disagreement would be documentation that lies."""
@@ -251,6 +347,19 @@ class ToolManifest(BaseModel):
 
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
+
+    def unenforced(self) -> list[str]:
+        """The declared fields M4a does not enforce, sorted. A tool with any is never model-visible (C11): a
+        declared but unenforced field would be a fail-open (the M3 on_outcome precedent)."""
+        out = [f"args_policy.{arg}.{f}" for arg, pol in self.args_policy.items()
+               for f in ("min", "escalate_if_matches") if getattr(pol, f) is not None]
+        if (rules := self.args_rules) is not None:
+            out += ["args_rules.one_of"] * bool(rules.one_of)
+            out += [f"args_rules.{f}" for f in ("deny_resolved_names", "max_targets") if getattr(rules, f) is not None]
+        out += [f for f in ("compensate", "dispatch_precheck", "transform") if getattr(self, f) is not None]
+        if any(step.harness_action is not None for step in self.inverse or []):
+            out.append("inverse.harness_action")
+        return sorted(out)
 
 
 def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: Mapping[str, str]) -> list[str]:

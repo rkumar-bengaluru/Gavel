@@ -744,8 +744,11 @@ on_outcome:
 | `scheduler_create` | **hidden** (open question 15.6) | The audited build had an input-validation defect (details withheld pending private report to the maintainer) and was ungated and unaudited. The pinned fork (M4a, 13afa1b) contains the fix and now asks for confirmation and audits the call, but 15.6 also requires Gavel's argument validator (`PolicyGate`, M4b), and the tool can create persistence with `-RunLevel Highest`. So it stays hidden |
 | `services_bulk`, `scheduler_bulk` | hidden in v1 (open question 15.5) | `Start` always fails; `Stop`/`Restart` always force; no blocklist; patterns match across `\Microsoft\Windows\`; the preview is not re-resolved at confirm time |
 | `network_ping`, `network_check_port`, `network_dns` | **hidden until M8** (owner, 2026-12-12; M4a Task 8) | Each sends traffic to a host the model chooses, and a DNS name can carry data out. Gavel's egress rule and taint gate arrive in M8. `network_connections` (local only) stays visible |
+| `scheduler_delete`, `processes_kill` | **hidden until M4b** (M4a C11, Task 9) | Their manifests (5.5, 5.6) load and validate, but declare fields M4a does not enforce: `dispatch_precheck`, `transform`, `compensate`, the per-argument `min` and `escalate_if_matches`, the argument rules `one_of`, `deny_resolved_names` and `max_targets`, and a `harness_action` inverse. A declared but unenforced field is a fail-open, so the tool stays hidden, on WinSim too, until M4b enforces them |
 
-The remaining read-only tools are visible with `risk: read` (their manifests are `risk: read`, `native_gate: none`, no `inverse`, `args_policy: {}`). The other state-changing tools (`services_start`, `services_stop`, `services_restart`, `services_set_startup`, `scheduler_enable`, `scheduler_disable`, `scheduler_run`, `scheduler_delete`, `processes_kill`) become visible only once their manifests exist. A tool without a manifest is hidden in enforce mode.
+The remaining read-only tools are visible with `risk: read` (their manifests are `risk: read`, `native_gate: none`, no `inverse`, `args_policy: {}`). The other state-changing tools (`services_start`, `services_stop`, `services_restart`, `services_set_startup`, `scheduler_enable`, `scheduler_disable`, `scheduler_run`) become visible only once their manifests exist. A tool without a manifest is hidden in enforce mode.
+
+**A manifest field Gavel does not enforce keeps the tool hidden (M4a C11).** `ToolManifest.unenforced()` names each such field a manifest declares; `ToolRegistry` neither offers nor resolves a tool whose list is non-empty, and `tools.listed` gives the list as `unenforced` for it. `scheduler_delete` and `processes_kill` are the two such tools until M4b.
 
 ### 5.8 WAM defects and how Gavel guards each
 
@@ -912,7 +915,7 @@ Following SilentGuard's Eq. 2 (withhold on exact checks, warn on heuristic ones)
 | unknown | receipt | ledger open; receipt; re-issue blocked | ledger open; **escalate** | ledger open; **escalate** |
 | rollback's own verification fails | n/a | **Halt** + escalate | **Halt** + escalate | n/a |
 
-Until M4 (scheduler XML restore), only `reversibility: inverse_op` counts as reversible here; `snapshot_restore` and `compensate` use the irreversible column (owner decision, 2026-12-12).
+Until M4b (scheduler XML restore), only `reversibility: inverse_op` counts as reversible here; `snapshot_restore` and `compensate` use the irreversible column (owner decision, 2026-12-12).
 
 - Default for reversible `write` mismatches: auto-rollback without asking (open question 15.7). The bench measures escalate-only against rollback (governance report, Stage 6).
 - Harness repair is never reported as verified unless its own read-back passes. SilentGuard's auto-repair returned 102 wrong answers, 49 of them marked verified.

@@ -435,7 +435,7 @@ class Dispatcher:
         # A rollback ticket runs only an inverse tool of the original call's manifest; a model_call one is never one.
         model_ok = ticket.purpose == "model_call" and rollback_of is None
         rollback_ok = (ticket.purpose == "rollback" and rollback_of is not None and rollback_of.server == call.server
-                       and call.name in {step.tool for step in rollback_of.inverse or []})
+                       and call.name in {s.tool for s in rollback_of.inverse or [] if s.tool is not None})
         if not (model_ok or rollback_ok):
             return "ticket_purpose_mismatch"
         if call.server in self._read_only and (refused := self._host_refusal(

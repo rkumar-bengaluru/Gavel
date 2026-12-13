@@ -283,6 +283,7 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "error_trends", "service_restarts", "processes_list", "processes_get", "processes_ports", "scheduler_list",
         "scheduler_get", "scheduler_history", "scheduler_create", "services_bulk", "scheduler_bulk", "network_ping",
         "network_check_port", "network_dns",
+        "scheduler_delete", "processes_kill",  # M4a Task 9: the 5.5/5.6 worked examples (hidden, C11)
     ]
     wam = sorted(wam)
     probes = sorted([f"probe_{n}" for n in (
@@ -328,3 +329,48 @@ def test_set_definitions_requires_impl_keyword():
         reg.set_definitions("s", [defn("t")], "local")  # type: ignore[misc]
     reg.set_definitions("s", [defn("t")], impl="winsim")
     assert reg.impls["s"] == "winsim"
+
+
+# --- M4a Task 9 (C11): a manifest field M4a does not enforce keeps the tool hidden ---------------------------------
+
+
+def _registry_with_definitions(*tools):
+    from gavel.tools import MANIFEST_ROOT
+    from gavel.tools.manifest import load_manifests
+
+    defs = [defn(t, "windows-admin-mcp") for t in (*tools, "services_get")]
+    reg = ToolRegistry(load_manifests(MANIFEST_ROOT), pins_from_definitions(defs))
+    reg.set_definitions("windows-admin-mcp", defs, impl="winsim")  # WinSim: not read-only host mode
+    return reg
+
+
+def test_unenforced_fields_hide_the_tool():
+    reg = _registry_with_definitions("scheduler_delete", "processes_kill")
+    assert reg.manifest(("windows-admin-mcp", "processes_kill")).unenforced() == ["args_policy.pid.min",
+        "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of", "compensate",
+        "dispatch_precheck", "transform"]
+    assert "inverse.harness_action" in reg.manifest(("windows-admin-mcp", "scheduler_delete")).unenforced()
+    assert "processes_kill" not in reg.visible() and "scheduler_delete" not in reg.visible()
+    assert reg.visible() == {"services_get": ("windows-admin-mcp", "services_get")}
+    # Hidden as a model_visible: false tool is: never resolved, so the gates refuse a call to it.
+    assert reg.resolve("processes_kill") is None and reg.resolve("scheduler_delete") is None
+    assert [s.name for s in reg.specs()] == ["services_get"]
+
+
+def test_tools_listed_names_the_unenforced_fields():
+    reg = _registry_with_definitions("scheduler_delete", "processes_kill")
+    payload, _ = reg.listed_server("windows-admin-mcp")
+    rows = {r["name"]: r for r in payload["tools"]}
+    assert rows["scheduler_delete"]["unenforced"] == [
+        "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
+    assert rows["processes_kill"]["unenforced"][0] == "args_policy.pid.min"
+    assert "unenforced" not in rows["services_get"]  # only a tool that has some
+
+
+async def test_manifest_gate_denies_an_unenforced_tool():
+    from gavel.intercept.contract import Deny
+
+    reg = _registry_with_definitions("processes_kill")
+    ctx = type("Ctx", (), {"tool": type("T", (), {"name": "processes_kill"})()})()
+    verdict = await ManifestGate(reg).evaluate(ctx)
+    assert isinstance(verdict, Deny) and verdict.reason == "tool_not_available"

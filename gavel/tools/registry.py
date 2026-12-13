@@ -118,10 +118,13 @@ class ToolRegistry:
         return sorted(k for k, m in self.manifests.items() if m.harness_read is not None and m.harness_read.at == at)
 
     def _by_name(self) -> dict[str, list[ToolKey]]:
-        """Model-visible tools that have a manifest and a definition, grouped by the name the model uses."""
+        """Model-visible tools that have a manifest and a definition, grouped by the name the model uses. A
+        manifest that declares a field M4a does not enforce is hidden as model_visible: false is (C11), so it is
+        neither offered nor resolved, and the gates refuse a call to it."""
         names: dict[str, list[ToolKey]] = defaultdict(list)
         for key in sorted(self.manifests):
-            if self.manifests[key].model_visible and key in self.definitions:
+            m = self.manifests[key]
+            if m.model_visible and not m.unenforced() and key in self.definitions:
                 names[key[1]].append(key)
         return names
 
@@ -177,13 +180,20 @@ class ToolRegistry:
         """One (tools.listed payload, full definitions) per server with definitions."""
         return [self.listed_server(server) for server in sorted({k[0] for k in self.definitions})]
 
+    def _listed_tool(self, server: str, d: ToolDefinition) -> dict:
+        row = {"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))}
+        m = self.manifests.get((server, d.name))
+        if m is not None and (unenforced := m.unenforced()):
+            row["unenforced"] = unenforced  # why the tool is hidden (C11)
+        return row
+
     def listed_server(self, server: str) -> tuple[dict, list[dict]]:
         """That server's tools.listed payload and full definitions (none after a failed re-list)."""
         defs = sorted((d for k, d in self.definitions.items() if k[0] == server), key=lambda d: d.name)
         payload = {
             "server": server,
             "impl": self.impls.get(server, "local"),
-            "tools": [{"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))} for d in defs],
+            "tools": [self._listed_tool(server, d) for d in defs],
             "clashes": sorted(set(self.clashes()) & {d.name for d in defs}),
         }
         if server in self.missing_pin_files:
