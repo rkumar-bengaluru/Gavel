@@ -25,7 +25,11 @@ WINSIM_MODULE = "gavel.bench.winsim"
 # The gavel-probes server's spec env (M4a C4): never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. The MCP
 # SDK's stdio_client merges these over get_default_environment() (PATH, APPDATA, USERPROFILE, ... on win32).
 PROBES_ENV_KEYS = ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
-WAM_ENV_KEYS = ("windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")  # copied; wam_spec sets the other three
+# WAM's spec env (M4a C7): these are copied, and wam_spec sets SystemRoot, PATH and WINDOWS_ADMIN_MCP_CONFIG. As for
+# gavel-probes, stdio_client merges the spec env over get_default_environment(), so the child also gets the SDK's
+# defaults (APPDATA, PATHEXT, USERNAME, ...); the spec's PATH wins, and no default is PSModulePath, NODE_OPTIONS or
+# POWERSHELL_EXE.
+WAM_ENV_KEYS = ("windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
 Shell = Literal["powershell", "pwsh"]
 
 

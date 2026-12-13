@@ -35,8 +35,7 @@ WAM_MUTATING = frozenset({
 
 # Answers initialize and tools/list, then ends its stdout the only way a node process can on Windows: by exiting.
 # Node keeps its own handle to stdout, so fs.closeSync(1), process.stdout.destroy() and _handle.close() leave the
-# pipe open while the process lives (checked on this machine, node 24.11.1). What C7 needs is that nothing sits
-# between Gavel and node to hold the pipe once node's stdout ends: no npx, no .cmd shim, no launcher.
+# pipe open while the process lives (checked on this machine, node 24.11.1).
 MUTE_NODE = """
 const fs = require('fs');
 const rl = require('readline').createInterface({ input: process.stdin });
@@ -67,6 +66,9 @@ def test_real_wam_lists_42_tools(wam_root, tmp_path):
 
 
 def test_wam_stdout_close_is_eof(tmp_path):
+    """Proves only this: when a node.exe server's stdout ends (at process exit, the only way node can end it on
+    Windows), the transport sees the EOF and marks the server exited within 2 s. It does not prove that no shim
+    is in between; that guard is resolve_node's .exe check (tests/unit/test_wam_launch.py)."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("node not found on PATH")

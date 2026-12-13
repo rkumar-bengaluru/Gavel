@@ -60,22 +60,14 @@ def _spec(impl: str, scenario: str | None, seed: int, wam_root: Path | None, sta
     if impl == "probes":
         return probes_spec()
     if impl == "wam":
-        if wam_root is None:  # main() makes --wam-root required with --impl wam
-            raise ValueError("--impl wam requires --wam-root")
-        return wam_spec(wam_root, state_dir)
+        return wam_spec(wam_root, state_dir)  # type: ignore[arg-type]  # cmd_pin has refused a missing root
     return winsim_spec(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
-
-
-def _list(impl: str, scenario: str | None, seed: int, wam_root: Path | None) -> list[ToolDefinition]:
-    """List the server once. WAM's config and any audit file go to a temporary state dir, removed afterwards."""
-    with tempfile.TemporaryDirectory(prefix="gavel-pin-", ignore_cleanup_errors=True) as state_dir:
-        return list(asyncio.run(Pipeline.list_definitions(_spec(impl, scenario, seed, wam_root, Path(state_dir)))))
 
 
 def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str | None = None) -> int:
     """0 when the pins are unchanged or written, 1 when the reviewer declines, 2 when refused: an elevated token
-    for a read-only impl (M4a C3, before anything is launched), a WAM checkout that is not the pinned build (C8)
-    or a listing that repeats a tool name. `gavel tools pin` only lists: it never sends tools/call."""
+    for a read-only impl (M4a C3, before anything is launched), a WAM checkout that is not the pinned build (C8),
+    a spec that cannot be built (ValueError) or a listing that repeats a tool name. `gavel tools pin` only lists: it never sends tools/call."""
     server, _ = IMPLS[impl]
     if impl in READ_ONLY_IMPLS and is_elevated():
         print(ELEVATED)
@@ -89,7 +81,14 @@ def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str
         except WamCheckoutError as exc:  # git- and file-supplied text: escaped
             print(escape_text(f"refused: {server} checkout is not the pinned build: {exc}"))
             return 2
-    listed = _list(impl, scenario, seed, root)
+    # WAM's config and any audit file go to a temporary state dir, removed after the one listing.
+    with tempfile.TemporaryDirectory(prefix="gavel-pin-", ignore_cleanup_errors=True) as state_dir:
+        try:
+            spec = _spec(impl, scenario, seed, root, Path(state_dir))
+        except ValueError as exc:  # no node.exe, a relative root, no SystemRoot, no pwsh: refused, nothing launched
+            print(escape_text(f"refused: {exc}"))
+            return 2
+        listed = list(asyncio.run(Pipeline.list_definitions(spec)))
     if (dup := duplicate_name(listed)) is not None:
         print(escape_text(f"refused: duplicate tool name from {server}: {dup}"))
         return 2

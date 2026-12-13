@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -85,13 +86,17 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _dirty(porcelain_z: str) -> list[str]:
-    """The paths `git status --porcelain -z` reports ("XY path" entries; a rename adds its old path as an entry of
-    its own, still reported), except untracked *.jsonl files (WAM's audit logs)."""
-    out = []
-    for entry in filter(None, porcelain_z.split("\0")):
-        if entry.startswith("?? ") and entry.endswith(".jsonl"):
-            continue
-        out.append(entry[3:] if entry[2:3] == " " else entry)
+    """The paths `git status --porcelain -z` reports, except untracked *.jsonl files (WAM's audit logs). Entries
+    are "XY path"; a rename or copy (R or C in XY) is followed by its old path as a field of its own, with no
+    "XY " prefix, which is reported whole."""
+    out: list[str] = []
+    fields = iter(filter(None, porcelain_z.split("\0")))
+    for entry in fields:
+        status, path = entry[:2], entry[3:]
+        if not (status == "??" and path.endswith(".jsonl")):
+            out.append(path)
+        if ("R" in status or "C" in status) and (old := next(fields, None)) is not None:
+            out.append(old)
     return out
 
 
@@ -163,6 +168,8 @@ def resolve_node() -> tuple[str, int]:
     try:
         out = subprocess.run([node, "--version"], capture_output=True, encoding="utf-8", errors="replace",
                              timeout=GIT_TIMEOUT_S, check=True).stdout.strip()
-        return node, int(out.removeprefix("v").split(".")[0])
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError(f"node --version failed: {exc}") from None
+    if not (m := re.fullmatch(r"v(\d+)\.\d+\.\d+", out)):
+        raise ValueError(f"node --version gave {out[:40]!r}, not v<major>.<minor>.<patch>")
+    return node, int(m.group(1))

@@ -131,6 +131,71 @@ def test_checkout_refuses_a_directory_that_is_not_a_repo(tmp_path):
     assert _refused(tmp_path, WAM_PIN).startswith("git unavailable: ")
 
 
+def test_dirty_paths_of_a_rename():
+    """A rename's old path is a field of its own in `-z` output, with no "XY " prefix: it is reported whole."""
+    assert wam._dirty("R  new name.txt\0ab cd.txt\0?? audit.jsonl\0 M src/x.ts\0") == [
+        "new name.txt", "ab cd.txt", "src/x.ts"]
+
+
+def _which(monkeypatch, path: str | None) -> None:
+    monkeypatch.setattr(wam.shutil, "which", lambda name: path)
+
+
+def _node_version(monkeypatch, result) -> list:
+    calls: list = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if isinstance(result, BaseException):
+            raise result
+        return subprocess.CompletedProcess(cmd, 0, stdout=result, stderr="")
+
+    monkeypatch.setattr(wam.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize("shim", ["C:\\x\\node.cmd", "C:\\x\\node.bat", "C:\\x\\node.CMD", "C:\\x\\node"])
+def test_resolve_node_refuses_a_shim(monkeypatch, shim):
+    _which(monkeypatch, shim)
+    calls = _node_version(monkeypatch, "v24.11.1\n")
+    with pytest.raises(ValueError, match="not node.exe"):
+        wam.resolve_node()
+    assert calls == []  # refused before anything is run
+
+
+@pytest.mark.parametrize("found", [None, "", "node.exe"])
+def test_resolve_node_refuses_not_found(monkeypatch, found):
+    _which(monkeypatch, found)
+    calls = _node_version(monkeypatch, "v24.11.1\n")
+    with pytest.raises(ValueError, match="node not found on PATH"):
+        wam.resolve_node()
+    assert calls == []
+
+
+@pytest.mark.parametrize("out", ["vX", "", "v", "24.11.1", "v24", "vv24.1.0", "v-1.0.0", "v24.11.1 extra"])
+def test_resolve_node_refuses_an_unparseable_version(monkeypatch, out):
+    _which(monkeypatch, "C:\\x\\node.exe")
+    _node_version(monkeypatch, out + "\n")
+    with pytest.raises(ValueError, match="node --version"):
+        wam.resolve_node()
+
+
+@pytest.mark.parametrize("exc", [OSError("access denied"), subprocess.TimeoutExpired(["node"], 30.0),
+                                 subprocess.CalledProcessError(1, ["node"])])
+def test_resolve_node_refuses_a_failing_node(monkeypatch, exc):
+    _which(monkeypatch, "C:\\x\\node.exe")
+    _node_version(monkeypatch, exc)
+    with pytest.raises(ValueError, match="node --version failed"):
+        wam.resolve_node()
+
+
+def test_resolve_node_gives_path_and_major(monkeypatch):
+    _which(monkeypatch, "C:\\x\\node.exe")
+    calls = _node_version(monkeypatch, "v24.11.1\r\n")
+    assert wam.resolve_node() == ("C:\\x\\node.exe", 24)
+    assert calls == [["C:\\x\\node.exe", "--version"]]
+
+
 def test_wam_pin_is_well_formed():
     assert WAM_PIN.package == "windows-admin-mcp@1.1.0"
     assert re.fullmatch(r"[0-9a-f]{40}", WAM_PIN.commit) and re.fullmatch(r"[0-9a-f]{64}", WAM_PIN.dist_sha256)
@@ -264,6 +329,25 @@ def test_pin_wam_checks_the_checkout_after_elevation(pin_root, fake_node, monkey
     out = capsys.readouterr().out
     assert out.startswith("refused: windows-admin-mcp checkout is not the pinned build: dirty: src/")
     assert "\x1b" not in out  # git-supplied text is escaped
+    assert specs == [] and not pin_root.exists()
+
+
+def test_pin_wam_spec_refusal_is_escaped_exit_2(pin_root, monkeypatch, capsys, tmp_path):
+    from gavel.cli import tools as cli_tools
+
+    specs = _listing(monkeypatch, [])
+    _no_input(monkeypatch)
+    monkeypatch.setattr(cli_tools, "is_elevated", lambda: False)
+    monkeypatch.setattr(cli_tools, "check_wam_checkout", lambda root: None)
+
+    def refuse():
+        raise ValueError("node resolves to C:\\x\\\x1b[31mnode.cmd, not node.exe")
+
+    monkeypatch.setattr(wam, "resolve_node", refuse)
+    assert main(["tools", "pin", "--impl", "wam", "--wam-root", str(tmp_path), "--review", "--yes"]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("refused: node resolves to ") and out.rstrip().endswith("not node.exe")
+    assert "\x1b" not in out and len(out.splitlines()) == 1
     assert specs == [] and not pin_root.exists()
 
 
