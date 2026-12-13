@@ -13,7 +13,8 @@ from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.policies.rules import PolicyRules, shipped_rules
 from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
-from gavel.tools.manifest import ToolKey, ToolManifest
+from gavel.tools.manifest import UNIMPLEMENTED, ToolKey, ToolManifest
+from gavel.tools.proof import AWAITING_VM_PROOF
 
 
 class DuplicateVisibleTool(Exception):
@@ -80,16 +81,18 @@ class ToolRegistry:
         pins: Mapping[ToolKey, str],
         lists: PolicyLists | None = None,
         rules: PolicyRules | None = None,
+        *,
+        allow_unproven: bool = False,  # D14: only tests/fakes.unproven_registry passes it (a static test holds this)
     ) -> None:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
                 raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
         for key, m in manifests.items():  # C11: a rollback must never reach a tool that is hidden as unenforced
-            for step in m.inverse or []:
+            for step in m.inverse or []:  # P3: before bind_enforcers, so the fields nothing can ever enforce
                 target = manifests.get((m.server, step.tool)) if step.tool is not None else None
-                if target is not None and target.unenforced():
+                if target is not None and target.unimplemented():
                     raise ValueError(f"{key[0]}/{key[1]}: inverse tool {step.tool!r} declares unenforced fields "
-                                     f"({', '.join(target.unenforced())})")
+                                     f"({', '.join(target.unimplemented())})")
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time
@@ -98,6 +101,27 @@ class ToolRegistry:
         self.impls: dict[str, str] = {}
         self.missing_pin_files: set[str] = set()  # configured servers with no pin file: all their tools unpinned
         self._read_only_host = False
+        self._allow_unproven = allow_unproven
+        self._enforced: frozenset[str] = frozenset()  # unbound: every declared C11 field is unenforced (D26)
+
+    @property
+    def enforced(self) -> frozenset[str]:
+        """The interceptor ids that enforce declared manifest fields in this run (D26; empty until bound)."""
+        return self._enforced
+
+    def bind_enforcers(self, ids: Iterable[str]) -> None:
+        """Set the enforcing interceptor ids (the Pipeline, at construction, before anything calls visible()).
+        UNIMPLEMENTED is never bound: it marks fields whose enforcing code has not landed (D26)."""
+        self._enforced = frozenset(ids) - {UNIMPLEMENTED}
+
+    def awaiting_proof(self, key: ToolKey) -> bool:
+        """Hidden and refused until proven on a real machine (D14, gavel/tools/proof.py)."""
+        return key in AWAITING_VM_PROOF and not self._allow_unproven
+
+    def available(self, key: ToolKey) -> bool:
+        """A manifest whose declared fields are all enforced in this chain, and not awaiting proof (C11, D14, D26)."""
+        m = self.manifests.get(key)
+        return m is not None and not m.unenforced(self._enforced) and not self.awaiting_proof(key)
 
     @property
     def read_only_host(self) -> bool:
@@ -133,12 +157,12 @@ class ToolRegistry:
 
     def _by_name(self) -> dict[str, list[ToolKey]]:
         """Model-visible tools that have a manifest and a definition, grouped by the name the model uses. A
-        manifest that declares a field M4a does not enforce is hidden as model_visible: false is (C11), so it is
-        neither offered nor resolved, and the gates refuse a call to it."""
+        manifest that declares a field no interceptor in this chain enforces (C11, D26), or a tool awaiting VM
+        proof (D14), is hidden as model_visible: false is, so it is neither offered nor resolved, and the gates
+        refuse a call to it."""
         names: dict[str, list[ToolKey]] = defaultdict(list)
         for key in sorted(self.manifests):
-            m = self.manifests[key]
-            if m.model_visible and not m.unenforced() and key in self.definitions:
+            if self.manifests[key].model_visible and self.available(key) and key in self.definitions:
                 names[key[1]].append(key)
         return names
 
@@ -197,8 +221,10 @@ class ToolRegistry:
     def _listed_tool(self, server: str, d: ToolDefinition) -> dict:
         row = {"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))}
         m = self.manifests.get((server, d.name))
-        if m is not None and (unenforced := m.unenforced()):
-            row["unenforced"] = unenforced  # why the tool is hidden (C11)
+        if m is not None and (unenforced := m.unenforced(self._enforced)):
+            row["unenforced"] = unenforced  # why the tool is hidden (C11, D26)
+        if self.awaiting_proof((server, d.name)):
+            row["awaiting_proof"] = "vm"  # why the tool is hidden (D14)
         return row
 
     def listed_server(self, server: str) -> tuple[dict, list[dict]]:

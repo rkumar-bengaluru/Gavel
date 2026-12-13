@@ -228,11 +228,14 @@ async def reconcile_open(pipeline) -> None:
         await pipeline.executor.ledger.close(entry["intent_key"], "verified")
 
 
-def registry_of(manifests, specs=(), server=None):
+def registry_of(manifests, specs=(), server=None, *, unproven=False):
     """A ToolRegistry over `manifests` (a name -> manifest dict or an iterable) for pipeline tests.
 
     A manifest whose name has a spec in `specs` gets that definition; any other gets a permissive
-    `{"type": "object"}` one. Every definition is pinned, so every model-visible tool is offered."""
+    `{"type": "object"}` one. Every definition is pinned, so every model-visible tool is offered. unproven: built
+    by tests/fakes.unproven_registry, so the AWAITING_VM_PROOF tools are not hidden (M4b-1 D14)."""
+    from fakes import unproven_registry
+
     from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
 
     ms = list(manifests.values() if isinstance(manifests, Mapping) else manifests)
@@ -243,7 +246,8 @@ def registry_of(manifests, specs=(), server=None):
         else ToolDefinition(m.server, m.tool, "", {"type": "object"}, None)
         for m in ms
     ]
-    reg = ToolRegistry({(m.server, m.tool): m for m in ms}, pins_from_definitions(defs))
+    reg = (unproven_registry if unproven else ToolRegistry)({(m.server, m.tool): m for m in ms},
+                                                            pins_from_definitions(defs))
     for s in sorted({d.server for d in defs}):
         reg.set_definitions(s, [d for d in defs if d.server == s], impl="local")
     return reg

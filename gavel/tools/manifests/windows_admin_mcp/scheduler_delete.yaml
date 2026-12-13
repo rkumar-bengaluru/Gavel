@@ -2,7 +2,7 @@ tool: scheduler_delete
 server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
 category: scheduler
-model_visible: true  # hidden until M4b all the same: it declares fields M4a does not enforce (5.7, C11)
+model_visible: true  # hidden all the same: awaiting VM proof (D14) and unenforced fields (5.7, C11, D26)
 risk: destructive
 reversibility: snapshot_restore       # Export-ScheduledTask XML -> Register-ScheduledTask -Xml
 idempotent: true                      # effect-level; the second call errors "not found"
@@ -14,9 +14,9 @@ args_policy:
 native_gate: confirm_id
 preview:
   probes: [task_info, task_export_xml, task_running_instances]
-  render: |                          # the design block verbatim: outside the D17 grammar, so it fails closed (M4b)
+  render: |                          # plain {placeholder} fields only (plan D17; M4b-1 D11)
     Delete scheduled task {taskPath}{taskName}. State: {state}. Next run: {next_run}.
-    Action: {xml.Actions}. Runs as: {xml.Principal}.
+    Action: {actions}. Runs as: {principal}.
     Restore is available from the exported XML (stored credentials will NOT be restored).
 snapshot:
   probes: [task_export_xml, task_info, task_running_instances]

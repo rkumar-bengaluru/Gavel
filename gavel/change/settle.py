@@ -131,8 +131,9 @@ class _Settle:
                 kind = "pending"
             elif not diff:
                 kind = "match"
-            else:
-                kind = "terminal" if all(s in self.settle.terminal for s in statuses) else "other"
+            else:  # strong consistency (a task, D9): one read is authoritative, so a settled non-match is final
+                strong = self.settle.consistency == "strong"
+                kind = "terminal" if strong or all(s in self.settle.terminal for s in statuses) else "other"
         if self.t0 is None:
             self.t0 = self.tick()
         t = self.tick()

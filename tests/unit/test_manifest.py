@@ -361,17 +361,42 @@ def test_verifier_requires_settle():
 
 
 def test_unenforced_names_each_field_present():
-    assert ToolManifest(**BASE).unenforced() == []
-    assert _shipped("services_stop").unenforced() == [] and _shipped("services_start").unenforced() == []
-    assert _shipped("processes_kill").unenforced() == [
+    none = frozenset()  # nothing bound: every declared C11 field is unenforced (D26)
+    assert ToolManifest(**BASE).unenforced(none) == []
+    assert _shipped("services_stop").unenforced(none) == [] and _shipped("services_start").unenforced(none) == []
+    assert _shipped("processes_kill").unenforced(none) == [
         "args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
         "compensate", "dispatch_precheck", "transform"]
-    assert _shipped("scheduler_delete").unenforced() == [
+    assert _shipped("scheduler_delete").unenforced(none) == [
         "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
     m = ToolManifest(**BASE, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
-    assert m.unenforced() == ["args_policy.n.min", "transform"]
-    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced()]
+    assert m.unenforced(none) == ["args_policy.n.min", "transform"]
+    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced(none)]
     assert sorted(m.tool for m in shipped) == ["processes_kill", "scheduler_delete"]
+
+
+def test_unenforced_follows_the_enforcer_table():
+    """D26: a field is unenforced unless its enforcer id is bound; Task 7 stages the not-yet-landed ones as
+    "unimplemented" (P3: the construct-time check uses exactly those)."""
+    from gavel.tools.manifest import ENFORCERS, UNIMPLEMENTED
+
+    assert ENFORCERS == {
+        "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
+        "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
+        "args_rules.one_of": "policy_gate", "args_rules.deny_resolved_names": UNIMPLEMENTED,
+        "args_rules.max_targets": UNIMPLEMENTED, "transform": UNIMPLEMENTED, "dispatch_precheck": UNIMPLEMENTED,
+        "compensate": UNIMPLEMENTED, "inverse.harness_action": UNIMPLEMENTED,
+    }
+    m = ToolManifest(**BASE, args_policy={"n": {"type": "integer", "min": 0, "max": 9, "enum": [1]},
+                                          "s": {"allow": "@lists/critical_services", "escalate_if_matches": "x"}})
+    assert m.unenforced(frozenset()) == ["args_policy.n.enum", "args_policy.n.max", "args_policy.n.min",
+                                         "args_policy.s.allow", "args_policy.s.escalate_if_matches"]
+    assert m.unenforced(frozenset({"policy_gate"})) == [] and m.unimplemented() == []
+    sched = _shipped("scheduler_delete")
+    assert sched.unenforced(frozenset({"policy_gate"})) == ["dispatch_precheck", "inverse.harness_action"]
+    assert sched.unimplemented() == ["dispatch_precheck", "inverse.harness_action"]
+    with pytest.raises(TypeError):
+        sched.unenforced()  # no default: a caller must say what enforces
 
 
 def test_escalate_if_matches_must_compile():

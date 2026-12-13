@@ -298,7 +298,7 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
 
     stop = WAM[("windows-admin-mcp", "services_stop")]
     forged = ToolManifest.model_validate({**stop.model_dump(), "transform": {"name_to_pids": True}})
-    assert forged.unenforced() == ["transform"]
+    assert forged.unenforced(frozenset({"policy_gate"})) == ["transform"]
     reg = registry_of([forged])
     call = ToolCall.from_req(req("services_stop", name="Spooler"), forged)
     for visible_only in (False, True):
@@ -312,17 +312,20 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
 
 
 def _kill_floor(monkeypatch, **args):
-    """processes_kill is hidden by C11 (unenforced fields), and stays so: the floor test patches that table empty."""
+    """processes_kill is hidden by C11 (unenforced fields, D26) and by AWAITING_VM_PROOF (D14), and stays so: the
+    floor test patches the fields empty and uses tests/fakes.unproven_registry (M4b-1 Task 7)."""
     from gavel.intercept.floor import floor_refusal
 
     kill = visible("processes_kill")
-    assert kill.unenforced()  # still refused as tool_not_available without the patch
-    reg = registry_of([kill])
+    assert kill.unenforced(frozenset({"policy_gate"}))  # still refused as tool_not_available without the patch
+    reg = registry_of([kill], unproven=True)
     call = ToolCall.from_req(req("processes_kill", **args), kill)
     unpatched = floor_refusal(call, reg)
     assert unpatched is not None and unpatched[0] == "tool_not_available"
     with monkeypatch.context() as mp:
-        mp.setattr(ToolManifest, "unenforced", lambda self: [])
+        mp.setattr(ToolManifest, "unenforced", lambda self, enforced: [])
+        proven_only = floor_refusal(call, registry_of([kill]))  # the proof gate alone still refuses it
+        assert proven_only is not None and proven_only[0] == "tool_not_available"
         return floor_refusal(call, reg)
 
 
@@ -348,6 +351,6 @@ def test_hidden_destructive_tools_stay_refused():
     for tool, args in (("processes_kill", {"pid": 9}),
                        ("scheduler_delete", {"taskName": "t", "taskPath": "\\mine\\"})):
         m = visible(tool)
-        assert m.unenforced(), tool
+        assert m.unenforced(frozenset({"policy_gate"})), tool
         reg = registry_of([m])
         assert floor_refusal(ToolCall.from_req(req(tool, **args), m), reg)[0] == "tool_not_available", tool

@@ -285,6 +285,8 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "scheduler_get", "scheduler_history", "scheduler_create", "services_bulk", "scheduler_bulk", "network_ping",
         "network_check_port", "network_dns",
         "scheduler_delete", "processes_kill",  # M4a Task 9: the 5.5/5.6 worked examples (hidden, C11)
+        "sim_probe_task_exists", "sim_probe_task_info", "sim_probe_task_export_xml",  # M4b-1 Task 7 (D15)
+        "sim_probe_task_running_instances", "sim_probe_proc_snapshot", "sim_probe_proc_alive",
     ]
     wam = sorted(wam)
     probes = sorted([f"probe_{n}" for n in (
@@ -352,10 +354,11 @@ def _registry_with_definitions(*tools):
 
 def test_unenforced_fields_hide_the_tool():
     reg = _registry_with_definitions("scheduler_delete", "processes_kill")
-    assert reg.manifest(("windows-admin-mcp", "processes_kill")).unenforced() == ["args_policy.pid.min",
+    assert reg.enforced == frozenset()  # unbound
+    assert reg.manifest(("windows-admin-mcp", "processes_kill")).unenforced(reg.enforced) == ["args_policy.pid.min",
         "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of", "compensate",
         "dispatch_precheck", "transform"]
-    assert "inverse.harness_action" in reg.manifest(("windows-admin-mcp", "scheduler_delete")).unenforced()
+    assert "inverse.harness_action" in reg.manifest(("windows-admin-mcp", "scheduler_delete")).unenforced(frozenset())
     assert "processes_kill" not in reg.visible() and "scheduler_delete" not in reg.visible()
     assert reg.visible() == {"services_get": ("windows-admin-mcp", "services_get")}
     # Hidden as a model_visible: false tool is: never resolved, so the gates refuse a call to it.
@@ -419,3 +422,109 @@ def test_validate_policy_refs_checks_allow_and_resolved_names():
     bad_names = ToolManifest.model_validate({**base, "args_policy": {"deny_resolved_names": "@lists/nope"}})
     with pytest.raises(PolicyError, match="deny_resolved_names '@lists/nope' names no known list"):
         validate_policy_refs(reg_with(bad_names))
+
+
+# --- M4b-1 Task 7: AWAITING_VM_PROOF (D14) and enforcer-aware hiding (D26) -------------------------------------------
+
+KILL, SCHED = ("windows-admin-mcp", "processes_kill"), ("windows-admin-mcp", "scheduler_delete")
+
+
+def _registry_with_wam_definitions(make=ToolRegistry, enforcers=("policy_gate",)):
+    """Both worked-example tools defined and pinned on WinSim (not read-only host mode), enforcers bound."""
+    from gavel.tools import MANIFEST_ROOT
+    from gavel.tools.manifest import load_manifests
+
+    defs = [defn(t, "windows-admin-mcp") for t in ("scheduler_delete", "processes_kill", "services_get")]
+    reg = make(load_manifests(MANIFEST_ROOT), pins_from_definitions(defs))
+    reg.set_definitions("windows-admin-mcp", defs, impl="winsim")
+    if enforcers is not None:
+        reg.bind_enforcers(enforcers)
+    return reg
+
+
+def _listed(reg, tool):
+    payload, _ = reg.listed_server("windows-admin-mcp")
+    return next(r for r in payload["tools"] if r["name"] == tool)
+
+
+def _floor(reg, tool, **args):
+    from gavel.intercept.floor import floor_refusal
+
+    return floor_refusal(ToolCall.from_req(ToolCallReq(id="c", name=tool, args=args), reg.manifest(
+        ("windows-admin-mcp", tool))), reg)
+
+
+def test_awaiting_proof_hides_both_tools():
+    from gavel.tools.proof import AWAITING_VM_PROOF
+
+    assert AWAITING_VM_PROOF == frozenset({SCHED, KILL})
+    reg = _registry_with_wam_definitions()
+    assert {"scheduler_delete", "processes_kill"}.isdisjoint(reg.visible())
+    assert _listed(reg, "processes_kill")["awaiting_proof"] == "vm"
+    assert _listed(reg, "scheduler_delete")["awaiting_proof"] == "vm"
+    assert "awaiting_proof" not in _listed(reg, "services_get")
+    assert _floor(reg, "processes_kill", pid=9)[0] == "tool_not_available"
+    assert reg.awaiting_proof(KILL) and not reg.available(KILL)
+
+
+def test_awaiting_proof_alone_hides_and_refuses(monkeypatch):
+    """With every declared field counted as enforced, the proof gate alone still hides both tools, on the model
+    path and on the harness path; only a registry from tests/fakes.unproven_registry offers them."""
+    from fakes import unproven_registry
+
+    from gavel.intercept.floor import floor_refusal
+
+    monkeypatch.setattr(ToolManifest, "unenforced", lambda self, enforced: [])
+    reg = _registry_with_wam_definitions()
+    assert {"scheduler_delete", "processes_kill"}.isdisjoint(reg.visible())
+    kill = ToolCall.from_req(ToolCallReq(id="c", name="processes_kill", args={"pid": 9}), reg.manifest(KILL))
+    for visible_only in (True, False):
+        assert floor_refusal(kill, reg, visible_only=visible_only)[0] == "tool_not_available", visible_only
+    open_reg = _registry_with_wam_definitions(unproven_registry)
+    assert {"scheduler_delete", "processes_kill"} <= set(open_reg.visible())
+    assert "awaiting_proof" not in _listed(open_reg, "processes_kill")
+    assert floor_refusal(kill, open_reg) is None
+
+
+def test_unenforced_follows_bound_enforcers(monkeypatch):
+    from fakes import unproven_registry
+
+    from gavel.tools import manifest as manifest_module
+
+    m = _registry_with_wam_definitions().manifest(KILL)
+    every = ["args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
+             "compensate", "dispatch_precheck", "transform"]
+    assert m.unenforced(frozenset()) == every
+    assert m.unenforced(frozenset({"policy_gate"})) == [  # the target_resolve-to-be and the unimplemented ones
+        "args_rules.deny_resolved_names", "args_rules.max_targets", "compensate", "dispatch_precheck", "transform"]
+    reg = _registry_with_wam_definitions(unproven_registry)
+    assert "processes_kill" not in reg.visible()
+    assert _listed(reg, "processes_kill")["unenforced"] == m.unenforced(frozenset({"policy_gate"}))
+    # Every field mapped to policy_gate: visible only while policy_gate is bound, and only without the proof gate.
+    monkeypatch.setattr(manifest_module, "ENFORCERS", dict.fromkeys(manifest_module.ENFORCERS, "policy_gate"))
+    assert "processes_kill" in _registry_with_wam_definitions(unproven_registry).visible()
+    unbound = _registry_with_wam_definitions(unproven_registry, enforcers=None)
+    assert "processes_kill" not in unbound.visible()  # an unbound registry hides it even with allow_unproven
+    assert _listed(unbound, "processes_kill")["unenforced"] == every
+    assert "processes_kill" not in _registry_with_wam_definitions(unproven_registry, enforcers=()).visible()
+    assert "processes_kill" not in _registry_with_wam_definitions().visible()  # the proof gate still holds
+
+
+def test_unimplemented_is_never_bound():
+    reg = _registry_with_wam_definitions(enforcers=("policy_gate", "unimplemented"))
+    assert reg.enforced == frozenset({"policy_gate"})
+    assert reg.manifest(SCHED).unenforced(reg.enforced) == ["dispatch_precheck", "inverse.harness_action"]
+
+
+def test_pipeline_binds_the_enforcing_interceptor_ids(tmp_path):
+    """D26: the ids in mode enforce, plus those in shadow in a replay; never an off one."""
+    from gavel.intercept.builtin.policy_gate import PolicyGate
+
+    for n, (mode, run_mode, bound) in enumerate((("enforce", "live", True), ("shadow", "live", False),
+                                                 ("shadow", "replay", True), ("off", "replay", False),
+                                                 ("shadow", "bench", False))):
+        reg = _registry_with_wam_definitions(enforcers=None)
+        Pipeline([ManifestGate(reg), PolicyGate(reg, mode=mode)], EventLog.create(tmp_path / str(n)), PRINCIPAL,
+                 None, run_mode, registry=reg)
+        assert ("policy_gate" in reg.enforced) is bound, (mode, run_mode)
+        assert "manifest_gate" in reg.enforced

@@ -139,3 +139,38 @@ class McpProbes:
 
     async def svc_triggers(self, name: str) -> list:
         return await self._probe("svc_triggers", name)
+
+    async def task(self, path: str, name: str) -> dict:
+        """One task's probes composed (D9): task_exists, then task_info and task_export_xml when it exists, then
+        task_running_instances. {exists, state, last_run, next_run, running_instances (a count), xml}; a task that
+        does not exist has None for state, the times and xml. Any other shape is a ProbeError."""
+        args, who = {"path": path, "task": name}, f"{path}{name}"
+        exists = await self.probe("task_exists", args)
+        if not isinstance(exists, bool):
+            raise ProbeError("task_exists", who, f"unexpected shape: {exists!r}")
+        info: dict = {"state": None, "last_run": None, "next_run": None}
+        xml = None
+        if exists:
+            got = await self.probe("task_info", args)
+            if not isinstance(got, dict) or not all(isinstance(got.get(k), str | None) for k in info)                     or not isinstance(got.get("state"), str):
+                raise ProbeError("task_info", who, f"unexpected shape: {got!r}")
+            info = {k: got[k] for k in info}
+            exported = await self.probe("task_export_xml", args)
+            if not isinstance(exported, dict) or not isinstance(exported.get("xml"), str):
+                raise ProbeError("task_export_xml", who, "unexpected shape")
+            xml = exported["xml"]
+        running = await self.probe("task_running_instances", args)
+        if not isinstance(running, list) or not all(isinstance(r, dict) for r in running):
+            raise ProbeError("task_running_instances", who, f"unexpected shape: {running!r}")
+        return {"exists": exists, **info, "running_instances": len(running), "xml": xml}
+
+    async def process(self, target: str) -> list[dict]:
+        """proc_snapshot for `pid:<n>` or `name:<n>` (D9): each process's {pid, name, path, cmdline, start_time,
+        parent_pid, owner}, pid an int and every other field a str or None. Any other shape is a ProbeError."""
+        procs = await self.probe("proc_snapshot", {"target": target})
+        fields = ("name", "path", "cmdline", "start_time", "owner")
+        if not isinstance(procs, list) or not all(
+                isinstance(p, dict) and isinstance(p.get("pid"), int) and not isinstance(p.get("pid"), bool)
+                and all(isinstance(p.get(k), str | None) for k in fields) for p in procs):
+            raise ProbeError("proc_snapshot", target, f"unexpected shape: {procs!r}")
+        return procs

@@ -56,7 +56,7 @@ def test_visible_read_set_is_20():
     visible = {t for t, m in ms.items() if m.model_visible}
     assert len(VISIBLE_READS) == 20
     assert visible - {"services_start", "services_stop"} - UNENFORCED == VISIBLE_READS
-    assert {t for t in visible if ms[t].unenforced()} == UNENFORCED
+    assert {t for t in visible if ms[t].unenforced(frozenset())} == UNENFORCED
     for tool in VISIBLE_READS:
         m = ms[tool]
         assert (m.risk, m.native_gate, m.inverse, m.args_policy) == ("read", "none", None, {}), tool

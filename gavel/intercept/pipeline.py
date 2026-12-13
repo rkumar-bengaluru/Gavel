@@ -92,6 +92,8 @@ class Pipeline(
         self.escalations_requested = 0
         # Kept by reference: every gate and the calls this pipeline resolves must share one registry.
         self.registry = registry if registry is not None else ToolRegistry({}, {})
+        self.registry.bind_enforcers(  # D26: a declared field is enforced only by an interceptor that enforces here
+            i.id for i in self.interceptors if i.mode == "enforce" or (run_mode == "replay" and i.mode == "shadow"))
         validate_policy_refs(self.registry)  # a deny naming an unknown list refuses to build (PolicyError)
         check_pipeline(self.registry, servers, run_mode)  # read-only host mode, Lock 4 (M4a C1-C3)
         self.adapter = adapter

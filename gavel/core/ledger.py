@@ -147,12 +147,15 @@ class Ledger:
         self._get(key)
         return _Hook(self, key)
 
-    async def open(self, key: str, call: CallLike) -> LedgerEntry:
-        """Open an entry at `requested` (B5). An identical intent that is still open raises."""
+    async def open(self, key: str, call: CallLike, *, target: str | None = None) -> LedgerEntry:
+        """Open an entry at `requested` (B5). An identical intent that is still open raises. `target` is the
+        resource the executor names from the call's scope (M4b-1 F7: `task:<path><name>`, `process:<pid>@<start>`);
+        None keeps the call's `name` argument, so a service entry is unchanged."""
         old = self._by_key.get(key)
         if old is not None and old.state in OPEN:
             raise LedgerError(f"intent {key} is already open ({old.state})")
-        target = call.args.get("name") if isinstance(call.args, dict) else None
+        if target is None:
+            target = call.args.get("name") if isinstance(call.args, dict) else None
         entry = LedgerEntry(key, call.id, call.server, call.name, call.args_hash,
                             target if isinstance(target, str) else None, "requested")
         await self._append(kinds.LEDGER_OPENED, {

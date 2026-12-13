@@ -427,3 +427,35 @@ def test_recorded_transport_executes_nothing():
             if node.module == "gavel.mcp.dispatch":
                 assert {a.name for a in node.names} == {"ServerError"}
     assert not (PKG / "intercept" / "builtin" / "replay.py").exists()
+
+
+def test_allow_unproven_only_in_the_helper():
+    """D14, F17, F26: the `allow_unproven` keyword, with any value (a literal, a name, `**{...}`), is passed only by
+    tests/fakes/__init__.py, and declared only by ToolRegistry in gavel/tools/registry.py; nothing else names the
+    keyword or reaches the registry's private flag."""
+    declared, passed, other = [], [], []
+    for path in sorted([*PKG.rglob("*.py"), *(ROOT / "tests").rglob("*.py")]):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel == "tests/nobypass/test_static.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=rel)):
+            if isinstance(node, ast.arg) and node.arg == "allow_unproven":
+                declared.append(rel)
+            elif isinstance(node, ast.keyword) and node.arg == "allow_unproven":
+                passed.append(rel)
+            elif isinstance(node, ast.Constant) and node.value == "allow_unproven":
+                other.append(rel)  # e.g. **{"allow_unproven": True} or setattr(..., "allow_unproven", ...)
+            elif rel != "gavel/tools/registry.py" and (  # the registry stores and reads its own flag
+                    (isinstance(node, ast.Attribute) and node.attr == "_allow_unproven")
+                    or (isinstance(node, ast.Name) and node.id in ("allow_unproven", "_allow_unproven"))):
+                other.append(rel)
+    assert declared == ["gavel/tools/registry.py"]
+    assert passed == ["tests/fakes/__init__.py"]
+    assert other == [], other
+
+
+def test_no_allow_unproven_switch_outside_code():
+    """No CLI flag or environment variable turns the proof gate off (D14)."""
+    for path in sorted(PKG.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        assert "allow-unproven" not in text and "ALLOW_UNPROVEN" not in text, path

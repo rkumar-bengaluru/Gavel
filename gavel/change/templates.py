@@ -3,7 +3,8 @@
 Anything outside these forms, or a value they need that is missing, raises TemplateError, so a manifest
 cannot make the harness look up attributes or run code, and a bad template fails closed.
 
-- resources: `service:{name}` and `service:{d} for d in <dependents|running_dependents|depends_on>`;
+- resources: `service:{name}`, `service:{d} for d in <dependents|running_dependents|depends_on>`,
+  `task:{taskPath}{taskName}` (from the args) and `process:{pid}@{start_time}` (from the target's facts; M4b-1 D9);
 - effects: a resource template plus `when: force` / `when: not force`;
 - inverse args: `{name}`, and `{d.name}` under `for_each: d in snapshot.<dependents|depends_on>( if d.status == <Status>)?`;
 - preview text: `string.Formatter` with plain `{key}` fields only.
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from gavel.tools.manifest import Effect, InverseStep
 
 _TARGET = "service:{name}"
+_TASK = "task:{taskPath}{taskName}"
+_PROCESS = "process:{pid}@{start_time}"
 _FOR_EACH_RESOURCE = re.compile(r"service:\{d\} for d in (dependents|running_dependents|depends_on)", re.ASCII)
 _FOR_EACH_INVERSE = re.compile(
     r"d in snapshot\.(dependents|depends_on)(?: if d\.status == (" + "|".join(STATUS_NAMES) + r"))?", re.ASCII
@@ -75,6 +78,21 @@ def _names(facts: dict, key: str) -> list[str]:
     return out
 
 
+def _text_arg(args: dict, key: str) -> str:
+    v = args.get(key)
+    if not isinstance(v, str) or not v:
+        raise TemplateError(f"no {key}")
+    return v
+
+
+def _process_key(args: dict, facts: dict) -> str:
+    """<pid>@<start_time>: the pid from the facts (else the args), the start time from the facts only."""
+    pid, start = facts.get("pid", args.get("pid")), facts.get("start_time")
+    if not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(start, str) or not start:
+        raise TemplateError("no pid and start_time")
+    return f"{pid}@{start}"
+
+
 def expand_resources(templates: list[str], args: dict, facts: dict) -> list[str]:
     """The resources the templates name, in order, each once."""
     out: list[str] = []
@@ -83,6 +101,10 @@ def expand_resources(templates: list[str], args: dict, facts: dict) -> list[str]
             found = [f"service:{_target_name(args, facts)}"]
         elif isinstance(t, str) and (m := _FOR_EACH_RESOURCE.fullmatch(t)):
             found = [f"service:{n}" for n in _names(facts, m.group(1))]
+        elif t == _TASK:
+            found = [f"task:{_text_arg(args, 'taskPath')}{_text_arg(args, 'taskName')}"]
+        elif t == _PROCESS:
+            found = [f"process:{_process_key(args, facts)}"]
         else:
             raise TemplateError(f"resource template {t!r} is outside the grammar")
         out += [r for r in found if r not in out]

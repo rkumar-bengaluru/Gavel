@@ -29,7 +29,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
 from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
 from gavel.tools.registry import ToolRegistry
-from gavel.tools.servers import IMPLS, ServerSpec
+from gavel.tools.servers import REPLAY_IMPLS, ServerSpec
 
 __all__ = [
     "ENVELOPE_IGNORED", "PreRunDivergence", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable",
@@ -180,9 +180,9 @@ def _servers(config: dict) -> list[ServerSpec]:
     for row in rows:
         impl = _field(row, "impl", "a recorded server")
         name = _field(row, "name", "a recorded server")
-        if impl not in IMPLS:
+        if impl not in REPLAY_IMPLS:  # D27: the test fake's impl too, never offered to `tools pin`
             raise ReplayRefused(f"unknown server impl {impl!r}")
-        if IMPLS[impl][0] != name:
+        if name not in REPLAY_IMPLS[impl]:
             raise ReplayRefused(f"server {name!r} is not served by impl {impl!r}")
         launch = _field(row, "launch", "a recorded server", dict)
         commit = row.get("commit")

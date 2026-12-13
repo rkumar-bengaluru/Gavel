@@ -185,3 +185,9 @@ IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {
     "probes": (PROBES_SERVER_NAME, probes_spec),
     "wam": ("windows-admin-mcp", wam_spec),  # `gavel tools pin` only; `gavel run --impl wam` waits for M4a Task 6b
 }
+# D27: replay only. Each IMPLS entry with its one server name, plus the test fake's impl (tests/fakes), which may serve
+# any of these names. "test" is never in IMPLS, which feeds the `gavel tools pin --impl` and `gavel run` choices.
+REPLAY_IMPLS: dict[str, frozenset[str]] = {
+    **{impl: frozenset({name}) for impl, (name, _) in IMPLS.items()},
+    "test": frozenset({"windows-admin-mcp", PROBES_SERVER_NAME, "gavel-actions"}),
+}

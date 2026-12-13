@@ -12,6 +12,7 @@ import contextlib
 import traceback
 from typing import TYPE_CHECKING, Any, Literal
 
+from gavel.change import rows
 from gavel.change.probes import McpProbes, Probes
 from gavel.change.rows import ROW_PROBES as _ROW_PROBES
 from gavel.change.rows import joined as _joined  # noqa: F401 - old names
@@ -108,6 +109,12 @@ class InProcessChangeExecutor:
 
     _row = staticmethod(service_row)  # a method, so a test can arm a fault on it
 
+    async def _read(self, probes: Probes, plan: list[str], res: str) -> dict:
+        """One scope resource's row now: a service through _row, a task or a process by its kind (D9)."""
+        if res.startswith("service:"):
+            return await self._row(probes, plan, res.removeprefix("service:"))
+        return await rows.read_resource(probes, res)
+
     # --- preview (design 6.2) -------------------------------------------------------------------------
 
     async def preview(self, call: ToolCall, *, step_id: str | None) -> Preview:
@@ -117,16 +124,16 @@ class InProcessChangeExecutor:
         plan = call.manifest.preview
         if plan is None or plan.render is None:
             raise TemplateError(f"{call.name} has no preview template")
-        name = call.args.get("name")
-        if not isinstance(name, str):
-            raise TemplateError("the call has no service name")
+        kind = rows.kind_of(call.manifest)
         probe_list = [*plan.probes, *([] if "svc_dependents" in plan.probes else ["svc_dependents"])]
-        row = await self._row(probes, probe_list, name)
-        facts, values = service_preview(row, call.args)
-        dependents = facts["dependents"]
+        key, row = await rows.read_target(call, probes, probe_list, self._row)
+        if kind == "service":
+            facts, values = service_preview(row, call.args)
+            scope = {key: {**row, "dependents": facts["dependents"]}}
+            undo = derive_inverse(call.manifest.inverse or [], {**call.args, "name": facts["name"]}, scope)
+        else:  # D9-D11: a task or a process; its inverse is a harness action (Task 9) or none
+            (facts, values), undo = rows.resource_preview(kind, row), ()
         text = render_preview(plan.render, values).rstrip("\n")
-        scope = {f"service:{facts['name']}": {**row, "dependents": dependents}}
-        undo = derive_inverse(call.manifest.inverse or [], {**call.args, "name": facts["name"]}, scope)
         pv = Preview(
             facts=facts, text=text, undo=tuple(" ".join([a.tool, *map(str, a.args.values())]) for a in undo),
             hash=sha256_hex(facts),
@@ -161,18 +168,11 @@ class InProcessChangeExecutor:
         m = call.manifest
         if m.snapshot is None:
             raise TemplateError(f"{call.name} has no snapshot plan")
-        name = call.args.get("name")
-        if not isinstance(name, str):
-            raise TemplateError("the call has no service name")
-        target = await self._row(probes, list(m.snapshot.probes), name)
+        target_key, target = await rows.read_target(call, probes, list(m.snapshot.probes), self._row)
         resources = expand_resources(list(m.snapshot.scope), call.args, target)
-        target_key = f"service:{target['name']}"
         scope: dict[str, dict] = {}
-        for res in resources:  # every expanded resource is service:<name> (templates.py)
-            if res == target_key:
-                scope[res] = target
-            else:
-                scope[res] = await self._row(probes, list(m.snapshot.probes), res.removeprefix("service:"))
+        for res in resources:  # service:<name>, task:<path><name> or process:<pid>@<start_time> (templates.py)
+            scope[res] = target if res == target_key else await self._read(probes, list(m.snapshot.probes), res)
         if target_key not in scope:
             raise TemplateError(f"the snapshot scope does not include the target {target_key}")
         recovery: dict = {}
@@ -180,7 +180,8 @@ class InProcessChangeExecutor:
         if m.settle is not None and m.settle.stability == "derived":
             recovery = await probes.svc_recovery(target["name"])
             triggers = await probes.svc_triggers(target["name"])
-        inverse = derive_inverse(m.inverse or [], {**call.args, "name": target["name"]}, scope)
+        service = rows.kind_of(m) == "service"  # a task's harness-action inverse lands in Task 9; a process has none
+        inverse = derive_inverse(m.inverse or [], {**call.args, "name": target["name"]}, scope) if service else ()
         reversible = m.reversibility == "inverse_op" and bool(inverse)
         inv_json = [a.to_json() for a in inverse]
         ref = ports.put_blob(
@@ -223,7 +224,7 @@ class InProcessChangeExecutor:
         try:
             await self._backstop(call, key, step_id, approved=token is not None)
             self._step_of[key] = step_id
-            await ledger.open(key, call)
+            await ledger.open(key, call, target=rows.resource_target(call, snap))  # F7: the scope key, else name
             self._keys[slot] = key
             try:
                 tr, seq = await send(ledger.hook(key))
@@ -297,7 +298,9 @@ class InProcessChangeExecutor:
     async def _effect_facts(self, call: ToolCall, snap: SnapshotRef | None, probes: Probes, plan: list[str],
                             step_id: str | None) -> dict[str, Any]:
         """What the effect templates expand from: the target's pre-change row (the snapshot's, else the cached
-        preview's facts, else a read now), with running_dependents."""
+        preview's facts, else a read now), with running_dependents. A task or process: target_facts (D9)."""
+        if rows.kind_of(call.manifest) != "service":
+            return rows.target_facts(call, snap, self.cached_preview(step_id, call.id, call.args_hash))
         name = call.args.get("name")
         if not isinstance(name, str):
             raise TemplateError("the call has no service name")
@@ -339,7 +342,7 @@ class InProcessChangeExecutor:
         resources = list(dict.fromkeys([*(snap.scope if snap else []), *(r for r, _ in effects)]))
 
         async def read_scope() -> dict[str, dict]:
-            return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in resources}
+            return {res: rows.verified_row(res, await self._read(probes, plan, res)) for res in resources}
 
         async def append(kind: str, payload: dict, **kw: Any) -> Any:
             if kind == kinds.VERIFICATION_COMPLETED:
@@ -349,7 +352,7 @@ class InProcessChangeExecutor:
             return await ports.append(kind, payload, step_id=step_id, **kw)
 
         finding = await settle_and_verify(
-            call, m.settle, effects, invariants, snap, read_scope, self.clock, append, stability,
+            call, m.settle, effects, invariants, rows.verified_snap(snap), read_scope, self.clock, append, stability,
         )
         if not shadow:
             await self._close(dispatched, finding)
@@ -425,7 +428,7 @@ class InProcessChangeExecutor:
         plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
 
         async def read_scope() -> dict[str, dict]:
-            return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in snap.scope}
+            return {res: await self._read(probes, plan, res) for res in snap.scope}
 
         async def append(kind: str, payload: dict, **kw: Any) -> Any:
             return await ports.append(kind, {**payload, "rollback": True}, step_id=step_id, **kw)

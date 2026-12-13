@@ -448,3 +448,40 @@ def test_pre_m4b1_refusal_comes_before_render_policy(tmp_path):
     _rechain(run_dir, edit)
     with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1"):
         prepare(run_dir)
+
+
+# --- M4b-1 Task 7 (D27, F8): replay of test-fake runs -----------------------------------------------------------
+
+
+def _row(impl: str, name: str) -> dict:
+    return {"impl": impl, "name": name, "package": "taskproc-fake", "commit": None, "launch": {}}
+
+
+def test_replay_accepts_test_impl_only_with_known_server():
+    from gavel.replay.source import _servers
+    from gavel.tools.servers import IMPLS, PROBES_SERVER_NAME, REPLAY_IMPLS
+
+    for name in ("windows-admin-mcp", PROBES_SERVER_NAME, "gavel-actions"):
+        [spec] = _servers({"port": {"servers": [_row("test", name)]}})
+        assert (spec.name, spec.impl, spec.replayed, spec.read_only) == (name, "test", True, False)
+    with pytest.raises(ReplayRefused, match=r"^server 'other' is not served by impl 'test'$"):
+        _servers({"port": {"servers": [_row("test", "other")]}})
+    with pytest.raises(ReplayRefused, match=r"^server 'gavel-probes' is not served by impl 'winsim'$"):
+        _servers({"port": {"servers": [_row("winsim", PROBES_SERVER_NAME)]}})  # IMPLS entries keep one name
+    with pytest.raises(ReplayRefused, match=r"^unknown server impl 'nope'$"):
+        _servers({"port": {"servers": [_row("nope", "windows-admin-mcp")]}})
+    assert {k: v for k, v in REPLAY_IMPLS.items() if k != "test"} == {
+        impl: frozenset({name}) for impl, (name, _) in IMPLS.items()}
+
+
+def test_pin_choices_exclude_test(capsys):
+    from gavel.cli.main import main
+    from gavel.tools.servers import IMPLS
+
+    assert "test" not in IMPLS
+    with pytest.raises(SystemExit) as exc:
+        main(["tools", "pin", "--impl", "test"])
+    assert exc.value.code == 2 and "invalid choice: 'test'" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "--impl", "test", "hello"])
+    assert exc.value.code == 2

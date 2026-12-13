@@ -647,9 +647,9 @@ args_policy:
 native_gate: confirm_id
 preview:
   probes: [task_info, task_export_xml, task_running_instances]
-  render: |
+  render: |                          # plain {placeholder} fields only (D17; M4b-1 D11)
     Delete scheduled task {taskPath}{taskName}. State: {state}. Next run: {next_run}.
-    Action: {xml.Actions}. Runs as: {xml.Principal}.
+    Action: {actions}. Runs as: {principal}.
     Restore is available from the exported XML (stored credentials will NOT be restored).
 snapshot:
   probes: [task_export_xml, task_info, task_running_instances]
@@ -674,6 +674,8 @@ on_outcome:
   mismatch: escalate                  # the task still exists: nothing to roll back, show the human
   unknown:  ledger_escalate
 ```
+
+**Task XML is untrusted (M4b-1 D10, F10).** The `task_export_xml` text is parsed with `xml.etree.ElementTree`, capped at 256 KiB (UTF-8); a `<!DOCTYPE` or `<!ENTITY` anywhere refuses it (`ProbeError(... "unsafe xml")`). Exported task XML has the default namespace `http://schemas.microsoft.com/windows/2004/02/mit/task`, so every lookup is namespace-qualified; a missing `Actions` or `Principal` is a `ProbeError` (`"no actions"`, `"no principal"`), never a hash or a preview over nothing. The preview fields are `actions` (each `Exec` as `Command Arguments`, another action type as its element name and `ClassId`, joined with `; `) and `principal` (the principal the `Actions` context names, else the first: `UserId` or `GroupId`, then ` (RunLevel)` when declared). On the card they pass through `escape_text`, like every other field. The task row is `{path, name, exists, state, last_run, next_run, running_instances, xml, xml_core_hash}`, where `xml_core_hash` is the sha256 of the canonical XML (`canonicalize(strip_text=True)`) of `Actions`, `Triggers` and `Settings`. `consistency: strong` means one read is authoritative: a settled read that does not show the expected effect is a mismatch at once, not a wait until the deadline.
 
 Deleting a task does not stop an instance that is already running, so `exists == false` alone would report "verified" while the task's action is still executing. v1 refuses delete-while-running at the dispatch precheck (re-checked at dispatch, since the task may start between preview and dispatch). A later version may add a `scheduler_stop` harness action (`Stop-ScheduledTask`) as an explicit, approved first step.
 
@@ -709,9 +711,9 @@ transform:
                                       # names any services hosted in the process.
 preview:
   probes: [proc_snapshot]
-  render: |
-    Terminate {count} process(es):
-    {for p in procs: "{p.pid} {p.name} {p.path} {p.cmdline} started {p.start_time} owner {p.owner}"}
+  render: |                          # plain {placeholder} fields only (D17; M4b-1 D11): one PID per call (D7)
+    Terminate process {pid} {name} ({path}), started {start_time}, owner {owner}.
+    Command line: {cmdline}.
     This cannot be undone.
 snapshot:
   probes: [proc_snapshot]
@@ -1388,6 +1390,7 @@ class PolicyDecider(Protocol):
 - State model (the analogue of STFR's `svc.py`): services `{name, display_name, status, start_mode, delayed_auto, dependents, depends_on, recovery_restart, start_latency, stop_latency, crash_after_start_p}`, scheduled tasks `{path, name, state, xml, last_run, last_result}`, processes `{pid, name, path, cmdline, start_time, owner, critical}`; later firewall rules and registry keys.
 - Pending states are simulated with seeded latencies, so StopPending/StartPending behaviour is realistic.
 - A deterministic hand-written simulator is preferred over an LLM tool emulator: EnvSimBench `arXiv:2605.07247` found every model fails on simultaneous multi-state updates and simulators drift silently.
+- **WinSim stays services-only until M5 (M4b-1 D15).** Its task and process model is M5 work, under conformance; a stub would look like fidelity nobody measured. Until then the executor's task and process kinds are exercised only by a **test-only fake** (`tests/fakes/taskproc.py`, a `windows-admin-mcp` server of impl `test`, never read-only), whose result texts follow the pinned fork's source and whose docstring says "test fake, fidelity unmeasured". Its `sim_probe_task_*`/`sim_probe_proc_*` manifests ship (hidden, `harness_read: {at: probe}`), so M5's WinSim reuses them. A recording of a fake run replays: `gavel/replay/source.py` checks recorded servers against the replay-only `REPLAY_IMPLS` (each `IMPLS` entry plus `test`), and `test` is never offered to `gavel tools pin --impl` or `gavel run --impl`.
 - **The `confirmationId` TTL is modelled** (5 minutes in WAM, configurable in WinSim so tests can shorten it), together with expiry on WAM restart. Without it, approval-resume tests pass in simulation and fail on real WAM (6.8).
 - **Fidelity is a gate, not a nice-to-have.** WinSim is where the bench can lie: if its StopPending timing, recovery-restart behaviour or error text differ from real WAM, M5's numbers will not transfer. The **recorded-trace conformance suite** is a blocking exit criterion of M4, and no M5 result is reported until it passes:
   - For each of the 3 worked-example tools (`services_stop`, `scheduler_delete`, `processes_kill`), capture **at least 20 real WAM traces per condition** in the VM: clean, plus each fault that can be triggered naturally (slow stop / StopPending, dependents, crash-after-start via a test service, recovery restart, task running at delete, PID reuse where reproducible, confirmation TTL expiry).

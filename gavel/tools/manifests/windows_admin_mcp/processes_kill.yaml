@@ -2,7 +2,7 @@ tool: processes_kill
 server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
 category: processes
-model_visible: true  # hidden until M4b all the same: it declares fields M4a does not enforce (5.7, C11)
+model_visible: true  # hidden all the same: awaiting VM proof (D14) and unenforced fields (5.7, C11, D26)
 risk: destructive
 reversibility: irreversible           # relaunch from the snapshot is offered to the human only (compensate)
 idempotent: true                      # effect-level: a dead process stays dead
@@ -24,9 +24,9 @@ transform:
                                       # names any services hosted in the process.
 preview:
   probes: [proc_snapshot]
-  render: |                          # the design block verbatim: outside the D17 grammar, so it fails closed (M4b)
-    Terminate {count} process(es):
-    {for p in procs: "{p.pid} {p.name} {p.path} {p.cmdline} started {p.start_time} owner {p.owner}"}
+  render: |                          # plain {placeholder} fields only (plan D17; M4b-1 D11): one PID (D7)
+    Terminate process {pid} {name} ({path}), started {start_time}, owner {owner}.
+    Command line: {cmdline}.
     This cannot be undone.
 snapshot:
   probes: [proc_snapshot]

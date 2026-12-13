@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Hashable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import yaml
@@ -29,6 +30,20 @@ ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery",
 # The keys of a manifest's args_policy that are rules over the arguments, not argument names (5.6): lifted into
 # args_rules at load, so every args_policy loop still sees only arguments.
 _RULE_KEYS = ("one_of", "deny_resolved_names", "max_targets")
+
+
+# D26: the interceptor id that enforces each C11 field. A field counts as enforced only while that id is in the chain
+# in a mode that enforces (ToolRegistry.bind_enforcers). UNIMPLEMENTED marks a field whose enforcing code has not
+# landed yet: nothing ever binds it, so a tool that declares one stays hidden (M4b-1 Tasks 8 and 9 remap them).
+UNIMPLEMENTED = "unimplemented"
+ENFORCERS: Mapping[str, str] = MappingProxyType({
+    "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
+    "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
+    "args_rules.one_of": "policy_gate",
+    "args_rules.deny_resolved_names": UNIMPLEMENTED, "args_rules.max_targets": UNIMPLEMENTED,
+    "transform": UNIMPLEMENTED, "dispatch_precheck": UNIMPLEMENTED, "compensate": UNIMPLEMENTED,
+    "inverse.harness_action": UNIMPLEMENTED,
+})
 
 
 class ServerPin(BaseModel):
@@ -362,9 +377,8 @@ class ToolManifest(BaseModel):
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
 
-    def unenforced(self) -> list[str]:
-        """The declared fields M4a does not enforce, sorted. A tool with any is never model-visible (C11): a
-        declared but unenforced field would be a fail-open (the M3 on_outcome precedent)."""
+    def declared(self) -> list[tuple[str, str]]:
+        """(field, enforcer id) for each C11 field this manifest declares, sorted by field (D26)."""
         out = [f"args_policy.{arg}.{f}" for arg, pol in self.args_policy.items()
                for f in ("min", "max", "enum", "allow", "escalate_if_matches") if getattr(pol, f) is not None]
         if (rules := self.args_rules) is not None:
@@ -373,7 +387,23 @@ class ToolManifest(BaseModel):
         out += [f for f in ("compensate", "dispatch_precheck", "transform") if getattr(self, f) is not None]
         if any(step.harness_action is not None for step in self.inverse or []):
             out.append("inverse.harness_action")
-        return sorted(out)
+        return sorted((f, ENFORCERS[_generic(f)]) for f in out)
+
+    def unenforced(self, enforced: frozenset[str]) -> list[str]:
+        """The declared C11 fields whose enforcer is not in `enforced` (the interceptor ids that enforce in this
+        chain, D26), sorted. A tool with any is never model-visible (C11): a declared but unenforced field would be
+        a fail-open (the M3 on_outcome precedent). There is no default: a caller must say what enforces."""
+        return [f for f, by in self.declared() if by not in enforced]
+
+    def unimplemented(self) -> list[str]:
+        """The declared fields whose enforcing code has not landed (enforcer UNIMPLEMENTED, which nothing binds)."""
+        return [f for f, by in self.declared() if by == UNIMPLEMENTED]
+
+
+def _generic(field: str) -> str:
+    """args_policy.<arg>.<f> -> args_policy.<f>, the ENFORCERS key; any other field is its own key."""
+    parts = field.split(".")
+    return f"args_policy.{parts[2]}" if parts[0] == "args_policy" else field
 
 
 def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: Mapping[str, str]) -> list[str]:

@@ -70,7 +70,8 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
     """(reason, model_message) if the call must not dispatch, else None. visible_only=False skips only the
     visibility half of the first check (harness rollback actions); an unknown tool is still refused. In read-only
     host mode Locks 2 and 5 come first, so even an unknown or unpinned tool is refused as read_only_host. A tool
-    whose manifest declares a field M4a does not enforce is refused either way (C11; resolve() already drops it)."""
+    whose manifest declares a field no interceptor in the chain enforces (C11, D26), or one awaiting VM proof (D14),
+    is refused either way (resolve() already drops it)."""
     name = call.name
     if visible_only:
         resolved = registry.resolve(name)
@@ -80,7 +81,7 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
     manifest = registry.manifest(key) if key is not None else None
     if registry.read_only_host and (refusal := _read_only_host(call, key, manifest)) is not None:
         return refusal
-    if key is None or manifest is None or manifest.unenforced():
+    if key is None or manifest is None or not registry.available(key):  # C11, D14, D26
         return "tool_not_available", unavailable_text(registry, name)
     if registry.pin_status(key) != "ok":
         return "tool_definition_changed", (

@@ -553,6 +553,20 @@ async def _entry_in(state: str) -> tuple[Ledger, str, _Log]:
     return ledger, "k", log
 
 
+async def test_ledger_open_takes_the_executor_target():
+    """F7: Ledger.open(..., target=) records the executor's resource key; without it, the call's name, unchanged."""
+    log = _Log()
+    ledger = Ledger(log)
+    key = "task:\\gavel\\t1"
+    entry = await ledger.open("k1", _call(), target=key)
+    assert entry.target == key and log.events[-1][1]["target"] == key
+    assert [e.intent_key for e in ledger.open_on_target(WAM, key)] == ["k1"]
+    plain = await ledger.open("k2", _call())
+    assert plain.target == "Spooler" and log.events[-1][1] == {
+        "intent_key": "k2", "call_id": "c1", "server": WAM, "tool": STOP, "args_hash": _call().args_hash,
+        "target": "Spooler", "state": "requested"}
+
+
 LEGAL = {
     ("requested", "wam_pending"), ("requested", "dispatched"), ("requested", "cancelled"), ("requested", "expired"),
     ("requested", "unknown"), ("wam_pending", "dispatched"), ("wam_pending", "cancelled"),
