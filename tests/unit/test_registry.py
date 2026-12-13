@@ -400,3 +400,22 @@ def test_registry_rules_default_to_shipped():  # P7
     from gavel.policies.rules import shipped_rules
 
     assert ToolRegistry({}, {}).rules.hash() == shipped_rules().hash()
+
+
+def test_validate_policy_refs_checks_allow_and_resolved_names():
+    from gavel.policies import PolicyError
+    from gavel.tools.registry import validate_policy_refs
+
+    def reg_with(manifest):
+        return ToolRegistry({(manifest.server, manifest.tool): manifest}, {})
+
+    base = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "read"}
+    ok = ToolManifest.model_validate({**base, "args_policy": {"a": {"allow": "@lists/critical_services"},
+                                                              "deny_resolved_names": "@lists/critical_processes"}})
+    validate_policy_refs(reg_with(ok))
+    bad_allow = ToolManifest.model_validate({**base, "args_policy": {"a": {"allow": "@lists/nope"}}})
+    with pytest.raises(PolicyError, match="arg 'a': allow '@lists/nope' names no known list"):
+        validate_policy_refs(reg_with(bad_allow))
+    bad_names = ToolManifest.model_validate({**base, "args_policy": {"deny_resolved_names": "@lists/nope"}})
+    with pytest.raises(PolicyError, match="deny_resolved_names '@lists/nope' names no known list"):
+        validate_policy_refs(reg_with(bad_names))

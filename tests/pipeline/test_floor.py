@@ -306,3 +306,47 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
         assert refusal is not None and refusal[0] == "tool_not_available", visible_only
     plain = registry_of([WAM[("windows-admin-mcp", "services_stop")]])
     assert floor_refusal(call, plain, visible_only=False) is None  # the same call, enforced manifest: dispatchable
+
+
+# --- M4b-1 Task 4 (D6): one_of and the guarded arguments ----------------------------------------------------------
+
+
+def _kill_floor(monkeypatch, **args):
+    """processes_kill is hidden by C11 (unenforced fields), and stays so: the floor test patches that table empty."""
+    from gavel.intercept.floor import floor_refusal
+
+    kill = visible("processes_kill")
+    assert kill.unenforced()  # still refused as tool_not_available without the patch
+    reg = registry_of([kill])
+    call = ToolCall.from_req(req("processes_kill", **args), kill)
+    unpatched = floor_refusal(call, reg)
+    assert unpatched is not None and unpatched[0] == "tool_not_available"
+    with monkeypatch.context() as mp:
+        mp.setattr(ToolManifest, "unenforced", lambda self: [])
+        return floor_refusal(call, reg)
+
+
+def test_pid_only_processes_kill_passes_floor(monkeypatch):
+    assert _kill_floor(monkeypatch, pid=9) is None
+
+
+def test_guarded_present_arg_still_guarded(monkeypatch):
+    got = _kill_floor(monkeypatch, pid=9, name="no*")
+    assert got is not None and got[0] == "wildcard_target"
+
+
+def test_absent_one_of_member_needs_another_present(monkeypatch):
+    got = _kill_floor(monkeypatch)
+    assert got is not None and got[0] == "wildcard_target"
+    got = _kill_floor(monkeypatch, pid=9, Name="x")  # a respelled key is not an absent one
+    assert got is not None and got[0] == "wildcard_target"
+
+
+def test_hidden_destructive_tools_stay_refused():
+    from gavel.intercept.floor import floor_refusal
+
+    for tool in ("processes_kill", "scheduler_delete"):
+        m = visible(tool)
+        assert m.unenforced(), tool
+        reg = registry_of([m])
+        assert floor_refusal(ToolCall.from_req(req(tool, pid=9), m), reg)[0] == "tool_not_available", tool

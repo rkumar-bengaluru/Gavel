@@ -28,6 +28,10 @@ def _wildcard(arg: str, name: str) -> tuple[str, str]:
     )
 
 
+def _other_member_present(arg: str, one_of: list[str], args: dict) -> bool:
+    return any(o != arg and o in args for o in one_of)
+
+
 def _shown(text: str) -> str:
     return "".join(c if 0x20 <= ord(c) <= 0x7E else "?" for c in text)
 
@@ -84,8 +88,13 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
         )
     policy = manifest.args_policy
     guarded = [a for a, p in policy.items() if p.no_wildcards or p.deny is not None]
+    one_of = manifest.args_rules.one_of if manifest.args_rules is not None else []
     for arg in guarded:  # fail closed: a guarded arg must be present, spelled exactly, a plain ASCII string
         v = call.args.get(arg)
+        if arg not in call.args and arg in one_of and _other_member_present(arg, one_of, call.args):
+            if any(k.casefold() == arg.casefold() for k in call.args):
+                return _wildcard(arg, name)  # a respelled key is not "absent"
+            continue  # D6: an absent one_of member is skipped only while another member is present
         if (
             arg not in call.args
             or any(k != arg and k.casefold() == arg.casefold() for k in call.args)
@@ -93,6 +102,7 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
             or not v.isascii()  # casefold() does not equal upper() for e.g. dotless i
         ):
             return _wildcard(arg, name)
+    guarded = [a for a in guarded if a in call.args]  # every guard still applies to an argument that is present
     for arg in guarded:
         v = call.args[arg]
         if policy[arg].no_wildcards and WILDCARD_CHARS & set(v):

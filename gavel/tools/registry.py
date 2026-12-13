@@ -57,18 +57,20 @@ def pins_from_definitions(defs: Iterable[ToolDefinition]) -> dict[ToolKey, str]:
 def validate_policy_refs(
     registry: ToolRegistry, *, sources: Mapping[ToolKey, Path] | None = None, default_source: Path | None = None
 ) -> None:
-    """Every `deny: "@lists/<name>"` must name an existing list (PolicyError, at Pipeline construction).
+    """Every `deny`, `allow` and `deny_resolved_names` list ref (`@lists/<name>`) must name an existing list
+    (PolicyError, at Pipeline construction).
     A bundle load passes the overlay files (`sources`) and lists.yaml (`default_source`) so a failure names the file."""
     lists = registry.lists.lists
     for key, m in registry.manifests.items():
-        for arg, pol in m.args_policy.items():
-            ref = pol.deny
-            if ref is None:
-                continue
+        refs = [(f"arg '{arg}': {field} {ref!r}", ref) for arg, pol in m.args_policy.items()
+                for field, ref in (("deny", pol.deny), ("allow", pol.allow)) if ref is not None]
+        if m.args_rules is not None and m.args_rules.deny_resolved_names is not None:
+            refs.append((f"deny_resolved_names {m.args_rules.deny_resolved_names!r}", m.args_rules.deny_resolved_names))
+        for what, ref in refs:
             name = list_name(ref)
             if name is None or name not in lists:
                 src = (sources or {}).get(key, default_source)
-                raise PolicyError(f"{src}: " * (src is not None) + f"{key[0]}/{key[1]} arg '{arg}': deny {ref!r} names no known list")
+                raise PolicyError(f"{src}: " * (src is not None) + f"{key[0]}/{key[1]} {what} names no known list")
 
 
 class ToolRegistry:

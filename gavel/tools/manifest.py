@@ -51,19 +51,27 @@ class ArgPolicy(BaseModel):
     default: Any = None
     escalate_if_true: str | None = None
     min: int | None = None  # unenforced in M4a (C11)
-    escalate_if_matches: str | None = None  # unenforced in M4a (C11)
+    max: int | float | None = None  # enforced only by ManifestArgsDecider (D3): listed unenforced until the gate runs
+    enum: list | None = None  # as max
+    allow: str | None = None  # a list ref; as max
+    escalate_if_matches: str | None = None  # unenforced in M4a (C11); matched with re.IGNORECASE
 
     @field_validator("deny")
     @classmethod
     def _deny_is_list_ref(cls, v: str | None) -> str | None:
         return _list_ref("deny", v)
 
+    @field_validator("allow")
+    @classmethod
+    def _allow_is_list_ref(cls, v: str | None) -> str | None:
+        return _list_ref("allow", v)
+
     @field_validator("escalate_if_matches")
     @classmethod
     def _pattern_compiles(cls, v: str | None) -> str | None:
         if v is not None:
             try:
-                re.compile(v)
+                re.compile(v, re.IGNORECASE)
             except re.error as exc:
                 raise ValueError(f"escalate_if_matches: bad pattern: {exc}") from exc
         return v
@@ -352,7 +360,7 @@ class ToolManifest(BaseModel):
         """The declared fields M4a does not enforce, sorted. A tool with any is never model-visible (C11): a
         declared but unenforced field would be a fail-open (the M3 on_outcome precedent)."""
         out = [f"args_policy.{arg}.{f}" for arg, pol in self.args_policy.items()
-               for f in ("min", "escalate_if_matches") if getattr(pol, f) is not None]
+               for f in ("min", "max", "enum", "allow", "escalate_if_matches") if getattr(pol, f) is not None]
         if (rules := self.args_rules) is not None:
             out += ["args_rules.one_of"] * bool(rules.one_of)
             out += [f"args_rules.{f}" for f in ("deny_resolved_names", "max_targets") if getattr(rules, f) is not None]
