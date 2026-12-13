@@ -28,7 +28,7 @@ def spill_line(lines: int, chars: int, shown: int, handle: str) -> str:
             "grep_artifact(handle, text).]")
 
 
-def _log(tmp_path, results, *, step_ids=None):
+def _log(tmp_path, results, *, step_ids=None, actor="server:s"):
     """input.received, then per result (name, text[, call_id]) one model.response and its tool.result."""
     log = EventLog.create(tmp_path)
     log.append("input.received", {"text": "t"}, actor="harness", on_behalf_of="user")
@@ -44,7 +44,7 @@ def _log(tmp_path, results, *, step_ids=None):
         }, actor="model:m", on_behalf_of="user", blobs={"response": blob}, step_id=step)
         log.append("tool.result", {"call_id": call_id, "name": name, "text": text, "is_error": False,
                                    "origin": "dispatched", "purpose": "model_call"},
-                   actor="server:s", on_behalf_of="user", step_id=step)
+                   actor=actor, on_behalf_of="user", step_id=step)
     return log
 
 
@@ -108,7 +108,10 @@ def test_artifact_tool_results_never_spilled(tmp_path):
     text = "\n".join("z" * 70 for _ in range(200))
     assert ARTIFACT_TOOLS == {"read_artifact", "grep_artifact"}
     for name in sorted(ARTIFACT_TOOLS):
-        assert _tool_messages(_log(tmp_path / name, [(name, text)])) == [text]
+        assert _tool_messages(_log(tmp_path / name, [(name, text)], actor="server:gavel")) == [text]
+        # Only server gavel's answer is exempt: a same-named tool of another server spills like any other.
+        [other] = _tool_messages(_log(tmp_path / f"{name}-other", [(name, text)]))
+        assert other.splitlines()[-1].startswith("[Gavel: output is 200 lines")
 
 
 def test_spill_thresholds_come_from_the_profile(tmp_path):
@@ -145,3 +148,16 @@ def test_profile_spill_fields_optional_and_hashed_when_set():
         ModelProfile(**{**p.model_dump(), "spill_tokens": 0})
     with pytest.raises(ValueError):
         ModelProfile(**{**p.model_dump(), "preview_lines": 0})
+
+
+def test_spill_and_read_artifact_split_lines_the_same_way(tmp_path):
+    from gavel.tools.artifacts import artifact_tools
+
+    text = "\r\n".join("r" * 60 for _ in range(200)) + "\n\x0bmid\x0cline\n"  # CRLF, a trailing newline, \v and \f
+    log = _log(tmp_path, [("word_count", text)])
+    [msg] = _tool_messages(log)
+    n = len(text.split("\n"))
+    assert msg.splitlines()[-1].startswith(f"[Gavel: output is {n} lines")
+    read = artifact_tools(lambda: log.events, {})["read_artifact"]
+    assert read({"handle": "art:step-1:call_0", "offset": n - 2}).text == (
+        f"lines {n - 1}-{n} of {n}:\n\x0bmid\x0cline\n")

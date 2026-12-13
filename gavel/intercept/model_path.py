@@ -16,7 +16,7 @@ from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContex
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 from gavel.tools.artifacts import artifact_tools
-from gavel.tools.host_mode import host_allows
+from gavel.tools.host_mode import ARTIFACT_SERVER, host_allows
 from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
@@ -161,9 +161,16 @@ class ModelPathMixin:
             "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value
         }
 
-    def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool) -> dict:
+    def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:
         """The local tools: `tools`, plus the two artifact tools when `on` (`gavel run`; C10). They read this
-        Pipeline's log when called and run on its local route, so the Dispatcher logs them (replay serves them)."""
+        Pipeline's log when called and run on its local route, so the Dispatcher logs them (replay serves them).
+        ValueError when `on` disagrees with the registry (`local_registry(..., artifacts=)` defines server `gavel`
+        as impl local), or when a custom transport would replace the local route that runs them."""
+        if on != (self.registry.impls.get(ARTIFACT_SERVER) == "local"):
+            raise ValueError(f"artifacts={on} but the registry {'lacks' if on else 'defines'} the artifact tools: "
+                             "build it with local_registry(..., artifacts=) set the same")
+        if on and transport is not None:
+            raise ValueError("artifacts=True needs the local route: pass tools=, not transport=")
         self.artifacts = on
         if not on:
             return dict(tools or {})

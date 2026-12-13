@@ -126,7 +126,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
         # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
         self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
-        tools = self._with_artifacts(tools, artifacts)  # C10: read_artifact and grep_artifact, over this log
+        tools = self._with_artifacts(tools, artifacts, transport)  # C10: read_artifact and grep_artifact, over this log
         local = transport if transport is not None else LocalToolTransport(tools)
         if run_mode == "replay":
             local = self._mcp

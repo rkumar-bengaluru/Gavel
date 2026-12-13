@@ -59,7 +59,9 @@ turns_st = st.lists(st.lists(call_st, min_size=1, max_size=3), min_size=1, max_s
 
 async def _run(turns, run_dir: Path):
     registry = registry_of(
-        [*local_registry().manifests.values(), *HIDDEN_MANIFESTS.values()], [WORD_COUNT_SPEC, *HIDDEN_SPECS]
+        # The artifact tools stay out: this Pipeline is built without them (artifacts must match the registry).
+        [*(m for m in local_registry().manifests.values() if m.server != "gavel"), *HIDDEN_MANIFESTS.values()],
+        [WORD_COUNT_SPEC, *HIDDEN_SPECS],
     )
     budgets = Budgets(tokens=10**9)
     state = BudgetState()

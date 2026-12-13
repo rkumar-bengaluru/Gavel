@@ -84,10 +84,14 @@ def artifact_tools(
             return _error("read_artifact takes handle (a string), offset (an integer >= 0) and limit (an integer >= 1)")
         if (text := text_of(handle)) is None:
             return _error(f"no artifact with handle {handle}")
-        lines = text.splitlines()
-        shown = bounded_lines(lines[offset:offset + min(limit, READ_MAX_LINES)], READ_MAX_LINES, MAX_CHARS)
-        return TransportResult("\n".join([f"lines {offset + 1}-{offset + len(shown)} of {len(lines)}:", *shown]),
-                               False, {})
+        lines = text.split("\n")  # as spill splits, so the preview's line numbers hold here
+        if offset >= len(lines):
+            return TransportResult(f"no lines at offset {offset} of {len(lines)}", False, {})
+        window = lines[offset:offset + min(limit, READ_MAX_LINES)]
+        shown = bounded_lines(window, READ_MAX_LINES, MAX_CHARS)
+        last = offset + len(shown)
+        cut = f" (line {last} cut)" if shown[-1] != window[len(shown) - 1] else ""
+        return TransportResult("\n".join([f"lines {offset + 1}-{last} of {len(lines)}{cut}:", *shown]), False, {})
 
     def grep_artifact(args: dict) -> TransportResult:
         handle, needle = args.get("handle"), args.get("text")
@@ -96,8 +100,11 @@ def artifact_tools(
         if (text := text_of(handle)) is None:
             return _error(f"no artifact with handle {handle}")
         folded = needle.casefold()  # a literal substring, never a regex: the model cannot hang the harness
-        hits = [f"{i}: {line}" for i, line in enumerate(text.splitlines(), start=1) if folded in line.casefold()]
+        found = [(i, line) for i, line in enumerate(text.split("\n"), start=1) if folded in line.casefold()]
+        hits = [f"{i}: {line}" for i, line in found]
         shown = bounded_lines(hits, GREP_MAX_LINES, MAX_CHARS)
-        return TransportResult("\n".join([f"{len(hits)} matching lines ({len(shown)} shown):", *shown]), False, {})
+        cut = f", line {found[len(shown) - 1][0]} cut" if shown and shown[-1] != hits[len(shown) - 1] else ""
+        return TransportResult("\n".join([f"{len(hits)} matching lines ({len(shown)} shown{cut}):", *shown]),
+                               False, {})
 
     return {"read_artifact": read_artifact, "grep_artifact": grep_artifact}

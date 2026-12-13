@@ -29,6 +29,7 @@ SPILL_LINE = ("[Gavel: output is {lines} lines ({chars} characters); the first {
               "{handle}. Read more with read_artifact(handle, offset, limit) or search it with "
               "grep_artifact(handle, text).]")
 ARTIFACT_TOOLS = frozenset({"read_artifact", "grep_artifact"})  # their own results are never spilled (C10)
+ARTIFACT_ACTOR = "server:gavel"  # ... when the local server `gavel` answered them (not a same-named tool)
 
 
 @dataclass(frozen=True)
@@ -81,7 +82,7 @@ def render(
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             messages.append(
-                Message(role="tool", text=_shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile),
+                Message(role="tool", text=_shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor),
                         tool_call_id=p["call_id"], is_error=p["is_error"])
             )
             if last_tool.get(e.step_id) == e.seq:
@@ -113,15 +114,17 @@ def spill(text: str, handle: str, profile: ModelProfile) -> str:
     tokens = profile.spill_tokens if profile.spill_tokens is not None else SPILL_TOKENS
     if math.ceil(len(text) / 4) <= tokens:
         return text
-    lines = text.splitlines()
+    lines = text.split("\n")  # the artifact tools split the same way, so line numbers agree
     preview = bounded_lines(lines, profile.preview_lines or PREVIEW_LINES, tokens * 4)
     note = SPILL_LINE.format(lines=len(lines), chars=len(text), shown=len(preview), handle=handle)
     return "\n".join([*preview, note])
 
 
-def _shown(p: dict, views: Mapping[str, ResultView], handle: str, profile: ModelProfile) -> str:
+def _shown(p: dict, views: Mapping[str, ResultView], handle: str, profile: ModelProfile, actor: str | None) -> str:
     """A model-call result as the model sees it: its viewed text (gavel/core/views.py), spilled unless it is an
-    artifact tool's own result, then the mojibake line if the viewed text looks mis-decoded anywhere."""
+    artifact tool's own result (server `gavel` answered it), then the mojibake line if the viewed text looks
+    mis-decoded anywhere."""
     text = viewed_text(p, views)
-    shown = text if p.get("name") in ARTIFACT_TOOLS else spill(text, handle, profile)
+    own = actor == ARTIFACT_ACTOR and p.get("name") in ARTIFACT_TOOLS
+    shown = text if own else spill(text, handle, profile)
     return f"{shown}\n{MOJIBAKE_LINE}" if looks_mojibake(text) else shown

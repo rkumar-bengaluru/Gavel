@@ -179,7 +179,7 @@ The claim that no incumbent ships default post-condition verification rests on l
 3. `pre_model_call` gates run (for example, inject a pending receipt as a new user turn). `wrap_model` serves from the replay cache or calls the adapter. `post_model_call` counts parse failures.
 4. Each proposed tool call becomes a `tool.proposed` event. `pre_tool_call` gates run in order: manifest gate → argument validation/repair → ledger → taint → policy → approval. A Transform restarts the chain. An Escalate suspends for the human.
 5. On Allow, the pipeline mints a `DispatchTicket{args_hash, approval_id?}` and enters `wrap_tool`: preview (if not already done for the approval card) → snapshot → dispatch (MCP `tools/call`) → settle-then-verify → rollback if needed.
-6. `post_tool_call` interceptors shape the result (spill, taint label) and build the receipt.
+6. `post_tool_call` interceptors shape the result (taint label) and build the receipt. Spill is not a hook: render shows a long result as a preview and a handle (§8.1, §8.4; M4a C10).
 7. The step closes with `step.completed`. Observers (audit sink, UI, OTel) receive committed events asynchronously.
 
 ---
@@ -284,7 +284,7 @@ The contract runs **in-process** in Python. The Windows hook bugs of Claude Code
 | `post_model_call` | AGENT-HOOKS | Gate, Transform | response, parsed calls | parse-failure counter; NLT phase routing |
 | `pre_tool_call` | AGENT-HOOKS | Gate, Transform | tool, args, args_hash, manifest, preview | the main governance point (4.6) |
 | `gavel.wrap_tool` | Gavel | Wrap | ticket | replay, fault injection, preview, snapshot, dispatch, settle+verify, rollback |
-| `post_tool_call` | AGENT-HOOKS | Gate, Transform | outcome, finding | spill-to-handle; taint label; receipt; Retry on transient loud errors |
+| `post_tool_call` | AGENT-HOOKS | Gate, Transform | outcome, finding | taint label; receipt; Retry on transient loud errors (spill-to-handle is render, §8.4) |
 | `gavel.loop_tick` | Gavel | Gate, Observer | step counters | budgets; stuck detection; escalation ladder |
 | `output` | AGENT-HOOKS | Gate, Transform | final answer | claimed-vs-ledger check; block a "done" claim while unknown outcomes are open |
 | `agent_shutdown` | AGENT-HOOKS | Gate, Observer | final state | final report; bench grading; flush audit |
@@ -975,11 +975,11 @@ exposure: category_then_tools      # all | category_then_tools | topk
 exposure_k: 6
 args_decoding: json_schema         # json_schema (Ollama `format`) | gbnf (llama.cpp) | none
 thinking: selection_only           # think in the selection phase; short constrained argument phase
-context_policy: {mask_window: 4, remask_every: 3, spill_tokens: 1800, preview_lines: 30}
+context_policy: {mask_window: 4, remask_every: 3}   # spill_tokens / preview_lines: top-level, optional (§8.4)
 price: {input_per_mtok: 0, output_per_mtok: 0}
 ```
 
-The frontier profile uses `tool_format: native`, `exposure: all`, `mask_window: 10`, `spill_tokens: 8000`. The profile hash is in the config fingerprint. Profiles are chosen by model id and logged in `run.started`.
+The frontier profile uses `tool_format: native`, `exposure: all`, `mask_window: 10`. No shipped profile sets `spill_tokens` or `preview_lines`, so every profile uses the defaults, 2000 and 20 (§8.4, M4a C10). The profile hash is in the config fingerprint. Profiles are chosen by model id and logged in `run.started`.
 
 ### 7.2 Per-model tool exposure (`gavel.tools_list` + `pre_model_call`)
 
@@ -1101,11 +1101,13 @@ Amended by M4a (C10, Task 11). Spill is a render-time view (§8.1), not a `post_
 - **Preview.** The model sees the first `preview_lines` lines, cut to at most `spill_tokens * 4` characters in all. A line that is cut ends with `…`. Then comes exactly this line: `[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above. Handle: {handle}. Read more with read_artifact(handle, offset, limit) or search it with grep_artifact(handle, text).]`
 - **Profile fields.** `spill_tokens` and `preview_lines` are optional. `None` means the defaults, 2000 and 20. `profile_hash` leaves out these fields while they are `None`, so the shipped profiles hash as they did at M3c.
 - **Handles.** A handle is `art:<step_id>:<call_id>`. The step is part of it because Ollama reuses `call_0`.
-- **The artifact tools.** `read_artifact` and `grep_artifact` are local tools of server `gavel` (impl `local`, pinned in `gavel/pins/gavel.local.json`). Both are `risk: read`, category `gavel` and model-visible. They read the viewed text of the model-call `tool.result` the handle names from the log. Neither ever reaches a server or PowerShell. Their own results are never spilled.
-  - `read_artifact(handle, offset=0, limit=50)` returns `lines {a}-{b} of {n}:` followed by the lines. The limit is capped at 200 lines and 16,000 characters, and a longer line is cut with `…`.
-  - `grep_artifact(handle, text)` returns `{k} matching lines ({m} shown):` followed by `{lineno}: {line}` rows. The match is a case-insensitive literal substring. It is never a regex, so the model cannot hang the harness. It shows at most 50 lines within the same 16,000 characters, each cut the same way.
+- **Spill does not depend on the tools being offered.** Render spills by the profile alone. A Pipeline built without the artifact tools (some tests, and the replay of a run recorded that way) still shows the spill line, even though the tools it names are not on offer. `gavel run` always turns them on.
+- **The artifact tools.** `read_artifact` and `grep_artifact` are local tools of server `gavel` (impl `local`, pinned in `gavel/pins/gavel.local.json`). Both are `risk: read`, category `gavel` and model-visible. They read the viewed text of the model-call `tool.result` the handle names from the log. Neither ever reaches a server or PowerShell. Their own results are never spilled. The exemption applies only when server `gavel` answered (the tool.result actor is `server:gavel`), not to a tool of another server that has the same name.
+  - `read_artifact(handle, offset=0, limit=50)` returns `lines {a}-{b} of {n}:` followed by the lines. The limit is capped at 200 lines and 16,000 characters, and a longer line is cut with `…`. When the last shown line was cut, the header says so: `lines {a}-{b} of {n} (line {b} cut):`. An offset past the end returns `no lines at offset {offset} of {n}`.
+  - `grep_artifact(handle, text)` returns `{k} matching lines ({m} shown):` followed by `{lineno}: {line}` rows. When the last shown row was cut, the header becomes `({m} shown, line {lineno} cut)`.
+  - Spill and both tools split the text on `"\n"`, so they agree on line numbers. The match is a case-insensitive literal substring. It is never a regex, so the model cannot hang the harness. It shows at most 50 lines within the same 16,000 characters, each cut the same way.
   - An unknown handle gives the error result `no artifact with handle {handle}`.
-- **Pipeline and replay.** The tools run on the Pipeline's local route, so the Dispatcher logs each call like any other and the floor applies. In read-only host mode, `host_allows` admits them and Lock 5 does not apply (C2). `gavel run` turns them on. The fingerprint records `config.port.artifacts`, and replay builds its registry and Pipeline with the same value. Replay serves their results from the recording and runs no tool.
+- **Pipeline and replay.** The tools run on the Pipeline's local route, so the Dispatcher logs each call like any other and the floor applies. In read-only host mode, `host_allows` admits them and Lock 5 does not apply (C2). `gavel run` turns them on. The Pipeline's `artifacts` flag must agree with the registry, and it cannot be combined with a custom `transport=`; either mismatch refuses construction. The fingerprint records `config.port.artifacts`, and replay builds its registry and Pipeline with the same value. Replay serves their results from the recording and runs no tool.
 - Evidence: memory pointers instead of raw output, about 7× fewer tokens (`arXiv:2511.22729`); OPENDEV spills outputs above about 8,000 chars (`arXiv:2603.05344`, detail [unverified]).
 - Typical spill sources: `events_query`, `services_get` (deeply nested dependency objects at depth 5), `system_changes`.
 
@@ -1653,12 +1655,12 @@ The research notes used different hook vocabularies. This design uses AGENT-HOOK
 | `agent_startup` | — | `session_start` | — | `pre_plan` | session |
 | `input` | — | `session_start` (lease) | — | `pre_plan` | — |
 | `gavel.tools_list` | — | `tool_registration` | H0 catalog build, H1 exposure | tool registry | — |
-| `pre_model_call` | `before_model` | `pre_model` | H1 exposure, H2 format | — | `before_model` (render) |
+| `pre_model_call` | `before_model` | `pre_model` | H1 exposure, H2 format | — | `before_model` (render, spill) |
 | `gavel.wrap_model` | — | — | H3 decode | — | — |
 | `post_model_call` | — | — | H2 parse | — | — |
 | `pre_tool_call` | `before_tool` | `pre_tool`, `approval` | H4 pre-execution gate | `pre_tool`, `plan_gate` | — |
 | `gavel.wrap_tool` | `wrap_tool` | `pre_tool` (snapshot) / `post_tool` | — | — | — |
-| `post_tool_call` | `after_tool` | `post_tool` | H5 post-execution | `post_tool` | `after_tool` (spill) |
+| `post_tool_call` | `after_tool` | `post_tool` | H5 post-execution | `post_tool` | — (spill is render, §8.4) |
 | `gavel.loop_tick` | — | — | H6 scheduler (batching) | `loop_tick` | — |
 | `output` | `run_end` (claims) | — | — | `on_finish` | — |
 | `agent_shutdown` | `run_end` | `audit` | — | — | — |
@@ -1687,7 +1689,7 @@ The research notes used different hook vocabularies. This design uses AGENT-HOOK
 | Troubleshooting notes on errors | `2510.17874` | tool interface | `post_tool_call` | M6 |
 | Format fidelity / per-family adapter | `2604.00362`, `2608.06370` | tool interface | model adapters | M1, M6 |
 | Observation masking, batched | `2508.21433` | context | render (`pre_model_call`) | M7 |
-| Spill to handles | `2511.22729`, `2603.05344` [detail unverified] | context | `post_tool_call` | M4 |
+| Spill to handles | `2511.22729`, `2603.05344` [detail unverified] | context | render (`pre_model_call`) | M4a |
 | Cache-stable layout, pinned task | `2601.06007`, `2610.31778`, `2611.25673` | context | render | M1, M7 |
 | Log as source of truth, prompt as view | `2608.21690` | context / transparency | event log, render | M0–M1 |
 | Human-approved playbook memory (later) | `2510.04618`, `2409.07429`; poisoning `2606.04329`, `2512.16962`, `2407.12784` | context | session | after M10 |

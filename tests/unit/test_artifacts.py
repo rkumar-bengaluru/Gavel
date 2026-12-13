@@ -53,11 +53,11 @@ def test_read_artifact_limit_capped_at_200_lines_and_16000_chars(tmp_path):
     header, body_text = out.text.split("\n", 1)
     assert len(body_text) <= 16_000 and body_text.endswith("…")
     shown = body_text.split("\n")
-    assert header == f"lines 1-{len(shown)} of 200:" and len(shown) == 54  # 53 whole lines (15,952 chars) + a cut one
+    assert header == "lines 1-54 of 200 (line 54 cut):" and len(shown) == 54  # 53 whole lines (15,952 chars) + a cut one
     one = "é" * 40_000
     log = _log(tmp_path / "one", [("step-1", "call_0", "word_count", one)])
     out = _tools(log)["read_artifact"]({"handle": "art:step-1:call_0"})
-    assert out.text == "lines 1-1 of 1:\n" + "é" * 15_999 + "…"
+    assert out.text == "lines 1-1 of 1 (line 1 cut):\n" + "é" * 15_999 + "…"
 
 
 def test_grep_is_literal_case_insensitive(tmp_path):
@@ -75,7 +75,8 @@ def test_grep_at_most_50_lines_each_cut(tmp_path):
     out = _tools(log)["grep_artifact"]({"handle": "art:step-1:call_0", "text": "HIT"})
     header, body = out.text.split("\n", 1)
     shown = body.split("\n")
-    assert header == f"120 matching lines ({len(shown)} shown):" and len(shown) <= 50
+    m = len(shown)
+    assert header == f"120 matching lines ({m} shown, line {m} cut):" and m <= 50  # every line is a hit
     assert len(body) <= 16_000 and shown[0].startswith("1: hit 0 ") and body.endswith("…")
     short = "\n".join(f"hit {i}" for i in range(120))
     log = _log(tmp_path / "s", [("step-1", "call_0", "word_count", short)])
@@ -170,3 +171,40 @@ def test_shipped_artifact_tools_pass_the_read_only_host_floor():
     args = {"handle": "art:step-1:call_0", "text": "caf\u00e9 '$x'"}
     call = ToolCall("c1", "gavel", "grep_artifact", args, sha256_hex(args), reg.manifest(("gavel", "grep_artifact")))
     assert floor_refusal(call, reg) is None
+
+
+def test_offset_past_the_end_says_so(tmp_path):
+    text = "\n".join(f"row {i}" for i in range(300))
+    log = _log(tmp_path, [("step-1", "call_0", "word_count", text)])
+    read = _tools(log)["read_artifact"]
+    assert read({"handle": "art:step-1:call_0", "offset": 300}) == TransportResult(
+        "no lines at offset 300 of 300", False, {})
+    assert read({"handle": "art:step-1:call_0", "offset": 299}).text == "lines 300-300 of 300:\nrow 299"
+
+
+def test_grep_cut_header_names_the_source_line(tmp_path):
+    text = "\n".join(["miss"] * 9 + ["HIT " + "h" * 20_000])
+    log = _log(tmp_path, [("step-1", "call_0", "word_count", text)])
+    out = _tools(log)["grep_artifact"]({"handle": "art:step-1:call_0", "text": "hit"})
+    header, body = out.text.split("\n", 1)
+    assert header == "1 matching lines (1 shown, line 10 cut):" and len(body) == 16_000 and body.endswith("…")
+
+
+def test_pipeline_artifacts_flag_must_match_the_registry(tmp_path):
+    import pytest
+
+    from gavel.core.events import EventLog
+    from gavel.intercept.contract import Principal
+    from gavel.intercept.pipeline import Pipeline
+    from gavel.mcp.dispatch import LocalToolTransport
+
+    principal = Principal(user="u", host="h", elevation="standard", session_id="s")
+    for n, (reg, on) in enumerate([(local_registry(), True), (local_registry(artifacts=True), False)]):
+        with pytest.raises(ValueError, match="artifact tools"):
+            Pipeline([], EventLog.create(tmp_path / f"a{n}"), principal, None, registry=reg, artifacts=on)
+    with pytest.raises(ValueError, match="transport="):
+        Pipeline([], EventLog.create(tmp_path / "t"), principal, None, registry=local_registry(artifacts=True),
+                 artifacts=True, transport=LocalToolTransport({}))
+    p = Pipeline([], EventLog.create(tmp_path / "ok"), principal, None, registry=local_registry(artifacts=True),
+                 artifacts=True)
+    assert p.fingerprint()["artifacts"] is True
