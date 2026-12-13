@@ -9,6 +9,8 @@ from pathlib import Path
 import gavel
 from gavel.tools.servers import IMPLS, WINSIM_FAULTS
 
+RUN_IMPLS = ("winsim",)  # the backends `gavel run` accepts; probes is never one (M4a Task 3), Task 6b adds wam
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gavel", description="Gavel agent harness")
@@ -23,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--profile", required=True)
     r.add_argument("--runs-dir", default="runs")
     r.add_argument("--cache", action="store_true", help="cache model responses")
-    r.add_argument("--impl", choices=sorted(IMPLS), default=None, help="run against this MCP server implementation")
+    r.add_argument("--impl", choices=RUN_IMPLS, default=None, help="run against this MCP server implementation")
     r.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
     r.add_argument("--seed", type=int, default=None, help="WinSim seed (default 7)")
     r.add_argument("--fault", choices=WINSIM_FAULTS, default=None, help="inject this WinSim fault (needs --impl winsim)")

@@ -1,9 +1,9 @@
 """ReplayChangeExecutor (design 4.11, plan D7): the in-process executor's logic on the recorded clock.
 
 The probe reads need nothing here: they are harness reads, which replay's RecordedTransport serves through the
-real Dispatcher like every other transport call. What the executor adds is its clock: every reading it took
-live is logged (`clock_reads` of settle.polled and verification.completed, Task 11) and served back in order,
-and `sleep` returns at once. Its authority and fingerprint are the recorded config.port.executor.
+real Dispatcher like every other transport call; the recorded servers (`servers`) pick the probe server live
+used (M4a Task 3). What the executor adds is its clock: every reading it took live is logged (`clock_reads` of
+settle.polled and verification.completed, Task 11) and served back in order, and `sleep` returns at once. Its authority and fingerprint are the recorded config.port.executor.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from gavel.intercept.contract import ReplayDivergence
 if TYPE_CHECKING:
     from gavel.core.events import Event
     from gavel.tools.registry import ToolRegistry
+    from gavel.tools.servers import ServerSpec
 
 _CLOCK_KINDS = (kinds.SETTLE_POLLED, kinds.VERIFICATION_COMPLETED)
 
@@ -72,10 +73,11 @@ def _recorded_executor(recorded: Sequence[Event]) -> dict:
 
 class ReplayChangeExecutor(InProcessChangeExecutor):
     def __init__(
-        self, registry: ToolRegistry, recorded: Sequence[Event], *, probes_factory: Callable[..., Probes] = McpProbes
+        self, registry: ToolRegistry, recorded: Sequence[Event], *, probes_factory: Callable[..., Probes] = McpProbes,
+        servers: Sequence[ServerSpec] = (),
     ) -> None:
         self._recorded_fp = _recorded_executor(recorded)
-        super().__init__(registry, clock=RecordedClock(recorded), probes_factory=probes_factory)
+        super().__init__(registry, clock=RecordedClock(recorded), probes_factory=probes_factory, servers=servers)
         self.authority = self._recorded_fp["authority"]
 
     def fingerprint(self) -> dict:

@@ -149,6 +149,10 @@ PROBES: Mapping[str, ProbeSpec] = MappingProxyType({
 })
 
 
+# Host facts for the record (Task 3, read at startup through probe_host_info): not a design 5.3 probe, so not in PROBES.
+HOST_INFO = ProbeSpec("host_info", {}, True, _record(ps_version=_str, ps_edition=_str, os_build=_int))
+
+
 def _check_args(name: str, spec: ProbeSpec, args: Mapping[str, str]) -> dict[str, str]:
     if not isinstance(args, Mapping) or set(args) != set(spec.args):
         got = sorted(args) if isinstance(args, Mapping) else type(args).__name__
@@ -167,6 +171,17 @@ def run_probe(
     spec = PROBES.get(name) if isinstance(name, str) else None
     if spec is None:
         raise WindowsProbeError(str(name), "bad_arg", "no such probe")
+    return _run_spec(name, spec, args, shell=shell, pwsh_path=pwsh_path, timeout_s=timeout_s)
+
+
+def run_host_info(*, shell: Shell, pwsh_path: str | None = None, timeout_s: float = 30) -> dict:
+    """The shell's version and edition and the OS build number: {ps_version, ps_edition, os_build}."""
+    return _run_spec("host_info", HOST_INFO, {}, shell=shell, pwsh_path=pwsh_path, timeout_s=timeout_s)
+
+
+def _run_spec(
+    name: str, spec: ProbeSpec, args: Mapping[str, str], *, shell: Shell, pwsh_path: str | None, timeout_s: float
+) -> Any:
     params = _check_args(name, spec, args)
     r = run(spec.script, params, timeout_s=timeout_s, shell=shell, pwsh_path=pwsh_path)
     if r.fault is not None:

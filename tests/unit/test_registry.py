@@ -278,7 +278,11 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_state",
         "sim_probe_svc_triggers", "sim_state_dump",
     ]
-    assert loaded["tools"] == [["toy", "word_count"], *(["windows-admin-mcp", t] for t in wam)]
+    probes = sorted([f"probe_{n}" for n in (
+        "host_info", "proc_alive", "proc_snapshot", "svc_config", "svc_dependents", "svc_events_since", "svc_recovery",
+        "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info", "task_running_instances")])
+    assert loaded["tools"] == [*(["gavel-probes", t] for t in probes), ["toy", "word_count"],
+                               *(["windows-admin-mcp", t] for t in wam)]  # every shipped manifest, sorted
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
     assert fp["config"]["port"]["pins_hash"]
     listed = events[3]

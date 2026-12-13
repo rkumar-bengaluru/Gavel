@@ -163,7 +163,8 @@ def _field(payload: Any, key: str, where: str, typ: type = str) -> Any:
 def _servers(config: dict) -> list[ServerSpec]:
     """The recorded servers, rebuilt from the fingerprint's config.port.servers for the fingerprint comparison
     only (rulings C18): nothing is launched in replay. The scenario itself is not recorded (only its hash), so
-    no factory is called; the spec's fingerprint() equals the recorded entry by construction."""
+    no factory is called; the spec's fingerprint() equals the recorded entry by construction. Each is marked
+    `replayed` (M4a C1): it launches nothing."""
     port = config.get("port")
     rows = port.get("servers", []) if isinstance(port, dict) else []
     if not isinstance(rows, list):
@@ -182,7 +183,7 @@ def _servers(config: dict) -> list[ServerSpec]:
             raise ReplayRefused("malformed run: a recorded server has no commit")
         out.append(ServerSpec(
             name=name, impl=impl, executable=sys.executable, argv=(), package=_field(row, "package", "a recorded server"),
-            commit=commit, launch=tuple(sorted(launch.items())),
+            commit=commit, launch=tuple(sorted(launch.items())), replayed=True,
         ))
     return out
 
@@ -304,7 +305,7 @@ def run_replay(
     *,
     run_id: str | None,
     extra_interceptors: Sequence[Interceptor] = (),
-    executor_factory: Callable[[ToolRegistry, Sequence[Event]], ReplayChangeExecutor] = ReplayChangeExecutor,
+    executor_factory: Callable[..., ReplayChangeExecutor] = ReplayChangeExecutor,
 ) -> Replayed:
     """Re-run the recorded loop through the default `gavel run` pipeline over `registry`, in mode "replay"; the
     replay log is out_dir (named run_id). Returns its events, the first divergence a boundary reported and the
@@ -313,7 +314,7 @@ def run_replay(
     recorded = src.recorded
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12).
-    executor = executor_factory(registry, recorded)
+    executor = executor_factory(registry, recorded, servers=src.servers)  # the probe server live used (Task 3)
     budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     members = required_interceptors(registry, budgets, state, executor)

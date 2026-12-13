@@ -115,7 +115,7 @@ def cmd_run(
     principal = "user:" + getpass.getuser()
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-    executor = InProcessChangeExecutor(registry)  # one per run: the Pipeline and LedgerGate share it (C10)
+    executor = InProcessChangeExecutor(registry, servers=servers)  # one per run: the Pipeline and LedgerGate share it (C10)
     interceptors: list[Interceptor] = required_interceptors(registry, budgets, state, executor)
     if cache:
         interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))

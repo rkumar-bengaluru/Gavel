@@ -9,7 +9,7 @@ import pytest
 
 from gavel.verify.normalise import TASK_STATE_NAMES, task_state_name
 from gavel.windows import probes
-from gavel.windows.probes import PROBES, WindowsProbeError, run_probe
+from gavel.windows.probes import HOST_INFO, PROBES, WindowsProbeError, run_host_info, run_probe
 from gavel.windows.ps import SCRIPTS_ROOT, PsResult
 
 ARGS = {
@@ -197,7 +197,7 @@ VERBS = ("Set", "Start", "Stop", "Register", "Unregister", "Enable", "Disable", 
 def test_scripts_are_read_only():
     """No state-changing verb in any shipped probe script. Invoke-CimMethod is allowed for GetOwner only, and
     New-Object only for the Schedule.Service COM object."""
-    for name in PROBES:
+    for name in [*PROBES, HOST_INFO.script]:
         text = (SCRIPTS_ROOT / f"{name}.ps1").read_text(encoding="utf-8")
         for verb in VERBS:
             assert re.search(rf"(?i)\b{re.escape(verb)}-[A-Za-z]", text) is None, (name, verb)
@@ -228,7 +228,21 @@ def test_read_only_scan_catches_state_changing_methods():
 
 def test_shipped_scripts_are_the_probes():
     shipped = {p.stem for p in Path(SCRIPTS_ROOT).glob("*.ps1")}
-    assert shipped == set(PROBES)
+    assert shipped == set(PROBES) | {HOST_INFO.script}  # host_info: the host facts of Task 3, not a 5.3 probe
+
+
+def test_host_info_shape(fake):
+    calls, set_value, _ = fake
+    set_value([{"ps_version": "5.1.26100.7462", "ps_edition": "Desktop", "os_build": 26300}])
+    assert run_host_info(shell="powershell") == {"ps_version": "5.1.26100.7462", "ps_edition": "Desktop",
+                                                 "os_build": 26300}
+    assert calls[0][:2] == ("host_info", {})
+    for bad in ([{"ps_version": "5.1", "ps_edition": "Desktop", "os_build": "26300"}],
+                [{"ps_version": "", "ps_edition": "Desktop", "os_build": 1}], [], [{"ps_version": "5.1"}]):
+        set_value(bad)
+        with pytest.raises(WindowsProbeError) as e:
+            run_host_info(shell="powershell")
+        assert e.value.fault == "bad_shape" and e.value.name == "host_info"
 
 
 def test_scm_binary_decoder_on_synthetic_bytes():

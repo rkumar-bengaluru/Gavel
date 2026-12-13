@@ -321,3 +321,62 @@ def test_cut_point_counts_served_timeouts(tmp_path, monkeypatch):
     report = replay_cut_point(run_dir, tmp_path / "cp", _policy(tmp_path))
     assert report.divergence is None, report.divergence
     assert report.served_timeouts == 1
+
+
+# --- M4a Task 3: the executor picks the same probe server in replay ------------------------------------------------
+
+
+def _probe_ports(calls: list):
+    from gavel.change.types import ExecutorPorts
+    from gavel.intercept.contract import TransportResult
+
+    async def read(key, args):
+        calls.append(key)
+        return TransportResult(json.dumps({"name": args["name"], "status": "Running"}), False, {})
+
+    async def unused(*a, **kw):
+        raise AssertionError("not used")
+
+    return ExecutorPorts(read=read, act=unused, append=unused, put_blob=lambda v: "", put_bytes=lambda b: "",
+                         origin_run_id="R")
+
+
+def test_replay_executor_picks_same_probe_server():
+    from types import SimpleNamespace
+
+    from gavel.replay.source import _servers
+    from gavel.tools.servers import probes_spec
+
+    live_servers = [probes_spec()]
+    recorded_servers = _servers({"port": {"servers": [s.fingerprint() for s in live_servers]}})
+    assert all(s.replayed for s in recorded_servers)
+    assert [s.fingerprint() for s in recorded_servers] == [s.fingerprint() for s in live_servers]
+    started = SimpleNamespace(kind=kinds.RUN_STARTED, payload={
+        "fingerprint": {"config": {"port": {"executor": {"id": "inprocess", "authority": "gavel"}}}}})
+    registry = local_registry(recorded_servers)
+    live_calls: list = []
+    replay_calls: list = []
+    live_ex = InProcessChangeExecutor(registry, servers=live_servers)
+    live_ex.bind(_probe_ports(live_calls))
+    replay_ex = ReplayChangeExecutor(registry, [started], servers=recorded_servers)
+    replay_ex.bind(_probe_ports(replay_calls))
+    asyncio.run(live_ex._bound()[1].svc_state("EventLog"))
+    asyncio.run(replay_ex._bound()[1].svc_state("EventLog"))
+    assert live_calls == replay_calls == [("gavel-probes", "probe_svc_state")]
+
+
+def test_run_replay_passes_the_recorded_servers_to_the_executor(tmp_path):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    src = prepare(run_dir)
+    seen: list = []
+
+    def factory(registry, recorded, **kw):
+        seen.append(kw)
+        return ReplayChangeExecutor(registry, recorded, **kw)
+
+    registry = local_registry(src.servers)
+    if not src.toy_on:
+        registry.set_definitions("toy", [], impl="local")
+    out = run_replay(src, tmp_path / "out", registry, run_id="R2", executor_factory=factory)
+    assert out.divergence is None
+    assert seen == [{"servers": src.servers}] and src.servers and all(s.replayed for s in src.servers)
