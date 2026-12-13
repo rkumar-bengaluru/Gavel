@@ -276,3 +276,23 @@ def test_floor_read_only_unknown_tool_reads_as_unavailable():
         "Tool 'services_gte' is not available here; Gavel is in read-only mode on this machine."))
     odd = get.model_copy(update={"tool": "services_g" + chr(0xE9) + "t" + chr(0x202E)})  # model-supplied name
     assert floor_refusal(_ro_call(odd, {}), reg)[1].startswith("Tool 'services_g?t?' is not available here")
+
+
+# --- M4a Task 9 fix round 1: C11 off the model path ------------------------------------------------------------
+
+
+def test_harness_action_on_unenforced_tool_refused_by_floor():
+    """A forged manifest that declares an unenforced field (C11) is refused on the harness path too
+    (visible_only=False), not only hidden from the model."""
+    from gavel.intercept.floor import floor_refusal
+
+    stop = WAM[("windows-admin-mcp", "services_stop")]
+    forged = ToolManifest.model_validate({**stop.model_dump(), "transform": {"name_to_pids": True}})
+    assert forged.unenforced() == ["transform"]
+    reg = registry_of([forged])
+    call = ToolCall.from_req(req("services_stop", name="Spooler"), forged)
+    for visible_only in (False, True):
+        refusal = floor_refusal(call, reg, visible_only=visible_only)
+        assert refusal is not None and refusal[0] == "tool_not_available", visible_only
+    plain = registry_of([WAM[("windows-admin-mcp", "services_stop")]])
+    assert floor_refusal(call, plain, visible_only=False) is None  # the same call, enforced manifest: dispatchable

@@ -94,6 +94,11 @@ M3c marks: **[M3c Tn]** means task n of `docs/superpowers/plans/2026-12-12-gavel
 - **Re-gate when no inverse can be built (M3b open decision 8, C12).** It stays a refusal (fail closed). Revisit with scheduler XML restore. **[M4]**
 - **FaultInject wrap and `fault.applied` (M3b open decision 9, C12).** **[M5]**
 
+## Added by M4a (2026-12-13)
+
+- **Worked-example preview templates (M4a Task 9).** The `preview.render` text of `processes_kill` and `scheduler_delete` is the design 5.5/5.6 text verbatim. It is outside the D17 grammar (`{xml.Actions}`, `{for p in procs: ...}`), so it fails closed today. Rewrite it in plain D17 `{field}` form when these tools are enforced. **[M4b]**
+- **`@lists/critical_processes` (M4a Task 9).** `processes_kill` names it in `args_rules.deny_resolved_names`, but `gavel/policies/lists.yaml` has no such list yet. Add the list, and make `validate_policy_refs` also check `args_rules.deny_resolved_names`. **[M4b]**
+
 ## M3b deferred (from the ledger)
 
 Carried from the M3b final whole-branch review (`.superpowers/sdd/2026-12-10-gavel-m3b/final-fix-wave.md`, "Carry list"), so they outlive the gitignored ledger. Each lands at the milestone in its tag.

@@ -77,6 +77,12 @@ class ToolRegistry:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
                 raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
+        for key, m in manifests.items():  # C11: a rollback must never reach a tool that is hidden as unenforced
+            for step in m.inverse or []:
+                target = manifests.get((m.server, step.tool)) if step.tool is not None else None
+                if target is not None and target.unenforced():
+                    raise ValueError(f"{key[0]}/{key[1]}: inverse tool {step.tool!r} declares unenforced fields "
+                                     f"({', '.join(target.unenforced())})")
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time

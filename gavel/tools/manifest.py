@@ -95,7 +95,7 @@ class DispatchPrecheck(BaseModel):
 
     model_config = _STRICT
 
-    probes: list[str]
+    probes: list[ProbeName]
     require: dict[str, Any] = {}
 
 

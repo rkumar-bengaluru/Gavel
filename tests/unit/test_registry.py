@@ -374,3 +374,17 @@ async def test_manifest_gate_denies_an_unenforced_tool():
     ctx = type("Ctx", (), {"tool": type("T", (), {"name": "processes_kill"})()})()
     verdict = await ManifestGate(reg).evaluate(ctx)
     assert isinstance(verdict, Deny) and verdict.reason == "tool_not_available"
+
+
+def test_inverse_tool_with_unenforced_fields_refused_at_load():
+    """C11: no manifest's inverse may name a tool that is hidden as unenforced, so a rollback never reaches one."""
+    from gavel.tools import MANIFEST_ROOT
+    from gavel.tools.manifest import load_manifests
+
+    ms = load_manifests(MANIFEST_ROOT)
+    stop = ms[("windows-admin-mcp", "services_stop")]
+    forged = ToolManifest.model_validate({**stop.model_dump(), "compensate": {"offer_to_human": "x"}})
+    with pytest.raises(ValueError, match="services_start: inverse tool 'services_stop' declares unenforced fields "
+                                         r"\(compensate\)"):
+        ToolRegistry({**ms, ("windows-admin-mcp", "services_stop"): forged}, {})
+    ToolRegistry(ms, {})  # as shipped: no inverse names an unenforced tool

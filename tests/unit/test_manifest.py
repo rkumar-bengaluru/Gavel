@@ -393,3 +393,12 @@ def test_design_records_c11_and_m4b():
     assert "C11" in s57 and "`scheduler_delete`" in s57 and "`processes_kill`" in s57 and "until M4b" in s57
     s67 = text[text.index("### 6.7 "):text.index("### 6.8 ")]
     assert "Until M4b (scheduler XML restore)" in s67 and "Until M4 (" not in s67
+
+
+def test_misspelt_precheck_probe_refused_at_load(tmp_path):
+    over = {"dispatch_precheck": {"probes": ["proc_alvie"]}}
+    with pytest.raises(ValidationError):
+        ToolManifest(**BASE, **over)
+    write(tmp_path, "one", "t", yaml_of(**over))
+    with pytest.raises(ManifestError, match=r"(?s)t\.yaml.*dispatch_precheck"):
+        load_manifests(tmp_path)
