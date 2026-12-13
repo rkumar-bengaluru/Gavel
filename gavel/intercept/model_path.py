@@ -117,7 +117,8 @@ class ModelPathMixin:
             if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
                 raise PipelineHalted("read_only_host:" + ",".join(unsafe))
         reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
-        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
+        servers = {s.name: s.impl for s in self.servers}  # wam_config (C13) keys on "WAM configured", not on the read
+        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads, "servers": servers})
 
     def _load_recorded_servers(self) -> None:
         """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""

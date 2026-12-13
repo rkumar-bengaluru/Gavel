@@ -49,7 +49,7 @@ EXIT_CODES = {
 def _refused_at_startup(reason: str) -> bool:
     """Halt reasons of WamConfigGate's agent_startup check and read-only host mode's (M4a C2 Lock 4): the run never
     reached its task."""
-    return (reason in ("wam_confirmation_off", "wam_config_unreadable")
+    return (reason in ("wam_confirmation_off", "wam_config_unreadable", "wam_audit_path_relative")
             or reason.startswith(("wam_config_unreadable:", "read_only_host:")))
 
 

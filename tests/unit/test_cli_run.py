@@ -318,6 +318,8 @@ def test_escape_text_is_public():
     [
         ("wam_confirmation_off", True),
         ("wam_config_unreadable", True),
+        ("wam_audit_path_relative", True),
+        ("wam_config_unreadable:no_harness_read", True),
         ("wam_config_unreadable:not_a_harness_read", True),
         ("wam_config_unreadable_other", False),
         ("read_only_host:services_stop", True),
@@ -470,7 +472,7 @@ def not_elevated(monkeypatch):
     monkeypatch.setattr(host, "is_elevated", lambda: False)
 
 
-def _wam_stubs(extra=()):
+def _wam_stubs(extra=(), audit_path="C:/wam-state/wam-audit.jsonl"):
     """In-process stand-ins for real WAM and gavel-probes (impls wam and probes: read-only), listing the committed
     pin files' definitions. Returns the specs and the (server, tool) of every call they receive."""
     from mcp.server import Server
@@ -491,7 +493,8 @@ def _wam_stubs(extra=()):
 
         async def on_call_tool(ctx, params):
             calls.append((server, params.name))
-            text = json.dumps({"safety": {"requireConfirmation": True}}) if params.name == "config_get" else "ok"
+            config = {"safety": {"requireConfirmation": True}, "audit": {"path": audit_path}}
+            text = json.dumps(config) if params.name == "config_get" else "ok"
             return CallToolResult(content=[TextContent(type="text", text=text)])
 
         return ServerSpec(name=server, impl=impl, executable="", argv=(), package="p", commit=None, launch=(),
@@ -586,6 +589,20 @@ def test_impl_wam_relabelled_manifest_refused_before_log(tmp_path, monkeypatch, 
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
     assert capsys.readouterr().out == "refused: read-only host mode: services_stop\n"
     assert not runs.exists()
+
+
+def test_audit_path_halt_prints_refused_to_start(tmp_path, monkeypatch, capsys, not_elevated):
+    """C13: a real WAM (impl wam) whose config_get reports a relative audit.path is refused at startup, no task run."""
+    stubs, _ = _wam_stubs(audit_path="./windows-admin-mcp-audit.jsonl")
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(profile, [make_response("never")]))
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
+    assert "refused to start: wam_audit_path_relative" in capsys.readouterr().out.splitlines()
+    (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    assert events[-1].payload == {"status": "halted", "steps": 0, "reason": "wam_audit_path_relative"}
 
 
 def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, capsys, not_elevated):

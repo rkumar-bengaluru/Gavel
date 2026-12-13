@@ -334,7 +334,7 @@ async def test_startup_reads_config_before_gates(tmp_path):
     i_disp = kinds_.index("tool.dispatched")
     assert kinds_[i_disp + 1] == "tool.result"
     assert max(i for i, k in enumerate(kinds_) if k == "tools.listed") < i_disp
-    gate = next(e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "wam_config@1")
+    gate = next(e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "wam_config@2")
     assert gate.payload["hook"] == "agent_startup" and gate.payload["verdict"] == "Abstain"
     assert gate.seq > i_disp + 1 and gate.seq < kinds_.index("input.received")
     res = log.events[i_disp + 1]
@@ -485,7 +485,7 @@ async def test_startup_transform_does_not_skip_wam_config(tmp_path):
     assert result.status == "halted" and log.events[-1].payload["reason"] == "wam_confirmation_off"
     decided = {e.payload["interceptor"]: e.payload for e in log.events if e.kind == "decision.made"}
     assert decided["startup_noop@1"]["verdict"] == "Transform" and decided["startup_noop@1"]["effective"] == "Abstain"
-    assert decided["wam_config@1"]["effective"] == "Halt" and adapter.requests == []
+    assert decided["wam_config@2"]["effective"] == "Halt" and adapter.requests == []
 
 
 # --- replay serves harness reads and model calls each by its own seq (rulings C14, Task 2b) --------------

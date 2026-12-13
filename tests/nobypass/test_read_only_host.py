@@ -63,7 +63,7 @@ WAM_DEFS = list(load_pinned_definitions(WAM, "wam").values())
 PROBE_DEFS = list(load_pinned_definitions(PROBES, "probes").values())
 ALL_42 = sorted(d.name for d in WAM_DEFS)
 assert set(ALL_42) == WAM_READ_TOOLS | WAM_MUTATING and len(ALL_42) == 42
-CONFIG = json.dumps({"safety": {"requireConfirmation": True}})
+CONFIG = json.dumps({"safety": {"requireConfirmation": True}, "audit": {"path": "C:/wam-state/wam-audit.jsonl"}})
 APPROVE = ApprovalDecision("approve", "human:p")
 CONFIRM_FLOW = {"confirm_action", "pending_actions", "cancel_action"}
 

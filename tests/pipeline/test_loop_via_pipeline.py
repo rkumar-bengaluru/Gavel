@@ -560,7 +560,7 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
     fp = log.events[0].payload["fingerprint"]["config"]["port"]
     expected = sorted(
         (
-            {"id": i, "version": "1", "mode": "enforce", "kind": k, "priority": pr}
+            {"id": i, "version": "2" if i == "wam_config" else "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
                 ("approval_gate", "gate", 90), ("budget", "gate", 10), ("ledger", "gate", 40),
