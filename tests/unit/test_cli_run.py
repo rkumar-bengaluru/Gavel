@@ -521,6 +521,7 @@ def test_elevated_refused(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(host, "is_elevated", lambda: True)
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: pytest.fail("checked after elevation"))
+    monkeypatch.setattr("gavel.cli.run.load_profile", lambda name: pytest.fail("profile loaded before elevation"))
     runs = tmp_path / "runs"
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
     assert capsys.readouterr().out == ELEVATED + "\n"

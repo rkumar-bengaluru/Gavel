@@ -565,13 +565,13 @@ def bad(d, m):
 
 
 def test_harness_read_called_only_from_startup():
-    """harness_read only from Pipeline._run_harness_reads and _probe_read (Task 10); the former only from
-    agent_startup and agent_shutdown."""
-    calls = _calls_of("harness_read")
-    assert ("gavel/intercept/pipeline.py", "_run_harness_reads") in calls
-    assert set(calls) <= {("gavel/intercept/pipeline.py", "_run_harness_reads"),
-                          ("gavel/intercept/pipeline.py", "_probe_read")}
-    assert len(calls) == len(set(calls))
+    """harness_read only from Pipeline._probe_read, the one harness-read path, which applies the floor's host check
+    first (M4a Task 6b fix round 1; Task 10 before). _probe_read is reached only from _run_harness_reads and the
+    executor's read port (__init__); _run_harness_reads only from agent_startup and agent_shutdown."""
+    assert _calls_of("harness_read") == [("gavel/intercept/pipeline.py", "_probe_read")]
+    assert sorted(_calls_of("_probe_read")) == [
+        ("gavel/intercept/pipeline.py", "__init__"), ("gavel/intercept/pipeline.py", "_run_harness_reads"),
+    ]
     assert _calls_of("_run_harness_reads") == [
         ("gavel/intercept/model_path.py", "agent_startup"), ("gavel/intercept/model_path.py", "agent_shutdown"),
     ]

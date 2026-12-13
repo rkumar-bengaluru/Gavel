@@ -18,4 +18,4 @@ def test_dispatch_reexports_moved_helpers(name):
 
 def test_dispatch_py_fits_the_line_budget():
     lines = Path(dispatch.__file__).read_text(encoding="utf-8").count("\n")
-    assert lines <= 550
+    assert lines <= 600  # the plan's bound after M4a Task 6b (550 was Task 6a's own target, not a cap)

@@ -262,3 +262,15 @@ async def test_read_only_floor_holds_in_shadow_mode(tmp_path):
     await p.tool_batch([req("services_stop", name="Spooler")], step_id="s1")
     assert t.calls == []
     assert [e["reason"] for e in floor_events(log)] == ["read_only_host"]
+
+
+def test_floor_read_only_unknown_tool_reads_as_unavailable():
+    """A misspelled read in read-only mode keeps reason read_only_host, but must not look like a mutation."""
+    from gavel.intercept.floor import floor_refusal
+
+    get = WAM[("windows-admin-mcp", "services_get")]
+    reg = registry_of([get])
+    reg.mark_read_only_host()
+    typo = get.model_copy(update={"tool": "services_gte"})
+    assert floor_refusal(_ro_call(typo, {"name": "Spooler"}), reg) == ("read_only_host", (
+        "Tool 'services_gte' is not available here; Gavel is in read-only mode on this machine."))

@@ -118,12 +118,12 @@ def cmd_run(
     """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child.
     `--impl wam` refuses (exit 2, before a log exists) an elevated token (M4a C3), a checkout that is not the
     pinned build (C8), a spec that cannot be built and manifests read-only host mode would not hold (C2 Lock 4)."""
+    if impl == "wam" and windows_host.is_elevated():  # C3: checked first, before anything else is read
+        print(ELEVATED)
+        return 2
     profile = load_profile(profile_name)
     root = Path(wam_root).resolve() if wam_root is not None else None
     if impl == "wam":
-        if windows_host.is_elevated():
-            print(ELEVATED)
-            return 2
         try:
             check_wam_checkout(root)  # type: ignore[arg-type]  # main() refuses --impl wam without --wam-root
         except WamCheckoutError as exc:  # git- and file-supplied text: escaped

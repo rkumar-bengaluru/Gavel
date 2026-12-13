@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from gavel.intercept.builtin.manifest_gate import unavailable_text
+from gavel.intercept.contract import DispatchRefused
 from gavel.policies import list_name
 from gavel.tools.host_mode import ARTIFACT_SERVER, ARTIFACT_TOOLS, host_allows, host_args_bad
 
@@ -35,7 +36,9 @@ def _read_only_host(call: ToolCall, key: ToolKey | None, manifest: ToolManifest 
     """Locks 2 and 5 (M4a C2): in read-only host mode, a call host_allows rejects, then one whose arguments could
     leave WAM's PowerShell quoting (every tool but the two local artifact tools)."""
     name = call.name
-    if key is None or not host_allows(key, manifest):
+    if key is None:  # unknown here (a misspelled read, say): refused all the same, but not called a mutation
+        return "read_only_host", f"Tool '{name}' is not available here; Gavel is in read-only mode on this machine."
+    if not host_allows(key, manifest):
         return "read_only_host", (
             f"Gavel is in read-only mode on this machine; '{name}' changes the system and cannot run here."
         )
@@ -47,6 +50,16 @@ def _read_only_host(call: ToolCall, key: ToolKey | None, manifest: ToolManifest 
             "Gavel will not pass to PowerShell here (quotes, $, backtick or non-ASCII)."
         )
     return None
+
+
+def check_harness_read(registry: ToolRegistry, key: ToolKey, args: object) -> None:
+    """Locks 2 and 5 for a harness read (M4a C2: "harness reads included"), before the Dispatcher's Lock 3: in
+    read-only host mode, raise DispatchRefused for a read host_allows rejects or arguments Lock 5 rejects."""
+    if registry.read_only_host:
+        if not host_allows(key, registry.manifest(key)):
+            raise DispatchRefused("read_only_host")
+        if host_args_bad(args) is not None:
+            raise DispatchRefused("read_only_host_arg")
 
 
 def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool = True) -> tuple[str, str] | None:

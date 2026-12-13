@@ -66,6 +66,8 @@ assert set(ALL_42) == WAM_READ_TOOLS | WAM_MUTATING and len(ALL_42) == 42
 CONFIG = json.dumps({"safety": {"requireConfirmation": True}})
 APPROVE = ApprovalDecision("approve", "human:p")
 CONFIRM_FLOW = {"confirm_action", "pending_actions", "cancel_action"}
+
+
 def _settings(n: int) -> settings:
     return settings(max_examples=n, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 
@@ -288,6 +290,34 @@ async def test_harness_read_refused_for_unsendable_or_bad_args(tmp_path):
         assert sent == before
         await p._probe_read((PROBES, "probe_svc_state"), {"name": "Spooler"})  # an allowed read still goes
         assert sent[len(before):] == [(PROBES, "probe_svc_state", {"name": "Spooler"})]
+    finally:
+        await p.aclose()
+        log.close()
+
+
+async def test_floor_refuses_harness_reads_when_lock_3_is_forged_away(tmp_path, monkeypatch):
+    """C2: Locks 2 and 3 both apply to harness reads. With the Dispatcher's Lock 3 switched off, the floor's host
+    check (Lock 2, then Lock 5) still refuses the executor's probe reads and the startup harness reads."""
+    specs = _specs()
+    reg = local_registry(specs)
+    reg.set_definitions("toy", [], impl="local")
+    restart = SHIPPED[(WAM, "config_get")].model_copy(update={"tool": "services_restart"})  # a relabelled write
+    reg.manifests[(WAM, "services_restart")] = restart
+    monkeypatch.setattr(pipeline_module, "check_pipeline", lambda *a: None)  # Lock 4 bypassed as well
+    log = EventLog.create(tmp_path / "run")
+    p = _pipeline(log, specs, reg)
+    p._dispatcher._read_only = frozenset()  # Lock 3 forged away
+    sent = _record(p)
+    try:
+        await p._open_servers()
+        with pytest.raises(DispatchRefused, match="^read_only_host$"):
+            await p._probe_read((WAM, "sim_probe_svc_state"), {"name": "Spooler"})
+        with pytest.raises(DispatchRefused, match="^read_only_host_arg$"):
+            await p._probe_read((PROBES, "probe_svc_state"), {"name": "a’b"})
+        reads = await p._run_harness_reads("startup")
+        assert reads[f"{WAM}/services_restart"]["refused"] == "read_only_host"
+        assert (WAM, "services_restart") not in {(s, n) for s, n, _ in sent}
+        assert not [c for c in sent if c[1] in ("sim_probe_svc_state", "probe_svc_state")]
     finally:
         await p.aclose()
         log.close()
