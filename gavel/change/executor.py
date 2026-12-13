@@ -9,11 +9,15 @@ step_id (a ledger event, the step of the call that opened its entry).
 from __future__ import annotations
 
 import contextlib
-import json
 import traceback
 from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change.probes import McpProbes, Probes
+from gavel.change.rows import ROW_PROBES as _ROW_PROBES
+from gavel.change.rows import joined as _joined  # noqa: F401 - old names
+from gavel.change.rows import restore_settle, service_preview, service_row
+from gavel.change.rows import scope_row as _scope_row
+from gavel.change.rows import shown as _shown
 from gavel.change.settle import derive_stability, settle_and_verify
 from gavel.change.templates import derive_inverse, expand_effects, expand_resources, render_preview
 from gavel.change.types import (
@@ -22,7 +26,6 @@ from gavel.change.types import (
     InverseAction,
     MonotonicClock,
     Preview,
-    ProbeError,
     Receipt,
     RollbackResult,
     SettleClock,
@@ -41,31 +44,10 @@ if TYPE_CHECKING:
 
     from gavel.core.ledger import LedgerHook
     from gavel.intercept.contract import ApprovalToken, Finding, TransportResult
-    from gavel.tools.manifest import Settle
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
-# What the scope row of a resource holds: each probe's fields, merged (svc_dependents under "dependents").
-_ROW_PROBES = ("svc_state", "svc_config", "svc_dependents")
-
-
 YOU_MAY = "stop and call escalate(reason) if you cannot make progress"
-
-
-def _joined(names: list[str]) -> str:
-    return ", ".join(names) if names else "none"
-
-
-def _shown(v: Any) -> str:
-    """A receipt value: a string as it is, anything else as JSON."""
-    return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-
-
-def _scope_row(snap: SnapshotRef, name: Any) -> dict | None:
-    if not isinstance(name, str):
-        return None
-    key = f"service:{name}".lower()
-    return next((r for k, r in snap.scope.items() if k.lower() == key), None)
 
 
 class InProcessChangeExecutor:
@@ -124,22 +106,7 @@ class InProcessChangeExecutor:
 
     # --- probing --------------------------------------------------------------------------------------
 
-    async def _row(self, probes: Probes, plan: list[str], name: str) -> dict[str, Any]:
-        """One resource's fields from the plan's row probes, in plan order; the reported names must agree."""
-        row: dict[str, Any] = {}
-        for probe in (p for p in plan if p in _ROW_PROBES):
-            value = await getattr(probes, probe)(name)
-            if probe == "svc_dependents":
-                row["dependents"] = value
-                continue
-            if "name" in row and value["name"] != row["name"]:
-                raise ProbeError(probe, name, f"reported {value['name']!r}, not {row['name']!r}")
-            row |= value
-        if "name" not in row:
-            raise TemplateError("the plan has no probe that reports the service name")
-        if name.lower() != row["name"].lower():
-            raise ProbeError(plan[0], name, f"reported another service: {row['name']!r}")
-        return row
+    _row = staticmethod(service_row)  # a method, so a test can arm a fault on it
 
     # --- preview (design 6.2) -------------------------------------------------------------------------
 
@@ -155,23 +122,8 @@ class InProcessChangeExecutor:
             raise TemplateError("the call has no service name")
         probe_list = [*plan.probes, *([] if "svc_dependents" in plan.probes else ["svc_dependents"])]
         row = await self._row(probes, probe_list, name)
-        dependents = [{"name": d["name"], "status": d["status"]} for d in row["dependents"]]
-        force = call.args.get("force", False)
-        if not isinstance(force, bool):
-            raise TemplateError(f"force must be a boolean, got {force!r}")
-        facts: dict[str, Any] = {k: row[k] for k in ("name", "display_name", "status", "start_mode") if k in row}
-        facts |= {
-            "dependents": dependents,
-            "running_dependents": [d["name"] for d in dependents if d["status"] == "Running"],
-            "force": force,
-        }
-        running = _joined(facts["running_dependents"])
-        values = {k: str(v) for k, v in facts.items() if isinstance(v, str | bool | int | float)}
-        values |= {
-            "dependents": _joined([d["name"] for d in dependents]),
-            "running_dependents": running,
-            "force_note": f"-Force will also stop: {running}" if force else "Will fail if running dependents exist.",
-        }
+        facts, values = service_preview(row, call.args)
+        dependents = facts["dependents"]
         text = render_preview(plan.render, values).rstrip("\n")
         scope = {f"service:{facts['name']}": {**row, "dependents": dependents}}
         undo = derive_inverse(call.manifest.inverse or [], {**call.args, "name": facts["name"]}, scope)
@@ -418,21 +370,6 @@ class InProcessChangeExecutor:
                 out.append(a)
         return out
 
-    def _restore_settle(self, call: ToolCall, actions: list[InverseAction], snap: SnapshotRef) -> tuple[Settle, str]:
-        """What the restore settles on: the inverse tool's settle spec (the first action's, else the first inverse
-        step's), with every pending and terminal status of the original call's, and the longer deadline."""
-        m = call.manifest
-        tool = (actions or list(snap.inverse))[0].tool if (actions or snap.inverse) else call.name
-        inv = self.registry.manifest((call.server, tool))
-        base = inv.settle if inv is not None and inv.settle is not None else m.settle
-        if base is None or m.settle is None:
-            raise TemplateError(f"no settle spec to verify the restore of {call.name}")
-        return base.model_copy(update={
-            "pending": list(dict.fromkeys([*base.pending, *m.settle.pending])),
-            "terminal": list(dict.fromkeys([*base.terminal, *m.settle.terminal])),
-            "deadline_s": max(base.deadline_s, m.settle.deadline_s),
-        }), tool
-
     async def rollback(
         self, call: ToolCall, finding: Finding, snap: SnapshotRef | None, *, step_id: str | None, shadow: bool = False
     ) -> RollbackResult:
@@ -482,7 +419,7 @@ class InProcessChangeExecutor:
             # Refused or failed: its entry is already honest (cancelled or unknown); the restore's read-back decides.
             with contextlib.suppress(Exception):
                 await ports.act(action, step_id=step_id, rollback_of=call)
-        settle, tool = self._restore_settle(call, actions, snap)
+        settle, tool = restore_settle(self.registry, call, actions, snap)
         effects = [(res, Effect(resource=res, field="status", equals=row.get("status")))
                    for res, row in snap.scope.items()]
         plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)

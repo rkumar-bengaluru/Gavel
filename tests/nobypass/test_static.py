@@ -36,6 +36,8 @@ GUARDED = {
     "GateChainMixin": "gavel/intercept/gates.py",
     "ApprovalMixin": "gavel/intercept/approvals.py",
     "EventingMixin": "gavel/intercept/eventing.py",
+    "DenyMixin": "gavel/intercept/denials.py",
+    "RunReportMixin": "gavel/intercept/run_report.py",
     "Dispatcher": DISPATCH,
     "McpTransport": DISPATCH,
     "RoutingTransport": "gavel/mcp/transports.py",  # dispatch.py's overflow home (no session)
@@ -382,7 +384,9 @@ def test_batch_has_no_dispatcher_or_key():
 
 
 @pytest.mark.parametrize(
-    "rel", ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py"]
+    "rel",
+    ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py",
+     "gavel/intercept/outcomes.py", "gavel/intercept/denials.py", "gavel/intercept/run_report.py"],
 )
 def test_mixins_have_no_dispatcher_or_key(rel):
     _assert_no_dispatcher_or_key(rel)

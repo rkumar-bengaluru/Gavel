@@ -30,7 +30,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import intent_key
 from gavel.intercept.contract import ACTOR, DispatchRefused, Hook, ReplayDivergence, TransportResult
-from gavel.intercept.tickets import verify_ticket
+from gavel.mcp.checks import INTERCEPTOR_ID, check_ticket, host_refusal, refusal_payload
 from gavel.mcp.confirm import check_unbuffered, run_confirm_flow
 from gavel.mcp.limits import (
     ServerError,
@@ -42,7 +42,7 @@ from gavel.mcp.limits import (
     call_deadline_s,
 )
 from gavel.mcp.transports import LocalToolTransport, RoutingTransport, ToolTransport  # noqa: F401 - re-export
-from gavel.tools.host_mode import host_allows, host_args_ok, sendable
+from gavel.tools.host_mode import host_args_ok, sendable
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
 from gavel.tools.servers import WINSIM_MODULE
@@ -57,7 +57,6 @@ if TYPE_CHECKING:
     from gavel.tools.manifest import ToolManifest
     from gavel.tools.servers import ServerSpec
 
-INTERCEPTOR_ID = "dispatch@1"
 # Starting an interpreter and listing tools is not a tool call: it gets at least this long, whatever
 # the spec's call_timeout_s.
 OPEN_TIMEOUT_S = 30.0
@@ -293,6 +292,7 @@ class Dispatcher:
         notify: Callable[[Event], Awaitable[None]] | None = None,
         origin_run_id: str | None = None,
         read_only_servers: frozenset[str] = frozenset(),
+        servers: Sequence[ServerSpec] = (),
     ) -> None:
         """write(kind, payload, *, actor=None (the harness) | "server:<name>", notify=True, step_id, parent_seq,
         approval_id) is the Pipeline's writer (Pipeline._append_as): on behalf of its principal, in its mode,
@@ -313,6 +313,8 @@ class Dispatcher:
         self._used_tickets: set[str] = set()
         self._used_tokens: set[str] = set()
         self._read_only = frozenset(read_only_servers)
+        self._servers = tuple(servers)  # M4b-1 Task 9 reads them in check_ticket
+        self._arg_guarded = frozenset(sp.name for sp in self._servers if sp.impl == "wam")  # Lock 5's servers
 
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
@@ -367,7 +369,7 @@ class Dispatcher:
         a str fullmatching its pattern. The read is logged as tool.dispatched and tool.result with purpose
         harness_read and its reason, so a replay serves it exactly."""
         args = {} if args is None else dict(args) if isinstance(args, dict) else None  # checked and sent: one copy
-        if key[0] in self._read_only and (refused := self._host_refusal(key, manifest, args)) is not None:
+        if key[0] in self._read_only and (refused := host_refusal(key, manifest, args)) is not None:
             raise DispatchRefused(refused)  # Lock 3, before any other check (M4a C2)
         if args is None or not _harness_read_allowed(key, manifest, pin_status, args, reason):
             raise DispatchRefused("not_a_harness_read")
@@ -399,73 +401,21 @@ class Dispatcher:
         self, reason: str, ticket: DispatchTicket, args_hash: str | None, call: ToolCall, checked_at: float | None,
         step_id: str | None,
     ) -> None:
-        # The envelope is the Pipeline's step and carries no approval: the ticket's own claims are only data here.
-        await self._write(
-            kinds.DECISION_MADE,
-            {
-                "interceptor": INTERCEPTOR_ID,
-                "hook": Hook.WRAP_TOOL.value,
-                "verdict": "Deny",
-                "reason": reason,
-                "latency_ms": 0,
-                "mode": "enforce",
-                "effective": "Deny",
-                "args_hash": args_hash,
-                "tool": call.name,
-                "call_id": call.id,
-                "ticket_step_id": ticket.step_id if isinstance(ticket.step_id, str) else None,
-                "ticket_approval_id": ticket.approval_id if isinstance(ticket.approval_id, str) else None,
-                **({"token_checked_at": checked_at} if checked_at is not None else {}),
-            },
-            step_id=step_id,
-            approval_id=None,
-        )
+        await self._write(kinds.DECISION_MADE, refusal_payload(reason, ticket, args_hash, call, checked_at),
+                          step_id=step_id, approval_id=None)
         raise DispatchRefused(reason)
 
     def _check(
         self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, args_hash: str | None,
         checked_at: float | None, rollback_of: ToolManifest | None = None,
     ) -> str | None:
-        try:
-            valid = verify_ticket(self._key, ticket)
-        except Exception:  # noqa: BLE001 - a ticket that cannot be canonicalised is not ours
-            valid = False
-        if not valid:
-            return "ticket_invalid"
-        # A rollback ticket runs only an inverse tool of the original call's manifest; a model_call one is never one.
-        model_ok = ticket.purpose == "model_call" and rollback_of is None
-        rollback_ok = (ticket.purpose == "rollback" and rollback_of is not None and rollback_of.server == call.server
-                       and call.name in {s.tool for s in rollback_of.inverse or [] if s.tool is not None})
-        if not (model_ok or rollback_ok):
-            return "ticket_purpose_mismatch"
-        if call.server in self._read_only and (refused := self._host_refusal(
-                (call.server, call.name), call.manifest, call.args)) is not None:
-            return refused  # Lock 3 (M4a C2)
-        if ticket.ticket_id in self._used_tickets:
-            return "ticket_reused"
-        if args_hash is None or args_hash != ticket.args_hash:
-            return "args_mismatch"
-        if (
-            ticket.tool != call.name
-            or ticket.run_id != self._log.run_id
-            or not (ticket.server == call.server == call.manifest.server)
-        ):
-            return "ticket_mismatch"
-        if ticket.approval_id is not None:
-            if (
-                token is None
-                or token.approval_id != ticket.approval_id
-                or token.args_hash != ticket.args_hash
-                or token.tool != ticket.tool
-            ):
-                return "approval_mismatch"
-            if checked_at is None or not checked_at < token.expires_at:
-                return "approval_expired"
-            if token.approval_id in self._used_tokens:
-                return "approval_reused"
-        if isinstance(self._transport, RoutingTransport) and not self._transport.routes(call.server):
-            return "no_transport"  # nothing can serve this server: refuse before tool.dispatched is written
-        return None
+        t = self._transport
+        return check_ticket(
+            ticket, call, token, args_hash, checked_at, rollback_of, key=self._key, used_tickets=self._used_tickets,
+            used_tokens=self._used_tokens, run_id=self._log.run_id, read_only=self._read_only,
+            routes=t.routes if isinstance(t, RoutingTransport) else None, servers=self._servers,
+            arg_guarded=self._arg_guarded,
+        )
 
     async def call(
         self, ticket: DispatchTicket, call: ToolCall, token: ApprovalToken | None, *, step_id: str | None,
@@ -550,11 +500,6 @@ class Dispatcher:
                 actor=None if result.harness else f"server:{call.server}", parent_seq=dispatched.seq, **envelope,
             )
         return result, dispatched.seq
-
-    def _host_refusal(self, key: ToolKey, manifest: ToolManifest | None, args: object) -> str | None:
-        if not host_allows(key, manifest):
-            return "read_only_host"
-        return None if host_args_ok(args) else "read_only_host_arg"
 
     async def _send(
         self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None

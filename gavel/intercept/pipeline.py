@@ -21,22 +21,22 @@ from gavel.intercept.contract import (
     InterceptContext,
     Interceptor,
     ReplayDivergence,
-    Substitute,
     ToolCall,
     ToolOutcome,
     TransportResult,
-    result_text,
 )
+from gavel.intercept.denials import DenyMixin
 from gavel.intercept.eventing import EventingMixin
 from gavel.intercept.floor import floor_refusal
 from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
+from gavel.intercept.outcomes import _outcome_error, _tool_outcome, _tool_replaced
+from gavel.intercept.run_report import RunReportMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
-from gavel.tools.display import views_for
 from gavel.tools.host_mode import check_pipeline
 from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
@@ -44,30 +44,14 @@ if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.change.types import ChangeExecutor
     from gavel.core.events import Event, EventLog
-    from gavel.core.views import ResultView
     from gavel.intercept.contract import Principal
-    from gavel.models.base import ModelAdapter, ToolSpec
+    from gavel.models.base import ModelAdapter
     from gavel.tools.servers import ServerSpec
 
 
-def _tool_outcome(out: Any) -> ToolOutcome:
-    if isinstance(out, Substitute):
-        return ToolOutcome(status="unknown", transport=result_text(out.result))
-    if not isinstance(out, ToolOutcome):
-        raise TypeError(f"wrap returned {type(out).__name__}")
-    return out
-
-
-def _outcome_error(out: ToolOutcome) -> str | None:
-    return (out.error or out.status) if out.status in ("error", "not_executed") else None
-
-
-def _tool_replaced(out: ToolOutcome, inner: ToolOutcome | None) -> bool:
-    """A wrap that only annotates (keeps the inner transport result) is not a substitute."""
-    return inner is None or out.transport is not inner.transport
-
-
-class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPathMixin):
+class Pipeline(
+    BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPathMixin, DenyMixin, RunReportMixin
+):
     def __init__(
         self,
         interceptors: Sequence[Interceptor],
@@ -144,6 +128,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             notify=self.emit,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,  # intent keys (D9)
             read_only_servers=frozenset(s.name for s in self.servers if s.read_only),  # Lock 3 (M4a C2)
+            servers=self.servers,
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
@@ -215,15 +200,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         d = await self.executor.dispatch(call, None, None, send, step_id=step_id)
         return d.transport, d.dispatched_seq
 
-    def final_report(self) -> dict:
-        """The ledger's verified / unverified / unknown lists for run.finished (6.9, B9); {} with no entry.
-        Never raises: an unreadable ledger is reported as such, never as an empty one."""
-        try:
-            ledger = self.executor.ledger
-            return {"ledger": ledger.report()} if len(ledger) else {}
-        except Exception as exc:  # noqa: BLE001 - the run is being sealed: say what failed, fail closed
-            return {"ledger": {"error": f"{type(exc).__name__}: {exc}"}}
-
     @property
     def replay_divergence(self) -> ReplayDivergence | None:
         """Replay: the first transport call the recording could not serve (replay_exact raises it)."""
@@ -241,16 +217,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             return (await transport.open([spec]))[spec.name]
         finally:
             await transport.close()
-
-    @property
-    def specs(self) -> tuple[ToolSpec, ...]:
-        """What the model is offered now: visible tools with an ok pin, re-read on every render."""
-        return tuple(self.registry.specs())
-
-    @property
-    def views(self) -> dict[str, ResultView]:
-        """How each tool's results are shown to the model (C9): from the run's manifests, so fixed for the run."""
-        return views_for(self.registry)
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 
