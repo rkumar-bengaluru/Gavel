@@ -10,6 +10,7 @@ from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
 from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.builtin.rollback import RollbackWrap
 from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
 from gavel.intercept.builtin.snapshot import SnapshotWrap
@@ -60,7 +61,7 @@ def ctx_for(name, args, manifest=M_READ, hook=Hook.PRE_TOOL_CALL):
 
 def all_five(executor=None):
     """The required bundle by hand (five M2 gates, since M3b Task 12b LedgerGate over `executor`, and since
-    Task 13a/13b the safe-change wraps over it)."""
+    Task 13a/13b the safe-change wraps over it, and since M4b-1 PolicyGate)."""
     reg = registry_of([M_READ], [WORD_COUNT])
     ex = executor if executor is not None else InProcessChangeExecutor(reg)
     return [
@@ -69,6 +70,7 @@ def all_five(executor=None):
         ArgValidate(reg),
         ApprovalGate(reg),
         BudgetGate(Budgets(tokens=100), BudgetState()),
+        PolicyGate(reg),
         LedgerGate(ex),
         SnapshotWrap(ex),
         RollbackWrap(ex),

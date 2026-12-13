@@ -157,6 +157,7 @@ class ModelPathMixin:
             "manifest_bundle_hash": self.registry.bundle_hash(),
             "pins_hash": self.registry.pins_hash(),
             "policy_lists_hash": self.registry.lists.hash(),
+            "policy_rules_hash": self.registry.rules.hash(),  # M4b-1 (D4); a recording without it is refused (D5)
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
             "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value

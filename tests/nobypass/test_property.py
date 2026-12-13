@@ -78,7 +78,7 @@ SPECS = [ToolSpec(name=n, description=f"tool {n}", input_schema=SCHEMA) for n in
 # Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate; snapshot,
 # rollback and settle_verify are wraps).
 REQUIRED_TOOL_GATES = {
-    "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1", "ledger@1",
+    "manifest_gate@1", "tool_pin@1", "arg_validate@1", "policy_gate@1", "approval_gate@1", "ledger@1",
 }
 assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget", "snapshot", "rollback",
                                                                                   "settle_verify"}

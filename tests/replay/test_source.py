@@ -416,3 +416,35 @@ def test_approval_port_field_not_boolean_refused(tmp_path, value):
     _rechain(run_dir, edit)
     with pytest.raises(ReplayRefused, match=r"^malformed run: config\.port\.approval_port is not a boolean$"):
         prepare(run_dir)
+
+
+# --- D5: recordings made before M4b-1 ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("load", [prepare, lambda d: replay_exact(d, d.parent / "rp"),
+                                  lambda d: replay_cut_point(d, d.parent / "cp", _policy(d.parent))])
+def test_pre_m4b1_recording_refused(tmp_path, load):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+
+    def edit(dicts):
+        port = dicts[0]["payload"]["fingerprint"]["config"]["port"]
+        del port["policy_rules_hash"]
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1 \(no PolicyGate\); re-record the run$"):
+        load(run_dir)
+
+
+def test_pre_m4b1_refusal_comes_before_render_policy(tmp_path):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+
+    def edit(dicts):
+        config = dicts[0]["payload"]["fingerprint"]["config"]
+        del config["port"]["policy_rules_hash"]
+        config["render_policy"] = "v2"
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1"):
+        prepare(run_dir)

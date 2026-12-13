@@ -216,6 +216,9 @@ def prepare(run_dir: Path) -> Source:
     ):  # D9: the transport serves a substituted result by its call_id
         raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
     config = _field(fp, "config", "the fingerprint", dict)
+    port = config.get("port")
+    if isinstance(port, dict) and "executor" in port and "policy_rules_hash" not in port:  # D5, after M3b's check
+        raise ReplayRefused("recorded before M4b-1 (no PolicyGate); re-record the run")
     # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
     if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(
@@ -235,7 +238,6 @@ def prepare(run_dir: Path) -> Source:
     toy_on = config.get("toy", True)  # a launch fact (gavel run: off under --impl winsim unless --toy)
     if not isinstance(toy_on, bool):
         raise ReplayRefused("malformed run: the fingerprint's toy is not a boolean")
-    port = config.get("port")
     if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
         raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
     executor = port["executor"]  # what ReplayChangeExecutor reads (_recorded_executor), checked before anything runs

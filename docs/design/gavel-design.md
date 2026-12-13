@@ -413,7 +413,7 @@ In-process interceptors are a **cooperative boundary**, as AGENT-HOOKS states: a
 
 The 5 s default fits policy gates but not verification. Settle budgets belong to the tool manifest (5.2), not to the interceptor timeout.
 
-**Required bundle (enforce mode):** `ManifestGate`, `ArgValidate`, `Ledger`, `PolicyGate`, `ApprovalGate`, `ToolPin`, `Budget`, and in `wrap_tool` `Snapshot`, `SettleVerify`, `Rollback`.
+**Required bundle (enforce mode):** `ManifestGate`, `ArgValidate`, `Ledger`, `PolicyGate`, `ApprovalGate`, `ToolPin`, `Budget`, and in `wrap_tool` `Snapshot`, `SettleVerify`, `Rollback`. `PolicyGate` (id `policy_gate`, priority 60, `on_error="deny"`, 5 s) joined the bundle in M4b-1: a live run with it missing, off or in shadow refuses to start, and shadow is allowed only in replay and bench (4.9). A decider that raises gives `host_error:<ExceptionType>`; one that returns something other than a `PolicyDecision` gives `Deny("host_error:invalid_decision")`. The run fingerprint carries `config.port.policy_rules_hash`, and exact and cut-point replay refuse a recording without it (`recorded before M4b-1 (no PolicyGate); re-record the run`); cut-point replay leaves it, like `policy_lists_hash`, out of the comparison.
 
 ### 4.6 `pre_tool_call` default chain
 
@@ -424,7 +424,7 @@ The 5 s default fits policy gates but not verification. Settle budgets belong to
 | 30 | `ArgValidate` | Deny, Transform | Schema, coercion, live-inventory repair, wrong-tool check (7.6) |
 | 40 | `Ledger` | Deny | Block re-issue of an intent whose outcome is unknown (6.8) |
 | 50 | `Taint` | Escalate | Argument values traced to untrusted tool output (10.2) |
-| 60 | `PolicyGate` | Deny, Escalate, Allow | Argument policies, risk class, session lease; calls the PDP (10.6) |
+| 60 | `PolicyGate` | Deny, Escalate, Allow | Argument policies and risk class (session leases moved out of v1, 15.16); calls the PDP deciders (10.6) |
 | 70 | `Preview` (gate half) | Escalate | Computes the state-derived preview needed for the card |
 | 90 | `ApprovalGate` | Escalate | Irreversibility gate: destructive or anomalous calls need a human (9.5) |
 
@@ -1347,7 +1347,9 @@ class PolicyDecider(Protocol):
     async def decide(self, req: AuthzRequest) -> PolicyDecision: ...
 ```
 
-- `PolicyGate(decider, mode="enforce" | "shadow" | "off")` is the stock interceptor. Several deciders can be chained; deny overrides.
+- `PolicyGate(registry, deciders=None, mode="enforce" | "shadow" | "off")` is the stock interceptor (M4b-1). Its default deciders, in order, are `ManifestArgsDecider` (id `manifest_args`: the manifest's `args_policy` and `args_rules.one_of`, 5.2) and `YamlRulesDecider` (id `yaml_rules`, 10.1). Every decider runs and `combine()` merges them: deny if any denies, else escalate if any escalates, else allow if any allows, else abstain; the winner carries the rule ids of every decision with its effect, in decider order. Deny becomes `Deny("policy:<rule ids, comma-joined>")` with the joined reasons as the model message; escalate becomes `Escalate("policy:<rule ids>")`; allow becomes `Allow`; abstain gives no verdict.
+- The gate's mode (4.9) applies to the whole decider chain. Per-decider shadow waits for M9.
+- In M4b-1 `AuthzRequest.resource` is `{"category", "args"}` and `context` is `{risk, reversibility, args_hash, run_mode}`; the lease, taint and preview-summary fields arrive with their sources. The approval token's `policy_hash` is `sha256(JCS([sorted interceptor ids, rules hash, lists hash]))`.
 - Deciders, in order of arrival: `YamlRulesDecider` (built-in, 10.1) → `AgtDecider` (Microsoft Agent Governance Toolkit `-core` policy engine, optional extra; MIT, PyPI "Beta", churny, so never a hard dependency) → `CedarDecider` (`cedarpy`) / `OpaDecider` (HTTP). Each new decider ships in shadow, is replayed over recorded sessions (11.2), then enforced.
 - Other governance plug-ins are ordinary interceptors: an Azure Content Safety / Prompt Shields gate (opt-in, enterprise users), an AGT audit exporter, OTel (3.6), and later an Entra Agent ID mapping of `actor`/`on_behalf_of`.
 - **Conformance:** run the AGENT-HOOKS conformance kit against Gavel's pipeline if it runs against a non-Agent-Framework host (open question 15.13).

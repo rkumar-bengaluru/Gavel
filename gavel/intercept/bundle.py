@@ -10,6 +10,7 @@ from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
 from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.builtin.rollback import RollbackWrap
 from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
 from gavel.intercept.builtin.snapshot import SnapshotWrap
@@ -23,12 +24,12 @@ if TYPE_CHECKING:
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
-# M3 adds these members (design 4.5) as they land: policy_gate (M4, D20).
-# The constant never lists an interceptor that does not exist yet.
+# The required bundle (design 4.5); policy_gate joined in M4b-1 (plan D2).
 REQUIRED_BUNDLE: dict[str, type] = {
     "manifest_gate": ManifestGate,
     "tool_pin": ToolPin,
     "arg_validate": ArgValidate,
+    "policy_gate": PolicyGate,
     "approval_gate": ApprovalGate,
     "budget": BudgetGate,
     "ledger": LedgerGate,
@@ -79,6 +80,7 @@ def required_interceptors(
         ManifestGate(registry),
         ToolPin(registry),
         ArgValidate(registry),
+        PolicyGate(registry),
         ApprovalGate(registry),
         BudgetGate(budgets, state),
         LedgerGate(executor),

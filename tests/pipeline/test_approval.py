@@ -302,7 +302,7 @@ async def test_card_shows_state_derived_preview(tmp_path):
         "Change     Status Running -> Stopped",
         "Collateral -Force=true · running dependents: Fax, PrintNotify (will also stop)",
         "Undo       services_start Spooler; services_start Fax; services_start PrintNotify (derived before execution)",
-        "Why asked  destructive tool",
+        "Why asked  policy:escalate_if_true:force,R-destructive-requires-human; destructive tool",
         "Provenance not checked (taint gate: M8)",
         f'Agent says (unverified) "{SAYS}"',
         "Args: {",
@@ -334,7 +334,14 @@ async def test_card_built_from_canonical_call_not_prose(tmp_path):
 
 
 async def test_preview_failure_denies_without_card(tmp_path):
-    r = await _start(Rig(tmp_path))
+    r = Rig(tmp_path)
+    # PolicyGate (M4b-1) denies this name by the manifest pattern before any preview: drop the pattern here so
+    # the preview probe's own refusal is what denies
+    key = ("windows-admin-mcp", STOP)
+    m = r.registry.manifests[key]
+    name = m.args_policy["name"].model_copy(update={"pattern": None})
+    r.registry.manifests[key] = m.model_copy(update={"args_policy": {**m.args_policy, "name": name}})
+    r = await _start(r)
     try:
         (res,) = await r.batch((STOP, {"name": "Print Spooler"}))
     finally:

@@ -246,9 +246,10 @@ class ApprovalMixin:
             tool=call.name,
             args_hash=call.args_hash,
             manifest_hash=call.manifest.hash(),
-            policy_hash=sha256_hex(
-                sorted(f"{i.id}@{i.version}" for i in self.interceptors if i.id not in POLICY_NEUTRAL)
-            ),
+            policy_hash=sha256_hex([  # D4: the active interceptors, the rules and the lists
+                sorted(f"{i.id}@{i.version}" for i in self.interceptors if i.id not in POLICY_NEUTRAL),
+                self.registry.rules.hash(), self.registry.lists.hash(),
+            ]),
             preview_hash=preview_hash,
             approver=approver,
             expires_at=self.clock() + 300,
