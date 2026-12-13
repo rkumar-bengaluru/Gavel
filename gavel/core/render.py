@@ -2,11 +2,13 @@
 
 v2 added the Gavel notes (gavel/core/notes.py): one user message after a step's receipts. v3 (M4a C9) shows each
 model-call result through its tool's view (gavel/core/views.py: enum names, list shape) and appends the mojibake
-line to a result that looks mis-decoded; the log keeps the raw text."""
+line to a result that looks mis-decoded; the log keeps the raw text. A viewed result above the profile's spill_tokens
+is shown as a line- and character-bounded preview plus a handle the artifact tools read (C10, §8.4)."""
 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -15,12 +17,18 @@ from gavel.core.blobs import BlobStore
 from gavel.core.canon import sha256_bytes, sha256_hex
 from gavel.core.events import Event
 from gavel.core.notes import gavel_notes
-from gavel.core.views import MOJIBAKE_LINE, ResultView, apply_view, looks_mojibake
+from gavel.core.views import MOJIBAKE_LINE, ResultView, bounded_lines, looks_mojibake, viewed_text
 from gavel.models.base import Message, ModelRequest, ToolCallReq, ToolSpec
 from gavel.models.profiles import ModelProfile
 
 RENDER_POLICY = "v3"
 SYSTEM_PROMPT_PATH = resources.files("gavel.prompts.system").joinpath("v1.md")
+SPILL_TOKENS, PREVIEW_LINES = 2000, 20  # C10 defaults, for a profile that leaves them None
+# Tokens are estimated as ceil(len(text) / 4); the preview is cut to spill_tokens * 4 characters in all.
+SPILL_LINE = ("[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above. Handle: "
+              "{handle}. Read more with read_artifact(handle, offset, limit) or search it with "
+              "grep_artifact(handle, text).]")
+ARTIFACT_TOOLS = frozenset({"read_artifact", "grep_artifact"})  # their own results are never spilled (C10)
 
 
 @dataclass(frozen=True)
@@ -73,7 +81,8 @@ def render(
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             messages.append(
-                Message(role="tool", text=_shown(p, views or {}), tool_call_id=p["call_id"], is_error=p["is_error"])
+                Message(role="tool", text=_shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile),
+                        tool_call_id=p["call_id"], is_error=p["is_error"])
             )
             if last_tool.get(e.step_id) == e.seq:
                 messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
@@ -93,9 +102,26 @@ def render(
     return RenderedRequest(request=request, message_hashes=hashes)
 
 
-def _shown(p: dict, views: Mapping[str, ResultView]) -> str:
-    """A model-call result as the model sees it: an error or a substituted result (a wrap's text, not the server's)
-    as it came, a server result through its tool's view; then the mojibake line if it looks mis-decoded."""
-    raw = p["is_error"] or p.get("origin") == "substituted"
-    text = p["text"] if raw else apply_view(views.get(p.get("name", "")), p["text"])
-    return f"{text}\n{MOJIBAKE_LINE}" if looks_mojibake(text) else text
+def artifact_handle(step_id: str | None, call_id: str) -> str:
+    """The handle of a model-call result: its step is part of it, since Ollama reuses call_0 (C10, M3c C6)."""
+    return f"art:{step_id}:{call_id}"
+
+
+def spill(text: str, handle: str, profile: ModelProfile) -> str:
+    """`text` itself when its estimated tokens are within the profile's spill_tokens; else its first preview_lines
+    lines, at most spill_tokens * 4 characters in all, then the spill line naming the handle (C10)."""
+    tokens = profile.spill_tokens if profile.spill_tokens is not None else SPILL_TOKENS
+    if math.ceil(len(text) / 4) <= tokens:
+        return text
+    lines = text.splitlines()
+    preview = bounded_lines(lines, profile.preview_lines or PREVIEW_LINES, tokens * 4)
+    note = SPILL_LINE.format(lines=len(lines), chars=len(text), shown=len(preview), handle=handle)
+    return "\n".join([*preview, note])
+
+
+def _shown(p: dict, views: Mapping[str, ResultView], handle: str, profile: ModelProfile) -> str:
+    """A model-call result as the model sees it: its viewed text (gavel/core/views.py), spilled unless it is an
+    artifact tool's own result, then the mojibake line if the viewed text looks mis-decoded anywhere."""
+    text = viewed_text(p, views)
+    shown = text if p.get("name") in ARTIFACT_TOOLS else spill(text, handle, profile)
+    return f"{shown}\n{MOJIBAKE_LINE}" if looks_mojibake(text) else shown

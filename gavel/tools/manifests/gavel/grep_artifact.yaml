@@ -1,0 +1,8 @@
+tool: grep_artifact
+server: gavel
+category: gavel
+model_visible: true
+risk: read
+idempotent: true
+retry_safe: idempotent
+args_policy: {}  # local, reads the log only; never reaches PowerShell, so Lock 5 does not apply (C2, C10)

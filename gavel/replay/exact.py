@@ -77,7 +77,7 @@ def replay_exact(
     for a broken or malformed source run, and ReplayDivergence when replay cannot follow the recording.
     """
     src = prepare(Path(run_dir))
-    registry = local_registry(src.servers)
+    registry = local_registry(src.servers, artifacts=src.artifacts)
     if not src.toy_on:
         registry.set_definitions("toy", [], impl="local")
     replayed = run_replay(src, out_dir, registry, run_id=run_id, extra_interceptors=extra_interceptors,

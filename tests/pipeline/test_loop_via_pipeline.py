@@ -398,8 +398,8 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     assert all(e.mode == "replay" for e in replayed)
 
 
-def _destructive_registry(servers=()):
-    registry = local_registry(servers)
+def _destructive_registry(servers=(), artifacts=False):
+    registry = local_registry(servers, artifacts=artifacts)
     registry.manifests[("toy", "word_count")] = ToolManifest(
         tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
     )

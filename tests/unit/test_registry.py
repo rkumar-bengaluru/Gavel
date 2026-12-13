@@ -191,7 +191,7 @@ def test_cli_duplicate_visible_names_refuse_to_start(tmp_path, monkeypatch, caps
 
     from gavel.cli.main import main
 
-    def dup(servers=()):
+    def dup(servers=(), artifacts=False):
         m = man("word_count", "other")
         reg = build([man("word_count", "toy"), m], [defn("word_count", "toy"), defn("word_count", "other")])
         return reg
@@ -268,8 +268,8 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     (run_dir,) = list(tmp_path.iterdir())
     events, _ = read_events(run_dir / "events.jsonl")
     kinds = [e.kind for e in events]
-    assert kinds[:4] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed"]
-    assert kinds[4:6] == ["decision.made", "input.received"]  # wam_config abstains (no WAM configured)
+    assert kinds[:5] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed", "tools.listed"]
+    assert kinds[5:7] == ["decision.made", "input.received"]  # wam_config abstains (no WAM configured)
     loaded = events[2].payload
     fp = events[0].payload["fingerprint"]
     wam = [
@@ -289,11 +289,16 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     probes = sorted([f"probe_{n}" for n in (
         "host_info", "proc_alive", "proc_snapshot", "svc_config", "svc_dependents", "svc_events_since", "svc_recovery",
         "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info", "task_running_instances")])
-    assert loaded["tools"] == [*(["gavel-probes", t] for t in probes), ["toy", "word_count"],
+    assert loaded["tools"] == [["gavel", "grep_artifact"], ["gavel", "read_artifact"],  # M4a Task 11 (C10)
+                               *(["gavel-probes", t] for t in probes), ["toy", "word_count"],
                                *(["windows-admin-mcp", t] for t in wam)]  # every shipped manifest, sorted
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
     assert fp["config"]["port"]["pins_hash"]
-    listed = events[3]
+    gavel = events[3]  # gavel run turns the artifact tools on (C10); servers are listed in name order
+    assert gavel.payload["server"] == "gavel" and gavel.payload["impl"] == "local"
+    assert [(r["name"], r["pin_status"]) for r in gavel.payload["tools"]] == [("grep_artifact", "ok"),
+                                                                             ("read_artifact", "ok")]
+    listed = events[4]
     assert listed.payload["server"] == "toy" and listed.payload["impl"] == "local"
     assert listed.payload["clashes"] == []
     [row] = listed.payload["tools"]

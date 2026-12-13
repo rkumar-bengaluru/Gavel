@@ -1070,7 +1070,7 @@ A log with no such call renders exactly as v1 did.
 
 - **Views.** A tool whose manifest declares `display` (§5.8) is shown through its view, keyed by tool name. When the result is not an error and its text is JSON: an integer under a key in `display.enums` is replaced by its name at any depth (`service_status` ServiceControllerStatus 1–7, `service_start_mode` ServiceStartMode 0–4, `task_state` ScheduledTask StateEnum 0–4, as confirmed on the host); an integer outside the table stays as it is. With `display.as_list`, an object becomes `[object]` and `null` becomes `[]`; a list, string or number stays as it is. The viewed text is laid out as WAM lays it out (`json.dumps(obj, ensure_ascii=False, indent=2)`), so line-based reads still work. Text that is not JSON, any error result and any substituted result (`origin: substituted`, a wrap's text rather than the server's) are shown unchanged.
 - **Mojibake flag.** Any model-call result, viewed or not, whose text matches `(Ã[\x80-\xBF]|Â[\x80-\xBF]|â€|�)` gets one more line: `[Gavel: this output contains character sequences that look mis-decoded; names in it may be garbled.]` It flags and never fixes. The check reads the shown text, so on a tool with no view, mojibake that the server sent JSON-escaped (`Ã¶` for `Ã¶`) is not flagged: a missing flag does not mean the text is clean.
-- **Spill (lands with Task 11).** A viewed result that is too long is shown as a preview with a handle (§8.4).
+- **Spill.** A viewed result above the profile's `spill_tokens` is shown as a line- and character-bounded preview, then a spill line naming its handle (§8.4). The results of the two artifact tools are never spilled. The mojibake line, when due, comes after the spill line; it checks the whole viewed text, not only the preview.
 
 Replay refuses a recording whose fingerprint `config.render_policy` is not `v3` ("recorded with render policy v2 (before M4a); re-record the run"). That covers every pre-M4a recording.
 
@@ -1093,10 +1093,19 @@ Prompt caching cut API cost by 41–80% and time to first token by 13–31% (`ar
 - `W`: about 10 for frontier, 3–5 for Qwen3-4B/8B (to be tuned on the bench; no study covers 4B/8B).
 - Evidence: The Complexity Trap `arXiv:2508.21433`: masking roughly halves cost and matches LLM summarisation's solve rate across five configurations; summarisation elongated trajectories (52 vs 44 turns on Gemini 2.5 Flash) and limits cache reuse.
 
-### 8.4 Spill to file handles (`post_tool_call`)
+### 8.4 Spill to handles (render, v3)
 
-- A tool output above `spill_tokens` (profile) is written to `runs/<run_id>/artifacts/<call_id>.txt`. The model sees a preview (first `preview_lines` lines plus a count, for example "500 events; 37 shown") and a handle. The full output is also in the blob store.
-- Model-visible harness tools: `read_artifact(handle, offset, limit)` and `grep_artifact(handle, pattern)` (both `risk: read`, category `gavel`).
+Amended by M4a (C10, Task 11). Spill is a render-time view (§8.1), not a `post_tool_call` transform. The full text is already in the log, so the M3 plan's `runs/<run_id>/artifacts/<call_id>.txt` copy is dropped.
+
+- **When.** A model-call result spills when its viewed text is above `spill_tokens`. Tokens are estimated as `ceil(len(text) / 4)`.
+- **Preview.** The model sees the first `preview_lines` lines, cut to at most `spill_tokens * 4` characters in all. A line that is cut ends with `…`. Then comes exactly this line: `[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above. Handle: {handle}. Read more with read_artifact(handle, offset, limit) or search it with grep_artifact(handle, text).]`
+- **Profile fields.** `spill_tokens` and `preview_lines` are optional. `None` means the defaults, 2000 and 20. `profile_hash` leaves out these fields while they are `None`, so the shipped profiles hash as they did at M3c.
+- **Handles.** A handle is `art:<step_id>:<call_id>`. The step is part of it because Ollama reuses `call_0`.
+- **The artifact tools.** `read_artifact` and `grep_artifact` are local tools of server `gavel` (impl `local`, pinned in `gavel/pins/gavel.local.json`). Both are `risk: read`, category `gavel` and model-visible. They read the viewed text of the model-call `tool.result` the handle names from the log. Neither ever reaches a server or PowerShell. Their own results are never spilled.
+  - `read_artifact(handle, offset=0, limit=50)` returns `lines {a}-{b} of {n}:` followed by the lines. The limit is capped at 200 lines and 16,000 characters, and a longer line is cut with `…`.
+  - `grep_artifact(handle, text)` returns `{k} matching lines ({m} shown):` followed by `{lineno}: {line}` rows. The match is a case-insensitive literal substring. It is never a regex, so the model cannot hang the harness. It shows at most 50 lines within the same 16,000 characters, each cut the same way.
+  - An unknown handle gives the error result `no artifact with handle {handle}`.
+- **Pipeline and replay.** The tools run on the Pipeline's local route, so the Dispatcher logs each call like any other and the floor applies. In read-only host mode, `host_allows` admits them and Lock 5 does not apply (C2). `gavel run` turns them on. The fingerprint records `config.port.artifacts`, and replay builds its registry and Pipeline with the same value. Replay serves their results from the recording and runs no tool.
 - Evidence: memory pointers instead of raw output, about 7× fewer tokens (`arXiv:2511.22729`); OPENDEV spills outputs above about 8,000 chars (`arXiv:2603.05344`, detail [unverified]).
 - Typical spill sources: `events_query`, `services_get` (deeply nested dependency objects at depth 5), `system_changes`.
 

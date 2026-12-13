@@ -136,7 +136,8 @@ def cmd_run(
             raise
         print(escape_text(f"refused: {exc}"))  # no node.exe, no SystemRoot, no pwsh: nothing launched
         return 2
-    registry = local_registry(servers)  # manifests and pin files: a bad one fails here, before a log exists
+    # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10).
+    registry = local_registry(servers, artifacts=True)
     try:
         check_pipeline(registry, servers, "live")  # the Pipeline checks again; here it refuses before a log exists
     except ReadOnlyHostViolation as exc:
@@ -164,6 +165,7 @@ def cmd_run(
         CLIApprovalPort(Console()),
         run_mode="bench" if fault is not None else "live",
         tools={name: fn for name, (_, fn) in TOOLS.items()} if toy_on else {},
+        artifacts=True,
         registry=registry,
         servers=servers,
         adapter=make_adapter(profile),
@@ -219,7 +221,8 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
             log.append(
                 kinds.INPUT_RECEIVED, {"text": task}, actor="harness", on_behalf_of="user:prompt-show"
             )
-            rendered = render(log.events, profile, [s for s, _ in TOOLS.values()], log.blobs)
+            # The tools `gavel run` offers with no server: the toy and the artifact tools (C10).
+            rendered = render(log.events, profile, local_registry(artifacts=True).specs(), log.blobs)
         finally:
             log.close()
     print(json.dumps(adapter.build_payload(rendered.request), ensure_ascii=False, indent=2))

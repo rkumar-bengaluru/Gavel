@@ -4,7 +4,7 @@ from importlib import resources
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from gavel.core.canon import sha256_hex
 
@@ -22,6 +22,12 @@ class ModelProfile(BaseModel):
     token_budget: int
     tool_format: Literal["native"] = "native"
     fallbacks: str | None = None
+    # Spill (M4a C10): None means the defaults (gavel/core/render.py: 2000 tokens, 20 preview lines).
+    spill_tokens: int | None = Field(default=None, gt=0)
+    preview_lines: int | None = Field(default=None, gt=0)
+
+
+_DROPPED_WHEN_NONE = ("spill_tokens", "preview_lines")  # added after M3c: unset, they leave the hash as it was
 
 
 def load_profile(name: str) -> ModelProfile:
@@ -30,4 +36,7 @@ def load_profile(name: str) -> ModelProfile:
 
 
 def profile_hash(p: ModelProfile) -> str:
-    return sha256_hex(p.model_dump(mode="json"))
+    """sha256 of the profile; a field added after M3c whose value is None is left out, so a shipped profile hashes
+    as it did at M3c."""
+    d = p.model_dump(mode="json")
+    return sha256_hex({k: v for k, v in d.items() if not (k in _DROPPED_WHEN_NONE and v is None)})

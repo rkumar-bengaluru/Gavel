@@ -79,7 +79,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         clock: Callable[[], float] = time.time,
         dispatch_clock: Callable[[], float] | None = None,  # the Dispatcher's expiry-check clock (default: clock)
         max_escalations: int = 5,
-        tools: Mapping[str, Callable[[dict], Any]] | None = None,
+        tools: Mapping[str, Callable[[dict], Any]] | None = None, artifacts: bool = False,
         transport: ToolTransport | None = None,  # the local route only; MCP is reachable only via servers=
         servers: Sequence[ServerSpec] = (),
         registry: ToolRegistry | None = None,
@@ -121,12 +121,13 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self._ticket_mint = TicketMint(self._key)
         self.servers = tuple(servers)
         names = [s.name for s in self.servers]
-        if len(set(names)) != len(names) or "toy" in names:
-            raise ValueError(f"server names must be unique and not 'toy': {names}")
+        if len(set(names)) != len(names) or {"toy", "gavel"} & set(names):  # the local servers' names
+            raise ValueError(f"server names must be unique and not 'toy' or 'gavel': {names}")
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
         # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
         self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
-        local = transport if transport is not None else LocalToolTransport(tools or {})
+        tools = self._with_artifacts(tools, artifacts)  # C10: read_artifact and grep_artifact, over this log
+        local = transport if transport is not None else LocalToolTransport(tools)
         if run_mode == "replay":
             local = self._mcp
         self._dispatcher = Dispatcher(

@@ -258,8 +258,8 @@ def test_cli_run_refuses_when_config_unreadable(tmp_path, monkeypatch, capsys):
 
     real = cli_run.local_registry
 
-    def changed_pin(servers=()):
-        reg = real(servers)
+    def changed_pin(servers=(), artifacts=False):
+        reg = real(servers, artifacts=artifacts)
         reg.pins = {**reg.pins, (SERVER, "config_get"): "0" * 64}
         return reg
 
@@ -576,8 +576,8 @@ def test_impl_wam_relabelled_manifest_refused_before_log(tmp_path, monkeypatch, 
 
     stubs, _ = _wam_stubs()
 
-    def relabelled(servers):
-        reg = local_registry(servers)
+    def relabelled(servers, artifacts=False):
+        reg = local_registry(servers, artifacts=artifacts)
         reg.manifests[(SERVER, "services_stop")] = reg.manifests[(SERVER, "services_stop")].model_copy(
             update={"risk": "read"})
         return reg
@@ -620,11 +620,12 @@ def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, ca
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     runs = tmp_path / "runs"
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
-    from gavel.tools.host_mode import WAM_READ_TOOLS
+    from gavel.tools.host_mode import ARTIFACT_TOOLS, WAM_READ_TOOLS
 
     hidden_reads = {"config_get", "pending_actions", "audit_query", "network_ping", "network_check_port",
                     "network_dns"}  # harness reads and the network egress tools (Task 8)
-    assert {t.name for t in adapter.requests[0].tools} == WAM_READ_TOOLS - hidden_reads  # the 21 visible reads
+    # the 21 visible reads, and the two artifact tools (local, read-only; C10)
+    assert {t.name for t in adapter.requests[0].tools} == (WAM_READ_TOOLS - hidden_reads) | ARTIFACT_TOOLS
     assert (SERVER, "services_stop") not in calls and (SERVER, "services_get") in calls
     (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")

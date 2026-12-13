@@ -6,7 +6,7 @@ Mixed into Pipeline, which owns the gate chain (run_gates), the event log and th
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
@@ -15,6 +15,7 @@ from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
+from gavel.tools.artifacts import artifact_tools
 from gavel.tools.host_mode import host_allows
 from gavel.tools.registry import DuplicateVisibleTool
 
@@ -68,6 +69,8 @@ class ModelPathMixin:
     _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
     executor: Any
+    views: Any
+    artifacts: bool
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -155,7 +158,16 @@ class ModelPathMixin:
             "policy_lists_hash": self.registry.lists.hash(),
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
+            "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value
         }
+
+    def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool) -> dict:
+        """The local tools: `tools`, plus the two artifact tools when `on` (`gavel run`; C10). They read this
+        Pipeline's log when called and run on its local route, so the Dispatcher logs them (replay serves them)."""
+        self.artifacts = on
+        if not on:
+            return dict(tools or {})
+        return {**(tools or {}), **artifact_tools(lambda: self.log.events, self.views)}
 
     async def agent_shutdown(self) -> None:
         """The harness reads declared for shutdown, then the agent_shutdown gates with them as

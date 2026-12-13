@@ -255,10 +255,10 @@ async def test_relist_failure_hides_the_server_tools(tmp_path):
 # --- fix round 1: a change heard mid-batch, missing pin files, an extra tool on re-list -------------------
 
 
-def _write_first_registry(spec: ServerSpec) -> ToolRegistry:
+def _write_first_registry(spec: ServerSpec, artifacts: bool = False) -> ToolRegistry:
     """services_list as a reversible risk write (in memory), so the batch is sequential and its order deterministic.
     It has no settle spec: its entry stays open with response ledger_receipt (no halt; Task 13a)."""
-    reg = local_registry([spec])
+    reg = local_registry([spec], artifacts=artifacts)
     k = (SERVER, "services_list")
     reg.manifests[k] = reg.manifests[k].model_copy(update={"risk": "write", "reversibility": "inverse_op"})
     return reg
@@ -301,7 +301,7 @@ async def test_replay_reproduces_tool_list_refusal(tmp_path, monkeypatch):
     from gavel.replay.exact import replay_exact
 
     _, rec, _ = await _mid_batch_run(tmp_path / "01JREC0000000000000000000C", _changing_scenario(tmp_path))
-    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
+    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(), artifacts=False: _write_first_registry(servers[0], artifacts))
     served = []
     real = RecordedTransport.call
 
@@ -330,7 +330,7 @@ async def test_mid_batch_refusal_run_replays_equal(tmp_path, monkeypatch):
     # stops the "done" claim (Task 12b, design 6.8; Task 13a).
     assert result.status == "halted" and rec.events[-1].payload["reason"] == "unknown_outcomes_open"
     # Recorded with services_list as risk write (an in-memory bundle): the replay loads that same bundle.
-    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(): _write_first_registry(servers[0]))
+    monkeypatch.setattr("gavel.replay.exact.local_registry", lambda servers=(), artifacts=False: _write_first_registry(servers[0], artifacts))
     report = await asyncio.to_thread(replay_exact, tmp_path / rec.run_id, tmp_path / "replay")
     assert report.equal, report.first_diff
 

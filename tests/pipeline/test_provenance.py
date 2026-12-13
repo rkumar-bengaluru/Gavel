@@ -36,8 +36,8 @@ REGISTRY = {"make": local_registry}  # tests swap the factory to change the toy 
 def destructive_toy(monkeypatch):
     """Make word_count destructive for the live run and for replay_exact (which builds its own registry)."""
 
-    def factory(servers=()):
-        registry = local_registry(servers)
+    def factory(servers=(), artifacts=False):
+        registry = local_registry(servers, artifacts=artifacts)
         registry.manifests[("toy", "word_count")] = ToolManifest(
             tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
         )

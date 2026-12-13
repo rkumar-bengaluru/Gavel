@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 MOJIBAKE = re.compile("(Ã[\x80-\xbf]|Â[\x80-\xbf]|â€|�)")  # C9
@@ -62,4 +62,29 @@ def _name_enums(obj: object, enums: Mapping[str, Mapping[int, str]]) -> object:
             out[k] = table[v]
         else:
             out[k] = _name_enums(v, enums)
+    return out
+
+
+def viewed_text(payload: Mapping, views: Mapping[str, ResultView]) -> str:
+    """A model-call tool.result's text as the model is shown it, before spill and the mojibake line: an error or a
+    substituted result (a wrap's text, not the server's) as it came, a server result through its tool's view."""
+    if payload["is_error"] or payload.get("origin") == "substituted":
+        return payload["text"]
+    return apply_view(views.get(payload.get("name", "")), payload["text"])
+
+
+def bounded_lines(lines: Sequence[str], max_lines: int, max_chars: int) -> list[str]:
+    """At most max_lines of `lines`, whose newline join is at most max_chars long: the line that would pass the
+    character budget is cut to fit and ends with "…", and nothing follows it (spill and the artifact tools, C10)."""
+    out: list[str] = []
+    used = 0
+    for line in lines[:max_lines]:
+        room = max_chars - used - (1 if out else 0)
+        if len(line) <= room:
+            out.append(line)
+            used += len(line) + (1 if len(out) > 1 else 0)
+            continue
+        if room >= 1:
+            out.append(line[:room - 1] + "…")
+        break
     return out

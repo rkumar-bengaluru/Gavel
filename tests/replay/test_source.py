@@ -374,7 +374,7 @@ def test_run_replay_passes_the_recorded_servers_to_the_executor(tmp_path):
         seen.append(kw)
         return ReplayChangeExecutor(registry, recorded, **kw)
 
-    registry = local_registry(src.servers)
+    registry = local_registry(src.servers, artifacts=src.artifacts)
     if not src.toy_on:
         registry.set_definitions("toy", [], impl="local")
     out = run_replay(src, tmp_path / "out", registry, run_id="R2", executor_factory=factory)

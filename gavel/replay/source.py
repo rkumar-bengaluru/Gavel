@@ -76,8 +76,9 @@ class ReplayApprovalPort:
 
 @dataclass(frozen=True)
 class Source:
-    """A recorded run that passed every refusal. The caller builds `local_registry(servers, policy=...)` and,
-    when toy_on is False, removes the toy definitions."""
+    """A recorded run that passed every refusal. The caller builds
+    `local_registry(servers, policy=..., artifacts=artifacts)` and, when toy_on is False, removes the toy
+    definitions."""
 
     run_dir: Path
     recorded: list[Event]
@@ -89,6 +90,7 @@ class Source:
     profile: ModelProfile
     servers: list[ServerSpec]
     toy_on: bool
+    artifacts: bool  # config.port.artifacts (C10): the artifact tools were on, so replay turns them on
 
 
 @dataclass(frozen=True)
@@ -231,7 +233,10 @@ def prepare(run_dir: Path) -> Source:
     port = config.get("port")
     if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
         raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
-    return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on)
+    artifacts = port.get("artifacts")  # written by every M4a recording (C10); a pre-M4a one is refused above (C9)
+    if not isinstance(artifacts, bool):
+        raise ReplayRefused("malformed run: config.port.artifacts is not a boolean")
+    return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts)
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:
@@ -346,6 +351,7 @@ def run_replay(
         origin_run_id=recorded[0].run_id,
         executor=executor,
         recorded_timeouts=recorded_timeouts(recorded),  # C9: served, not awaited
+        artifacts=src.artifacts,  # C10: the same config.port.artifacts, so the fingerprints agree
     )
     try:
         asyncio.run(
