@@ -129,15 +129,8 @@ class BatchMixin:
     async def _apply_list_changes(self, step_id: str | None) -> None:
         """Re-list the servers that announced list_changed (replay: apply the recorded re-lists of this step)
         and log one tools.listed each. A changed tool's pin is no longer ok: it leaves visible(), and ToolPin
-        denies its calls tool_definition_changed."""
-        for change in await self.tool_lists.due(step_id, replay=self.run_mode == "replay"):
-            impl = change.impl if change.impl is not None else self.registry.impls[change.server]
-            self.registry.set_definitions(change.server, change.definitions, impl=impl)
-            payload, defs = self.registry.listed_server(change.server)
-            await self.append(
-                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id,
-                blobs={"definitions": self.log.blobs.put_json(defs)},
-            )
+        denies its calls tool_definition_changed. A change that moves another server's clashes re-logs it (C18)."""
+        await self.tool_lists.apply(self.registry, self.append, self.log.blobs, step_id, replay=self.run_mode == "replay")
 
     def _manifest(self, name: str) -> ToolManifest:
         resolved = self.registry.resolve(name)
