@@ -140,6 +140,7 @@ class DirectPort:
         self.halted: str | None = None
         self.closed = 0
         self.specs = tuple(spec for spec, _ in self.tools.values())
+        self.views = {}  # GovernedPort is runtime_checkable: the loop renders with port.views (C9)
 
     async def agent_startup(self) -> None:
         hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}

@@ -1,12 +1,13 @@
-"""Render policy v2: the model request as a pure function of the event log (§8.1).
+"""Render policy v3: the model request as a pure function of the event log (§8.1).
 
-v2 adds the Gavel notes (gavel/core/notes.py): one user message after a step's receipts. A log without a verified
-call that left a note renders exactly as v1 did."""
+v2 added the Gavel notes (gavel/core/notes.py): one user message after a step's receipts. v3 (M4a C9) shows each
+model-call result through its tool's view (gavel/core/views.py: enum names, list shape) and appends the mojibake
+line to a result that looks mis-decoded; the log keeps the raw text."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
 
@@ -14,10 +15,11 @@ from gavel.core.blobs import BlobStore
 from gavel.core.canon import sha256_bytes, sha256_hex
 from gavel.core.events import Event
 from gavel.core.notes import gavel_notes
+from gavel.core.views import MOJIBAKE_LINE, ResultView, apply_view, looks_mojibake
 from gavel.models.base import Message, ModelRequest, ToolCallReq, ToolSpec
 from gavel.models.profiles import ModelProfile
 
-RENDER_POLICY = "v2"
+RENDER_POLICY = "v3"
 SYSTEM_PROMPT_PATH = resources.files("gavel.prompts.system").joinpath("v1.md")
 
 
@@ -38,6 +40,8 @@ def render(
     profile: ModelProfile,
     tools: Sequence[ToolSpec],
     blobs: BlobStore,
+    *,
+    views: Mapping[str, ResultView] = {},  # read only: tool name -> its view (gavel/tools/display.py)
 ) -> RenderedRequest:
     first = next((e for e in events if e.kind == "input.received"), None)
     if first is None:
@@ -69,7 +73,7 @@ def render(
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             messages.append(
-                Message(role="tool", text=p["text"], tool_call_id=p["call_id"], is_error=p["is_error"])
+                Message(role="tool", text=_shown(p, views), tool_call_id=p["call_id"], is_error=p["is_error"])
             )
             if last_tool.get(e.step_id) == e.seq:
                 messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
@@ -87,3 +91,10 @@ def render(
     )
     hashes = tuple(sha256_hex(m.model_dump(mode="json")) for m in messages)
     return RenderedRequest(request=request, message_hashes=hashes)
+
+
+def _shown(p: dict, views: Mapping[str, ResultView]) -> str:
+    """A model-call result as the model sees it: an error as it came, a result through its tool's view; then the
+    mojibake line if it looks mis-decoded."""
+    text = p["text"] if p["is_error"] else apply_view(views.get(p.get("name", "")), p["text"])
+    return f"{text}\n{MOJIBAKE_LINE}" if looks_mojibake(text) else text

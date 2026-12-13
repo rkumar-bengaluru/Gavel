@@ -1,0 +1,144 @@
+"""Render policy v3 result views (M4a C9): enum names, list shape and the mojibake flag."""
+
+from __future__ import annotations
+
+import json
+
+from gavel.core.events import EventLog
+from gavel.core.render import render
+from gavel.core.views import MOJIBAKE_LINE, ResultView, apply_view, looks_mojibake
+from gavel.models.profiles import load_profile
+from gavel.tools import local_registry
+from gavel.tools.display import views_for
+from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
+from gavel.verify.normalise import START_TYPE_NAMES, STATUS_NAMES, TASK_STATE_NAMES
+
+PROFILE = load_profile("claude-opus")
+STATUS = {1: "Stopped", 4: "Running"}
+
+
+def test_enum_ints_named():
+    v = ResultView({"Status": STATUS}, as_list=True)
+    assert json.loads(apply_view(v, '{"Name":"Spooler","Status":4}')) == [{"Name": "Spooler", "Status": "Running"}]
+
+
+def test_view_output_is_indented():
+    out = apply_view(ResultView({}, False), '{"a":1,"b":2}')
+    assert out == '{\n  "a": 1,\n  "b": 2\n}'
+
+
+def test_null_becomes_empty_list():
+    assert apply_view(ResultView({}, True), "null") == "[]"
+
+
+def test_list_stays_a_list_and_object_is_left_without_as_list():
+    assert json.loads(apply_view(ResultView({}, True), '[{"a":1}]')) == [{"a": 1}]
+    assert json.loads(apply_view(ResultView({}, False), '{"a":1}')) == {"a": 1}
+    assert apply_view(ResultView({}, False), "null") == "null"
+
+
+def test_non_json_text_unchanged():
+    v = ResultView({"Status": STATUS}, as_list=True)
+    for text in ("Access denied", "", '{"Status": 4', "  {broken"):
+        assert apply_view(v, text) == text
+    assert apply_view(None, '{"Status":4}') == '{"Status":4}'  # no view: the raw text, not even re-laid-out
+
+
+def test_enum_at_any_depth_and_unknown_int_kept():
+    v = ResultView({"Status": STATUS}, as_list=False)
+    text = json.dumps({"Name": "A", "Status": 1, "DependentServices": [
+        {"Name": "B", "Status": 4, "DependentServices": [{"Name": "C", "Status": 9, "Other": {"Status": 1}}]}]})
+    got = json.loads(apply_view(v, text))
+    assert got["Status"] == "Stopped"
+    b = got["DependentServices"][0]
+    assert b["Status"] == "Running"
+    assert b["DependentServices"][0]["Status"] == 9  # unknown int: left as it is
+    assert b["DependentServices"][0]["Other"]["Status"] == "Stopped"
+
+
+def test_enum_only_replaces_ints_under_its_key():
+    v = ResultView({"Status": STATUS}, as_list=False)
+    got = json.loads(apply_view(v, '{"Status":"Running","Code":4,"Flag":true,"Nested":{"Status":true},"X":[4]}'))
+    assert got == {"Status": "Running", "Code": 4, "Flag": True, "Nested": {"Status": True}, "X": [4]}
+
+
+def test_non_ascii_kept_unescaped():
+    v = ResultView({}, as_list=True)
+    assert apply_view(v, '{"Name":"服务 Ω"}') == '[\n  {\n    "Name": "服务 Ω"\n  }\n]'
+
+
+def test_lone_surrogate_or_deep_json_left_raw():
+    v = ResultView({}, as_list=True)
+    assert apply_view(v, '{"a":"\\ud800"}') == '{"a":"\\ud800"}'  # would not encode as UTF-8
+    deep = "[" * 100_000 + "]" * 100_000
+    assert apply_view(v, deep) == deep
+
+
+def test_mojibake_detector():
+    assert looks_mojibake("SpÃ¶oler")
+    for bad in ("Â\xa0x", "â€™", "a�b"):
+        assert looks_mojibake(bad)
+    for good in ("Spooler", "Spööler", "Ünïcødé ✓ 服务 Ω", "Ã", "â"):
+        assert not looks_mojibake(good)
+    assert MOJIBAKE_LINE == ("[Gavel: this output contains character sequences that look mis-decoded; names in it "
+                             "may be garbled.]")
+
+
+def _log(tmp_path, text, name="services_list", is_error=False, purpose=None):
+    log = EventLog.create(tmp_path)
+    log.append("input.received", {"text": "t"}, actor="harness", on_behalf_of="user")
+    blob = log.blobs.put_json({"provider_blocks": None})
+    log.append("model.response", {
+        "provider": "ollama", "model": "m", "stop_reason": "tool_use",
+        "usage": {"input": 1, "output": 1, "cached_input": 0}, "latency_ms": 1, "text": "",
+        "tool_calls": [{"id": "c1", "name": name, "args": {}, "raw_args": None, "parse_error": None}],
+    }, actor="model:m", on_behalf_of="user", blobs={"response": blob})
+    payload = {"call_id": "c1", "name": name, "text": text, "is_error": is_error}
+    if purpose:
+        payload["purpose"] = purpose
+    log.append("tool.result", payload, actor="server:s", on_behalf_of="user")
+    return log
+
+
+def _tool_texts(log, views):
+    return [m.text for m in render(log.events, PROFILE, [], log.blobs, views=views).request.messages
+            if m.role == "tool"]
+
+
+def test_mojibake_line_appended(tmp_path):
+    log = _log(tmp_path / "a", '{"Name":"SpÃ¶oler"}')
+    assert _tool_texts(log, {}) == ['{"Name":"SpÃ¶oler"}\n' + MOJIBAKE_LINE]
+    log = _log(tmp_path / "b", '{"Name":"Spooler"}')
+    assert _tool_texts(log, {}) == ['{"Name":"Spooler"}']
+
+
+def test_render_applies_view_by_tool_name_then_mojibake(tmp_path):
+    views = {"services_list": ResultView({"Status": STATUS}, as_list=True)}
+    log = _log(tmp_path / "a", '{"Name":"SpÃ¶oler","Status":4}')
+    [text] = _tool_texts(log, views)
+    body, flag = text.rsplit("\n", 1)
+    assert json.loads(body) == [{"Name": "SpÃ¶oler", "Status": "Running"}] and flag == MOJIBAKE_LINE
+    other = _log(tmp_path / "b", '{"Status":4}', name="services_get")
+    assert _tool_texts(other, views) == ['{"Status":4}']  # another tool's view does not apply
+
+
+def test_render_leaves_error_results_unviewed(tmp_path):
+    views = {"services_list": ResultView({"Status": STATUS}, as_list=True)}
+    log = _log(tmp_path, '{"error":"x","Status":4}', is_error=True)
+    assert _tool_texts(log, views) == ['{"error":"x","Status":4}']
+
+
+def test_views_for_reads_manifest_display():
+    reg = local_registry([winsim_spec(WINSIM_SCENARIO, 7, time_scale=0)])
+    views = views_for(reg)
+    status = {i + 1: n for i, n in enumerate(STATUS_NAMES)}
+    start = dict(enumerate(START_TYPE_NAMES))
+    state = dict(enumerate(TASK_STATE_NAMES))
+    assert views["services_get"] == ResultView({"Status": status, "StartType": start}, as_list=False)
+    assert views["services_list"].as_list and views["services_list"].enums["Status"] == status
+    assert views["scheduler_list"].enums["State"] == state
+    assert views["events_summary"] == ResultView({}, as_list=True)
+    assert "processes_ports" not in views or "State" not in views["processes_ports"].enums  # a TCP state
+    assert "word_count" not in views  # no display, no view
+    for m in reg.manifests.values():
+        assert (m.tool in views) == (m.display is not None)

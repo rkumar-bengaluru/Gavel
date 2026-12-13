@@ -209,9 +209,10 @@ def prepare(run_dir: Path) -> Source:
     ):  # D9: the transport serves a substituted result by its call_id
         raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
     config = _field(fp, "config", "the fingerprint", dict)
-    if config.get("render_policy") != RENDER_POLICY:  # plan C5: v2 logs more facts and renders notes
+    # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
+    if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(
-            f"recorded with render policy {config.get('render_policy')} (before M3c); re-record the run")
+            f"recorded with render policy {config.get('render_policy')} (before M4a); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")

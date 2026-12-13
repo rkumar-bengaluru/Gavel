@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
@@ -12,6 +12,7 @@ from gavel.models.base import ModelRequest, ModelResponse, ToolCallReq, ToolSpec
 
 if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
+    from gavel.core.views import ResultView
 
 
 # How a transport call ended (contract.TransportResult.outcome); only "returned" means the server answered.
@@ -83,6 +84,11 @@ class GovernedPort(Protocol):
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
         """The tools the model is offered now; re-read on every render."""
+        ...
+
+    @property
+    def views(self) -> Mapping[str, ResultView]:
+        """Tool name -> how its results are shown to the model (render policy v3, C9); passed to every render."""
         ...
 
     async def agent_startup(self) -> None:

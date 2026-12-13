@@ -758,9 +758,9 @@ The remaining read-only tools are visible with `risk: read` (their manifests are
 | `services_bulk` `Start` always fails (invalid `-Force`) | Bulk tools hidden; if enabled, `action: Start` is denied | `pre_tool_call` |
 | `AutomaticDelayedStart` fails under PS 5.1 | `services_set_startup` policy excludes it; delayed-auto later as a harness action (`sc.exe config X start= delayed-auto`) | `pre_tool_call` |
 | No `execFile` timeout | Every MCP call gets a deadline (manifest `settle.deadline_s` plus margin). On expiry: outcome `unknown`, ledger entry, reconcile by probe; WAM restarted if unresponsive | `wrap_tool` |
-| Enum integers in JSON | The verifier never trusts the echo; probes call `.ToString()`; a normaliser maps ints to names for display (ServiceControllerStatus 1–7, ScheduledTask State 0–4; values recalled from docs in the audit, confirm before hard-coding). Open (M4a Task 8): `processes_get` returns `PriorityClass` as a raw `ProcessPriorityClass` int, and no display table names it yet | `post_tool_call` |
-| Object / one-element array / null output split | Result normaliser always yields a list | `post_tool_call` |
-| No encoding handling | Probes force UTF-8; WAM text output goes through a mojibake detector that flags (not fixes) suspicious sequences | `post_tool_call` |
+| Enum integers in JSON | The verifier never trusts the echo; probes call `.ToString()`; the manifest's `display.enums` view maps ints to names for the model (ServiceControllerStatus 1–7, ServiceStartMode 0–4, ScheduledTask StateEnum 0–4; confirmed from .NET on the host, M4a C14). Open (M4a Task 8): `processes_get` returns `PriorityClass` as a raw `ProcessPriorityClass` int, and no display table names it yet | render (v3, §8.1) |
+| Object / one-element array / null output split | The `display.as_list` view always yields a list for list-only tools | render (v3, §8.1) |
+| No encoding handling | Probes force UTF-8; every model-call result goes through a mojibake detector that flags (not fixes) suspicious sequences | render (v3, §8.1) |
 | Audit gaps (6 ungated writers unaudited; silent stop at 50 MB) | Gavel's log is authoritative; WAM `audit.path` set absolute; WAM audit tail optionally mirrored into Gavel's log as `server:` events | `agent_shutdown` |
 | 6 state-changing tools have no gate or blocklist | Gavel's `ApprovalGate` and argument policies apply to all writes; WAM's gate is a second lock, not the first | `pre_tool_call` |
 | `processes_kill` by PID skips the blocklist; by name kills all; max not enforced | Name → PID transform, resolved-name deny list, `max_targets`, start-time re-check | `pre_tool_call`, `wrap_tool` |
@@ -1057,14 +1057,22 @@ A short smoke suite on Gavel's own tools when a new model or quantization is add
 
 ### 8.1 Render is a pure function of the log (`pre_model_call`)
 
-`render(events, profile) -> messages` is deterministic and versioned (`render_policy: v2`). It never mutates stored history. The OpenCode prune pattern and Scroll `arXiv:2608.21690` are the precedents. Replay re-renders and diffs.
+`render(events, profile) -> messages` is deterministic and versioned (`render_policy: v3`). It never mutates stored history. The OpenCode prune pattern and Scroll `arXiv:2608.21690` are the precedents. Replay re-renders and diffs.
 
 **Gavel notes (v2).** After a step's last model `tool` message and after that step's receipts (§6.6), render adds one `user` message holding that step's Gavel notes, one per line, in log order. A note comes only from a model call (`tool.result` purpose `model_call`) whose own `verification` is `verified`, and from the last `verification.completed` of the same `(step_id, call_id)` that is neither `shadow` nor `rollback`. The step is part of the key because Ollama reuses `call_0` in every response. Two notes exist, with this exact text:
 
 - When the call's `tool.result` has `is_error` and the logged `effects` is non-empty, so the change took effect late (after a timeout, say): `Gavel note: your {tool} call ({call_id}) returned an error, but Gavel checked the machine afterwards and the change took effect: {effects}. It does not need to be repeated.` `{effects}` is the logged `effects` joined with `"; "`, each as `{resource} {field} = {equals}`. An absent-type effect (`equals` null) renders as `absent`.
 - When the logged `also_changed` is non-empty (other resources the change touched, from the snapshot): `Gavel note: your {tool} call ({call_id}) also changed: {items}.` `{items}` is `also_changed` joined with `"; "`, each as `{resource} {field} {from} -> {to}`.
 
-A log with no such call renders exactly as v1 did. Replay refuses a recording whose fingerprint `config.render_policy` is not `v2` ("recorded with render policy v1 (before M3c); re-record the run").
+A log with no such call renders exactly as v1 did.
+
+**Views and spill (v3, M4a).** The receipts and notes stay where v2 places them; v3 changes only how each model `tool` message's text is shown. The log keeps the server's raw text, so render stays a pure function of the log and no hook or event kind is added.
+
+- **Views.** A tool whose manifest declares `display` (§5.8) is shown through its view, keyed by tool name. When the result is not an error and its text is JSON: an integer under a key in `display.enums` is replaced by its name at any depth (`service_status` ServiceControllerStatus 1–7, `service_start_mode` ServiceStartMode 0–4, `task_state` ScheduledTask StateEnum 0–4, as confirmed on the host); an integer outside the table stays as it is. With `display.as_list`, an object becomes `[object]` and `null` becomes `[]`. The viewed text is laid out as WAM lays it out (`json.dumps(obj, ensure_ascii=False, indent=2)`), so line-based reads still work. Text that is not JSON, and any error result, is shown unchanged.
+- **Mojibake flag.** Any model-call result, viewed or not, whose text matches `(Ã[\x80-\xBF]|Â[\x80-\xBF]|â€|�)` gets one more line: `[Gavel: this output contains character sequences that look mis-decoded; names in it may be garbled.]` It flags and never fixes.
+- **Spill.** A viewed result that is too long is shown as a preview with a handle (§8.4).
+
+Replay refuses a recording whose fingerprint `config.render_policy` is not `v3` ("recorded with render policy v2 (before M4a); re-record the run"). That covers every pre-M4a recording.
 
 ### 8.2 Cache-stable layout
 

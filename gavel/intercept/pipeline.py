@@ -36,6 +36,7 @@ from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
+from gavel.tools.display import views_for
 from gavel.tools.host_mode import check_pipeline
 from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.change.types import ChangeExecutor
     from gavel.core.events import Event, EventLog
+    from gavel.core.views import ResultView
     from gavel.intercept.contract import Principal
     from gavel.models.base import ModelAdapter, ToolSpec
     from gavel.tools.servers import ServerSpec
@@ -243,6 +245,11 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
     def specs(self) -> tuple[ToolSpec, ...]:
         """What the model is offered now: visible tools with an ok pin, re-read on every render."""
         return tuple(self.registry.specs())
+
+    @property
+    def views(self) -> dict[str, ResultView]:
+        """How each tool's results are shown to the model (C9): from the run's manifests, so fixed for the run."""
+        return views_for(self.registry)
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 
