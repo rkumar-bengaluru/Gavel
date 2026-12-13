@@ -345,8 +345,9 @@ def test_absent_one_of_member_needs_another_present(monkeypatch):
 def test_hidden_destructive_tools_stay_refused():
     from gavel.intercept.floor import floor_refusal
 
-    for tool in ("processes_kill", "scheduler_delete"):
+    for tool, args in (("processes_kill", {"pid": 9}),
+                       ("scheduler_delete", {"taskName": "t", "taskPath": "\\mine\\"})):
         m = visible(tool)
         assert m.unenforced(), tool
         reg = registry_of([m])
-        assert floor_refusal(ToolCall.from_req(req(tool, pid=9), m), reg)[0] == "tool_not_available", tool
+        assert floor_refusal(ToolCall.from_req(req(tool, **args), m), reg)[0] == "tool_not_available", tool

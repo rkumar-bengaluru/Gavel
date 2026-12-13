@@ -12,6 +12,7 @@ from gavel.tools.manifest import load_manifests
 from gavel.tools.policy import PolicyBundle, load_policy_bundle
 
 SHIPPED_LISTS_HASH = "56f34231ac6baebcb22d9a7668d29c2cfabcc4feaf58d753e5b36847232cc2cd"  # lists_hash() with critical_processes (M4b-1 T3)
+PROCS = {"critical_processes": list(shipped_lists().lists["critical_processes"])}
 SERVER = "windows-admin-mcp"
 KEY = (SERVER, "services_list")
 SHIPPED_YAML = MANIFEST_ROOT / "windows_admin_mcp" / "services_list.yaml"
@@ -96,7 +97,7 @@ def _expected_path(bad):
 
 
 def test_lists_only_bundle(tmp_path):
-    b = load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler", "lsass"]}))
+    b = load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler", "lsass"], **PROCS}))
     assert b.manifests == {} and "spooler" in b.lists.folded("critical_services")
 
 
@@ -126,7 +127,7 @@ def test_stray_directory_in_manifests_refused(tmp_path):
 
 
 def test_bundle_changes_the_hashes(tmp_path):
-    b = load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler"]}, overlay=_overlay_text(risk="write")))
+    b = load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler"], **PROCS}, overlay=_overlay_text(risk="write")))
     base, merged = local_registry(), local_registry(policy=b)
     assert merged.lists.hash() != base.lists.hash() and merged.bundle_hash() != base.bundle_hash()
 
@@ -174,3 +175,8 @@ def test_policy_dir_rules_must_resolve_against_its_lists(tmp_path):
     _write(root / "rules.yaml", "version: 1\nrules:\n  - {id: R, when: {arg: {n: {in_list: nope}}}, then: deny}\n")
     with pytest.raises(PolicyError, match="rules.yaml"):
         load_policy_bundle(root)
+
+
+def test_lists_without_critical_processes_refused(tmp_path):
+    with pytest.raises(PolicyError, match="processes_kill deny_resolved_names '@lists/critical_processes' names no known list"):
+        load_policy_bundle(_dir(tmp_path, lists={"critical_services": ["Spooler"]}))

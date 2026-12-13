@@ -66,6 +66,12 @@ class ArgPolicy(BaseModel):
     def _allow_is_list_ref(cls, v: str | None) -> str | None:
         return _list_ref("allow", v)
 
+    @model_validator(mode="after")
+    def _escalate_if_true_is_boolean(self) -> ArgPolicy:
+        if self.escalate_if_true is not None and self.type != "boolean":
+            raise ValueError("escalate_if_true needs type: boolean")
+        return self
+
     @field_validator("escalate_if_matches")
     @classmethod
     def _pattern_compiles(cls, v: str | None) -> str | None:

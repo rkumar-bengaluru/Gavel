@@ -126,3 +126,11 @@ def test_decider_resolves_manifest_from_action():
     assert run("windows-admin-mcp::services_stop", {}).rule_ids == ("arg_required:name",)
     assert run("windows-admin-mcp::nope", {}).effect == "deny"
     assert run("windows-admin-mcp::services_stop", "x").effect == "deny"
+
+
+def test_escalate_if_true_needs_type_boolean():
+    with pytest.raises(ValueError, match="escalate_if_true needs type: boolean"):
+        synth({"f": {"escalate_if_true": "x"}})
+    with pytest.raises(ValueError, match="escalate_if_true needs type: boolean"):
+        synth({"f": {"type": "string", "escalate_if_true": "x"}})
+    synth({"f": {"type": "boolean", "escalate_if_true": "x"}})
