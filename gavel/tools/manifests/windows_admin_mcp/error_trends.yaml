@@ -1,0 +1,9 @@
+tool: error_trends
+server: windows-admin-mcp
+category: observability
+model_visible: true
+risk: read
+idempotent: true
+retry_safe: idempotent
+args_policy: {}  # read-only: Lock 5 bounds the arguments in read-only host mode (C12)
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}

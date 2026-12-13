@@ -37,12 +37,13 @@ from gavel.intercept.contract import DispatchRefused, Hook, ToolCall
 from gavel.tools.manifest import Effect
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from gavel.core.ledger import LedgerHook
     from gavel.intercept.contract import ApprovalToken, Finding, TransportResult
     from gavel.tools.manifest import Settle
     from gavel.tools.registry import ToolRegistry
+    from gavel.tools.servers import ServerSpec
 
 # What the scope row of a resource holds: each probe's fields, merged (svc_dependents under "dependents").
 _ROW_PROBES = ("svc_state", "svc_config", "svc_dependents")
@@ -76,10 +77,12 @@ class InProcessChangeExecutor:
         *,
         clock: SettleClock | None = None,
         probes_factory: Callable[..., Probes] = McpProbes,
+        servers: Sequence[ServerSpec] = (),
     ) -> None:
         self.registry = registry
         self.clock: SettleClock = clock if clock is not None else MonotonicClock()
         self._probes_factory = probes_factory
+        self._servers = tuple(servers)  # the default factory picks the probe server from them (M4a Task 3)
         self._ports: ExecutorPorts | None = None
         self._probes: Probes | None = None
         self._previews: dict[tuple[str | None, str, str], Preview] = {}
@@ -96,7 +99,8 @@ class InProcessChangeExecutor:
         if self._ports is not None:
             raise RuntimeError("executor is already bound")
         self._ports = ports
-        self._probes = self._probes_factory(ports.read)
+        default = self._probes_factory is McpProbes
+        self._probes = McpProbes.for_servers(ports.read, self._servers) if default else self._probes_factory(ports.read)
         self._ledger = Ledger(self._ledger_append)  # the executor owns the run's ledger (design 4.11)
 
     @property

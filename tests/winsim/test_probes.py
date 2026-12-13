@@ -149,7 +149,7 @@ def test_sim_tools_hidden_from_model():
         assert m.risk == "read" and m.model_visible is False and m.harness_read is not None
     assert not any(n.startswith("sim_") for n in reg.visible())
     assert {k[1] for k in reg.harness_reads("shutdown")} == {"sim_state_dump"}
-    assert {k[1] for k in reg.harness_reads("probe")} == set(PROBES)
+    assert {k[1] for k in reg.harness_reads("probe") if k[0] == "windows-admin-mcp"} == set(PROBES)
 
 
 async def test_probe_config_depends_on_is_canonical_case(tmp_path):

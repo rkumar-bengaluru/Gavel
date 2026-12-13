@@ -1,0 +1,7 @@
+tool: scheduler_bulk
+server: windows-admin-mcp
+category: diagnostics
+model_visible: false  # hidden in v1 (5.7, open question 15.5): patterns match across \Microsoft\Windows\
+risk: destructive
+native_gate: confirm_id  # WAM asks for confirmation (requestConfirmation in the pinned fork)
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}

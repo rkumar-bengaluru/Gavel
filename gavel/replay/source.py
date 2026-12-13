@@ -32,13 +32,18 @@ from gavel.tools.registry import ToolRegistry
 from gavel.tools.servers import IMPLS, ServerSpec
 
 __all__ = [
-    "ENVELOPE_IGNORED", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable", "prepare",
-    "recorded_timeouts", "recorded_without_port", "run_replay",
+    "ENVELOPE_IGNORED", "PreRunDivergence", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable",
+    "prepare", "recorded_timeouts", "run_replay",
 ]
 
 
 class ReplayRefused(Exception):
     """The source run cannot be replayed: a broken chain (design 3.2) or a malformed run."""
+
+
+class PreRunDivergence(ReplayDivergence):
+    """A divergence prepare() finds before anything runs (budget:wall, a changed profile). Both replay modes
+    report it as refused (exit 2), not as a run that differed."""
 
 
 class ReplayApprovalPort:
@@ -76,8 +81,9 @@ class ReplayApprovalPort:
 
 @dataclass(frozen=True)
 class Source:
-    """A recorded run that passed every refusal. The caller builds `local_registry(servers, policy=...)` and,
-    when toy_on is False, removes the toy definitions."""
+    """A recorded run that passed every refusal. The caller builds
+    `local_registry(servers, policy=..., artifacts=artifacts)` and, when toy_on is False, removes the toy
+    definitions."""
 
     run_dir: Path
     recorded: list[Event]
@@ -89,6 +95,7 @@ class Source:
     profile: ModelProfile
     servers: list[ServerSpec]
     toy_on: bool
+    artifacts: bool  # config.port.artifacts (C10): the artifact tools were on, so replay turns them on
 
 
 @dataclass(frozen=True)
@@ -163,7 +170,8 @@ def _field(payload: Any, key: str, where: str, typ: type = str) -> Any:
 def _servers(config: dict) -> list[ServerSpec]:
     """The recorded servers, rebuilt from the fingerprint's config.port.servers for the fingerprint comparison
     only (rulings C18): nothing is launched in replay. The scenario itself is not recorded (only its hash), so
-    no factory is called; the spec's fingerprint() equals the recorded entry by construction."""
+    no factory is called; the spec's fingerprint() equals the recorded entry by construction. Each is marked
+    `replayed` (M4a C1): it launches nothing."""
     port = config.get("port")
     rows = port.get("servers", []) if isinstance(port, dict) else []
     if not isinstance(rows, list):
@@ -182,7 +190,7 @@ def _servers(config: dict) -> list[ServerSpec]:
             raise ReplayRefused("malformed run: a recorded server has no commit")
         out.append(ServerSpec(
             name=name, impl=impl, executable=sys.executable, argv=(), package=_field(row, "package", "a recorded server"),
-            commit=commit, launch=tuple(sorted(launch.items())),
+            commit=commit, launch=tuple(sorted(launch.items())), replayed=True,
         ))
     return out
 
@@ -208,12 +216,13 @@ def prepare(run_dir: Path) -> Source:
     ):  # D9: the transport serves a substituted result by its call_id
         raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
     config = _field(fp, "config", "the fingerprint", dict)
-    if config.get("render_policy") != RENDER_POLICY:  # plan C5: v2 logs more facts and renders notes
+    # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
+    if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(
-            f"recorded with render policy {config.get('render_policy')} (before M3c); re-record the run")
+            f"recorded with render policy {config.get('render_policy')} (before M4a); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
-        raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
+        raise PreRunDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     profile_name = _field(config, "profile_name", "the fingerprint")
     try:
         profile = load_profile(profile_name)
@@ -221,7 +230,7 @@ def prepare(run_dir: Path) -> Source:
         raise ReplayRefused(f"cannot load profile {profile_name!r}: {type(exc).__name__}: {exc}") from exc
     recorded_hash = _field(config, "profile_hash", "the fingerprint")
     if profile_hash(profile) != recorded_hash:
-        raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
+        raise PreRunDivergence(0, recorded_hash, profile_hash(profile))
     servers = _servers(config)
     toy_on = config.get("toy", True)  # a launch fact (gavel run: off under --impl winsim unless --toy)
     if not isinstance(toy_on, bool):
@@ -229,7 +238,16 @@ def prepare(run_dir: Path) -> Source:
     port = config.get("port")
     if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
         raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
-    return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on)
+    executor = port["executor"]  # what ReplayChangeExecutor reads (_recorded_executor), checked before anything runs
+    if not isinstance(executor, dict) or not isinstance(executor.get("id"), str) \
+            or executor.get("authority") not in ("gavel", "broker"):
+        raise ReplayRefused("malformed run: config.port.executor needs a string id and authority gavel or broker")
+    artifacts = port.get("artifacts")  # written by every M4a recording (C10); a pre-M4a one is refused above (C9)
+    if not isinstance(artifacts, bool):
+        raise ReplayRefused("malformed run: config.port.artifacts is not a boolean")
+    if not isinstance(port.get("approval_port"), bool):  # written by every M4a recording (Task 12)
+        raise ReplayRefused("malformed run: config.port.approval_port is not a boolean")
+    return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts)
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:
@@ -247,12 +265,6 @@ def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozen
         if e.payload.get("reason") == "host_error:timeout":
             out.setdefault(key, set()).add(n)
     return {k: frozenset(v) for k, v in out.items()}
-
-
-def recorded_without_port(recorded: Sequence[Event]) -> bool:
-    """Plan C10: the run was recorded with no approval port when any decision.made is from no_approval_port@1."""
-    return any(e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == "no_approval_port@1"
-               for e in recorded)
 
 
 def _apply_recorded_modes(
@@ -304,7 +316,7 @@ def run_replay(
     *,
     run_id: str | None,
     extra_interceptors: Sequence[Interceptor] = (),
-    executor_factory: Callable[[ToolRegistry, Sequence[Event]], ReplayChangeExecutor] = ReplayChangeExecutor,
+    executor_factory: Callable[..., ReplayChangeExecutor] = ReplayChangeExecutor,
 ) -> Replayed:
     """Re-run the recorded loop through the default `gavel run` pipeline over `registry`, in mode "replay"; the
     replay log is out_dir (named run_id). Returns its events, the first divergence a boundary reported and the
@@ -313,7 +325,7 @@ def run_replay(
     recorded = src.recorded
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12).
-    executor = executor_factory(registry, recorded)
+    executor = executor_factory(registry, recorded, servers=src.servers)  # the probe server live used (Task 3)
     budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     members = required_interceptors(registry, budgets, state, executor)
@@ -331,7 +343,7 @@ def run_replay(
         [*members, *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
-        None if recorded_without_port(recorded) else approvals,  # C10: no port live, no port in replay
+        approvals if src.config["port"]["approval_port"] else None,  # no port live, no port in replay (Task 12)
         "replay",
         clock=mint_clock,
         dispatch_clock=check_clock,
@@ -344,6 +356,7 @@ def run_replay(
         origin_run_id=recorded[0].run_id,
         executor=executor,
         recorded_timeouts=recorded_timeouts(recorded),  # C9: served, not awaited
+        artifacts=src.artifacts,  # C10: the same config.port.artifacts, so the fingerprints agree
     )
     try:
         asyncio.run(

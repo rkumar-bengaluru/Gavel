@@ -1,6 +1,6 @@
 tool: audit_query
 server: windows-admin-mcp
-server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
 category: safety
 model_visible: false
 risk: read

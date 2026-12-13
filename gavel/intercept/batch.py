@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from gavel.change.response import ESCALATING, plan_response
 from gavel.core import kinds
+from gavel.core.canon import sha256_hex
 from gavel.core.ports import ToolResult
 from gavel.intercept import eventbuf
 from gavel.intercept.contract import (
@@ -32,7 +33,7 @@ from gavel.intercept.contract import (
     Warn,
     result_text,
 )
-from gavel.intercept.floor import floor_refusal
+from gavel.intercept.floor import check_harness_read, floor_refusal
 from gavel.intercept.wraps import WrapFailed
 from gavel.tools.manifest import ToolManifest
 
@@ -129,15 +130,8 @@ class BatchMixin:
     async def _apply_list_changes(self, step_id: str | None) -> None:
         """Re-list the servers that announced list_changed (replay: apply the recorded re-lists of this step)
         and log one tools.listed each. A changed tool's pin is no longer ok: it leaves visible(), and ToolPin
-        denies its calls tool_definition_changed."""
-        for change in await self.tool_lists.due(step_id, replay=self.run_mode == "replay"):
-            impl = change.impl if change.impl is not None else self.registry.impls[change.server]
-            self.registry.set_definitions(change.server, change.definitions, impl=impl)
-            payload, defs = self.registry.listed_server(change.server)
-            await self.append(
-                kinds.TOOLS_LISTED, payload | change.extra, step_id=step_id,
-                blobs={"definitions": self.log.blobs.put_json(defs)},
-            )
+        denies its calls tool_definition_changed. A change that moves another server's clashes re-logs it (C18)."""
+        await self.tool_lists.apply(self.registry, self.append, self.log.blobs, step_id, replay=self.run_mode == "replay")
 
     def _manifest(self, name: str) -> ToolManifest:
         resolved = self.registry.resolve(name)
@@ -170,9 +164,29 @@ class BatchMixin:
             return (*await self.resolve_escalation(dec.call, dec.escalations, ctx), True)
         return dec.verdict, None, dec.call, False
 
+    async def _logged_harness_read(
+        self, key: tuple[str, str], args: object, reason: str, send: Callable[[], Awaitable[TransportResult]]
+    ) -> TransportResult:
+        """Every harness read (M4a Task 6b): the floor's host check (Locks 2 and 5), then send(), the Dispatcher
+        (Lock 3 and owner decision 2). A refusal by either is logged as decision.made before it raises: never
+        silent. Its hook is agent_startup or agent_shutdown for those reads, gavel.wrap_tool for a probe read."""
+        interceptor = "pipeline_floor@1"
+        try:
+            check_harness_read(self.registry, key, args)
+            interceptor = "dispatch@1"
+            return await send()
+        except DispatchRefused as exc:
+            hook = {"startup": Hook.AGENT_STARTUP, "shutdown": Hook.AGENT_SHUTDOWN}.get(reason, Hook.WRAP_TOOL)
+            try:
+                args_hash: str | None = sha256_hex({} if args is None else args)
+            except Exception:  # noqa: BLE001 - unhashable args are logged without a hash
+                args_hash = None
+            await self._append_deny(interceptor, exc.reason, args_hash, self._ctx(hook, None), key[1], None, hook)
+            raise
+
     async def _append_deny(
         self, interceptor: str, reason: str, args_hash: str | None, ctx: InterceptContext, tool: str | None,
-        call_id: str, hook: Hook = Hook.PRE_TOOL_CALL,
+        call_id: str | None, hook: Hook = Hook.PRE_TOOL_CALL,
     ) -> None:
         """decision.made for a Deny the harness itself makes (not a configured interceptor); a post-execution one
         (escalate_after) is logged under post_tool_call."""

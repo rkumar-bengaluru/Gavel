@@ -1,6 +1,6 @@
 tool: services_start
 server: windows-admin-mcp
-server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93"}
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
 category: services
 model_visible: true  # visible in M3b: the safe-change loop exists (Task 15b)
 risk: write
@@ -24,8 +24,9 @@ settle:                               # the mirror of services_stop
   pending: [StartPending]
   terminal: [Running, Stopped]
   stability: derived
-inverse:
+inverse:                              # the restore covers the whole snapshot scope, depends_on included
   - {tool: services_stop, args: {name: "{name}"}}
+  - {for_each: "d in snapshot.depends_on if d.status == Stopped", tool: services_stop, args: {name: "{d.name}"}}
 recovery_tools: [services_get, services_stop, gavel.rollback, escalate]
 on_outcome:
   verified: allow

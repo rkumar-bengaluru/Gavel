@@ -1,13 +1,29 @@
 // Capture windows-admin-mcp's tools/list in-process, from the fork's built dist/.
-// Usage: node capture_wam_tools.mjs <wam_root> > wam_tools_list.json
+// Usage: node capture_wam_tools.mjs <wam_root> <expected_commit> > wam_tools_list.json
 // Lists tools only: it never sends tools/call, so no tool and no PowerShell runs.
+// It refuses a checkout whose HEAD is not <expected_commit> (7 to 40 hex) or whose tree is dirty (untracked *.jsonl
+// audit files aside), and records the commit it read from git, never a hard-coded one.
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const root = process.argv[2];
-if (!root) {
-  console.error("usage: node capture_wam_tools.mjs <wam_root>");
+const [root, expected] = process.argv.slice(2);
+if (!root || !/^[0-9a-f]{7,40}$/.test(expected ?? "")) {
+  console.error("usage: node capture_wam_tools.mjs <wam_root> <expected_commit>");
+  process.exit(2);
+}
+const git = (...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf-8" });
+const head = git("rev-parse", "HEAD").trim();
+if (!head.startsWith(expected)) {
+  console.error(`refused: HEAD ${head} is not ${expected}`);
+  process.exit(2);
+}
+const dirty = git("status", "--porcelain", "-z")
+  .split("\0")
+  .filter((e) => e && !(e.startsWith("?? ") && e.endsWith(".jsonl")));
+if (dirty.length) {
+  console.error(`refused: dirty: ${dirty.join(", ")}`);
   process.exit(2);
 }
 const at = (rel) => pathToFileURL(resolve(root, rel)).href;
@@ -32,7 +48,7 @@ await client.connect(clientTransport);
 
 const { tools } = await client.listTools();
 const out = {
-  wam_commit: "35b2c93",
+  wam_commit: head.slice(0, 7), // the short form the manifests' server_pin uses
   sdk: version("@modelcontextprotocol/sdk"),
   zod: version("zod"),
   tools,

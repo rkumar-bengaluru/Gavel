@@ -11,6 +11,7 @@ from typing import Literal
 from gavel.core.canon import sha256_hex
 from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
+from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
 from gavel.tools.manifest import ToolKey, ToolManifest
 
 
@@ -76,15 +77,34 @@ class ToolRegistry:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
                 raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
+        for key, m in manifests.items():  # C11: a rollback must never reach a tool that is hidden as unenforced
+            for step in m.inverse or []:
+                target = manifests.get((m.server, step.tool)) if step.tool is not None else None
+                if target is not None and target.unenforced():
+                    raise ValueError(f"{key[0]}/{key[1]}: inverse tool {step.tool!r} declares unenforced fields "
+                                     f"({', '.join(target.unenforced())})")
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time
         self.definitions: dict[ToolKey, ToolDefinition] = {}
         self.impls: dict[str, str] = {}
         self.missing_pin_files: set[str] = set()  # configured servers with no pin file: all their tools unpinned
+        self._read_only_host = False
+
+    @property
+    def read_only_host(self) -> bool:
+        """Read-only host mode (M4a C1): set once by mark_read_only_host, never cleared."""
+        return self._read_only_host
+
+    def mark_read_only_host(self) -> None:
+        """One-way: from here on visible() offers only what host_mode.host_allows admits (Lock 1)."""
+        self._read_only_host = True
 
     def set_definitions(self, server: str, defs: list[ToolDefinition], *, impl: str) -> None:
-        """Replace that server's definitions (a re-list)."""
+        """Replace that server's definitions (a re-list). A read-only impl marks the registry read-only (C1), so a
+        replay that loads the recorded definitions applies the same locks."""
+        if impl in READ_ONLY_IMPLS:
+            self.mark_read_only_host()
         self.definitions = {k: d for k, d in self.definitions.items() if k[0] != server}
         self.definitions.update({(server, d.name): d for d in defs})
         self.impls[server] = impl
@@ -104,10 +124,13 @@ class ToolRegistry:
         return sorted(k for k, m in self.manifests.items() if m.harness_read is not None and m.harness_read.at == at)
 
     def _by_name(self) -> dict[str, list[ToolKey]]:
-        """Model-visible tools that have a manifest and a definition, grouped by the name the model uses."""
+        """Model-visible tools that have a manifest and a definition, grouped by the name the model uses. A
+        manifest that declares a field M4a does not enforce is hidden as model_visible: false is (C11), so it is
+        neither offered nor resolved, and the gates refuse a call to it."""
         names: dict[str, list[ToolKey]] = defaultdict(list)
         for key in sorted(self.manifests):
-            if self.manifests[key].model_visible and key in self.definitions:
+            m = self.manifests[key]
+            if m.model_visible and not m.unenforced() and key in self.definitions:
                 names[key[1]].append(key)
         return names
 
@@ -127,12 +150,18 @@ class ToolRegistry:
         return (keys[0], self.manifests[keys[0]]) if len(keys) == 1 else None
 
     def visible(self) -> dict[str, ToolKey]:
-        """What the model is offered: resolvable and pin_status ok."""
+        """What the model is offered: resolvable and pin_status ok and, in read-only host mode, admitted by
+        host_allows (Lock 1)."""
         out = {}
         for name in self._by_name():
             if (r := self.resolve(name)) is not None and self.pin_status(r[0]) == "ok":
                 out[name] = r[0]
-        return out
+        return self._host_filter(out)
+
+    def _host_filter(self, visible: dict[str, ToolKey]) -> dict[str, ToolKey]:
+        if not self.read_only_host:
+            return visible
+        return {name: key for name, key in visible.items() if host_allows(key, self.manifests.get(key))}
 
     def specs(self) -> list[ToolSpec]:
         out = []
@@ -157,15 +186,24 @@ class ToolRegistry:
         """One (tools.listed payload, full definitions) per server with definitions."""
         return [self.listed_server(server) for server in sorted({k[0] for k in self.definitions})]
 
+    def _listed_tool(self, server: str, d: ToolDefinition) -> dict:
+        row = {"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))}
+        m = self.manifests.get((server, d.name))
+        if m is not None and (unenforced := m.unenforced()):
+            row["unenforced"] = unenforced  # why the tool is hidden (C11)
+        return row
+
     def listed_server(self, server: str) -> tuple[dict, list[dict]]:
         """That server's tools.listed payload and full definitions (none after a failed re-list)."""
         defs = sorted((d for k, d in self.definitions.items() if k[0] == server), key=lambda d: d.name)
         payload = {
             "server": server,
             "impl": self.impls.get(server, "local"),
-            "tools": [{"name": d.name, "hash": d.pin_hash(), "pin_status": self.pin_status((server, d.name))} for d in defs],
+            "tools": [self._listed_tool(server, d) for d in defs],
             "clashes": sorted(set(self.clashes()) & {d.name for d in defs}),
         }
         if server in self.missing_pin_files:
             payload["pins"] = "missing"  # why every tool of this server is hidden
+        if self.read_only_host:
+            payload["host_mode"] = "read_only"  # why the mutating tools are hidden (M4a C1)
         return payload, [asdict(d) for d in defs]

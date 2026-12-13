@@ -9,6 +9,9 @@ from pathlib import Path
 import gavel
 from gavel.tools.servers import IMPLS, WINSIM_FAULTS
 
+# The backends `gavel run` accepts: probes is never one (M4a Task 3); wam is always read-only host mode (M4a C1).
+RUN_IMPLS = ("winsim", "wam")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gavel", description="Gavel agent harness")
@@ -23,12 +26,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--profile", required=True)
     r.add_argument("--runs-dir", default="runs")
     r.add_argument("--cache", action="store_true", help="cache model responses")
-    r.add_argument("--impl", choices=sorted(IMPLS), default=None, help="run against this MCP server implementation")
+    r.add_argument("--impl", choices=RUN_IMPLS, default=None, help="run against this MCP server implementation")
     r.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
     r.add_argument("--seed", type=int, default=None, help="WinSim seed (default 7)")
     r.add_argument("--fault", choices=WINSIM_FAULTS, default=None, help="inject this WinSim fault (needs --impl winsim)")
     r.add_argument("--fault-slot", type=int, default=None, help="the eligible action the fault takes (default 1)")
     r.add_argument("--toy", action="store_true", help="keep the toy server under --impl winsim (default: off there)")
+    r.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
     r.add_argument("task")
     r.set_defaults(subparser=r)
     gr = sub.add_parser("grade", help="grade a bench run's final WinSim state")
@@ -54,6 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--seed", type=int, default=7)
     tp.add_argument("--review", action="store_true", required=True, help="show the diff and ask before writing")
     tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
+    tp.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
+    tp.set_defaults(subparser=tp)
     return parser
 
 
@@ -85,6 +91,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.impl is None and (args.scenario is not None or args.seed is not None):
             args.subparser.error("--scenario/--seed require --impl")
+        if (args.impl == "wam") != (args.wam_root is not None):
+            args.subparser.error("--impl wam requires --wam-root" if args.impl == "wam" else "--wam-root requires --impl wam")
+        if args.impl == "wam" and (args.scenario is not None or args.seed is not None):
+            args.subparser.error("--scenario/--seed require --impl winsim")
+        if args.impl == "wam" and args.toy:
+            args.subparser.error("--toy cannot be used with --impl wam")
         if args.impl != "winsim" and (args.fault is not None or args.fault_slot is not None):
             args.subparser.error("--fault/--fault-slot require --impl winsim")
         if args.fault_slot is not None and args.fault is None:
@@ -95,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             return code
         return cli_run.cmd_run(
             args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed,
-            fault=args.fault, fault_slot=args.fault_slot, toy=args.toy,
+            fault=args.fault, fault_slot=args.fault_slot, toy=args.toy, wam_root=args.wam_root,
         )
     if args.command == "grade":
         from gavel.cli import grade as cli_grade
@@ -122,9 +134,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "tools":
         from gavel.cli import tools as cli_tools
 
+        if (args.impl == "wam") != (args.wam_root is not None):
+            args.subparser.error("--impl wam requires --wam-root" if args.impl == "wam" else "--wam-root requires --impl wam")
         if (code := _check_scenario("gavel tools pin", args.scenario)) is not None:
             return code
-        return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes)
+        return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes, wam_root=args.wam_root)
     parser.print_help()
     return 0
 

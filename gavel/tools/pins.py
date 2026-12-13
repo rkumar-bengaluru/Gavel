@@ -98,11 +98,24 @@ def load_pinned_definitions(server: str, impl: str, root: Path | None = None) ->
     }
 
 
+def duplicate_name(defs: Iterable[ToolDefinition]) -> str | None:
+    """The first tool name listed twice, in listing order, or None."""
+    seen: set[str] = set()
+    for d in defs:
+        if d.name in seen:
+            return d.name
+        seen.add(d.name)
+    return None
+
+
 def write_pins(server: str, impl: str, defs: Iterable[ToolDefinition], root: Path | None = None) -> Path:
-    """Write the pin file with sorted keys and a trailing newline; returns its path."""
+    """Write the pin file with sorted keys and a trailing newline; returns its path. Two definitions with one
+    name are refused (never last-one-wins), before anything is written."""
     defs = list(defs)
     if any(d.server != server for d in defs):
         raise PinError(f"pins for another server than {server!r}: {sorted({d.server for d in defs} - {server})}")
+    if (dup := duplicate_name(defs)) is not None:
+        raise PinError(f"duplicate tool name from {server}: {dup}")
     path = pin_path(server, impl, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     tools = {d.name: {"hash": d.pin_hash(), "definition": d.pin_payload()} for d in defs}

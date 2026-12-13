@@ -12,6 +12,7 @@ from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 
 from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
+from gavel.core.blobs import BlobStore
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import canonical, sha256_hex
 from gavel.core.events import GENESIS, EventLog, read_events, verify_log
@@ -24,6 +25,7 @@ from gavel.models.profiles import load_profile
 from gavel.replay.exact import ReplayDivergence, ReplayRefused, replay_exact
 from gavel.tools import TOOLS, local_registry
 from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
+from gavel.verify.normalise import START_TYPE_NAMES, STATUS_NAMES
 
 SERVER = "windows-admin-mcp"
 PROFILE = "qwen3-8b"
@@ -123,6 +125,30 @@ def test_replay_equal_over_mcp(recorded, tmp_path):
         ("harness_read", "sim_state_dump"),  # agent_shutdown's state dump
     ]
     assert events[-1].payload["status"] == "completed"
+
+
+def test_v3_winsim_run_replays_equal(recorded, tmp_path):
+    """C9: a WinSim run records render policy v3, its model saw the viewed text (services_list as a list, enum
+    names for WinSim's PowerShell 5.1 ints) while the log kept the raw text, and it replays equal."""
+    events, _ = read_events(recorded / "events.jsonl")
+    assert events[0].payload["fingerprint"]["config"]["render_policy"] == "v3"
+    [raw] = [e.payload["text"] for e in events
+             if e.kind == kinds.TOOL_RESULT and e.payload.get("name") == "services_list"]
+    rendered = [e for e in events if e.kind == kinds.CONTEXT_RENDERED]
+    assert len(rendered) == 3 and all(e.payload["render_policy"] == "v3" for e in rendered)
+    requested = [e for e in events if e.kind == kinds.MODEL_REQUEST]
+    request = BlobStore(recorded / "blobs").get_json(requested[1].blobs["request"])
+    [seen] = [m["text"] for m in request["messages"] if m["role"] == "tool"]
+    shown = json.loads(seen)
+    assert isinstance(shown, list) and shown and all(isinstance(s["Status"], str) for s in shown)
+    assert seen == json.dumps(shown, ensure_ascii=False, indent=2)
+    raw_obj = json.loads(raw)  # the log keeps WAM's raw ints (as PowerShell 5.1 reports them); the model saw names
+    raw_list = raw_obj if isinstance(raw_obj, list) else [raw_obj]
+    assert raw_list[0]["Status"] == 4 and shown[0]["Status"] == "Running"
+    assert shown == [{**r, "Status": STATUS_NAMES[r["Status"] - 1], "StartType": START_TYPE_NAMES[r["StartType"]]}
+                     for r in raw_list]
+    report = replay_exact(recorded, tmp_path / "replay")
+    assert report.equal, report.first_diff
 
 
 def test_replay_launches_no_server(recorded, tmp_path, monkeypatch):

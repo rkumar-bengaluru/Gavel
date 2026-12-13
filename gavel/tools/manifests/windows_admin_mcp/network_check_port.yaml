@@ -1,0 +1,6 @@
+tool: network_check_port
+server: windows-admin-mcp
+category: network
+model_visible: false  # hidden until M8 (5.7, Owner answer 2): sends traffic to a host the model chooses
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}

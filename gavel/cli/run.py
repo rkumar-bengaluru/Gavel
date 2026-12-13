@@ -15,6 +15,7 @@ from rich.console import Console
 from gavel.approval.cli import CLIApprovalPort
 from gavel.change.executor import InProcessChangeExecutor
 from gavel.cli.escape import escape_lines, escape_text
+from gavel.cli.tools import ELEVATED
 from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
@@ -29,8 +30,11 @@ from gavel.models.cache import ModelCache
 from gavel.models.factory import make_adapter
 from gavel.models.profiles import load_profile
 from gavel.tools import TOOLS, local_registry
+from gavel.tools.host_mode import ReadOnlyHostViolation, check_pipeline
 from gavel.tools.registry import DuplicateVisibleTool
-from gavel.tools.servers import IMPLS, WINSIM_SCENARIO, ServerSpec
+from gavel.tools.servers import IMPLS, WINSIM_SCENARIO, ServerSpec, probes_spec, wam_spec
+from gavel.tools.wam import WamCheckoutError, check_wam_checkout
+from gavel.windows import host as windows_host
 
 EXIT_CODES = {
     "completed": 0,
@@ -43,8 +47,10 @@ EXIT_CODES = {
 
 
 def _refused_at_startup(reason: str) -> bool:
-    """Halt reasons of WamConfigGate's agent_startup check: the run never reached its task."""
-    return reason in ("wam_confirmation_off", "wam_config_unreadable") or reason.startswith("wam_config_unreadable:")
+    """Halt reasons of WamConfigGate's agent_startup check and read-only host mode's (M4a C2 Lock 4): the run never
+    reached its task."""
+    return (reason in ("wam_confirmation_off", "wam_config_unreadable", "wam_audit_path_relative")
+            or reason.startswith(("wam_config_unreadable:", "read_only_host:")))
 
 
 _SERVER_START = "ServerError: server failed to start: "
@@ -89,9 +95,16 @@ def _report_lines(finished: dict) -> list[str]:
 
 def _servers(
     impl: str | None, scenario: str | None, seed: int | None, fault: str | None = None, fault_slot: int | None = None,
+    *, wam_root: Path | None = None, runs_dir: str = "runs",
 ) -> list[ServerSpec]:
+    """The run's server specs. `--impl wam` is real WAM and the gavel-probes server, always read-only (M4a C1);
+    WAM's config and audit file go to <runs_dir>/.wam. The caller has checked the checkout (C8)."""
     if impl is None:
         return []
+    if impl == "wam":
+        if wam_root is None:
+            raise ValueError("--impl wam requires --wam-root")
+        return [wam_spec(wam_root, (Path(runs_dir) / ".wam").resolve()), probes_spec()]
     _, factory = IMPLS[impl]
     extra = {} if fault is None else {"fault": fault, "fault_slot": 1 if fault_slot is None else fault_slot}
     return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, 7 if seed is None else seed, **extra)]
@@ -100,12 +113,36 @@ def _servers(
 def cmd_run(
     profile_name: str, task: str, runs_dir: str, cache: bool, *, impl: str | None = None,
     scenario: str | None = None, seed: int | None = None, fault: str | None = None, fault_slot: int | None = None,
-    toy: bool = False,
+    toy: bool = False, wam_root: str | None = None,
 ) -> int:
-    """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child."""
+    """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child.
+    `--impl wam` refuses (exit 2, before a log exists) an elevated token (M4a C3), a checkout that is not the
+    pinned build (C8), a spec that cannot be built and manifests read-only host mode would not hold (C2 Lock 4)."""
+    if impl == "wam" and windows_host.is_elevated():  # C3: checked first, before anything else is read
+        print(ELEVATED)
+        return 2
     profile = load_profile(profile_name)
-    servers = _servers(impl, scenario, seed, fault, fault_slot)  # a missing scenario fails here, before a log exists
-    registry = local_registry(servers)  # manifests and pin files: a bad one fails here, before a log exists
+    root = Path(wam_root).resolve() if wam_root is not None else None
+    if impl == "wam":
+        try:
+            check_wam_checkout(root)  # type: ignore[arg-type]  # main() refuses --impl wam without --wam-root
+        except WamCheckoutError as exc:  # git- and file-supplied text: escaped
+            print(escape_text(f"refused: windows-admin-mcp checkout is not the pinned build: {exc}"))
+            return 2
+    try:  # a missing scenario fails here, before a log exists
+        servers = _servers(impl, scenario, seed, fault, fault_slot, wam_root=root, runs_dir=runs_dir)
+    except ValueError as exc:
+        if impl != "wam":
+            raise
+        print(escape_text(f"refused: {exc}"))  # no node.exe, no SystemRoot, no pwsh: nothing launched
+        return 2
+    # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10).
+    registry = local_registry(servers, artifacts=True)
+    try:
+        check_pipeline(registry, servers, "live")  # the Pipeline checks again; here it refuses before a log exists
+    except ReadOnlyHostViolation as exc:
+        print(escape_text(f"refused: read-only host mode: {exc}"))
+        return 2
     toy_on = impl is None or toy  # the toy server is off under --impl winsim unless --toy is given
     if not toy_on:
         registry.set_definitions("toy", [], impl="local")
@@ -115,17 +152,20 @@ def cmd_run(
     principal = "user:" + getpass.getuser()
     budgets = Budgets(tokens=profile.token_budget)
     state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-    executor = InProcessChangeExecutor(registry)  # one per run: the Pipeline and LedgerGate share it (C10)
+    # One per run: the Pipeline and LedgerGate share it (C10).
+    executor = InProcessChangeExecutor(registry, servers=servers)
     interceptors: list[Interceptor] = required_interceptors(registry, budgets, state, executor)
     if cache:
         interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
     pipeline = Pipeline(
         interceptors,
         log,
-        Principal(user=principal, host=socket.gethostname(), elevation="standard", session_id=run_id),
+        Principal(user=principal, host=socket.gethostname(), session_id=run_id,
+                  elevation="elevated" if windows_host.is_elevated() else "standard"),  # M4a C3
         CLIApprovalPort(Console()),
         run_mode="bench" if fault is not None else "live",
         tools={name: fn for name, (_, fn) in TOOLS.items()} if toy_on else {},
+        artifacts=True,
         registry=registry,
         servers=servers,
         adapter=make_adapter(profile),
@@ -181,7 +221,8 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
             log.append(
                 kinds.INPUT_RECEIVED, {"text": task}, actor="harness", on_behalf_of="user:prompt-show"
             )
-            rendered = render(log.events, profile, [s for s, _ in TOOLS.values()], log.blobs)
+            # The tools `gavel run` offers with no server: the toy and the artifact tools (C10).
+            rendered = render(log.events, profile, local_registry(artifacts=True).specs(), log.blobs)
         finally:
             log.close()
     print(json.dumps(adapter.build_payload(rendered.request), ensure_ascii=False, indent=2))
@@ -189,19 +230,25 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
 
 
 def cmd_replay_exact(run_dir: str) -> int:
+    """0 equal, 1 different (a divergence found while replaying), 2 refused: a refusal, a divergence found
+    before the run, or any other exception (design 11.1; the same codes as cut-point)."""
     from gavel.replay.exact import ReplayDivergence, ReplayRefused, replay_exact
+    from gavel.replay.source import PreRunDivergence
 
     src = Path(run_dir).resolve()
     replay_id = new_ulid()  # one ULID names both the replay folder and the replay log's run_id
     out_dir = src.parent / f"{src.name}.replay-{replay_id}"
     try:
         report = replay_exact(src, out_dir, run_id=replay_id)
-    except ReplayRefused as exc:
+    except (ReplayRefused, PreRunDivergence) as exc:
         print(f"refused: {escape_text(exc)}")
-        return 1
+        return 2
     except ReplayDivergence as div:
         print(f"divergence: {escape_text(div)}")
         return 1
+    except Exception as exc:  # noqa: BLE001  fail closed: no traceback, exit 2 (as cut-point)
+        print(f"refused: {escape_text(f'{type(exc).__name__}: {exc}')}")
+        return 2
     if report.warning:
         print(f"warning: {escape_text(report.warning)}")
     for note in report.notes:

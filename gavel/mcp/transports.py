@@ -1,6 +1,6 @@
 """The transports that hold no session (design 4.10; global constraints: dispatch.py's overflow home).
 
-LocalToolTransport runs the toy server's in-process functions; RoutingTransport routes a call by server. Only the
+LocalToolTransport runs the in-process functions of the local servers (toy, and Gavel's artifact tools); RoutingTransport routes a call by server. Only the
 Dispatcher (gavel/mcp/dispatch.py) calls them: nothing outside gavel/mcp holds one but the Pipeline, which hands
 them to its Dispatcher.
 """
@@ -38,7 +38,8 @@ class LocalToolTransport:
                 out = await out
         except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, as the model sees it
             return TransportResult(f"error: {type(exc).__name__}: {exc}", True, {})
-        return result_text(out)
+        # A local tool that writes its own text (the artifact tools, C10) returns it whole; any other value is JSON.
+        return out if isinstance(out, TransportResult) else result_text(out)
 
 
 class RoutingTransport:

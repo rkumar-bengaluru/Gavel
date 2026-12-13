@@ -125,6 +125,8 @@ def _items(scope: dict, target: str, key: str) -> list[dict[str, Any]]:
 
 def derive_inverse(inverse: list[InverseStep], args: dict, scope: dict) -> tuple[InverseAction, ...]:
     """The inverse actions, derived before execution from the snapshot scope (design 6.3)."""
+    if any(step.harness_action is not None for step in inverse):  # fail closed: the executor re-gates as irreversible
+        raise TemplateError("harness_action inverses are M4b")
     name = _target_name(args, {})
     out: list[InverseAction] = []
     for step in inverse:

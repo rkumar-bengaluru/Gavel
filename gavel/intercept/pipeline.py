@@ -36,16 +36,18 @@ from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
+from gavel.tools.display import views_for
+from gavel.tools.host_mode import check_pipeline
 from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
 if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.change.types import ChangeExecutor
     from gavel.core.events import Event, EventLog
+    from gavel.core.views import ResultView
     from gavel.intercept.contract import Principal
     from gavel.models.base import ModelAdapter, ToolSpec
     from gavel.tools.servers import ServerSpec
-
 
 
 def _tool_outcome(out: Any) -> ToolOutcome:
@@ -77,7 +79,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         clock: Callable[[], float] = time.time,
         dispatch_clock: Callable[[], float] | None = None,  # the Dispatcher's expiry-check clock (default: clock)
         max_escalations: int = 5,
-        tools: Mapping[str, Callable[[dict], Any]] | None = None,
+        tools: Mapping[str, Callable[[dict], Any]] | None = None, artifacts: bool = False,
         transport: ToolTransport | None = None,  # the local route only; MCP is reachable only via servers=
         servers: Sequence[ServerSpec] = (),
         registry: ToolRegistry | None = None,
@@ -107,6 +109,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         # Kept by reference: every gate and the calls this pipeline resolves must share one registry.
         self.registry = registry if registry is not None else ToolRegistry({}, {})
         validate_policy_refs(self.registry)  # a deny naming an unknown list refuses to build (PolicyError)
+        check_pipeline(self.registry, servers, run_mode)  # read-only host mode, Lock 4 (M4a C1-C3)
         self.adapter = adapter
         self._new_approval_id = id_source  # replay serves the recorded approval ids
         self.origin_run_id = origin_run_id
@@ -118,12 +121,13 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self._ticket_mint = TicketMint(self._key)
         self.servers = tuple(servers)
         names = [s.name for s in self.servers]
-        if len(set(names)) != len(names) or "toy" in names:
-            raise ValueError(f"server names must be unique and not 'toy': {names}")
+        if len(set(names)) != len(names) or {"toy", "gavel"} & set(names):  # the local servers' names
+            raise ValueError(f"server names must be unique and not 'toy' or 'gavel': {names}")
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
         # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
         self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
-        local = transport if transport is not None else LocalToolTransport(tools or {})
+        tools = self._with_artifacts(tools, artifacts, transport)  # C10: read_artifact and grep_artifact, over this log
+        local = transport if transport is not None else LocalToolTransport(tools)
         if run_mode == "replay":
             local = self._mcp
         self._dispatcher = Dispatcher(
@@ -139,6 +143,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             write=self._append_as,  # through the per-call buffers; a harness read's result keeps actor server:<name>
             notify=self.emit,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,  # intent keys (D9)
+            read_only_servers=frozenset(s.name for s in self.servers if s.read_only),  # Lock 3 (M4a C2)
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
@@ -176,17 +181,18 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": "not_defined"}
                 continue
             try:
-                manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
-                tr = await self._dispatcher.harness_read(key, manifest, pin, reason=at)
+                tr = await self._probe_read(key, None, reason=at)
                 out["/".join(key)] = {"text": tr.text, "is_error": tr.is_error}
             except DispatchRefused as exc:  # the reason reaches the gate: wam_config_unreadable:<reason>
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": exc.reason}
         return out
 
-    async def _probe_read(self, key: tuple[str, str], args: dict) -> TransportResult:
-        """The executor's probe read: a harness read at reason "probe" (owner decision 2, D7). Refusals raise."""
+    async def _probe_read(self, key: tuple[str, str], args: dict | None, reason: str = "probe") -> TransportResult:
+        """Every harness read: the executor's probe reads (reason "probe"; owner decision 2, D7) and the startup and
+        shutdown ones. The floor's host check (M4a C2 Locks 2, 5), then the Dispatcher; a refusal is logged, then raises."""
         manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
-        return await self._dispatcher.harness_read(key, manifest, pin, args, reason="probe")
+        return await self._logged_harness_read(key, args, reason, lambda: self._dispatcher.harness_read(
+            key, manifest, pin, args, reason=reason))
 
     async def _harness_action(
         self, call: ToolCall, *, step_id: str | None, rollback_of: ToolCall
@@ -241,6 +247,10 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         """What the model is offered now: visible tools with an ok pin, re-read on every render."""
         return tuple(self.registry.specs())
 
+    @property
+    def views(self) -> dict[str, ResultView]:
+        """How each tool's results are shown to the model (C9): from the run's manifests, so fixed for the run."""
+        return views_for(self.registry)
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 

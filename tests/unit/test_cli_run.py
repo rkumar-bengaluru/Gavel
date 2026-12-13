@@ -258,8 +258,8 @@ def test_cli_run_refuses_when_config_unreadable(tmp_path, monkeypatch, capsys):
 
     real = cli_run.local_registry
 
-    def changed_pin(servers=()):
-        reg = real(servers)
+    def changed_pin(servers=(), artifacts=False):
+        reg = real(servers, artifacts=artifacts)
         reg.pins = {**reg.pins, (SERVER, "config_get"): "0" * 64}
         return reg
 
@@ -318,8 +318,12 @@ def test_escape_text_is_public():
     [
         ("wam_confirmation_off", True),
         ("wam_config_unreadable", True),
+        ("wam_audit_path_relative", True),
+        ("wam_config_unreadable:no_harness_read", True),
         ("wam_config_unreadable:not_a_harness_read", True),
         ("wam_config_unreadable_other", False),
+        ("read_only_host:services_stop", True),
+        ("read_only_host", False),
         ("budget:tokens", False),
     ],
 )
@@ -454,3 +458,217 @@ def test_run_without_ledger_entries_prints_no_report(tmp_path, monkeypatch, caps
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == "done"
+
+
+# --- gavel run --impl wam: read-only host mode (M4a Task 6b) -------------------------------------------------
+
+WAM_ROOT = ["--impl", "wam", "--wam-root"]
+
+
+@pytest.fixture
+def not_elevated(monkeypatch):
+    from gavel.windows import host
+
+    monkeypatch.setattr(host, "is_elevated", lambda: False)
+
+
+def _wam_stubs(extra=(), audit_path="C:/wam-state/wam-audit.jsonl"):
+    """In-process stand-ins for real WAM and gavel-probes (impls wam and probes: read-only), listing the committed
+    pin files' definitions. Returns the specs and the (server, tool) of every call they receive."""
+    from mcp.server import Server
+    from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+
+    from gavel.tools.pins import load_pinned_definitions
+    from gavel.tools.servers import ServerSpec
+
+    calls = []
+
+    def stub(server, impl):
+        defs = [*load_pinned_definitions(server, impl).values(), *(extra if server == SERVER else ())]
+        tools = [Tool(name=d.name, description=d.description, input_schema=d.input_schema, annotations=d.annotations)
+                 for d in defs]
+
+        async def on_list_tools(ctx, params):
+            return ListToolsResult(tools=tools)
+
+        async def on_call_tool(ctx, params):
+            calls.append((server, params.name))
+            config = {"safety": {"requireConfirmation": True}, "audit": {"path": audit_path}}
+            text = json.dumps(config) if params.name == "config_get" else "ok"
+            return CallToolResult(content=[TextContent(type="text", text=text)])
+
+        return ServerSpec(name=server, impl=impl, executable="", argv=(), package="p", commit=None, launch=(),
+                          call_timeout_s=5, inproc=Server(server, on_list_tools=on_list_tools, on_call_tool=on_call_tool))
+
+    return [stub(SERVER, "wam"), stub("gavel-probes", "probes")], calls
+
+
+def test_impl_wam_requires_wam_root(tmp_path, capsys):
+    for argv, message in [
+        (["--impl", "wam"], "--impl wam requires --wam-root"),
+        (["--wam-root", str(tmp_path)], "--wam-root requires --impl wam"),
+        (["--impl", "winsim", "--wam-root", str(tmp_path)], "--wam-root requires --impl wam"),
+        ([*WAM_ROOT, str(tmp_path), "--fault", "crash_after_start"], "--fault/--fault-slot require --impl winsim"),
+        ([*WAM_ROOT, str(tmp_path), "--scenario", "x.yaml"], "--scenario/--seed require --impl winsim"),
+        ([*WAM_ROOT, str(tmp_path), "--seed", "3"], "--scenario/--seed require --impl winsim"),
+        ([*WAM_ROOT, str(tmp_path), "--toy"], "--toy cannot be used with --impl wam"),
+    ]:
+        with pytest.raises(SystemExit) as e:
+            main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), *argv, "t"])
+        assert e.value.code == 2 and message in capsys.readouterr().err, argv
+    assert not (tmp_path / "runs").exists()
+
+
+def test_elevated_refused(tmp_path, monkeypatch, capsys):
+    from gavel.cli.tools import ELEVATED
+    from gavel.windows import host
+
+    monkeypatch.setattr(host, "is_elevated", lambda: True)
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: pytest.fail("checked after elevation"))
+    monkeypatch.setattr("gavel.cli.run.load_profile", lambda name: pytest.fail("profile loaded before elevation"))
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert capsys.readouterr().out == ELEVATED + "\n"
+    assert ELEVATED == "refused: read-only host mode will not run elevated; start Gavel from a non-elevated shell"
+    assert not runs.exists()  # no run dir, no log
+
+
+def test_impl_wam_checkout_refused_escaped(tmp_path, monkeypatch, capsys, not_elevated):
+    from gavel.tools.wam import WamCheckoutError
+
+    def refuse(root):
+        raise WamCheckoutError("dirty tree: \x1b[31msrc/x.ts")
+
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", refuse)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    out = capsys.readouterr().out
+    assert out == "refused: windows-admin-mcp checkout is not the pinned build: dirty tree: \\x1b[31msrc/x.ts\n"
+    assert not runs.exists()
+
+
+def test_impl_wam_spec_refused_escaped(tmp_path, monkeypatch, capsys, not_elevated):
+    from gavel.tools import wam
+
+    def no_node():
+        raise ValueError("node.exe not found on PATH \x1b[2K")
+
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr(wam, "resolve_node", no_node)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert capsys.readouterr().out == "refused: node.exe not found on PATH \\x1b[2K\n"
+    assert not (runs / ".wam" / "wam-config.json").exists() and not [p for p in runs.glob("*") if p.name != ".wam"]
+
+
+def test_impl_wam_servers_are_wam_and_probes(tmp_path, monkeypatch):
+    from gavel.cli.run import _servers
+    from gavel.tools import wam
+
+    monkeypatch.setattr(wam, "resolve_node", lambda: ("C:\\fake\\node.exe", 24))
+    specs = _servers("wam", None, None, wam_root=tmp_path.resolve(), runs_dir=str(tmp_path / "runs"))
+    assert [(s.name, s.impl, s.read_only) for s in specs] == [(SERVER, "wam", True), ("gavel-probes", "probes", True)]
+    config = (tmp_path / "runs" / ".wam" / "wam-config.json").resolve()
+    assert dict(specs[0].env)["WINDOWS_ADMIN_MCP_CONFIG"] == str(config) and config.is_file()
+
+
+def test_impl_wam_relabelled_manifest_refused_before_log(tmp_path, monkeypatch, capsys, not_elevated):
+    from gavel.tools import local_registry
+
+    stubs, _ = _wam_stubs()
+
+    def relabelled(servers, artifacts=False):
+        reg = local_registry(servers, artifacts=artifacts)
+        reg.manifests[(SERVER, "services_stop")] = reg.manifests[(SERVER, "services_stop")].model_copy(
+            update={"risk": "read"})
+        return reg
+
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    monkeypatch.setattr("gavel.cli.run.local_registry", relabelled)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert capsys.readouterr().out == "refused: read-only host mode: services_stop\n"
+    assert not runs.exists()
+
+
+def test_audit_path_halt_prints_refused_to_start(tmp_path, monkeypatch, capsys, not_elevated):
+    """C13: a real WAM (impl wam) whose config_get reports a relative audit.path is refused at startup, no task run."""
+    stubs, _ = _wam_stubs(audit_path="./windows-admin-mcp-audit.jsonl")
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(profile, [make_response("never")]))
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
+    assert "refused to start: wam_audit_path_relative" in capsys.readouterr().out.splitlines()
+    (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    assert events[-1].payload == {"status": "halted", "steps": 0, "reason": "wam_audit_path_relative"}
+
+
+def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, capsys, not_elevated):
+    """The whole `--impl wam` path, with the two servers stubbed in-process: the model's services_stop is refused
+    by the floor and never sent, its read goes through, and the run replays equal (replay is read-only too)."""
+    stubs, calls = _wam_stubs()
+    script = [
+        make_response(tool_calls=[_call("c1", "services_stop", {"name": "Spooler"}),
+                                  _call("c2", "services_get", {"name": "Spooler"})]),
+        make_response("done"),
+    ]
+    adapter = FakeAdapter(load_profile("qwen3-8b"), script)
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
+    from gavel.tools.host_mode import ARTIFACT_TOOLS, WAM_READ_TOOLS
+
+    hidden_reads = {"config_get", "pending_actions", "audit_query", "network_ping", "network_check_port",
+                    "network_dns"}  # harness reads and the network egress tools (Task 8)
+    # the 21 visible reads, and the two artifact tools (local, read-only; C10)
+    assert {t.name for t in adapter.requests[0].tools} == (WAM_READ_TOOLS - hidden_reads) | ARTIFACT_TOOLS
+    assert (SERVER, "services_stop") not in calls and (SERVER, "services_get") in calls
+    (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    floor = [e.payload for e in events if e.kind == "decision.made" and e.payload["interceptor"] == "pipeline_floor@1"]
+    assert [(d["call_id"], d["reason"]) for d in floor] == [("c1", "read_only_host")]
+    assert all(e.payload["host_mode"] == "read_only" for e in events if e.kind == "tools.listed")
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    assert "fidelity: equal" in capsys.readouterr().out
+
+
+def test_refused_harness_read_is_logged_and_replays_equal(tmp_path, monkeypatch, capsys, not_elevated):
+    """A WAM that also lists sim_state_dump (WinSim's shutdown read, not a WAM read tool): the floor refuses the
+    shutdown harness read, logs it as decision.made, never sends it, and the run replays equal."""
+    from gavel.tools.registry import ToolDefinition
+
+    stubs, calls = _wam_stubs([ToolDefinition(SERVER, "sim_state_dump", "dump", {"type": "object"})])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(profile, [make_response("done")]))
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
+    assert (SERVER, "sim_state_dump") not in calls
+    (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    denies = [e.payload for e in events if e.kind == "decision.made" and e.payload["tool"] == "sim_state_dump"]
+    assert [(d["interceptor"], d["hook"], d["reason"]) for d in denies] == [
+        ("pipeline_floor@1", "agent_shutdown", "read_only_host")]
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    assert "fidelity: equal" in capsys.readouterr().out
+
+
+def test_impl_wam_startup_refusal_is_reported(tmp_path, monkeypatch, capsys, not_elevated):
+    from gavel.tools.registry import ToolRegistry
+
+    stubs, calls = _wam_stubs()
+    monkeypatch.setattr(ToolRegistry, "_host_filter", lambda self, visible: visible)  # Lock 1 broken: Lock 4 holds
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(profile, []))
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
+    assert capsys.readouterr().out.startswith("refused to start: read_only_host:services_start,services_stop\n")
+    assert calls == []

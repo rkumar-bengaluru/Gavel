@@ -191,9 +191,10 @@ def test_cli_duplicate_visible_names_refuse_to_start(tmp_path, monkeypatch, caps
 
     from gavel.cli.main import main
 
-    def dup(servers=()):
+    def dup(servers=(), artifacts=False):
         m = man("word_count", "other")
         reg = build([man("word_count", "toy"), m], [defn("word_count", "toy"), defn("word_count", "other")])
+        reg.set_definitions("gavel", [], impl="local")  # gavel run's artifact flag must match the registry (C10)
         return reg
 
     monkeypatch.setattr("gavel.cli.run.local_registry", dup)
@@ -268,8 +269,8 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     (run_dir,) = list(tmp_path.iterdir())
     events, _ = read_events(run_dir / "events.jsonl")
     kinds = [e.kind for e in events]
-    assert kinds[:4] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed"]
-    assert kinds[4:6] == ["decision.made", "input.received"]  # wam_config abstains (no WAM configured)
+    assert kinds[:5] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed", "tools.listed"]
+    assert kinds[5:7] == ["decision.made", "input.received"]  # wam_config abstains (no WAM configured)
     loaded = events[2].payload
     fp = events[0].payload["fingerprint"]
     wam = [
@@ -277,11 +278,28 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "services_get", "services_list", "services_start", "services_stop",
         "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_state",
         "sim_probe_svc_triggers", "sim_state_dump",
+        # M4a Task 8: the other visible WAM reads and the hidden tools of 5.7.
+        "diagnose_service", "system_health", "events_query", "events_logs_list", "events_sources_list",
+        "events_explain", "events_summary", "network_connections", "events_watch", "services_watch", "system_changes",
+        "error_trends", "service_restarts", "processes_list", "processes_get", "processes_ports", "scheduler_list",
+        "scheduler_get", "scheduler_history", "scheduler_create", "services_bulk", "scheduler_bulk", "network_ping",
+        "network_check_port", "network_dns",
+        "scheduler_delete", "processes_kill",  # M4a Task 9: the 5.5/5.6 worked examples (hidden, C11)
     ]
-    assert loaded["tools"] == [["toy", "word_count"], *(["windows-admin-mcp", t] for t in wam)]
+    wam = sorted(wam)
+    probes = sorted([f"probe_{n}" for n in (
+        "host_info", "proc_alive", "proc_snapshot", "svc_config", "svc_dependents", "svc_events_since", "svc_recovery",
+        "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info", "task_running_instances")])
+    assert loaded["tools"] == [["gavel", "grep_artifact"], ["gavel", "read_artifact"],  # M4a Task 11 (C10)
+                               *(["gavel-probes", t] for t in probes), ["toy", "word_count"],
+                               *(["windows-admin-mcp", t] for t in wam)]  # every shipped manifest, sorted
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
     assert fp["config"]["port"]["pins_hash"]
-    listed = events[3]
+    gavel = events[3]  # gavel run turns the artifact tools on (C10); servers are listed in name order
+    assert gavel.payload["server"] == "gavel" and gavel.payload["impl"] == "local"
+    assert [(r["name"], r["pin_status"]) for r in gavel.payload["tools"]] == [("grep_artifact", "ok"),
+                                                                             ("read_artifact", "ok")]
+    listed = events[4]
     assert listed.payload["server"] == "toy" and listed.payload["impl"] == "local"
     assert listed.payload["clashes"] == []
     [row] = listed.payload["tools"]
@@ -317,3 +335,62 @@ def test_set_definitions_requires_impl_keyword():
         reg.set_definitions("s", [defn("t")], "local")  # type: ignore[misc]
     reg.set_definitions("s", [defn("t")], impl="winsim")
     assert reg.impls["s"] == "winsim"
+
+
+# --- M4a Task 9 (C11): a manifest field M4a does not enforce keeps the tool hidden ---------------------------------
+
+
+def _registry_with_definitions(*tools):
+    from gavel.tools import MANIFEST_ROOT
+    from gavel.tools.manifest import load_manifests
+
+    defs = [defn(t, "windows-admin-mcp") for t in (*tools, "services_get")]
+    reg = ToolRegistry(load_manifests(MANIFEST_ROOT), pins_from_definitions(defs))
+    reg.set_definitions("windows-admin-mcp", defs, impl="winsim")  # WinSim: not read-only host mode
+    return reg
+
+
+def test_unenforced_fields_hide_the_tool():
+    reg = _registry_with_definitions("scheduler_delete", "processes_kill")
+    assert reg.manifest(("windows-admin-mcp", "processes_kill")).unenforced() == ["args_policy.pid.min",
+        "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of", "compensate",
+        "dispatch_precheck", "transform"]
+    assert "inverse.harness_action" in reg.manifest(("windows-admin-mcp", "scheduler_delete")).unenforced()
+    assert "processes_kill" not in reg.visible() and "scheduler_delete" not in reg.visible()
+    assert reg.visible() == {"services_get": ("windows-admin-mcp", "services_get")}
+    # Hidden as a model_visible: false tool is: never resolved, so the gates refuse a call to it.
+    assert reg.resolve("processes_kill") is None and reg.resolve("scheduler_delete") is None
+    assert [s.name for s in reg.specs()] == ["services_get"]
+
+
+def test_tools_listed_names_the_unenforced_fields():
+    reg = _registry_with_definitions("scheduler_delete", "processes_kill")
+    payload, _ = reg.listed_server("windows-admin-mcp")
+    rows = {r["name"]: r for r in payload["tools"]}
+    assert rows["scheduler_delete"]["unenforced"] == [
+        "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
+    assert rows["processes_kill"]["unenforced"][0] == "args_policy.pid.min"
+    assert "unenforced" not in rows["services_get"]  # only a tool that has some
+
+
+async def test_manifest_gate_denies_an_unenforced_tool():
+    from gavel.intercept.contract import Deny
+
+    reg = _registry_with_definitions("processes_kill")
+    ctx = type("Ctx", (), {"tool": type("T", (), {"name": "processes_kill"})()})()
+    verdict = await ManifestGate(reg).evaluate(ctx)
+    assert isinstance(verdict, Deny) and verdict.reason == "tool_not_available"
+
+
+def test_inverse_tool_with_unenforced_fields_refused_at_load():
+    """C11: no manifest's inverse may name a tool that is hidden as unenforced, so a rollback never reaches one."""
+    from gavel.tools import MANIFEST_ROOT
+    from gavel.tools.manifest import load_manifests
+
+    ms = load_manifests(MANIFEST_ROOT)
+    stop = ms[("windows-admin-mcp", "services_stop")]
+    forged = ToolManifest.model_validate({**stop.model_dump(), "compensate": {"offer_to_human": "x"}})
+    with pytest.raises(ValueError, match="services_start: inverse tool 'services_stop' declares unenforced fields "
+                                         r"\(compensate\)"):
+        ToolRegistry({**ms, ("windows-admin-mcp", "services_stop"): forged}, {})
+    ToolRegistry(ms, {})  # as shipped: no inverse names an unenforced tool

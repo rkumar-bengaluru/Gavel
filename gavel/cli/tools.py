@@ -9,14 +9,34 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import tempfile
 from pathlib import Path
 
 from gavel.cli.escape import escape_text
 from gavel.core.canon import canonical
 from gavel.intercept.pipeline import Pipeline
-from gavel.tools.pins import PinError, load_pinned_definitions, load_pins, pin_path, write_pins
+from gavel.tools.pins import (
+    PinError,
+    duplicate_name,
+    load_pinned_definitions,
+    load_pins,
+    pin_path,
+    write_pins,
+)
 from gavel.tools.registry import ToolDefinition, pins_from_definitions
-from gavel.tools.servers import IMPLS, WINSIM_SCENARIO
+from gavel.tools.servers import (
+    IMPLS,
+    READ_ONLY_IMPLS,
+    WINSIM_SCENARIO,
+    ServerSpec,
+    probes_spec,
+    wam_spec,
+    winsim_spec,
+)
+from gavel.tools.wam import WamCheckoutError, check_wam_checkout
+from gavel.windows.host import is_elevated
+
+ELEVATED = "refused: read-only host mode will not run elevated; start Gavel from a non-elevated shell"
 
 
 def _definition_lines(d: ToolDefinition | None) -> list[str]:
@@ -36,12 +56,44 @@ def _diff(server: str, name: str, pinned: ToolDefinition | None, live: ToolDefin
     return [escape_text(line) for line in out] or [escape_text(f"--- {old}"), escape_text(f"+++ {new}")]
 
 
-def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool) -> int:
-    """0 when the pins are unchanged or written, 1 when the reviewer declines."""
-    server, factory = IMPLS[impl]
-    spec = factory(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
-    defs = {d.name: d for d in asyncio.run(Pipeline.list_definitions(spec))}
-    live = pins_from_definitions(defs.values())
+def _spec(impl: str, scenario: str | None, seed: int, wam_root: Path | None, state_dir: Path) -> ServerSpec:
+    if impl == "probes":
+        return probes_spec()
+    if impl == "wam":
+        return wam_spec(wam_root, state_dir)  # type: ignore[arg-type]  # cmd_pin has refused a missing root
+    return winsim_spec(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
+
+
+def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str | None = None) -> int:
+    """0 when the pins are unchanged or written, 1 when the reviewer declines, 2 when refused: an elevated token
+    for a read-only impl (M4a C3, before anything is launched), a WAM checkout that is not the pinned build (C8),
+    a spec that cannot be built (ValueError) or a listing that repeats a tool name. `gavel tools pin` only lists: it never sends tools/call."""
+    server, _ = IMPLS[impl]
+    if impl in READ_ONLY_IMPLS and is_elevated():
+        print(ELEVATED)
+        return 2
+    root = Path(wam_root).resolve() if wam_root is not None else None
+    if impl == "wam":
+        if root is None:
+            raise ValueError("--impl wam requires --wam-root")
+        try:
+            check_wam_checkout(root)
+        except WamCheckoutError as exc:  # git- and file-supplied text: escaped
+            print(escape_text(f"refused: {server} checkout is not the pinned build: {exc}"))
+            return 2
+    # WAM's config and any audit file go to a temporary state dir, removed after the one listing.
+    with tempfile.TemporaryDirectory(prefix="gavel-pin-", ignore_cleanup_errors=True) as state_dir:
+        try:
+            spec = _spec(impl, scenario, seed, root, Path(state_dir))
+        except ValueError as exc:  # no node.exe, a relative root, no SystemRoot, no pwsh: refused, nothing launched
+            print(escape_text(f"refused: {exc}"))
+            return 2
+        listed = list(asyncio.run(Pipeline.list_definitions(spec)))
+    if (dup := duplicate_name(listed)) is not None:
+        print(escape_text(f"refused: duplicate tool name from {server}: {dup}"))
+        return 2
+    defs = {d.name: d for d in listed}
+    live = pins_from_definitions(listed)
     try:
         pinned, pinned_defs = load_pins(server, impl), load_pinned_definitions(server, impl)
     except PinError as exc:  # an M3a hash-only or damaged file: review against nothing so it can be re-pinned
@@ -62,5 +114,5 @@ def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool) -> int:
         if reply.strip().lower() != "y":
             print("pins not written")
             return 1
-    print(f"pins written: {write_pins(server, impl, defs.values())}")
+    print(f"pins written: {escape_text(str(write_pins(server, impl, listed)))}")
     return 0

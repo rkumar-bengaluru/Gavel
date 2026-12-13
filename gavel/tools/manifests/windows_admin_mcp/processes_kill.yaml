@@ -1,0 +1,46 @@
+tool: processes_kill
+server: windows-admin-mcp
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
+category: processes
+model_visible: true  # hidden until M4b all the same: it declares fields M4a does not enforce (5.7, C11)
+risk: destructive
+reversibility: irreversible           # relaunch from the snapshot is offered to the human only (compensate)
+idempotent: true                      # effect-level: a dead process stays dead
+retry_safe: never
+args_policy:
+  pid:   {type: integer, min: 5}
+  name:  {pattern: '^[A-Za-z0-9_.\-]{1,128}$', no_wildcards: true}
+  force: {type: boolean, default: false}
+  one_of: [pid, name]
+  deny_resolved_names: "@lists/critical_processes"   # applied after resolution, so PID targets are covered
+  max_targets: 5                      # Gavel enforces WAM's unenforced limit
+transform:
+  name_to_pids: true                  # ArgValidate resolves name -> PID list via proc_snapshot; the call
+                                      # becomes one WAM call per PID. This is a SEMANTIC transform on a
+                                      # destructive tool, so it always escalates (4.4): the card lists the
+                                      # resolved PIDs and the approval binds the PID-set hash
+                                      # (pid + start_time per process). Killing a service host process can
+                                      # trigger that service's SCM recovery actions (5.4), so the preview
+                                      # names any services hosted in the process.
+preview:
+  probes: [proc_snapshot]
+  render: |                          # the design block verbatim: outside the D17 grammar, so it fails closed (M4b)
+    Terminate {count} process(es):
+    {for p in procs: "{p.pid} {p.name} {p.path} {p.cmdline} started {p.start_time} owner {p.owner}"}
+    This cannot be undone.
+snapshot:
+  probes: [proc_snapshot]
+  scope: ["process:{pid}@{start_time}"]
+dispatch_precheck:
+  probes: [proc_alive]                # re-check pid AND start_time at dispatch: PID-reuse guard (TOCTOU)
+expected_effect:
+  - {resource: "process:{pid}@{start_time}", field: alive, equals: false}
+verifier: {probes: [proc_alive]}
+settle: {consistency: eventual, poll: {initial_ms: 250, max_ms: 500}, deadline_s: 5, pending: [], terminal: []}
+inverse: null
+compensate: {offer_to_human: "relaunch {path} {cmdline}"}
+recovery_tools: [processes_get, processes_list, escalate]
+on_outcome:
+  verified: allow
+  mismatch: escalate
+  unknown:  ledger_escalate

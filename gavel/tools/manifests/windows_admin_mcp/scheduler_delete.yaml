@@ -1,0 +1,42 @@
+tool: scheduler_delete
+server: windows-admin-mcp
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
+category: scheduler
+model_visible: true  # hidden until M4b all the same: it declares fields M4a does not enforce (5.7, C11)
+risk: destructive
+reversibility: snapshot_restore       # Export-ScheduledTask XML -> Register-ScheduledTask -Xml
+idempotent: true                      # effect-level; the second call errors "not found"
+retry_safe: verify_first
+args_policy:
+  taskName: {required: true, pattern: '^[^\\/:*?"<>|]{1,238}$', no_wildcards: true}
+  taskPath: {required: true, pattern: '^\\(.+\\)?$',              # Gavel makes the path mandatory
+             escalate_if_matches: '^\\Microsoft\\Windows\\'}      # OS tasks always need a human
+native_gate: confirm_id
+preview:
+  probes: [task_info, task_export_xml, task_running_instances]
+  render: |                          # the design block verbatim: outside the D17 grammar, so it fails closed (M4b)
+    Delete scheduled task {taskPath}{taskName}. State: {state}. Next run: {next_run}.
+    Action: {xml.Actions}. Runs as: {xml.Principal}.
+    Restore is available from the exported XML (stored credentials will NOT be restored).
+snapshot:
+  probes: [task_export_xml, task_info, task_running_instances]
+  scope: ["task:{taskPath}{taskName}"]
+dispatch_precheck:
+  probes: [task_running_instances]
+  require: {running_instances: 0}     # v1: delete-while-running is out of scope -> Deny with a
+                                      # model_message ("task is running; deleting it does not stop
+                                      # the running instance") and nothing is dispatched
+expected_effect:
+  - {resource: "task:{taskPath}{taskName}", field: exists, equals: false}
+  - {resource: "task:{taskPath}{taskName}", field: running_instances, equals: 0}
+verifier: {probes: [task_exists, task_running_instances]}
+settle: {consistency: strong, poll: {initial_ms: 200}, deadline_s: 5, pending: [], terminal: []}
+inverse:
+  - {harness_action: task_restore_xml,
+     args: {xml: "@snapshot.task_export_xml", path: "{taskPath}", name: "{taskName}"},
+     caveat: "stored credentials are lost; restore registers under the current principal"}
+recovery_tools: [scheduler_get, scheduler_list, gavel.rollback, escalate]
+on_outcome:
+  verified: allow
+  mismatch: escalate                  # the task still exists: nothing to roll back, show the human
+  unknown:  ledger_escalate

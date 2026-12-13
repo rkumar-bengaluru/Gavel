@@ -127,10 +127,12 @@ def test_no_foreign_access_to_dispatch_path_privates():
 
 
 WINSIM = "gavel/bench/winsim/"
+WINDOWS = "gavel/windows/"  # gavel/windows/server.py (the gavel-probes MCP server) has the same allowance
 
 
 def _winsim_may_import(name: str) -> bool:
-    """WinSim is an MCP server: it may use the SDK's server side and wire types, never the client side."""
+    """WinSim and gavel-probes are MCP servers: they may use the SDK's server side and wire types, never the
+    client side."""
     return any(name == m or name.startswith(m + ".") for m in ("mcp.server", "mcp.types", "mcp_types"))
 
 
@@ -153,7 +155,7 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
                 names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
             for name in names:
                 sdk = name in ("mcp", "mcp_types") or name.startswith(("mcp.", "mcp_types."))
-                if rel.startswith(WINSIM) and _winsim_may_import(name):
+                if rel.startswith((WINSIM, WINDOWS)) and _winsim_may_import(name):
                     continue
                 # the whole gavel.mcp package: a re-export from gavel/mcp/__init__.py must not open a side door
                 dispatch = name == "gavel.mcp" or name.startswith("gavel.mcp.")
@@ -228,17 +230,107 @@ def test_import_contract_covers_every_subpackage():
     subpackages = {f"gavel.{p.name}" for p in PKG.iterdir() if (p / "__init__.py").is_file()}
     subpackages |= {f"gavel.{p.stem}" for p in PKG.glob("*.py") if p.stem != "__init__"}
     expected = subpackages - {"gavel.mcp"}
-    # gavel.bench is the simulated target: it has its own contract (standalone) and may import the MCP SDK.
+    # gavel.bench (the simulated target) and gavel.windows (the gavel-probes server) share their own contract
+    # (standalone) and may import the MCP SDK's server side.
+    standalone = {"gavel.bench", "gavel.windows"}
     by_name = {c["name"]: c for c in config["contracts"]}
     dispatcher = next(c for n, c in by_name.items() if n.startswith("Only the pipeline imports"))
     sdk = next(c for n, c in by_name.items() if n.startswith("Nothing imports the MCP SDK"))
-    bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench is standalone"))
+    bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench and gavel.windows are standalone"))
+    assert standalone <= expected
     assert set(dispatcher["source_modules"]) == expected
-    assert set(sdk["source_modules"]) == expected - {"gavel.bench"}
-    assert set(bench["source_modules"]) == {"gavel.bench"}
+    assert set(sdk["source_modules"]) == expected - standalone
+    assert set(bench["source_modules"]) == standalone
     assert set(bench["forbidden_modules"]) == {"gavel.core", "gavel.intercept", "gavel.mcp"}
     assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"}
     assert set(sdk["forbidden_modules"]) == {"mcp", "mcp_types"}  # mcp.types mirrors the standalone mcp_types
+
+
+RUNNER_MODULES = ("gavel.windows.ps", "gavel.windows.probes", "gavel.windows.server")
+SERVERS = "gavel/tools/servers.py"  # may import the name scripts_sha256 from gavel.windows.ps, and nothing else
+PS_LITERALS = ("powershell", "pwsh", ".ps1")
+ASYNC_SPAWN = {"create_subprocess_exec", "create_subprocess_shell"}
+
+
+def _is_runner(name: str) -> bool:
+    return any(name == m or name.startswith(m + ".") for m in RUNNER_MODULES)
+
+
+def _import_from_module(rel: str, node: ast.ImportFrom) -> str:
+    if node.level == 0:
+        return node.module or ""
+    package = rel[: -len(".py")].split("/")[:-1]  # a module's package; for __init__.py, the package itself
+    base = ".".join(package[: len(package) - (node.level - 1)])
+    return f"{base}.{node.module}" if node.module else base
+
+
+def _runner_violations(rel: str, tree: ast.Module) -> list[str]:
+    """M4a Task 1: Gavel's PowerShell runs only inside gavel/windows/ (the gavel-probes server process)."""
+    # A tripwire, not a complete check: it catches the plain imports and literal spawns, not every indirection.
+    if rel.startswith(WINDOWS):
+        return []
+    bad, sub_modules, sub_funcs = [], set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if _is_runner(a.name):
+                    bad.append(f"{rel}:{node.lineno}: imports {a.name}")
+                if a.name in ("subprocess", "asyncio"):
+                    sub_modules.add(a.asname or a.name)
+        elif isinstance(node, ast.ImportFrom):
+            mod = _import_from_module(rel, node)
+            if mod == "subprocess" or mod == "asyncio":
+                sub_funcs |= {a.asname or a.name for a in node.names if mod == "subprocess" or a.name in ASYNC_SPAWN}
+            for a in node.names:
+                allowed = rel == SERVERS and mod == "gavel.windows.ps" and a.name == "scripts_sha256"
+                if (_is_runner(mod) or _is_runner(f"{mod}.{a.name}")) and not allowed:
+                    bad.append(f"{rel}:{node.lineno}: imports {mod}.{a.name}")
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        spawns = (isinstance(f, ast.Name) and f.id in sub_funcs) or (
+            isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in sub_modules
+            and (f.value.id != "asyncio" or f.attr in ASYNC_SPAWN)
+        )
+        if not spawns:
+            continue
+        for arg in [*node.args, *(k.value for k in node.keywords)]:
+            for c in ast.walk(arg):
+                literal = isinstance(c, ast.Constant) and isinstance(c.value, str)
+                if literal and any(lit in c.value.lower() for lit in PS_LITERALS):
+                    bad.append(f"{rel}:{node.lineno}: subprocess with {c.value!r}")
+    return bad
+
+
+def test_powershell_runner_imported_only_by_gavel_windows():
+    bad = [b for rel, tree in _sources() for b in _runner_violations(rel, tree)]
+    assert bad == []
+
+
+@pytest.mark.parametrize(
+    ("rel", "src", "flagged"),
+    [
+        ("gavel/cli/x.py", "from gavel.windows.ps import run", True),
+        ("gavel/cli/x.py", "from gavel.windows import probes", True),
+        ("gavel/cli/x.py", "import gavel.windows.server", True),
+        ("gavel/windows/ps2.py", "from gavel.windows.ps import run", False),
+        ("gavel/tools/servers.py", "from gavel.windows.ps import scripts_sha256", False),
+        ("gavel/tools/servers.py", "from gavel.windows.ps import run", True),
+        ("gavel/tools/servers.py", "from gavel.windows import ps", True),
+        ("gavel/tools/other.py", "from gavel.windows.ps import scripts_sha256", True),
+        ("gavel/windows_x.py", "from .windows.ps import run", True),
+        ("gavel/cli/x.py", "from gavel.windows.host import is_elevated", False),
+        ("gavel/cli/x.py", "import subprocess\nsubprocess.run(['powershell.exe', '-c', 'x'])", True),
+        ("gavel/cli/x.py", "import subprocess as sp\nsp.Popen([exe, 'C:/a/b.PS1'])", True),
+        ("gavel/cli/x.py", "from subprocess import run\nrun(['PWSH', '-c'], check=False)", True),
+        ("gavel/cli/x.py", "import asyncio\nasyncio.create_subprocess_exec('pwsh.exe')", True),
+        ("gavel/cli/x.py", "import subprocess\nsubprocess.run(['git', 'rev-parse', 'HEAD'])", False),
+        ("gavel/windows/ps2.py", "import subprocess\nsubprocess.run(['powershell.exe'])", False),
+    ],
+)
+def test_runner_guard_catches_what_it_should(rel, src, flagged):
+    assert bool(_runner_violations(rel, ast.parse(src))) is flagged
 
 
 def test_lint_imports_passes():

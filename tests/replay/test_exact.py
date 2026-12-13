@@ -4,7 +4,7 @@ import asyncio
 import dataclasses
 
 import pytest
-from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from conftest import FakeAdapter, ScriptedApprovalPort, edit_fingerprint, make_response
 
 from gavel.change.executor import InProcessChangeExecutor
 from gavel.core.budgets import Budgets, BudgetState
@@ -147,7 +147,7 @@ def test_cli_replay_refuses_broken_log(tmp_path, capsys):
 
     run_dir = record(tmp_path / "RUN1")
     _forge_append(run_dir)
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     out = capsys.readouterr().out
     assert out.startswith("refused: source log broken at seq ")
     assert "Traceback" not in out
@@ -175,7 +175,7 @@ def _fake_log(run_dir, events):
 
 
 def _fp(**config):
-    return {"fingerprint": {"v": 2, "config": {"render_policy": "v2", **config}, "environment": {}}}
+    return {"fingerprint": {"v": 2, "config": {"render_policy": "v3", **config}, "environment": {}}}
 
 
 @pytest.mark.parametrize(
@@ -213,7 +213,7 @@ def test_cli_replay_malformed_run_has_no_traceback(tmp_path, capsys):
     from gavel.cli.main import main
 
     run_dir = _fake_log(tmp_path / "RUNX", [("input.received", {"text": "x"})])
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out.startswith("refused: ")
 
 
@@ -222,7 +222,7 @@ def test_cli_replay_empty_log_refused(tmp_path, capsys):
 
     (tmp_path / "RUNX").mkdir()
     (tmp_path / "RUNX" / "events.jsonl").write_bytes(b"")
-    assert main(["replay", "--exact", str(tmp_path / "RUNX")]) == 1
+    assert main(["replay", "--exact", str(tmp_path / "RUNX")]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out.startswith("refused: ")
 
 
@@ -248,28 +248,7 @@ def test_cli_replay_dir_name_is_replay_run_id(tmp_path, capsys):
 # --- T3: replay compares config, notes environment ----------------------------------------------
 
 
-def _edit_run_started(run_dir, fn):
-    """Edit the recorded run.started payload and re-chain the whole log (pre-flight C2)."""
-    import json
-
-    from gavel.core.canon import canonical, sha256_hex
-    from gavel.core.events import GENESIS
-
-    path = run_dir / "events.jsonl"
-    prev = GENESIS
-    out = []
-    for i, line in enumerate(path.read_bytes().split(b"\n")):
-        if not line:
-            continue
-        d = json.loads(line)
-        if i == 0:
-            assert d["kind"] == "run.started"
-            fn(d["payload"]["fingerprint"])
-        d["prev_hash"] = prev
-        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
-        prev = d["hash"]
-        out.append(canonical(d))
-    path.write_bytes(b"\n".join(out) + b"\n")
+_edit_run_started = edit_fingerprint  # edit run.started's fingerprint, re-chain the log (pre-flight C2)
 
 
 def test_replay_ignores_environment_but_notes_it(tmp_path, capsys):
@@ -300,17 +279,35 @@ def test_replay_compares_config(tmp_path, capsys):
     assert "fidelity: DIFFERENT" in capsys.readouterr().out
 
 
+def test_pre_m4a_recording_refused(tmp_path):
+    """C9: a v2 recording is pre-M4a; exact and cut-point replay both refuse it with the re-record message."""
+    import shutil
+
+    from gavel.cli.replay import cmd_replay_cut_point
+    from gavel.policies import LISTS_PATH
+    from gavel.replay.exact import ReplayRefused
+
+    run = record(tmp_path / "RUN1")
+    _edit_run_started(run, lambda fp: fp["config"].update(render_policy="v2"))
+    with pytest.raises(ReplayRefused, match=r"render policy v2 \(before M4a\); re-record the run"):
+        replay_exact(run, tmp_path / "o")
+    shipped_policy_dir = tmp_path / "policies"
+    shipped_policy_dir.mkdir()
+    shutil.copyfile(LISTS_PATH, shipped_policy_dir / "lists.yaml")
+    assert cmd_replay_cut_point([str(run)], str(shipped_policy_dir)) == 2
+
+
 def test_exact_replay_refuses_render_v1_recording(tmp_path):
     from gavel.replay.exact import ReplayRefused
 
     run_dir = record(tmp_path / "RUN1")
     _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
-    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M3c\); re-record the run"):
+    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M4a\); re-record the run"):
         replay_exact(run_dir, tmp_path / "out")
 
 
-@pytest.mark.parametrize("value", ["v0", "v3", None])
-def test_exact_replay_refusal_names_any_render_policy_but_v2(tmp_path, value):
+@pytest.mark.parametrize("value", ["v0", "v2", "v4", None])
+def test_exact_replay_refusal_names_any_render_policy_but_v3(tmp_path, value):
     from gavel.replay.exact import ReplayRefused
 
     run_dir = record(tmp_path / "RUN1")
@@ -324,7 +321,7 @@ def test_replay_refuses_v1_fingerprint(tmp_path, capsys):
 
     run_dir = record(tmp_path / "RUN1")
     _edit_run_started(run_dir, lambda fp: fp.pop("v"))
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out.startswith("refused: recorded with fingerprint v1; re-record the run")
 
 
@@ -383,7 +380,7 @@ def test_replay_checks_fingerprint_version_before_budget_wall(tmp_path, capsys, 
 
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
     _edit_run_started(run_dir, edit)
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out == f"refused: recorded with fingerprint v{v}; re-record the run\n"
 
 
@@ -411,10 +408,10 @@ class _Wrap:
         return await self.fn(ctx, call_next)
 
 
-def _destructive_registry(servers=()):
+def _destructive_registry(servers=(), artifacts=False):
     from gavel.tools.manifest import ToolManifest
 
-    registry = local_registry(servers)
+    registry = local_registry(servers, artifacts=artifacts)
     registry.manifests[("toy", "word_count")] = ToolManifest(
         tool="word_count", server="toy", risk="destructive", model_visible=True, category="text"
     )
@@ -711,21 +708,26 @@ def test_replay_refuses_recording_without_executor(tmp_path):
         replay_exact(run_dir, tmp_path / "out")
 
 
-def test_replay_malformed_executor_stays_a_divergence(tmp_path):
+def test_replay_malformed_executor_refused(tmp_path):
+    """M4a Task 12 fix round 1: prepare refuses a malformed executor row before anything runs (it was a
+    ReplayDivergence raised while building the executor, so exact replay exited 1, not 2)."""
+    from gavel.replay.exact import ReplayRefused
+
     run_dir = record(tmp_path / "RUN1")
     _edit_run_started(run_dir, lambda fp: fp["config"]["port"].__setitem__("executor", {"id": 3}))
-    with pytest.raises(ReplayDivergence, match=r"config\.port\.executor"):
+    with pytest.raises(ReplayRefused, match=r"^malformed run: config\.port\.executor "):
         replay_exact(run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
 
 
 # --- M3c Task 8: post-execution decision hook, no-port replay, no harness-origin fallback --------------------
 
 
 def _risk_registry(risk):
-    def build(servers=()):
+    def build(servers=(), artifacts=False):
         from gavel.tools.manifest import ToolManifest
 
-        registry = local_registry(servers)
+        registry = local_registry(servers, artifacts=artifacts)
         registry.manifests[("toy", "word_count")] = ToolManifest(
             tool="word_count", server="toy", risk=risk, model_visible=True, category="text"
         )
@@ -843,5 +845,93 @@ def test_render_policy_refusal_beats_budget_wall(tmp_path, capsys):
 
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
     _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
-    assert main(["replay", "--exact", str(run_dir)]) == 1
-    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M3c); re-record the run\n"
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
+    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M4a); re-record the run\n"
+
+
+# --- M4a Task 11: spill to handle (C10) ---------------------------------------------------------------------
+
+
+def _big_scenario(path):
+    rows = [f"  - name: Svc{i:03d}\n    display_name: Service number {i}\n    status: Running\n"
+            f"    start_mode: Manual\n    start_latency: 1\n    stop_latency: 1\n" for i in range(300)]
+    path.write_text("services:\n" + "".join(rows), encoding="utf-8")
+    return path
+
+
+def _record_spill(root, artifacts=True):
+    from gavel.bench.winsim.clock import ManualClock
+    from gavel.bench.winsim.server import build_server
+    from gavel.bench.winsim.state import load_scenario
+    from gavel.tools.servers import winsim_spec
+
+    scenario_path = _big_scenario(root / "big.yaml")
+    clock = ManualClock()
+    spec = dataclasses.replace(winsim_spec(scenario_path, 7, time_scale=0.0),
+                               inproc=build_server(load_scenario(scenario_path, clock=clock, seed=7)))
+    profile = load_profile("qwen3-8b")
+    script = [
+        make_response(tool_calls=[ToolCallReq(id="call_0", name="services_list", args={})]),
+        make_response(tool_calls=[ToolCallReq(id="call_0", name="read_artifact", args={"handle": "art:step-1:call_0"}),
+                                  ToolCallReq(id="call_1", name="grep_artifact",
+                                              args={"handle": "art:step-1:call_0", "text": "svc299"})]),
+        make_response("300 services"),
+    ]
+    adapter = FakeAdapter(profile, script)
+    registry = local_registry([spec], artifacts=artifacts)
+    registry.set_definitions("toy", [], impl="local")
+    log = EventLog.create(root / "RUN1", "RUN1")
+    state = BudgetState()
+    ex = InProcessChangeExecutor(registry, clock=clock)
+    pipeline = Pipeline(
+        required_interceptors(registry, Budgets(tokens=profile.token_budget), state, ex), log,
+        Principal(user="user:t", host="h", elevation="standard", session_id="s"), ScriptedApprovalPort([]),
+        run_mode="bench", registry=registry, servers=[spec], adapter=adapter, executor=ex, artifacts=artifacts,
+    )
+    result = asyncio.run(run("list", profile=profile, port=pipeline, log=log, principal="user:t",
+                             extra_fingerprint={"profile_name": "qwen3-8b", "toy": False}, budget_state=state))
+    log.close()
+    assert result.status == "completed", log.events[-1].payload
+    return root / "RUN1", log, adapter
+
+
+def test_spilled_run_replays_equal(tmp_path):
+    run_dir, log, adapter = _record_spill(tmp_path)
+    started = next(e for e in log.events if e.kind == "run.started")
+    assert started.payload["fingerprint"]["config"]["port"]["artifacts"] is True
+    results = {(e.step_id, e.payload["call_id"]): e for e in log.events
+               if e.kind == "tool.result" and e.payload.get("purpose") == "model_call"}
+    raw = results[("step-1", "call_0")].payload["text"]
+    assert len(raw) > 8000  # the log keeps the raw text
+    read = results[("step-2", "call_0")]
+    assert read.actor == "server:gavel" and not read.payload["is_error"]
+    assert read.payload["text"].startswith("lines 1-50 of ")
+    grep = results[("step-2", "call_1")].payload["text"]
+    assert grep.startswith("1 matching lines (1 shown):\n") and '"Svc299"' in grep
+    # What the model saw on step 2: the services_list preview of 20 view lines, then the spill line.
+    shown = next(m.text for m in adapter.requests[1].messages if m.role == "tool").splitlines()
+    assert len(shown) == 21 and shown[0] == "[" and shown[-1].startswith("[Gavel: output is ")
+    assert "Handle: art:step-1:call_0." in shown[-1]
+    last = [m.text for m in adapter.requests[2].messages if m.role == "tool"]
+    assert last[1:] == [read.payload["text"], grep]  # an artifact tool's own result is never spilled
+    report = replay_exact(run_dir, tmp_path / "out")
+    assert report.equal, report.first_diff
+
+
+def test_replay_refuses_recording_without_artifacts_port_field(tmp_path):
+    from gavel.replay.exact import ReplayRefused
+
+    run_dir = record(tmp_path / "RUN1")
+    _edit_run_started(run_dir, lambda fp: fp["config"]["port"].pop("artifacts"))
+    with pytest.raises(ReplayRefused, match=r"config\.port\.artifacts"):
+        replay_exact(run_dir, tmp_path / "out")
+
+
+def test_replay_builds_artifact_tools_only_when_recorded(tmp_path):
+    run_dir = record(tmp_path / "RUN1")
+    started = read_events(run_dir / "events.jsonl")[0][0]
+    assert started.payload["fingerprint"]["config"]["port"]["artifacts"] is False
+    report = replay_exact(run_dir, tmp_path / "out")
+    assert report.equal, report.first_diff
+    events, _ = read_events(tmp_path / "out" / "events.jsonl")
+    assert not any(e.kind == "tools.listed" and e.payload["server"] == "gavel" for e in events)

@@ -222,7 +222,7 @@ def test_cut_point_refuses_like_exact(tmp_path):
             d["payload"]["fingerprint"]["config"]["render_policy"] = "v1"
 
     _rewrite_events(v1, to_v1)
-    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M3c\); re-record the run"):
+    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M4a\); re-record the run"):
         replay_cut_point(v1, tmp_path / "cp2", policy)
 
 

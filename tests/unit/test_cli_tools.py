@@ -247,3 +247,86 @@ def test_pin_review_repins_a_hash_only_file(pin_root, monkeypatch, capsys):
     assert main([*ARGV, "--yes"]) == 0
     assert "re-pin with gavel tools pin --review" in capsys.readouterr().out
     assert len(load_pinned_definitions(SERVER, "winsim")) == 15
+
+
+# --- M4a Task 3: duplicate names, read-only impls and the run backends -------------------------------------------
+
+
+def test_write_pins_refuses_duplicate_names(pin_root):
+    with pytest.raises(PinError) as e:
+        write_pins(SERVER, "winsim", [_defn("a"), _defn("b"), _defn("a", "other")])
+    assert str(e.value) == f"duplicate tool name from {SERVER}: a"
+    assert not pin_root.exists()
+
+
+def _listing(monkeypatch, defs) -> list:
+    from gavel.intercept.pipeline import Pipeline
+
+    specs: list = []
+
+    async def listed(spec):
+        specs.append(spec)
+        return list(defs)
+
+    monkeypatch.setattr(Pipeline, "list_definitions", staticmethod(listed))
+    return specs
+
+
+def test_cmd_pin_refuses_duplicate_names(pin_root, monkeypatch, capsys):
+    _listing(monkeypatch, [_defn("services_get"), _defn("a"), _defn("a", "again")])
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 2
+    assert capsys.readouterr().out.splitlines() == [f"refused: duplicate tool name from {SERVER}: a"]
+    assert not (pin_root / f"{SERVER}.winsim.json").exists()
+
+
+def test_cmd_pin_refuses_elevated_for_read_only_impl(pin_root, monkeypatch, capsys):
+    from gavel.cli import tools as cli_tools
+
+    specs = _listing(monkeypatch, [])
+    monkeypatch.setattr(cli_tools, "is_elevated", lambda: True)
+    monkeypatch.setattr(cli_tools, "probes_spec", lambda: pytest.fail("no spec is built when elevated"))
+    _answer(monkeypatch, None)
+    assert main(["tools", "pin", "--impl", "probes", "--review", "--yes"]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        "refused: read-only host mode will not run elevated; start Gavel from a non-elevated shell"]
+    assert specs == [] and not pin_root.exists()  # nothing launched, nothing written
+
+
+def test_cmd_pin_probes_pins_gavel_probes(pin_root, monkeypatch, capsys):
+    from gavel.cli import tools as cli_tools
+
+    probe = ToolDefinition("gavel-probes", "probe_svc_state", "d", {"type": "object"}, None)
+    specs = _listing(monkeypatch, [probe])
+    monkeypatch.setattr(cli_tools, "is_elevated", lambda: False)
+    _answer(monkeypatch, None)
+    assert main(["tools", "pin", "--impl", "probes", "--review", "--yes"]) == 0
+    assert [(s.name, s.impl) for s in specs] == [("gavel-probes", "probes")]
+    assert load_pins("gavel-probes", "probes") == {("gavel-probes", "probe_svc_state"): probe.pin_hash()}
+
+
+def test_cmd_pin_winsim_is_not_refused_elevated(pin_root, monkeypatch):
+    from gavel.cli import tools as cli_tools
+
+    specs = _listing(monkeypatch, [_defn("services_get")])
+    monkeypatch.setattr(cli_tools, "is_elevated", lambda: True)
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0 and [s.impl for s in specs] == ["winsim"]
+
+
+def test_cmd_pin_written_path_is_escaped(pin_root, monkeypatch, capsys):
+    from gavel.cli import tools as cli_tools
+
+    _listing(monkeypatch, [_defn("services_get")])
+    monkeypatch.setattr(cli_tools, "write_pins", lambda *a, **k: Path("C:/p\x1b[2Jins.json"))
+    _answer(monkeypatch, None)
+    assert main([*ARGV, "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "pins written: " in out and "\\x1b[2Jins.json" in out
+
+
+def test_run_impl_choices_exclude_probes(capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["run", "--profile", "qwen3-8b", "--task", "t", "--impl", "probes"])
+    assert e.value.code == 2
+    assert "invalid choice: 'probes'" in capsys.readouterr().err

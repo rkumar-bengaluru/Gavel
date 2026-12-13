@@ -8,10 +8,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from gavel.intercept.builtin.manifest_gate import unavailable_text
+from gavel.intercept.contract import DispatchRefused
 from gavel.policies import list_name
+from gavel.tools.host_mode import ARTIFACT_SERVER, ARTIFACT_TOOLS, host_allows, host_args_bad
 
 if TYPE_CHECKING:
     from gavel.intercept.contract import ToolCall
+    from gavel.tools.manifest import ToolKey, ToolManifest
     from gavel.tools.registry import ToolRegistry
 
 WILDCARD_CHARS = frozenset("*?[]`")
@@ -25,9 +28,45 @@ def _wildcard(arg: str, name: str) -> tuple[str, str]:
     )
 
 
+def _shown(text: str) -> str:
+    return "".join(c if 0x20 <= ord(c) <= 0x7E else "?" for c in text)
+
+
+def _read_only_host(call: ToolCall, key: ToolKey | None, manifest: ToolManifest | None) -> tuple[str, str] | None:
+    """Locks 2 and 5 (M4a C2): in read-only host mode, a call host_allows rejects, then one whose arguments could
+    leave WAM's PowerShell quoting (every tool but the two local artifact tools)."""
+    name = call.name
+    if key is None:  # unknown here (a misspelled read, say): refused all the same, but not called a mutation
+        return "read_only_host", f"Tool '{_shown(name)}' is not available here; Gavel is in read-only mode on this machine."
+    if not host_allows(key, manifest):
+        return "read_only_host", (
+            f"Gavel is in read-only mode on this machine; '{_shown(name)}' changes the system and cannot run here."
+        )
+    if key[0] == ARTIFACT_SERVER and key[1] in ARTIFACT_TOOLS:
+        return None
+    if (arg := host_args_bad(call.args)) is not None:
+        return "read_only_host_arg", (
+            f"Gavel is in read-only mode on this machine; argument '{_shown(arg)}' of '{name}' contains characters "
+            "Gavel will not pass to PowerShell here (quotes, $, backtick or non-ASCII)."
+        )
+    return None
+
+
+def check_harness_read(registry: ToolRegistry, key: ToolKey, args: object) -> None:
+    """Locks 2 and 5 for a harness read (M4a C2: "harness reads included"), before the Dispatcher's Lock 3: in
+    read-only host mode, raise DispatchRefused for a read host_allows rejects or arguments Lock 5 rejects."""
+    if registry.read_only_host:
+        if not host_allows(key, registry.manifest(key)):
+            raise DispatchRefused("read_only_host")
+        if host_args_bad(args) is not None:
+            raise DispatchRefused("read_only_host_arg")
+
+
 def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool = True) -> tuple[str, str] | None:
     """(reason, model_message) if the call must not dispatch, else None. visible_only=False skips only the
-    visibility half of the first check (harness rollback actions); an unknown tool is still refused."""
+    visibility half of the first check (harness rollback actions); an unknown tool is still refused. In read-only
+    host mode Locks 2 and 5 come first, so even an unknown or unpinned tool is refused as read_only_host. A tool
+    whose manifest declares a field M4a does not enforce is refused either way (C11; resolve() already drops it)."""
     name = call.name
     if visible_only:
         resolved = registry.resolve(name)
@@ -35,7 +74,9 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
     else:
         key = (call.server, name) if (call.server, name) in registry.definitions else None
     manifest = registry.manifest(key) if key is not None else None
-    if key is None or manifest is None:
+    if registry.read_only_host and (refusal := _read_only_host(call, key, manifest)) is not None:
+        return refusal
+    if key is None or manifest is None or manifest.unenforced():
         return "tool_not_available", unavailable_text(registry, name)
     if registry.pin_status(key) != "ok":
         return "tool_definition_changed", (

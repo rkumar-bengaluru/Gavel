@@ -1,0 +1,372 @@
+{
+  "impl": "probes",
+  "server": "gavel-probes",
+  "tools": {
+    "probe_host_info": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel host facts: the PowerShell version and edition and the OS build number, read at startup. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "name": "probe_host_info"
+      },
+      "hash": "fa6d9ef695c7a71e6820081e5dab9fd86175df6962e9196f617b2c893cba6187"
+    },
+    "probe_proc_alive": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe proc_alive (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "pid": {
+              "pattern": "^[0-9]{1,10}$",
+              "type": "string"
+            },
+            "start_time": {
+              "pattern": "^[0-9T:.\\-+Z]{10,40}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pid",
+            "start_time"
+          ],
+          "type": "object"
+        },
+        "name": "probe_proc_alive"
+      },
+      "hash": "f6c0a4ab099ba3bf9d7e8484f2aa4b1bd4263c5b7ee2629dfbe4a0c1d4e63bfc"
+    },
+    "probe_proc_snapshot": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe proc_snapshot (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "target": {
+              "pattern": "^(pid:[0-9]{1,10}|name:[A-Za-z0-9_.\\-]{1,128})$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "name": "probe_proc_snapshot"
+      },
+      "hash": "a3df36fa69dff86b89c051de6f37dbb0ec504a5ae41be4d0b942ead4d3fbe121"
+    },
+    "probe_svc_config": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_config (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "pattern": "^[A-Za-z0-9_.\\-]{1,256}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "probe_svc_config"
+      },
+      "hash": "f98d2b17472f827f79794d75bd04c704faaff26f46d9417a659154c781a85c3c"
+    },
+    "probe_svc_dependents": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_dependents (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "pattern": "^[A-Za-z0-9_.\\-]{1,256}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "probe_svc_dependents"
+      },
+      "hash": "1888a1ad3f9e9ca5cfbb3ede9ff005537ba4133ca89941cfef1479f91a11755a"
+    },
+    "probe_svc_events_since": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_events_since (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "ids": {
+              "pattern": "^[0-9]{1,5}(,[0-9]{1,5}){0,9}$",
+              "type": "string"
+            },
+            "name": {
+              "pattern": "^[A-Za-z0-9_.\\-]{1,256}$",
+              "type": "string"
+            },
+            "t0": {
+              "pattern": "^[0-9T:.\\-+Z]{10,40}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ids",
+            "name",
+            "t0"
+          ],
+          "type": "object"
+        },
+        "name": "probe_svc_events_since"
+      },
+      "hash": "cd7c650238bedbeedd13cffd88fe6db30acd2d6aa40ced137a91aba628a0577b"
+    },
+    "probe_svc_recovery": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_recovery (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "pattern": "^[A-Za-z0-9_.\\-]{1,256}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "probe_svc_recovery"
+      },
+      "hash": "bf0a152435c7792ecfd1753f05a602f1375b792c0ee112102486f540e5bb8f9d"
+    },
+    "probe_svc_state": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_state (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "pattern": "^[A-Za-z0-9_.\\-]{1,256}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "probe_svc_state"
+      },
+      "hash": "e05b4491f7db6ff39e92141536059c4f37d1032a96855ff119dc841a351baa10"
+    },
+    "probe_svc_triggers": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_triggers (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "pattern": "^[A-Za-z0-9_.\\-]{1,256}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "probe_svc_triggers"
+      },
+      "hash": "1cfbdc8d579d1931ae57ff1d5a231615b2c3bf4fba2257bdee990fcd76afe5e7"
+    },
+    "probe_task_exists": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe task_exists (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "pattern": "^\\\\([^\\\\/:*?\"<>|\\[\\]]+\\\\)*$",
+              "type": "string"
+            },
+            "task": {
+              "pattern": "^[^\\\\/:*?\"<>|\\[\\]]{1,238}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "task"
+          ],
+          "type": "object"
+        },
+        "name": "probe_task_exists"
+      },
+      "hash": "3b08bfecfb2293f3606b1ccaa88573dbc61ef54ee921f70cb234efaaf7881e3a"
+    },
+    "probe_task_export_xml": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe task_export_xml (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "pattern": "^\\\\([^\\\\/:*?\"<>|\\[\\]]+\\\\)*$",
+              "type": "string"
+            },
+            "task": {
+              "pattern": "^[^\\\\/:*?\"<>|\\[\\]]{1,238}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "task"
+          ],
+          "type": "object"
+        },
+        "name": "probe_task_export_xml"
+      },
+      "hash": "af5486fbac5ad2e52fa7839e64bc5c1bfb507e0e700fb8225eb60031a94bc8f5"
+    },
+    "probe_task_info": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe task_info (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "pattern": "^\\\\([^\\\\/:*?\"<>|\\[\\]]+\\\\)*$",
+              "type": "string"
+            },
+            "task": {
+              "pattern": "^[^\\\\/:*?\"<>|\\[\\]]{1,238}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "task"
+          ],
+          "type": "object"
+        },
+        "name": "probe_task_info"
+      },
+      "hash": "1a9dca11245fba408d6e9086ef098a9d0baca24a7086add73046aa3eda51d5a6"
+    },
+    "probe_task_running_instances": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe task_running_instances (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "pattern": "^\\\\([^\\\\/:*?\"<>|\\[\\]]+\\\\)*$",
+              "type": "string"
+            },
+            "task": {
+              "pattern": "^[^\\\\/:*?\"<>|\\[\\]]{1,238}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "task"
+          ],
+          "type": "object"
+        },
+        "name": "probe_task_running_instances"
+      },
+      "hash": "cf48bb48480bb53ea8ba4f55b1fef4945167ec779ac5d914e1303f74f6af466b"
+    }
+  }
+}

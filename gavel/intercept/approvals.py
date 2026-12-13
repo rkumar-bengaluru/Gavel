@@ -64,7 +64,7 @@ class ApprovalMixin:
         self, call: ToolCall, escalations: Sequence[Escalate], ctx: InterceptContext
     ) -> tuple[Verdict, ApprovalToken | None, ToolCall]:
         """Ask the human; mint a hash-bound token on approve, re-run the full chain on edit (design 4.7)."""
-        if self.approval_port is None:  # logged, so a replay knows the run had no port (plan C10)
+        if self.approval_port is None:  # replay reads config.port.approval_port (M4a T12)
             await self._append_deny("no_approval_port@1", "no_approval_port", call.args_hash, ctx, call.name, call.id)
             return Deny("no_approval_port"), None, call
         semantic = [e for e in escalations if e.reason.startswith("semantic_transform:")]

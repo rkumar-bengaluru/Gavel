@@ -1,7 +1,7 @@
 """The spooler maintenance scenario (Task 15b, D12): a scripted model and a scripted human over WinSim.
 
 run_scenario builds the Pipeline as `gavel run` (cmd_run) does in bench mode: the required bundle, one
-InProcessChangeExecutor per run, the toy server off, the same run.started fingerprint extras. In process (the
+InProcessChangeExecutor per run, the toy server off, the artifact tools on, the same run.started fingerprint extras. In process (the
 default), WinSim is build_server over one ManualClock, which the executor shares as its SettleClock, so settle
 costs no real time; the only real waits are the client's transport timeouts (call_timeout_s, 0.5 s).
 """
@@ -102,7 +102,7 @@ def run_scenario(
         scenario = load_scenario(TASK.scenario, clock=clock, seed=seed)
         spec = dataclasses.replace(spec, inproc=build_server(scenario, fault=FaultSpec(fault, slot, seed)))
     profile = load_profile(profile_name)
-    registry = local_registry([spec])
+    registry = local_registry([spec], artifacts=True)  # as `gavel run`: the artifact tools are on (C10)
     registry.set_definitions("toy", [], impl="local")  # --impl winsim without --toy
     run_id = new_ulid()
     log = EventLog.create(Path(root) / "runs" / run_id, run_id)
@@ -120,6 +120,7 @@ def run_scenario(
         approvals,
         run_mode="bench",
         tools={},
+        artifacts=True,
         registry=registry,
         servers=[spec],
         adapter=adapter,

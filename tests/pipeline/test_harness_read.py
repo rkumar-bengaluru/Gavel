@@ -43,6 +43,7 @@ from gavel.tools import MANIFEST_ROOT, TOOLS, local_registry
 from gavel.tools.manifest import ServerPin, ToolManifest, load_manifests
 from gavel.tools.registry import ToolRegistry, pins_from_definitions
 from gavel.tools.servers import ServerSpec, winsim_spec
+from gavel.tools.wam import WAM_PIN
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "gavel"
@@ -212,7 +213,7 @@ def test_registry_harness_reads_by_at():
 def test_config_get_manifest_shipped():
     m = load_manifests(MANIFEST_ROOT)[KEY]
     assert (m.tool, m.server, m.category, m.model_visible, m.risk) == ("config_get", SERVER, "safety", False, "read")
-    assert m.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
+    assert m.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit=WAM_PIN.commit[:7])
     text = (MANIFEST_ROOT / "windows_admin_mcp" / "config_get.yaml").read_text(encoding="utf-8")
     assert "model_visible: false  # harness-only" in text
 
@@ -333,7 +334,7 @@ async def test_startup_reads_config_before_gates(tmp_path):
     i_disp = kinds_.index("tool.dispatched")
     assert kinds_[i_disp + 1] == "tool.result"
     assert max(i for i, k in enumerate(kinds_) if k == "tools.listed") < i_disp
-    gate = next(e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "wam_config@1")
+    gate = next(e for e in log.events if e.kind == "decision.made" and e.payload["interceptor"] == "wam_config@2")
     assert gate.payload["hook"] == "agent_startup" and gate.payload["verdict"] == "Abstain"
     assert gate.seq > i_disp + 1 and gate.seq < kinds_.index("input.received")
     res = log.events[i_disp + 1]
@@ -484,7 +485,7 @@ async def test_startup_transform_does_not_skip_wam_config(tmp_path):
     assert result.status == "halted" and log.events[-1].payload["reason"] == "wam_confirmation_off"
     decided = {e.payload["interceptor"]: e.payload for e in log.events if e.kind == "decision.made"}
     assert decided["startup_noop@1"]["verdict"] == "Transform" and decided["startup_noop@1"]["effective"] == "Abstain"
-    assert decided["wam_config@1"]["effective"] == "Halt" and adapter.requests == []
+    assert decided["wam_config@2"]["effective"] == "Halt" and adapter.requests == []
 
 
 # --- replay serves harness reads and model calls each by its own seq (rulings C14, Task 2b) --------------
@@ -564,13 +565,13 @@ def bad(d, m):
 
 
 def test_harness_read_called_only_from_startup():
-    """harness_read only from Pipeline._run_harness_reads and _probe_read (Task 10); the former only from
-    agent_startup and agent_shutdown."""
-    calls = _calls_of("harness_read")
-    assert ("gavel/intercept/pipeline.py", "_run_harness_reads") in calls
-    assert set(calls) <= {("gavel/intercept/pipeline.py", "_run_harness_reads"),
-                          ("gavel/intercept/pipeline.py", "_probe_read")}
-    assert len(calls) == len(set(calls))
+    """harness_read only from Pipeline._probe_read, the one harness-read path, which applies the floor's host check
+    first (M4a Task 6b fix round 1; Task 10 before). _probe_read is reached only from _run_harness_reads and the
+    executor's read port (__init__); _run_harness_reads only from agent_startup and agent_shutdown."""
+    assert _calls_of("harness_read") == [("gavel/intercept/pipeline.py", "_probe_read")]
+    assert sorted(_calls_of("_probe_read")) == [
+        ("gavel/intercept/pipeline.py", "__init__"), ("gavel/intercept/pipeline.py", "_run_harness_reads"),
+    ]
     assert _calls_of("_run_harness_reads") == [
         ("gavel/intercept/model_path.py", "agent_startup"), ("gavel/intercept/model_path.py", "agent_shutdown"),
     ]

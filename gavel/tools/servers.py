@@ -6,14 +6,31 @@ Pure data: nothing here imports the MCP SDK. gavel/mcp/dispatch.py turns a Serve
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
+from gavel.tools import wam
+from gavel.windows.ps import scripts_sha256  # hashlib over the shipped .ps1 files: runs no PowerShell
 
 WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "scenarios" / "basic.yaml"  # packaged
+PROBES_SERVER_NAME = "gavel-probes"
+READ_ONLY_IMPLS = frozenset({"wam", "probes"})  # a real machine behind them: read-only host mode (M4a C1)
+WINSIM_MODULE = "gavel.bench.winsim"
+# The gavel-probes server's spec env (M4a C4): never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. The MCP
+# SDK's stdio_client merges these over get_default_environment() (PATH, APPDATA, USERPROFILE, ... on win32).
+PROBES_ENV_KEYS = ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
+# WAM's spec env (M4a C7): these are copied, and wam_spec sets SystemRoot, PATH and WINDOWS_ADMIN_MCP_CONFIG. As for
+# gavel-probes, stdio_client merges the spec env over get_default_environment(), so the child also gets the SDK's
+# defaults (APPDATA, PATHEXT, USERNAME, ...); the spec's PATH wins, and no default is PSModulePath, NODE_OPTIONS or
+# POWERSHELL_EXE.
+WAM_ENV_KEYS = ("windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
+Shell = Literal["powershell", "pwsh"]
 
 
 @dataclass(frozen=True)
@@ -28,6 +45,21 @@ class ServerSpec:
     env: tuple[tuple[str, str], ...] = (("PYTHONUTF8", "1"),)  # stdio_client does not inherit the parent's env
     call_timeout_s: float = 60.0
     inproc: object | None = field(default=None, compare=False, kw_only=True)  # test-only: an in-process mcp Server
+    replayed: bool = field(default=False, compare=False, kw_only=True)  # rebuilt by replay: launches nothing
+
+    @property
+    def read_only(self) -> bool:
+        """M4a C1: read-only host mode follows from the backend, never a flag. True for a read-only impl, False
+        for a spec that provably launches WinSim or nothing (or a test-only Python script server), else True."""
+        if self.impl in READ_ONLY_IMPLS:
+            return True
+        if self.inproc is not None or self.replayed or not self.executable:
+            return False
+        if self.impl == "winsim" and self.executable == sys.executable and self.argv[:2] == ("-m", WINSIM_MODULE):
+            return False
+        python = (sys.executable, getattr(sys, "_base_executable", sys.executable))
+        return not (self.impl == "test" and self.executable in python and self.argv[:1] != ()
+                    and self.argv[0].endswith(".py"))
 
     def fingerprint(self) -> dict:
         """What run.started records about this server: no executable, argv or other absolute path."""
@@ -56,7 +88,7 @@ def winsim_spec(
         raise ValueError(f"unknown WinSim fault {fault!r}; expected one of {list(WINSIM_FAULTS)}")
     if isinstance(fault_slot, bool) or not isinstance(fault_slot, int) or fault_slot < 1:
         raise ValueError(f"fault_slot must be an integer >= 1, got {fault_slot!r}")
-    module = "gavel.bench.winsim"
+    module = WINSIM_MODULE
     confirm = "true" if require_confirmation else "false"
     return ServerSpec(
         name="windows-admin-mcp",
@@ -81,4 +113,75 @@ def winsim_spec(
     )
 
 
-IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {"winsim": ("windows-admin-mcp", winsim_spec)}
+def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> ServerSpec:
+    """The Gavel-owned gavel-probes server (M4a C4), launched as `python -m gavel.windows`. For pwsh the path is
+    `pwsh_path` or else shutil.which("pwsh"), resolved once here (C6); it is an environment fact, never in the
+    fingerprint, which records only the shell and the scripts' hash."""
+    if shell not in ("powershell", "pwsh"):
+        raise ValueError(f"unknown shell {shell!r}; expected powershell or pwsh")
+    argv: tuple[str, ...] = ("-m", "gavel.windows", "--shell", shell)
+    if shell == "pwsh":
+        path = pwsh_path or shutil.which("pwsh")
+        if not path:
+            raise ValueError("pwsh not found: pass pwsh_path or put pwsh on PATH")
+        argv += ("--pwsh-path", path)
+    # A key absent from the parent is omitted, not invented: PowerShell then fails to start (fail closed).
+    env = (("PYTHONUTF8", "1"), *((k, os.environ[k]) for k in PROBES_ENV_KEYS if k in os.environ))
+    return ServerSpec(
+        name=PROBES_SERVER_NAME,
+        impl="probes",
+        executable=sys.executable,
+        argv=argv,
+        package="gavel.windows",
+        commit=None,
+        launch=(("shell", shell), ("scripts_sha256", scripts_sha256())),
+        env=env,
+    )
+
+
+def wam_spec(wam_root: Path, state_dir: Path, *, call_timeout_s: float = 60.0) -> ServerSpec:
+    """Real windows-admin-mcp, the pinned build (M4a C7): `node.exe <wam_root>\\dist\\index.js`, no npx or .cmd
+    shim, so a closed stdout is a real EOF. Writes the config into `state_dir`. The fingerprint records the build
+    identity only; node's path, the root and the state dir are environment facts. Read-only (C1), always.
+
+    It does not check the checkout: callers run `check_wam_checkout(wam_root)` first (C8)."""
+    root = Path(wam_root)
+    if not root.is_absolute():
+        raise ValueError(f"wam_root must be an absolute path, got {str(wam_root)!r}")
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        raise ValueError("SystemRoot is not set: WAM's PATH cannot be built")
+    node, node_major = wam.resolve_node()
+    config = wam.write_wam_config(state_dir)
+    # Exactly these keys (C7); never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. One absent from the parent is
+    # omitted, not invented.
+    path = f"{system_root}\\System32;{system_root}\\System32\\WindowsPowerShell\\v1.0"
+    fixed = {"SystemRoot": system_root, "PATH": path, "WINDOWS_ADMIN_MCP_CONFIG": str(config)}
+    env = tuple(sorted({**{k: os.environ[k] for k in WAM_ENV_KEYS if k in os.environ}, **fixed}.items()))
+    pin = wam.WAM_PIN
+    return ServerSpec(
+        name="windows-admin-mcp",
+        impl="wam",
+        executable=node,
+        argv=(str(root / "dist" / "index.js"),),
+        package=pin.package,
+        commit=pin.commit,
+        launch=(
+            ("package", pin.package),
+            ("commit", pin.commit),
+            ("dist_sha256", pin.dist_sha256),
+            ("sdk_version", pin.sdk_version),
+            ("zod_version", pin.zod_version),
+            ("node_major", node_major),
+            ("config_sha256", wam.config_sha256()),
+        ),
+        env=env,
+        call_timeout_s=call_timeout_s,
+    )
+
+
+IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {
+    "winsim": ("windows-admin-mcp", winsim_spec),
+    "probes": (PROBES_SERVER_NAME, probes_spec),
+    "wam": ("windows-admin-mcp", wam_spec),  # `gavel tools pin` only; `gavel run --impl wam` waits for M4a Task 6b
+}

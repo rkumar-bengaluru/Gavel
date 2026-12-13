@@ -6,7 +6,7 @@ Mixed into Pipeline, which owns the gate chain (run_gates), the event log and th
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
@@ -15,6 +15,8 @@ from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
+from gavel.tools.artifacts import artifact_tools
+from gavel.tools.host_mode import ARTIFACT_SERVER, host_allows
 from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
@@ -67,6 +69,9 @@ class ModelPathMixin:
     _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
     executor: Any
+    views: Any
+    artifacts: bool
+    approval_port: Any
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -80,7 +85,8 @@ class ModelPathMixin:
 
     async def agent_startup(self) -> None:
         """Open the MCP servers, write manifest.loaded, tools.listed and (for a server launched with a WinSim fault)
-        fault.armed, refuse to start unless the required bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
+        fault.armed, refuse to start unless the required bundle is present (design 4.5), halt `read_only_host:<names>` if read-only
+        host mode would offer a tool host_allows rejects (M4a C2 Lock 4), do the harness reads (WAM's config_get), then run the agent_startup
         gates with their results as attrs["harness_reads"]. tools.listed goes through self.append, so
         observers see it. A replay opens no server: the recording's definitions fill the registry, and the
         harness reads are served from the recording (RecordedTransport)."""
@@ -110,8 +116,13 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
+        if self.registry.read_only_host:  # Lock 4 (M4a C2): nothing host_allows rejects may ever be offered
+            visible = self.registry.visible().items()
+            if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
+                raise PipelineHalted("read_only_host:" + ",".join(unsafe))
         reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
-        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
+        servers = {s.name: s.impl for s in self.servers}  # wam_config (C13) keys on "WAM configured", not on the read
+        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads, "servers": servers})
 
     def _load_recorded_servers(self) -> None:
         """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""
@@ -148,7 +159,24 @@ class ModelPathMixin:
             "policy_lists_hash": self.registry.lists.hash(),
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
+            "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value
+            "approval_port": self.approval_port is not None,  # M4a T12: replay builds no port when false
         }
+
+    def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:
+        """The local tools: `tools`, plus the two artifact tools when `on` (`gavel run`; C10). They read this
+        Pipeline's log when called and run on its local route, so the Dispatcher logs them (replay serves them).
+        ValueError when `on` disagrees with the registry (`local_registry(..., artifacts=)` defines server `gavel`
+        as impl local), or when a custom transport would replace the local route that runs them."""
+        if on != (self.registry.impls.get(ARTIFACT_SERVER) == "local"):
+            raise ValueError(f"artifacts={on} but the registry {'lacks' if on else 'defines'} the artifact tools: "
+                             "build it with local_registry(..., artifacts=) set the same")
+        if on and transport is not None:
+            raise ValueError("artifacts=True needs the local route: pass tools=, not transport=")
+        self.artifacts = on
+        if not on:
+            return dict(tools or {})
+        return {**(tools or {}), **artifact_tools(lambda: self.log.events, self.views)}
 
     async def agent_shutdown(self) -> None:
         """The harness reads declared for shutdown, then the agent_shutdown gates with them as

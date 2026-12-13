@@ -179,7 +179,7 @@ The claim that no incumbent ships default post-condition verification rests on l
 3. `pre_model_call` gates run (for example, inject a pending receipt as a new user turn). `wrap_model` serves from the replay cache or calls the adapter. `post_model_call` counts parse failures.
 4. Each proposed tool call becomes a `tool.proposed` event. `pre_tool_call` gates run in order: manifest gate → argument validation/repair → ledger → taint → policy → approval. A Transform restarts the chain. An Escalate suspends for the human.
 5. On Allow, the pipeline mints a `DispatchTicket{args_hash, approval_id?}` and enters `wrap_tool`: preview (if not already done for the approval card) → snapshot → dispatch (MCP `tools/call`) → settle-then-verify → rollback if needed.
-6. `post_tool_call` interceptors shape the result (spill, taint label) and build the receipt.
+6. `post_tool_call` interceptors shape the result (taint label) and build the receipt. Spill is not a hook: render shows a long result as a preview and a handle (§8.1, §8.4; M4a C10).
 7. The step closes with `step.completed`. Observers (audit sink, UI, OTel) receive committed events asynchronously.
 
 ---
@@ -284,7 +284,7 @@ The contract runs **in-process** in Python. The Windows hook bugs of Claude Code
 | `post_model_call` | AGENT-HOOKS | Gate, Transform | response, parsed calls | parse-failure counter; NLT phase routing |
 | `pre_tool_call` | AGENT-HOOKS | Gate, Transform | tool, args, args_hash, manifest, preview | the main governance point (4.6) |
 | `gavel.wrap_tool` | Gavel | Wrap | ticket | replay, fault injection, preview, snapshot, dispatch, settle+verify, rollback |
-| `post_tool_call` | AGENT-HOOKS | Gate, Transform | outcome, finding | spill-to-handle; taint label; receipt; Retry on transient loud errors |
+| `post_tool_call` | AGENT-HOOKS | Gate, Transform | outcome, finding | taint label; receipt; Retry on transient loud errors (spill-to-handle is render, §8.4) |
 | `gavel.loop_tick` | Gavel | Gate, Observer | step counters | budgets; stuck detection; escalation ladder |
 | `output` | AGENT-HOOKS | Gate, Transform | final answer | claimed-vs-ledger check; block a "done" claim while unknown outcomes are open |
 | `agent_shutdown` | AGENT-HOOKS | Gate, Observer | final state | final report; bench grading; flush audit |
@@ -544,20 +544,22 @@ The `expected_effect` doubles as the preview's "what will change" and as the pla
 
 Probes are the independent read path, the analogue of STFR's `independent_get`. They are Python functions that run a fixed PowerShell script through the runner in 6.4 and return typed JSON. They are **not model-visible** in v1 (open question 15.11).
 
+They live in the Gavel-owned `gavel-probes` MCP server (`python -m gavel.windows`, impl `probes`; M4a C4), a child process that `gavel/mcp/dispatch.py` launches like any other server. Each probe is a hidden tool `probe_<name>` (`risk: read`, `harness_read: {at: probe, args: ...}` with the probe's argument patterns), and `probe_host_info` (PowerShell version and edition, OS build) is read at `startup`. The harness reads them only through `Dispatcher.harness_read`, so the dispatcher stays the only executor and replay serves probe results from the transport recording. `McpProbes` reads `gavel-probes` when a `probes` impl is configured and WinSim's `sim_probe_*` tools otherwise.
+
 | Probe | Returns | PowerShell basis (audit Q3) |
 |---|---|---|
 | `svc_state(name)` | `{name, status}` as a string | `(Get-Service X).Status.ToString()` |
-| `svc_config(name)` | `{start_mode, delayed_auto, start_name, path_name}` | `Get-CimInstance Win32_Service` (+ registry `Start`/`DelayedAutostart`) |
-| `svc_dependents(name)` | `[{name, status}]` | `(Get-Service X).DependentServices` |
-| `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0 | `Get-WinEvent @{LogName='System'; Id=...; StartTime=t0}` |
-| `svc_recovery(name)` | `{actions: [{type, delay_ms}], reset_s, non_crash_failures: bool}` | `sc.exe qfailure X` + `sc.exe qfailureflag X` (parsed; text format to be confirmed on PS 5.1 and 7) |
-| `svc_triggers(name)` | `[{type, action, subtype}]` (trigger-start / trigger-stop) | `sc.exe qtriggerinfo X` |
-| `task_running_instances(path, name)` | `[{instance_guid, current_action, engine_pid}]` | `Schedule.Service` COM `GetRunningTasks` filtered by path (to be confirmed) |
-| `task_exists(path, name)` | bool | `Get-ScheduledTask -TaskName X -TaskPath P -ErrorAction SilentlyContinue` |
+| `svc_config(name)` | `{name, start_mode, delayed_auto, start_name, path_name, depends_on}` | `Get-Service` (`StartType`, `ServicesDependedOn`) + registry `ImagePath` (unexpanded), `ObjectName` and `DelayedAutostart`; not `Win32_Service`, which gives a standard user null path and account for some services (LSM, McmSvc, ...) (M4a) |
+| `svc_dependents(name)` | `[{name, status}]` | `(Get-Service X).get_DependentServices()`, called as a method: property access swallows the access-denied a standard user gets for some services (e.g. RpcSs) and reads as "no dependents" (M4a) |
+| `svc_events_since(name, t0, ids)` | events 7031/7034/7036 since t0: `[{id, time, state}]`, `state` the Status name from 7036, else null | `Get-WinEvent @{LogName='System'; ProviderName='Service Control Manager'; Id=...; StartTime=t0}`, matched case-insensitively on the service key name decoded from each event's binary data (UTF-16LE: the key name; `ServiceName/N` for 7036, N the status code), never on the localised display name or insertion strings; missing or undecodable binary data fails, and so does a t0 older than the log's oldest record (M4a; the 7036 layout is documented, verified in M4b) |
+| `svc_recovery(name)` | `{actions: [{type, delay_ms}], reset_s, non_crash_failures: bool}` | registry `HKLM:\SYSTEM\CurrentControlSet\Services\X`: the `FailureActions` REG_BINARY (`SERVICE_FAILURE_ACTIONS`: reset period in seconds, then `(type, delay_ms)` DWORD pairs; type 0–3 = `none`, `restart`, `reboot`, `run_command`) and `FailureActionsOnNonCrashFailures` (M4a C5: `sc.exe` text is localised) |
+| `svc_triggers(name)` | `[{type, action, subtype}]` (trigger-start / trigger-stop) | registry `...\Services\X\TriggerInfo\<n>` subkeys: `Type`, `Action` (1 = `start`, 2 = `stop`) and `GUID` (the subtype) (M4a C5) |
+| `task_running_instances(path, name)` | `[{instance_guid, current_action, engine_pid}]` | `Schedule.Service` COM `GetRunningTasks(1)` filtered by full path (confirmed on PS 5.1 and 7, M4a) |
+| `task_exists(path, name)` | bool | `Schedule.Service` COM `GetFolder(P).GetTask(X)` (no wildcards; task paths and names exclude `[`/`]`); only HRESULT 0x80070002/0x80070003 means false, any other (access denied included) fails. Task Scheduler answers 0x80070003 for a folder the user may not read, so false means "no such task visible to this user" (M4a) |
 | `task_export_xml(path, name)` | XML blob | `Export-ScheduledTask` |
-| `task_info(path, name)` | `{state, last_run, last_result, next_run}` | `Get-ScheduledTaskInfo` |
+| `task_info(path, name)` | `{state, last_run, last_result, next_run}` | `Get-ScheduledTaskInfo`; a never-run task (`LastTaskResult` 267011, `LastRunTime` 1999-11-30) has `last_run` null (M4a) |
 | `proc_snapshot(pid or name)` | `[{pid, name, path, cmdline, start_time, parent_pid, owner}]` | `Get-CimInstance Win32_Process` |
-| `proc_alive(pid, start_time)` | bool | `Get-Process -Id` plus start-time match (PID-reuse guard) |
+| `proc_alive(pid, start_time)` | bool | `Win32_Process` `CreationDate` for the pid plus start-time match in ticks (PID-reuse guard; the clock `proc_snapshot` reports, and readable for other users' processes, unlike `Get-Process` `StartTime`, M4a) |
 
 WinSim implements the same probe interface over its in-memory state, so every interceptor runs unchanged against the simulator.
 
@@ -739,10 +741,14 @@ on_outcome:
 | `config_get` | hidden; harness-only | Called at `agent_startup` to assert `requireConfirmation: true` and an absolute audit path |
 | `pending_actions` | hidden; harness-only | Used by `Dispatch` to cross-check the WAM token |
 | `audit_query` | hidden | WAM's log is incomplete (6 writers unaudited; silent stop at 50 MB). Gavel's log is authoritative |
-| `scheduler_create` | **hidden until fixed** (open question 15.6) | input-validation defect (details withheld pending private report to the maintainer); ungated and unaudited; can create persistence with `-RunLevel Highest` |
+| `scheduler_create` | **hidden** (open question 15.6) | The audited build had an input-validation defect (details withheld pending private report to the maintainer) and was ungated and unaudited. The pinned fork (M4a, 13afa1b) contains the fix and now asks for confirmation and audits the call, but 15.6 also requires Gavel's argument validator (`PolicyGate`, M4b), and the tool can create persistence with `-RunLevel Highest`. So it stays hidden |
 | `services_bulk`, `scheduler_bulk` | hidden in v1 (open question 15.5) | `Start` always fails; `Stop`/`Restart` always force; no blocklist; patterns match across `\Microsoft\Windows\`; the preview is not re-resolved at confirm time |
+| `network_ping`, `network_check_port`, `network_dns` | **hidden until M8** (owner, 2026-12-12; M4a Task 8) | Each sends traffic to a host the model chooses, and a DNS name can carry data out. Gavel's egress rule and taint gate arrive in M8. `network_connections` (local only) stays visible |
+| `scheduler_delete`, `processes_kill` | **hidden until M4b** (M4a C11, Task 9) | Their manifests (5.5, 5.6) load and validate, but declare fields M4a does not enforce: `dispatch_precheck`, `transform`, `compensate`, the per-argument `min` and `escalate_if_matches`, the argument rules `one_of`, `deny_resolved_names` and `max_targets`, and a `harness_action` inverse. A declared but unenforced field is a fail-open, so the tool stays hidden, on WinSim too, until M4b enforces them |
 
-The remaining read-only tools are visible with `risk: read`. The other state-changing tools (`services_start`, `services_stop`, `services_restart`, `services_set_startup`, `scheduler_enable`, `scheduler_disable`, `scheduler_run`, `scheduler_delete`, `processes_kill`) become visible only once their manifests exist. A tool without a manifest is hidden in enforce mode.
+The remaining read-only tools are visible with `risk: read` (their manifests are `risk: read`, `native_gate: none`, no `inverse`, `args_policy: {}`). The other state-changing tools (`services_start`, `services_stop`, `services_restart`, `services_set_startup`, `scheduler_enable`, `scheduler_disable`, `scheduler_run`) become visible only once their manifests exist. A tool without a manifest is hidden in enforce mode.
+
+**A manifest field Gavel does not enforce keeps the tool hidden (M4a C11).** `ToolManifest.unenforced()` names each such field a manifest declares; `ToolRegistry` neither offers nor resolves a tool whose list is non-empty, and `tools.listed` gives the list as `unenforced` for it. `scheduler_delete` and `processes_kill` are the two such tools until M4b.
 
 ### 5.8 WAM defects and how Gavel guards each
 
@@ -751,16 +757,17 @@ The remaining read-only tools are visible with `risk: read`. The other state-cha
 | `scheduler_create` input-validation defect (details withheld pending private report to the maintainer) | Tool hidden; if enabled, strict allow-list validation of every argument; private report + upstream fix | `tools_list`, `pre_tool_call` |
 | `services_bulk` `Start` always fails (invalid `-Force`) | Bulk tools hidden; if enabled, `action: Start` is denied | `pre_tool_call` |
 | `AutomaticDelayedStart` fails under PS 5.1 | `services_set_startup` policy excludes it; delayed-auto later as a harness action (`sc.exe config X start= delayed-auto`) | `pre_tool_call` |
-| No `execFile` timeout | Every MCP call gets a deadline (manifest `settle.deadline_s` plus margin). On expiry: outcome `unknown`, ledger entry, reconcile by probe; WAM restarted if unresponsive | `wrap_tool` |
-| Enum integers in JSON | The verifier never trusts the echo; probes call `.ToString()`; a normaliser maps ints to names for display (ServiceControllerStatus 1–7, ScheduledTask State 0–4; values recalled from docs in the audit, confirm before hard-coding) | `post_tool_call` |
-| Object / one-element array / null output split | Result normaliser always yields a list | `post_tool_call` |
-| No encoding handling | Probes force UTF-8; WAM text output goes through a mojibake detector that flags (not fixes) suspicious sequences | `post_tool_call` |
+| No `execFile` timeout | Every MCP call gets a deadline (manifest `settle.deadline_s` plus margin). On expiry: outcome `unknown`, ledger entry, reconcile by probe; WAM restarted if unresponsive (M4b; amended by M4a C16: in M4a a read past `call_timeout_s` is only an `is_error` result, and the restart matters for unknown mutation outcomes, which need the VM) | `wrap_tool` |
+| Enum integers in JSON | The verifier never trusts the echo; probes call `.ToString()`; the manifest's `display.enums` view maps ints to names for the model (ServiceControllerStatus 1–7, ServiceStartMode 0–4, ScheduledTask StateEnum 0–4; confirmed from .NET on the host, M4a C14). Open (M4a Task 8): `processes_get` returns `PriorityClass` as a raw `ProcessPriorityClass` int, and no display table names it yet | render (v3, §8.1) |
+| Object / one-element array / null output split | The `display.as_list` view always yields a list for list-only tools | render (v3, §8.1) |
+| No encoding handling | Probes force UTF-8; every model-call result goes through a mojibake detector that flags (not fixes) suspicious sequences | render (v3, §8.1) |
 | Audit gaps (6 ungated writers unaudited; silent stop at 50 MB) | Gavel's log is authoritative; WAM `audit.path` set absolute; WAM audit tail optionally mirrored into Gavel's log as `server:` events | `agent_shutdown` |
 | 6 state-changing tools have no gate or blocklist | Gavel's `ApprovalGate` and argument policies apply to all writes; WAM's gate is a second lock, not the first | `pre_tool_call` |
 | `processes_kill` by PID skips the blocklist; by name kills all; max not enforced | Name → PID transform, resolved-name deny list, `max_targets`, start-time re-check | `pre_tool_call`, `wrap_tool` |
 | `requireConfirmation` can be switched off | Startup check via `config_get`; `config_reload` hidden; Gavel refuses to start if confirmation is off | `agent_startup` |
 | Default task path `\` | `taskPath` required by policy | `pre_tool_call` |
 | `Stop-Service` warning may reach stderr and be misreported as an error (audit gap, not confirmed) | An error result on a mutating tool is never final: the verifier still runs and decides the outcome | `wrap_tool` |
+| WAM read tools interpolate arguments with ASCII-only quote escaping (`escapePsString` doubles only `'`; PowerShell also takes U+2018–U+201B as quotes, so a curly quote breaks out; `diagnose_service` interpolates into a double-quoted string, where `$()` expands) | Read-only host argument floor, Lock 5 (M4a C2): every argument to a read-only server (WAM and `gavel-probes`, harness reads included), at any depth and in dict keys, must be printable ASCII with no `'`, `"`, `` ` `` or `$`; else refused `read_only_host_arg` by the floor and again by the Dispatcher and its transport boundary. Mandatory in every mode that reaches real WAM until the fork escapes arguments safely | structural floor, `wrap_tool` (Dispatcher) |
 
 Fork policy (open question 15.4): propose upstream PRs for the small fixes (the private-report fix, drop `-Force` for Start, add a timeout, UTF-8 output plus `.ToString()` enums, annotations, auditing for all writers), keep Gavel's guards regardless, and pin the npm version and commit.
 
@@ -824,7 +831,7 @@ Fork policy (open question 15.4): propose upstream PRs for the small fixes (the 
 ### 6.3 Snapshot
 
 - Probes capture every resource in the manifest's `snapshot.scope`, including collateral resources (dependents). Results are stored as blobs referenced from `snapshot.taken`.
-- The inverse is **derived before execution** from the snapshot (POLAR `arXiv:2610.08082`). If the manifest says `inverse_op` (or `snapshot_restore`, from M4; until then it uses the irreversible column, see 6.7) but the inverse cannot be built (for example, the export failed), the call is re-classified as irreversible for this instance and re-gated.
+- The inverse is **derived before execution** from the snapshot (POLAR `arXiv:2610.08082`). If the manifest says `inverse_op` (or `snapshot_restore`, from M4b; until then it uses the irreversible column, see 6.7) but the inverse cannot be built (for example, the export failed), the call is re-classified as irreversible for this instance and re-gated.
 - One capture serves the preview, the verification baseline, the collateral diff and rollback (paper_repo_analysis Q3).
 
 ### 6.4 Execute: non-interactive PowerShell, timeouts, encoding
@@ -908,7 +915,7 @@ Following SilentGuard's Eq. 2 (withhold on exact checks, warn on heuristic ones)
 | unknown | receipt | ledger open; receipt; re-issue blocked | ledger open; **escalate** | ledger open; **escalate** |
 | rollback's own verification fails | n/a | **Halt** + escalate | **Halt** + escalate | n/a |
 
-Until M4 (scheduler XML restore), only `reversibility: inverse_op` counts as reversible here; `snapshot_restore` and `compensate` use the irreversible column (owner decision, 2026-12-12).
+Until M4b (scheduler XML restore), only `reversibility: inverse_op` counts as reversible here; `snapshot_restore` and `compensate` use the irreversible column (owner decision, 2026-12-12).
 
 - Default for reversible `write` mismatches: auto-rollback without asking (open question 15.7). The bench measures escalate-only against rollback (governance report, Stage 6).
 - Harness repair is never reported as verified unless its own read-back passes. SilentGuard's auto-repair returned 102 wrong answers, 49 of them marked verified.
@@ -968,11 +975,11 @@ exposure: category_then_tools      # all | category_then_tools | topk
 exposure_k: 6
 args_decoding: json_schema         # json_schema (Ollama `format`) | gbnf (llama.cpp) | none
 thinking: selection_only           # think in the selection phase; short constrained argument phase
-context_policy: {mask_window: 4, remask_every: 3, spill_tokens: 1800, preview_lines: 30}
+context_policy: {mask_window: 4, remask_every: 3}   # spill_tokens / preview_lines: top-level, optional (§8.4)
 price: {input_per_mtok: 0, output_per_mtok: 0}
 ```
 
-The frontier profile uses `tool_format: native`, `exposure: all`, `mask_window: 10`, `spill_tokens: 8000`. The profile hash is in the config fingerprint. Profiles are chosen by model id and logged in `run.started`.
+The frontier profile uses `tool_format: native`, `exposure: all`, `mask_window: 10`. No shipped profile sets `spill_tokens` or `preview_lines`, so every profile uses the defaults, 2000 and 20 (§8.4, M4a C10). The profile hash is in the config fingerprint. Profiles are chosen by model id and logged in `run.started`.
 
 ### 7.2 Per-model tool exposure (`gavel.tools_list` + `pre_model_call`)
 
@@ -1050,14 +1057,22 @@ A short smoke suite on Gavel's own tools when a new model or quantization is add
 
 ### 8.1 Render is a pure function of the log (`pre_model_call`)
 
-`render(events, profile) -> messages` is deterministic and versioned (`render_policy: v2`). It never mutates stored history. The OpenCode prune pattern and Scroll `arXiv:2608.21690` are the precedents. Replay re-renders and diffs.
+`render(events, profile) -> messages` is deterministic and versioned (`render_policy: v3`). It never mutates stored history. The OpenCode prune pattern and Scroll `arXiv:2608.21690` are the precedents. Replay re-renders and diffs.
 
 **Gavel notes (v2).** After a step's last model `tool` message and after that step's receipts (§6.6), render adds one `user` message holding that step's Gavel notes, one per line, in log order. A note comes only from a model call (`tool.result` purpose `model_call`) whose own `verification` is `verified`, and from the last `verification.completed` of the same `(step_id, call_id)` that is neither `shadow` nor `rollback`. The step is part of the key because Ollama reuses `call_0` in every response. Two notes exist, with this exact text:
 
 - When the call's `tool.result` has `is_error` and the logged `effects` is non-empty, so the change took effect late (after a timeout, say): `Gavel note: your {tool} call ({call_id}) returned an error, but Gavel checked the machine afterwards and the change took effect: {effects}. It does not need to be repeated.` `{effects}` is the logged `effects` joined with `"; "`, each as `{resource} {field} = {equals}`. An absent-type effect (`equals` null) renders as `absent`.
 - When the logged `also_changed` is non-empty (other resources the change touched, from the snapshot): `Gavel note: your {tool} call ({call_id}) also changed: {items}.` `{items}` is `also_changed` joined with `"; "`, each as `{resource} {field} {from} -> {to}`.
 
-A log with no such call renders exactly as v1 did. Replay refuses a recording whose fingerprint `config.render_policy` is not `v2` ("recorded with render policy v1 (before M3c); re-record the run").
+A log with no such call renders exactly as v1 did.
+
+**Views and spill (v3, M4a).** The receipts and notes stay where v2 places them; v3 changes only how each model `tool` message's text is shown. The log keeps the server's raw text, so render stays a pure function of the log and no hook or event kind is added.
+
+- **Views.** A tool whose manifest declares `display` (§5.8) is shown through its view, keyed by tool name. When the result is not an error and its text is JSON: an integer under a key in `display.enums` is replaced by its name at any depth (`service_status` ServiceControllerStatus 1–7, `service_start_mode` ServiceStartMode 0–4, `task_state` ScheduledTask StateEnum 0–4, as confirmed on the host); an integer outside the table stays as it is. With `display.as_list`, an object becomes `[object]` and `null` becomes `[]`; a list, string or number stays as it is. The viewed text is laid out as WAM lays it out (`json.dumps(obj, ensure_ascii=False, indent=2)`), so line-based reads still work. Text that is not JSON, any error result and any substituted result (`origin: substituted`, a wrap's text rather than the server's) are shown unchanged.
+- **Mojibake flag.** Any model-call result, viewed or not, whose text matches `(Ã[\x80-\xBF]|Â[\x80-\xBF]|â€|�)` gets one more line: `[Gavel: this output contains character sequences that look mis-decoded; names in it may be garbled.]` It flags and never fixes. The check reads the shown text, so on a tool with no view, mojibake that the server sent JSON-escaped (`Ã¶` for `Ã¶`) is not flagged: a missing flag does not mean the text is clean.
+- **Spill.** A viewed result above the profile's `spill_tokens` is shown as a line- and character-bounded preview, then a spill line naming its handle (§8.4). The results of the two artifact tools are never spilled. The mojibake line, when due, comes after the spill line; it checks the whole viewed text, not only the preview.
+
+Replay refuses a recording whose fingerprint `config.render_policy` is not `v3` ("recorded with render policy v2 (before M4a); re-record the run"). That covers every pre-M4a recording.
 
 ### 8.2 Cache-stable layout
 
@@ -1072,16 +1087,27 @@ Prompt caching cut API cost by 41–80% and time to first token by 13–31% (`ar
 
 ### 8.3 Observation masking
 
-- Tool outputs older than the last `W` tool turns render as a fixed placeholder: `[tool output #k omitted: 3,412 chars, sha256=1f2e..., verified=true; read_artifact("k") to view]`.
+- Tool outputs older than the last `W` tool turns render as a fixed placeholder: `[tool output omitted: 3,412 chars, sha256=1f2e..., verified=true; read_artifact("art:<step_id>:<call_id>") to view]`.
 - **Receipts, findings and verification status are never masked** (Silence Is Endorsement `arXiv:2609.20211`). Reasoning and actions are never masked.
 - Re-mask in batches every `K` turns, not by one turn each step, so the cached prefix survives (OpenCode's 20k minimum-saving rule).
 - `W`: about 10 for frontier, 3–5 for Qwen3-4B/8B (to be tuned on the bench; no study covers 4B/8B).
 - Evidence: The Complexity Trap `arXiv:2508.21433`: masking roughly halves cost and matches LLM summarisation's solve rate across five configurations; summarisation elongated trajectories (52 vs 44 turns on Gemini 2.5 Flash) and limits cache reuse.
 
-### 8.4 Spill to file handles (`post_tool_call`)
+### 8.4 Spill to handles (render, v3)
 
-- A tool output above `spill_tokens` (profile) is written to `runs/<run_id>/artifacts/<call_id>.txt`. The model sees a preview (first `preview_lines` lines plus a count, for example "500 events; 37 shown") and a handle. The full output is also in the blob store.
-- Model-visible harness tools: `read_artifact(handle, offset, limit)` and `grep_artifact(handle, pattern)` (both `risk: read`, category `gavel`).
+Amended by M4a (C10, Task 11). Spill is a render-time view (§8.1), not a `post_tool_call` transform. The full text is already in the log, so the M3 plan's `runs/<run_id>/artifacts/<call_id>.txt` copy is dropped.
+
+- **When.** A model-call result spills when its viewed text is above `spill_tokens`. Tokens are estimated as `ceil(len(text) / 4)`.
+- **Preview.** The model sees the first `preview_lines` lines, cut to at most `spill_tokens * 4` characters in all. A line that is cut ends with `…`. Then comes exactly this line: `[Gavel: output is {lines} lines ({chars} characters); the first {shown} are shown above{cut}. Handle: {handle}. Read more with read_artifact(handle, offset, limit) or search it with grep_artifact(handle, text).]`. `{cut}` is empty unless the last shown line was cut. Then it is ` (line {shown} is cut; read it whole from offset {shown-1})`, so the model does not resume at `offset={shown}` and skip the rest of that line (amended in the M4a final review).
+- **Profile fields.** `spill_tokens` and `preview_lines` are optional. `None` means the defaults, 2000 and 20. `profile_hash` leaves out these fields while they are `None`, so the shipped profiles hash as they did at M3c.
+- **Handles.** A handle is `art:<step_id>:<call_id>`. The step is part of it because Ollama reuses `call_0`.
+- **Spill does not depend on the tools being offered.** Render spills by the profile alone. A Pipeline built without the artifact tools (some tests, and the replay of a run recorded that way) still shows the spill line, even though the tools it names are not on offer. `gavel run` always turns them on.
+- **The artifact tools.** `read_artifact` and `grep_artifact` are local tools of server `gavel` (impl `local`, pinned in `gavel/pins/gavel.local.json`). Both are `risk: read`, category `gavel` and model-visible. They read the viewed text of the model-call `tool.result` the handle names from the log. Neither ever reaches a server or PowerShell. Their own results are never spilled. The exemption applies only when server `gavel` answered (the tool.result actor is `server:gavel`), not to a tool of another server that has the same name.
+  - `read_artifact(handle, offset=0, limit=50)` returns `lines {a}-{b} of {n}:` followed by the lines. The limit is capped at 200 lines and 16,000 characters, and a longer line is cut with `…`. When the last shown line was cut, the header says so: `lines {a}-{b} of {n} (line {b} cut):`. An offset past the end returns `no lines at offset {offset} of {n}`.
+  - `grep_artifact(handle, text)` returns `{k} matching lines ({m} shown):` followed by `{lineno}: {line}` rows. When the last shown row was cut, the header becomes `({m} shown, line {lineno} cut)`.
+  - Spill and both tools split the text on `"\n"`, so they agree on line numbers. The match is a case-insensitive literal substring. It is never a regex, so the model cannot hang the harness. It shows at most 50 lines within the same 16,000 characters, each cut the same way.
+  - An unknown handle gives the error result `no artifact with handle {handle}`.
+- **Pipeline and replay.** The tools run on the Pipeline's local route, so the Dispatcher logs each call like any other and the floor applies. In read-only host mode, `host_allows` admits them and Lock 5 does not apply (C2). `gavel run` turns them on. The Pipeline's `artifacts` flag must agree with the registry, and it cannot be combined with a custom `transport=`; either mismatch refuses construction. The fingerprint records `config.port.artifacts`, and replay builds its registry and Pipeline with the same value. Replay serves their results from the recording and runs no tool.
 - Evidence: memory pointers instead of raw output, about 7× fewer tokens (`arXiv:2511.22729`); OPENDEV spills outputs above about 8,000 chars (`arXiv:2603.05344`, detail [unverified]).
 - Typical spill sources: `events_query`, `services_get` (deeply nested dependency objects at depth 5), `system_changes`.
 
@@ -1227,7 +1253,9 @@ Merge inside the PDP is deny-overrides; the PDP's decision then merges with othe
 - On first approval, store `sha256(JCS({name, description, inputSchema, annotations}))` per tool in `gavel/pins/<server>.json` (committed). On every `tools/list` and `list_changed`, compare. A changed tool is **hidden and its calls denied** until the owner re-approves the diff (`gavel tools pin --review`). This is the rug-pull defense of ETDI `arXiv:2506.01333`, done locally without PKI; TrustShiftProbe `arXiv:2608.23763` shows servers can defect after deployment.
 - A regex description scanner runs at `tools_list` (cross-framework study `arXiv:2611.03555`: 20/45 scenarios rejected at 7.2% FPR; "no framework implements intentional defense").
 - Server-supplied annotations never set risk.
-- WAM is pinned by npm version and commit; the server launch command (path to `node`, package path) is part of the fingerprint.
+- WAM is pinned by its build identity, which is code (`gavel/tools/wam.py::WAM_PIN`; M4a C8): the npm package (`windows-admin-mcp@1.1.0`), the fork commit, `dist_sha256` (`sha256(JCS(sorted [relpath, sha256(bytes)] over dist/**))`) and the MCP SDK and zod versions read from `node_modules`. Before launch and in `gavel tools pin --impl wam`, `check_wam_checkout` refuses another HEAD, a dirty tree (untracked `*.jsonl` audit files aside), an empty or rebuilt `dist/`, other SDK or zod versions, or a missing or failing `git`. Every `windows_admin_mcp/*.yaml` `server_pin.commit` is the pin's short commit.
+- WAM is launched as `node.exe <wam_root>\dist\index.js`, `node.exe` resolved once to an absolute path: no `npx` or `.cmd` shim holds the pipe, so the end of WAM's stdout is a real EOF. Its spec env is exactly `SystemRoot`, `windir`, `PATH` (`%SystemRoot%\System32;%SystemRoot%\System32\WindowsPowerShell\v1.0`), `TEMP`, `TMP`, `USERPROFILE`, `LOCALAPPDATA` and `WINDOWS_ADMIN_MCP_CONFIG`; the MCP SDK's `stdio_client` merges it over the SDK's default env (`APPDATA`, `PATHEXT`, `USERNAME`, ...), so the spec's `PATH` wins and none of `PSModulePath`, `NODE_OPTIONS` or `POWERSHELL_EXE` is passed. Gavel writes that config: WAM's defaults plus `safety.requireConfirmation: true` and the absolute `audit.path` `<state_dir>\wam-audit.jsonl` (M4a C7).
+- The launch command is in the fingerprint through the build identity, not through paths. The launch facts are portable only: `package`, `commit`, `dist_sha256`, `sdk_version`, `zod_version`, `node_major` and `config_sha256` (the config without `audit.path`). The paths to `node`, the checkout and the state dir are environment facts, never recorded in `run.started` (amended by M4a C7, C8).
 
 ### 10.4 Parallel-call hold on approval
 
@@ -1336,6 +1364,8 @@ class PolicyDecider(Protocol):
 - Every nondeterministic boundary is recorded: model calls (request hash → response blob, the generalisation of STFR's `llm.Cache`), MCP calls (`tool.dispatched` → `tool.result`), probe reads, clock reads used in decisions, and human approvals.
 - `gavel replay --exact <run>` re-executes the pipeline with a `Replay` wrap outermost in both `wrap_model` and `wrap_tool`, serving recorded results by `(seq, request hash)`. It issues **zero** model, MCP or PowerShell calls. A **fidelity check** asserts that the replayed event stream equals the recorded one, event by event, excluding timestamps. agrepl `arXiv:2607.16200` reports fidelity F = 1.0 with this design at the proxy level.
 - Replay never touches Windows. Replaying a run recorded on the real machine is safe by construction, because dispatch is replaced by `Substitute`.
+- Amended by M4a (Task 12). **Exit codes**, the same as cut-point replay (§11.2): 0 equal; 1 different, meaning a divergence found while replaying or an unequal event stream; 2 refused. Refused covers a refusal (a broken or malformed log, a pre-M4a recording), a divergence found before the run starts (a `budget:wall` run, a profile whose hash differs), and any other exception. A refusal prints one `refused: ...` line and no traceback.
+- Amended by M4a (Task 12). **The recorded approval port.** `config.port.approval_port` records whether the run had an approval port (a boolean). Replay builds no port exactly when it is `false`, so a run without a port replays without one even when it logged no escalation. M3c inferred the port from a `no_approval_port@1` decision; M4a drops that inference. A recording without the field is refused: an M4a recording always writes it, and an older one is already refused as pre-M4a.
 
 ### 11.2 Cut-point replay for policy regression
 
@@ -1408,7 +1438,9 @@ Statistics reuse STFR's `stats.py` (task-cluster bootstrap, permutation test, Ho
 
 ### 11.8 Real-machine validation
 
-Destructive tests never run on the development machine. Windows 11 Home has no Windows Sandbox and no Hyper-V, so real-machine validation uses a **VM under a type-2 hypervisor** with snapshot revert between runs (open question 15.10). The VM suite: probe correctness on PowerShell 5.1 and 7, the three worked-example tools on real services, tasks and processes, encoding with a non-ASCII display name, and recording of WAM traces for the WinSim conformance suite.
+Destructive tests never run on the development machine. The dev box may run *read-only* real WAM, in read-only host mode only (owner, 2026-12-12; M4a C1–C3): `gavel run --impl wam` hides and refuses every mutating WAM tool and every unsafe argument (five locks: registry, floor, Dispatcher, startup, argument floor), never sends a mutating tool, a harness action or a confirm-flow sub-call, and refuses to run elevated. Windows 11 Home has no Windows Sandbox and no Hyper-V, so real-machine validation uses a **VM under a type-2 hypervisor** with snapshot revert between runs (open question 15.10). The VM suite: probe correctness on PowerShell 5.1 and 7, the three worked-example tools on real services, tasks and processes, encoding with a non-ASCII display name, and recording of WAM traces for the WinSim conformance suite.
+
+Amended by M4a (C15, Task 16). M4a's non-ASCII fixture is read-only: a runner round trip, a test-owned child with a non-ASCII command line and working directory read by `proc_snapshot` under PowerShell 5.1 and 7, and a test-owned copy of `PING.EXE` with a non-ASCII name and path read back exactly through WAM's `processes_get`. The non-ASCII *service display name* needs a service created, and a non-ASCII name as a WAM *argument* is refused by Lock 5, so both move to the M4b VM suite.
 
 ---
 
@@ -1478,10 +1510,11 @@ gavel/
     manifest.py          # schema + loader + validator for manifests
     manifests/windows_admin_mcp/*.yaml
     lint.py              # description linter, overlays
-  windows/
-    ps.py                # PowerShell runner (6.4)
+  windows/               # standalone like bench/ (imports no core, intercept or mcp); M4a
+    ps.py                # PowerShell runner (6.4); imported only inside windows/ (tools/servers.py: scripts_sha256)
+    host.py              # is_elevated() via shell32 (ctypes only, no PowerShell); importable anywhere
     probes.py            # probe functions (5.3)
-    scripts/*.ps1        # fixed probe and harness-action scripts, hashed
+    scripts/*.ps1        # fixed probe and harness-action scripts, hashed (scripts_sha256)
     broker/              # elevated broker (M8)
   verify/
     effects.py  contract.py  collateral.py  normalise.py
@@ -1505,6 +1538,8 @@ gavel/
                          # bench | models qualify
 tests/
   unit/  pipeline/  nobypass/  winsim/  replay/  windows_vm/   (windows_vm marked, skipped by default)
+  windows_host/          # real PowerShell and WAM on this machine, read-only, never elevated (M4a);
+                         # marked windows_host, deselected by default; test-only scripts in windows_host/scripts/
 docs/design/
 ```
 
@@ -1528,12 +1563,12 @@ Deliberately not used: Microsoft Agent Framework, LangChain/LangGraph, LiteLLM (
 
 ### 13.3 Windows specifics
 
-- **Development machine:** Windows 11 Home. No Windows Sandbox, no Hyper-V. The dev box runs unit tests, WinSim, replay and read-only probes only.
+- **Development machine:** Windows 11 Home. No Windows Sandbox, no Hyper-V. The dev box runs unit tests, WinSim, replay, read-only probes and *read-only* real WAM in read-only host mode (owner, 2026-12-12; M4a C1–C3): never a mutating tool, never elevated.
 - **Test VM:** type-2 hypervisor (VirtualBox or VMware Workstation) with a Windows evaluation image, snapshot-reverted per suite (15.10). Gavel, WAM and Ollama (or a host Ollama reached over the network) run inside or across.
 - **PowerShell:** probes default to `powershell.exe` 5.1; `pwsh` 7 supported; CI on both where available. Probe scripts are fixed `.ps1` files, hashed into the fingerprint, run with `-EncodedCommand`.
 - **Encoding:** UTF-8 forced in probes; `PYTHONUTF8=1` for Gavel; log files UTF-8 without BOM; a non-ASCII test fixture is mandatory.
 - **Processes:** no console windows; process-tree kill on timeout; WAM launched with an absolute `audit.path` and `requireConfirmation: true`.
-- **Elevation:** detected at startup and recorded in `Principal.elevation`. Mutations refuse to run unelevated with a clear message rather than failing inside WAM.
+- **Elevation:** detected at startup (`gavel.windows.host.is_elevated`, unknown counts as elevated) and recorded in `Principal.elevation`. Read-only host mode refuses an elevated token (M4a C3). Mutations refuse to run unelevated with a clear message rather than failing inside WAM (M4b).
 - **Paths:** `runs/` under the repo by default (configurable); paths in events are absolute and in Windows form.
 
 ---
@@ -1548,10 +1583,11 @@ Sizes are relative (S, M, L) for one developer. Each milestone ends with its exi
 | M1 | Loop, adapters, exact replay | ReAct loop with budgets; `OllamaNative`, `OpenAICompat`, `Anthropic`; system prompt v1; `render()` v1 (no masking yet); model cache; one toy local tool | a toy task runs with Qwen3-8B and one frontier model; `gavel replay --exact` reproduces the event stream with zero model calls; `gavel prompt show` prints exactly what was sent | M |
 | M2 | Interceptor core | contract types; pipeline (ordering, merge, fail-closed, re-chaining, modes); approval port (CLI); dispatch tickets; required bundle | the 4.10 static, property-based and mutation tests pass; gate exception → Deny; timeout → Deny; missing required bundle → refuse to start; shadow verdicts logged but not applied | M |
 | **M3** | **First vertical slice (on WinSim)** | WinSim MCP server (services only, with pending states, dependents, recovery restart); MCP dispatch; `ChangeExecutor` interface with `InProcessChangeExecutor` and `ReplayChangeExecutor`; manifests for `services_list`, `services_get`, `services_start`, `services_stop`; probe interface (sim implementation); preview, approval card (local authority, labelled development mode), snapshot, settle-then-verify with derived stability window, receipts, rollback; two-phase ledger (`requested`/`wam_pending`/`dispatched`); cut-point replay | scripted scenario "stop service S with dependents, do maintenance, bring everything back" runs end to end with Qwen3-8B and a frontier model under faults `clean`, `silent_drop`, `delayed`, `crash_after_start`, `lost_ack`; each yields the outcome in 6.7 (verified / rollback+escalate / unknown+escalate); runs replay exactly; a policy change replayed at the cut point lists the diverging decisions | L |
-| M4 | Real Windows backend | PowerShell runner; real probes; WAM pinned and wrapped; startup checks; hidden tools; defect guards (5.8); manifests for all visible read tools and the 3 worked-example tools; spill-to-handle; VM set up | the M3 scenario plus `scheduler_delete` (with XML restore) and `processes_kill` (name → PIDs) pass in the VM on real objects; probes pass on PS 5.1 and 7; non-ASCII fixture passes; **blocking:** ≥ 20 real WAM traces per tool per condition (11.4) recorded, and the WinSim conformance suite passes on return text, timing distribution and probe-visible transitions; `ChangeExecutor` contract suite passes in-process on both WinSim and the VM | L |
-| M5 | Fault bench (starts only after the M4 conformance gate) | WinSim tasks and processes; full fault set (11.5); task families; sealed splits; arms; `stats.py`; pre-registration doc | first pre-registered experiment run (read-back vs read-back+settle vs none, × response arms) on Qwen3-4B, Qwen3-8B and one frontier model; `results.json` re-aggregates byte for byte | L |
+| M4a | Real Windows backend, no VM (amended by M4a, 2026-12-13: M4 split into M4a and M4b) | PowerShell runner; real probes in the `gavel-probes` server; WAM pinned and wrapped; startup checks; hidden tools; read-side defect guards (5.8); manifests for all visible read tools and the 3 worked-example tools (the 2 not yet enforced stay hidden); spill-to-handle; read-only host mode (real WAM on the dev box, read-only, never elevated) | probes pass on PS 5.1 and 7; the read-only non-ASCII fixture passes (C15); `ChangeExecutor` contract suite passes in-process on WinSim and in replay; a scripted and a live (free, local model) read-only run against real WAM dispatch no mutating tool and replay exactly | M |
+| M4b | Real Windows backend, in the VM | VM set up (15.10), golden image and snapshot revert; real mutations; `PolicyGate`; enforcement of the fields that keep `scheduler_delete`/`processes_kill` hidden; WAM restart if unresponsive; crash-restart reconcile and the persisted ledger | the M3 scenario plus `scheduler_delete` (with XML restore) and `processes_kill` (name → PIDs) pass in the VM on real objects; the non-ASCII service display name fixture passes; **blocking:** ≥ 20 real WAM traces per tool per condition (11.4) recorded, and the WinSim conformance suite passes on return text, timing distribution and probe-visible transitions; `ChangeExecutor` contract suite passes in-process on both WinSim and the VM | L |
+| M5 | Fault bench (starts only after the M4b conformance gate) | WinSim tasks and processes; full fault set (11.5); task families; sealed splits; arms; `stats.py`; pre-registration doc | first pre-registered experiment run (read-back vs read-back+settle vs none, × response arms) on Qwen3-4B, Qwen3-8B and one frontier model; `results.json` re-aggregates byte for byte | L |
 | M6 | Small-model tool interface | profiles; category exposure; NLT two-phase; constrained arguments; per-phase thinking-token logging; description linter and overlays; argument repair with the blast-radius guard; `models qualify` | 2×2 factorial (exposure × selection format, arms A–D in 7.3) per profile, with main effects, interaction and CIs; profile defaults set from the data, whatever direction it shows | M |
-| M7 | Context layer | masking with batched re-mask; pinned task; summarisation (off by default); `read_artifact`/`grep_artifact` | masking window ablation (W in {3, 5, 10}) on the bench for small and frontier profiles; cache-hit metrics logged | S–M |
+| M7 | Context layer | masking with batched re-mask; pinned task; summarisation (off by default) (`read_artifact`/`grep_artifact` shipped in M4a) | masking window ablation (W in {3, 5, 10}) on the bench for small and frontier profiles; cache-hit metrics logged | S–M |
 | M8 | Security hardening | tool pinning and description scanner; taint gate; YAML policy DSL complete; trust split (10.5): `gavel` standard account, SYSTEM Broker over an ACL'd named pipe, admin-signed policy (TPM + Hello key), Broker-owned approval prompt (Broker mints and checks tokens; Gavel's card becomes a preview), Broker-signed receipts; `BrokerChangeExecutor` passes the same contract suite and `authority` flips to `broker`; optional egress rule; injected-data tests over Windows tool outputs | AgentDojo-style injected-data suite reports ASR and utility per gate order; broker rejects any request whose ticket or hash does not match; **then** real-machine use is allowed | L |
 | M9 | Governance and observability adapters | `PolicyDecider` adapters (AGT, Cedar); OTel exporter; AGENT-HOOKS conformance kit; PyRIT suite on recorded sessions; task-scoped leases | an AGT decider runs in shadow over recorded sessions and the decision diff is reviewed; OTel spans visible in a local collector | M |
 | M10 | Coding agent | read / write / edit (exact unique match) / stateless shell tools on the same pipeline; verify = diff applied + lint/tests pass; shadow-git checkpoint per turn; AGENTS.md loading | a small coding task set runs with full logs, replay and verified edits | L |
@@ -1568,7 +1604,7 @@ Each item has a proposed default so that work can start; the owner may overrule.
 |---|---|---|---|---|
 | 15.1 | Approval resume semantics | in-process await; persisted suspend/resume across restarts | **Decided (owner, 2026-12-08): accepted default.** in-process await in v1; persist `approval.requested` so crashed runs can be inspected and replayed | resumable runs need replay-to-a-point machinery; costly early |
 | 15.2 | Elevation model before M8 | whole Gavel elevated inside the VM; broker from the start | **Decided (owner, 2026-12-08): accepted default.** elevated inside the VM only until M8; no real-machine mutations before the Broker; the `ChangeExecutor` seam (4.11) and `PolicyDecider` are built now, so M8 adds a `BrokerChangeExecutor` instead of rewriting the pipeline | broker work is L-sized; doing it first delays the vertical slice |
-| 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | **Decided (owner, 2026-12-08): accepted default.** in-process Python + fixed `.ps1` scripts | fewer moving parts; same code runs against WinSim |
+| 15.3 | Probe companion form | in-process Python + PowerShell; separate Python MCP server; PoshMCP-hosted probes | **Decided (owner, 2026-12-08): accepted default.** in-process Python + fixed `.ps1` scripts. **Amended (owner decision M3b-2, 2026-12-10; M4a C4):** the same Python functions and fixed scripts, served from a child process by the Gavel-owned `gavel-probes` MCP server and read only through `Dispatcher.harness_read` (probes over MCP; 5.3) | fewer moving parts; same code runs against WinSim; the dispatcher stays the only executor and replay serves probes from the transport recording |
 | 15.4 | windows-admin-mcp defects | upstream PRs; maintain a fork; guard only | **Decided (owner, 2026-12-08):** fixes done in the owner's fork (`rkumar-bengaluru/windows-admin-mcp`, branches `fix/scheduler-create-input-validation` and `fix/powershell-and-safety-bugs`) and offered upstream as PRs; Gavel's guards stay regardless | 10-star, 11-commit project; pin the version either way |
 | 15.5 | Bulk tools in v1 | hide; enable with re-resolution | **Decided (owner, 2026-12-08): accepted default.** hide | defects plus broad blast radius |
 | 15.6 | `scheduler_create` | hide until the upstream fix; enable with Gavel's strict argument validator | **Decided (owner, 2026-12-08):** hidden until the fix is merged upstream or the pinned fork contains it; then visible only with Gavel's argument validator and approval | input-validation and persistence risk |
@@ -1599,7 +1635,7 @@ Each item has a proposed default so that work can start; the owner may overrule.
 | Small models gain nothing (STFR: Qwen3-4B null) | medium | medium | harness-side rollback does not need model repair skill; NLT and exposure measured, not assumed; escalation ladder to a frontier model |
 | Scope creep for a solo project | high | high | vertical slice first (M3); milestones gated by exit criteria; coding agent last |
 | Damage to a real machine | low with gates | very high | no real-machine mutations before M8; VM with snapshot revert; destructive tools always escalate; critical-target deny lists |
-| WinSim fidelity gap (timing, recovery restarts, error text, confirmation TTL) | medium | high: M5 results would not transfer | blocking M4 conformance gate: ≥ 20 real traces per tool per condition; return text, timing distribution and state transitions must match before any M5 result is reported (11.4) |
+| WinSim fidelity gap (timing, recovery restarts, error text, confirmation TTL) | medium | high: M5 results would not transfer | blocking M4b conformance gate: ≥ 20 real traces per tool per condition; return text, timing distribution and state transitions must match before any M5 result is reported (11.4) |
 | PowerShell and encoding quirks (5.1 vs 7, code pages, stderr warnings) | high | medium | fixed scripts, `-EncodedCommand`, UTF-8 forcing, both PowerShell versions tested, non-ASCII fixture, verifier decides outcome even on error |
 | M8 re-plumbing turns into a rewrite | medium | high | `ChangeExecutor` seam from M3; one contract suite run against every implementation (4.11) |
 | Users learn a pre-M8 approval flow that later has no authority | medium | medium | pre-M8 approvals labelled development mode and VM only; real-machine mutations refused before M8 (4.7) |
@@ -1624,12 +1660,12 @@ The research notes used different hook vocabularies. This design uses AGENT-HOOK
 | `agent_startup` | — | `session_start` | — | `pre_plan` | session |
 | `input` | — | `session_start` (lease) | — | `pre_plan` | — |
 | `gavel.tools_list` | — | `tool_registration` | H0 catalog build, H1 exposure | tool registry | — |
-| `pre_model_call` | `before_model` | `pre_model` | H1 exposure, H2 format | — | `before_model` (render) |
+| `pre_model_call` | `before_model` | `pre_model` | H1 exposure, H2 format | — | `before_model` (render, spill) |
 | `gavel.wrap_model` | — | — | H3 decode | — | — |
 | `post_model_call` | — | — | H2 parse | — | — |
 | `pre_tool_call` | `before_tool` | `pre_tool`, `approval` | H4 pre-execution gate | `pre_tool`, `plan_gate` | — |
 | `gavel.wrap_tool` | `wrap_tool` | `pre_tool` (snapshot) / `post_tool` | — | — | — |
-| `post_tool_call` | `after_tool` | `post_tool` | H5 post-execution | `post_tool` | `after_tool` (spill) |
+| `post_tool_call` | `after_tool` | `post_tool` | H5 post-execution | `post_tool` | — (spill is render, §8.4) |
 | `gavel.loop_tick` | — | — | H6 scheduler (batching) | `loop_tick` | — |
 | `output` | `run_end` (claims) | — | — | `on_finish` | — |
 | `agent_shutdown` | `run_end` | `audit` | — | — | — |
@@ -1658,7 +1694,7 @@ The research notes used different hook vocabularies. This design uses AGENT-HOOK
 | Troubleshooting notes on errors | `2510.17874` | tool interface | `post_tool_call` | M6 |
 | Format fidelity / per-family adapter | `2604.00362`, `2608.06370` | tool interface | model adapters | M1, M6 |
 | Observation masking, batched | `2508.21433` | context | render (`pre_model_call`) | M7 |
-| Spill to handles | `2511.22729`, `2603.05344` [detail unverified] | context | `post_tool_call` | M4 |
+| Spill to handles | `2511.22729`, `2603.05344` [detail unverified] | context | render (`pre_model_call`) | M4a |
 | Cache-stable layout, pinned task | `2601.06007`, `2610.31778`, `2611.25673` | context | render | M1, M7 |
 | Log as source of truth, prompt as view | `2608.21690` | context / transparency | event log, render | M0–M1 |
 | Human-approved playbook memory (later) | `2510.04618`, `2409.07429`; poisoning `2606.04329`, `2512.16962`, `2407.12784` | context | session | after M10 |

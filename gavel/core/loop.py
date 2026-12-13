@@ -137,7 +137,7 @@ async def _run(
                 {"step": state.steps, "tokens_used": state.tokens_used, "elapsed_ms": state.elapsed_ms()},
                 step_id=step_id,
             )
-            rendered = render(log.events, profile, port.specs, log.blobs)
+            rendered = render(log.events, profile, port.specs, log.blobs, views=port.views)
             req_hash = request_hash(rendered.request)
             emit(
                 kinds.CONTEXT_RENDERED,

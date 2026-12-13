@@ -1,0 +1,57 @@
+{
+  "impl": "local",
+  "server": "gavel",
+  "tools": {
+    "grep_artifact": {
+      "definition": {
+        "annotations": null,
+        "description": "Find the lines of a long tool output that Gavel shortened which contain some text (plain text, not a pattern; case is ignored). handle is the Handle Gavel gave (art:...). Shows at most 50 lines.",
+        "inputSchema": {
+          "properties": {
+            "handle": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "handle",
+            "text"
+          ],
+          "type": "object"
+        },
+        "name": "grep_artifact"
+      },
+      "hash": "41f042458cb9421aba144f4cbd23ce8d78d22cb28a242a91df9e213f66c4746b"
+    },
+    "read_artifact": {
+      "definition": {
+        "annotations": null,
+        "description": "Read lines of a long tool output that Gavel shortened. handle is the Handle Gavel gave (art:...); offset is the first line to read, counting from 0 (default 0); limit is how many lines (default 50, at most 200).",
+        "inputSchema": {
+          "properties": {
+            "handle": {
+              "type": "string"
+            },
+            "limit": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "type": "object"
+        },
+        "name": "read_artifact"
+      },
+      "hash": "e8033639efa652a97c20106d382f676c63706197c1edb649a577343ca7738872"
+    }
+  }
+}

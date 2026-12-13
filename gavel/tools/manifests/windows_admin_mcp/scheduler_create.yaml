@@ -1,0 +1,7 @@
+tool: scheduler_create
+server: windows-admin-mcp
+category: scheduler
+model_visible: false  # hidden (5.7, open question 15.6): needs Gavel's argument validator (PolicyGate, M4b)
+risk: destructive
+native_gate: confirm_id  # WAM asks for confirmation (requestConfirmation in the pinned fork)
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}

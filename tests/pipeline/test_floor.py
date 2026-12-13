@@ -214,3 +214,95 @@ def test_fingerprint_lists_hash_follows_registry_lists(tmp_path):
     reg.lists = PolicyLists({"critical_services": ("Spooler",)})
     fp = Pipeline([], log, PRINCIPAL, None, registry=reg).fingerprint()
     assert fp["policy_lists_hash"] == reg.lists.hash() != shipped_lists().hash()
+
+
+# --- read-only host mode: Locks 2 and 5 (M4a C2, Task 6b) --------------------------------------------------
+
+
+def _ro_call(m, args):
+    from gavel.core.canon import sha256_hex
+
+    return ToolCall(id="c", server=m.server, name=m.tool, args=args, args_hash=sha256_hex(args), manifest=m)
+
+
+def test_floor_read_only_host_messages():
+    from gavel.intercept.floor import floor_refusal
+
+    get, stop = WAM[("windows-admin-mcp", "services_get")], visible("services_stop")
+    reg = registry_of([get, stop])
+    assert floor_refusal(_ro_call(get, {"name": "a\u2019b"}), reg) is None  # not read-only: Lock 5 is off
+    reg.mark_read_only_host()
+    assert floor_refusal(_ro_call(stop, {"name": "Spooler"}), reg) == ("read_only_host", (
+        "Gavel is in read-only mode on this machine; 'services_stop' changes the system and cannot run here."))
+    assert floor_refusal(_ro_call(get, {"name": "Spooler"}), reg) is None
+    assert floor_refusal(_ro_call(get, {"n\u00e4me": {"x": 1}, "name": "Spooler"}), reg) == ("read_only_host_arg", (
+        "Gavel is in read-only mode on this machine; argument 'n?me' of 'services_get' contains characters Gavel "
+        "will not pass to PowerShell here (quotes, $, backtick or non-ASCII)."))
+
+
+def test_floor_read_only_host_message_shows_a_known_name_safely():
+    from gavel.intercept.floor import floor_refusal
+
+    odd = ToolManifest(tool="stöp\x1b", server="gavel", risk="write", model_visible=True, category="c")
+    reg = registry_of([odd])
+    reg.mark_read_only_host()
+    assert floor_refusal(_ro_call(odd, {}), reg) == ("read_only_host", (
+        "Gavel is in read-only mode on this machine; 'st?p?' changes the system and cannot run here."))
+
+
+def test_floor_read_only_host_arg_spares_only_the_artifact_tools():
+    from gavel.intercept.floor import floor_refusal
+
+    art = ToolManifest(tool="read_artifact", server="gavel", risk="read", model_visible=True, category="c")
+    other = ToolManifest(tool="read_thing", server="gavel", risk="read", model_visible=True, category="c")
+    probe = load_manifests(MANIFEST_ROOT)[("gavel-probes", "probe_task_info")]
+    reg = registry_of([art, other, probe])
+    reg.mark_read_only_host()
+    assert floor_refusal(_ro_call(art, {"pattern": "caf\u00e9 '$x'"}), reg) is None  # local: never reaches PowerShell
+    assert floor_refusal(_ro_call(other, {}), reg)[0] == "read_only_host"
+    task = _ro_call(probe, {"task": "Caf\u00e9"})  # a probe gets the same guard (fail closed)
+    assert floor_refusal(task, reg, visible_only=False)[0] == "read_only_host_arg"
+
+
+async def test_read_only_floor_holds_in_shadow_mode(tmp_path):
+    """No mode switches the floor off: a shadowed bundle in bench mode still refuses a mutating call."""
+    reg = registry_of([visible("services_stop")])
+    reg.mark_read_only_host()
+    p, log, t = shadowed(reg, tmp_path)
+    await p.tool_batch([req("services_stop", name="Spooler")], step_id="s1")
+    assert t.calls == []
+    assert [e["reason"] for e in floor_events(log)] == ["read_only_host"]
+
+
+def test_floor_read_only_unknown_tool_reads_as_unavailable():
+    """A misspelled read in read-only mode keeps reason read_only_host, but must not look like a mutation."""
+    from gavel.intercept.floor import floor_refusal
+
+    get = WAM[("windows-admin-mcp", "services_get")]
+    reg = registry_of([get])
+    reg.mark_read_only_host()
+    typo = get.model_copy(update={"tool": "services_gte"})
+    assert floor_refusal(_ro_call(typo, {"name": "Spooler"}), reg) == ("read_only_host", (
+        "Tool 'services_gte' is not available here; Gavel is in read-only mode on this machine."))
+    odd = get.model_copy(update={"tool": "services_g" + chr(0xE9) + "t" + chr(0x202E)})  # model-supplied name
+    assert floor_refusal(_ro_call(odd, {}), reg)[1].startswith("Tool 'services_g?t?' is not available here")
+
+
+# --- M4a Task 9 fix round 1: C11 off the model path ------------------------------------------------------------
+
+
+def test_harness_action_on_unenforced_tool_refused_by_floor():
+    """A forged manifest that declares an unenforced field (C11) is refused on the harness path too
+    (visible_only=False), not only hidden from the model."""
+    from gavel.intercept.floor import floor_refusal
+
+    stop = WAM[("windows-admin-mcp", "services_stop")]
+    forged = ToolManifest.model_validate({**stop.model_dump(), "transform": {"name_to_pids": True}})
+    assert forged.unenforced() == ["transform"]
+    reg = registry_of([forged])
+    call = ToolCall.from_req(req("services_stop", name="Spooler"), forged)
+    for visible_only in (False, True):
+        refusal = floor_refusal(call, reg, visible_only=visible_only)
+        assert refusal is not None and refusal[0] == "tool_not_available", visible_only
+    plain = registry_of([WAM[("windows-admin-mcp", "services_stop")]])
+    assert floor_refusal(call, plain, visible_only=False) is None  # the same call, enforced manifest: dispatchable
