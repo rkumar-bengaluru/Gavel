@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.live.optin import live_opted_in
+
 ROOT = Path(__file__).resolve().parents[2]
 LIVE = "tests/live/test_m4a_readonly_live.py"
 REASON = "live model run: select it with -m live or -m 'live and windows_host'"
@@ -41,3 +43,10 @@ def test_naming_live_opts_in(markexpr):
 def test_windows_host_and_not_live_deselects_it():
     out = _setup_only("windows_host and not live")
     assert "1 deselected" in out, out
+
+
+@pytest.mark.parametrize("expr,want", [("live", True), ("live and windows_host", True), ("windows_host", False),
+    ("windows_host and not live", False), ("not live", False), ("live or windows_host", False), ("", False),
+    ("delivery", False)])
+def test_live_opted_in_evaluates_the_expression(expr, want):
+    assert live_opted_in(expr) is want
