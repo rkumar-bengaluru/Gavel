@@ -743,8 +743,9 @@ on_outcome:
 | `audit_query` | hidden | WAM's log is incomplete (6 writers unaudited; silent stop at 50 MB). Gavel's log is authoritative |
 | `scheduler_create` | **hidden until fixed** (open question 15.6) | input-validation defect (details withheld pending private report to the maintainer); ungated and unaudited; can create persistence with `-RunLevel Highest` |
 | `services_bulk`, `scheduler_bulk` | hidden in v1 (open question 15.5) | `Start` always fails; `Stop`/`Restart` always force; no blocklist; patterns match across `\Microsoft\Windows\`; the preview is not re-resolved at confirm time |
+| `network_ping`, `network_check_port`, `network_dns` | **hidden until M8** (owner, 2026-12-12; M4a Task 8) | Each sends traffic to a host the model chooses, and a DNS name can carry data out. Gavel's egress rule and taint gate arrive in M8. `network_connections` (local only) stays visible |
 
-The remaining read-only tools are visible with `risk: read`. The other state-changing tools (`services_start`, `services_stop`, `services_restart`, `services_set_startup`, `scheduler_enable`, `scheduler_disable`, `scheduler_run`, `scheduler_delete`, `processes_kill`) become visible only once their manifests exist. A tool without a manifest is hidden in enforce mode.
+The remaining read-only tools are visible with `risk: read` (their manifests are `risk: read`, `native_gate: none`, no `inverse`, `args_policy: {}`). The other state-changing tools (`services_start`, `services_stop`, `services_restart`, `services_set_startup`, `scheduler_enable`, `scheduler_disable`, `scheduler_run`, `scheduler_delete`, `processes_kill`) become visible only once their manifests exist. A tool without a manifest is hidden in enforce mode.
 
 ### 5.8 WAM defects and how Gavel guards each
 

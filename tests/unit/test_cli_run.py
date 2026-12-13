@@ -620,7 +620,11 @@ def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, ca
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     runs = tmp_path / "runs"
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
-    assert {t.name for t in adapter.requests[0].tools} == {"services_get", "services_list"}
+    from gavel.tools.host_mode import WAM_READ_TOOLS
+
+    hidden_reads = {"config_get", "pending_actions", "audit_query", "network_ping", "network_check_port",
+                    "network_dns"}  # harness reads and the network egress tools (Task 8)
+    assert {t.name for t in adapter.requests[0].tools} == WAM_READ_TOOLS - hidden_reads  # the 21 visible reads
     assert (SERVER, "services_stop") not in calls and (SERVER, "services_get") in calls
     (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")

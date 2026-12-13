@@ -24,7 +24,15 @@ SIM = {
     "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery",
     "sim_probe_svc_triggers", "sim_state_dump",
 }
-ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN | SIM
+# M4a Task 8: the other visible WAM reads and the hidden tools of 5.7 (tests/unit/test_wam_manifests.py).
+M4A = {
+    "diagnose_service", "system_health", "events_query", "events_logs_list", "events_sources_list", "events_explain",
+    "events_summary", "network_connections", "events_watch", "services_watch", "system_changes", "error_trends",
+    "service_restarts", "processes_list", "processes_get", "processes_ports", "scheduler_list", "scheduler_get",
+    "scheduler_history", "scheduler_create", "services_bulk", "scheduler_bulk", "network_ping", "network_check_port",
+    "network_dns",
+}
+ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN | SIM | M4A
 
 
 def _manifests() -> dict[str, ToolManifest]:
@@ -52,7 +60,7 @@ def test_every_windows_admin_manifest_shipped():
 async def test_visible_services_tools_exactly_list_and_get():
     spec = winsim_spec(BASIC, 7, time_scale=0)
     live = await Pipeline.list_definitions(spec)
-    assert {d.name for d in live} >= ALL - {"audit_query"}  # every WinSim tool has a manifest
+    assert {d.name for d in live} >= ALL - M4A - {"audit_query"}  # WinSim serves every pre-M4a manifest
     reg = local_registry([spec])
     reg.set_definitions(SERVER, live, impl="winsim")
     four = {"services_list", "services_get", "services_start", "services_stop"}

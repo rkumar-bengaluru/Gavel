@@ -186,6 +186,16 @@ class HarnessRead(BaseModel):
         return v
 
 
+class Display(BaseModel):
+    """How a result is shown to the model (render policy v3, C9): `enums` maps a JSON key, spelled as the server
+    spells it, to the enum table whose names replace its ints; `as_list` makes an object or null a list."""
+
+    model_config = _STRICT
+
+    enums: dict[str, Literal["service_status", "service_start_mode", "task_state"]] = {}
+    as_list: bool = False
+
+
 class ToolManifest(BaseModel):
     """Pinned definition hashes live only in pin files (design 10.3), never here."""
 
@@ -213,6 +223,7 @@ class ToolManifest(BaseModel):
     recovery_tools: list[str] = []
     on_outcome: OnOutcome | None = None
     harness_read: HarnessRead | None = None
+    display: Display | None = None
 
     @model_validator(mode="after")
     def _harness_read_is_hidden_read(self) -> ToolManifest:

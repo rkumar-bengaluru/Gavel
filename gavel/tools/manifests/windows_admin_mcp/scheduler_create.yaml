@@ -1,0 +1,6 @@
+tool: scheduler_create
+server: windows-admin-mcp
+category: scheduler
+model_visible: false  # hidden until fixed (5.7, open question 15.6): input-validation defect
+risk: destructive
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}

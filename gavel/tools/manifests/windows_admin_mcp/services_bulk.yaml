@@ -1,0 +1,6 @@
+tool: services_bulk
+server: windows-admin-mcp
+category: diagnostics
+model_visible: false  # hidden in v1 (5.7, open question 15.5): Start always fails; Stop/Restart always force
+risk: destructive
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}

@@ -277,7 +277,14 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "services_get", "services_list", "services_start", "services_stop",
         "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_state",
         "sim_probe_svc_triggers", "sim_state_dump",
+        # M4a Task 8: the other visible WAM reads and the hidden tools of 5.7.
+        "diagnose_service", "system_health", "events_query", "events_logs_list", "events_sources_list",
+        "events_explain", "events_summary", "network_connections", "events_watch", "services_watch", "system_changes",
+        "error_trends", "service_restarts", "processes_list", "processes_get", "processes_ports", "scheduler_list",
+        "scheduler_get", "scheduler_history", "scheduler_create", "services_bulk", "scheduler_bulk", "network_ping",
+        "network_check_port", "network_dns",
     ]
+    wam = sorted(wam)
     probes = sorted([f"probe_{n}" for n in (
         "host_info", "proc_alive", "proc_snapshot", "svc_config", "svc_dependents", "svc_events_since", "svc_recovery",
         "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info", "task_running_instances")])

@@ -1,0 +1,6 @@
+tool: network_dns
+server: windows-admin-mcp
+category: network
+model_visible: false  # hidden until M8 (5.7, Owner answer 2): a DNS name can carry data out
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
