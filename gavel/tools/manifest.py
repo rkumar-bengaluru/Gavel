@@ -277,7 +277,7 @@ class Display(BaseModel):
 
     model_config = _STRICT
 
-    enums: dict[str, Literal["service_status", "service_start_mode", "task_state"]] = {}
+    enums: dict[str, Literal["service_status", "service_start_mode", "task_state", "process_priority"]] = {}
     as_list: bool = False
 
 

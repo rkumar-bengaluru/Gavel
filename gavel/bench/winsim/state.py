@@ -94,6 +94,8 @@ class Service:
     crash_delay: float = 0.0
     recovery_non_crash: bool = False  # the FailureActionsOnNonCrashFailures flag
     triggers: list[dict] = field(default_factory=list)  # each {type, action: start|stop, subtype}
+    service_type: int = 16  # ServiceType flags (16 own process, 32 share process, 48 both, 1 kernel driver)
+    start_type_null: bool = False  # services_list/services_get show "StartType": null; the probes keep start_mode
 
 
 @dataclass
@@ -337,6 +339,11 @@ def _check_service(where: str, d: Any) -> None:
     deps = d.get("depends_on", [])
     if not isinstance(deps, list) or not all(isinstance(x, str) for x in deps):
         raise ScenarioError(f"{where}: depends_on must be a list of service names")
+    if not isinstance(d.get("start_type_null", False), bool):
+        raise ScenarioError(f"{where}: start_type_null must be a boolean")
+    st = d.get("service_type", 16)
+    if isinstance(st, bool) or not isinstance(st, int) or st < 1:
+        raise ScenarioError(f"{where}: service_type must be a positive integer, got {st!r}")
     if not isinstance(d.get("recovery_non_crash", False), bool):
         raise ScenarioError(f"{where}: recovery_non_crash must be a boolean")
     trigs = d.get("triggers", [])

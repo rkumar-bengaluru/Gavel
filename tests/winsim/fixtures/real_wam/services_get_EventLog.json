@@ -1,0 +1,71 @@
+{
+  "Name": "EventLog",
+  "DisplayName": "Windows Event Log",
+  "Status": 4,
+  "StartType": 2,
+  "DependentServices": [
+    {
+      "CanPauseAndContinue": false,
+      "CanShutdown": false,
+      "CanStop": false,
+      "DisplayName": "Windows Event Collector",
+      "DependentServices": [],
+      "MachineName": ".",
+      "ServiceName": "Wecsvc",
+      "ServicesDependedOn": [
+        {
+          "CanPauseAndContinue": false,
+          "CanShutdown": true,
+          "CanStop": true,
+          "DisplayName": "Windows Event Log",
+          "DependentServices": [
+            "System.ServiceProcess.ServiceController"
+          ],
+          "MachineName": ".",
+          "ServiceName": "Eventlog",
+          "ServicesDependedOn": [],
+          "ServiceHandle": null,
+          "Status": 4,
+          "ServiceType": 48,
+          "StartType": 2,
+          "Site": null,
+          "Container": null
+        },
+        {
+          "CanPauseAndContinue": false,
+          "CanShutdown": false,
+          "CanStop": true,
+          "DisplayName": "HTTP Service",
+          "DependentServices": [
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController",
+            "System.ServiceProcess.ServiceController"
+          ],
+          "MachineName": ".",
+          "ServiceName": "HTTP",
+          "ServicesDependedOn": [],
+          "ServiceHandle": null,
+          "Status": 4,
+          "ServiceType": 1,
+          "StartType": 3,
+          "Site": null,
+          "Container": null
+        }
+      ],
+      "ServiceHandle": null,
+      "Status": 1,
+      "ServiceType": 32,
+      "StartType": 3,
+      "Site": null,
+      "Container": null
+    }
+  ],
+  "ServicesDependedOn": []
+}

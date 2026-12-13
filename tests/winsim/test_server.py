@@ -168,28 +168,26 @@ async def test_non_ascii_display_name_text_exact():
     _, _, server = _make()
     async with _connect(server) as s:
         text, err = await _call(s, "services_get", {"name": "Spooler"})
-    expected = (
-        "{\n"
-        '  "Name": "Spooler",\n'
-        '  "DisplayName": "Druckwarteschlange für café",\n'
-        '  "Status": 4,\n'
-        '  "StartType": 2,\n'
-        '  "DependentServices": [\n'
-        "    {\n"
-        '      "Name": "Fax",\n'
-        '      "DisplayName": "Fax",\n'
-        '      "Status": 4\n'
-        "    },\n"
-        "    {\n"
-        '      "Name": "PrintNotify",\n'
-        '      "DisplayName": "Printer \\"Extensions\\" and Notifications",\n'
-        '      "Status": 4\n'
-        "    }\n"
-        "  ],\n"
-        '  "ServicesDependedOn": []\n'
-        "}"
-    )
-    assert not err and text.encode("utf-8") == expected.encode("utf-8")
+    tail = ["System.ServiceProcess.ServiceController"] * 2
+
+    def entry(name, display, deps_on):
+        return {
+            "CanPauseAndContinue": False, "CanShutdown": True, "CanStop": True, "DisplayName": display,
+            "DependentServices": [], "MachineName": ".", "ServiceName": name, "ServicesDependedOn": deps_on,
+            "ServiceHandle": None, "Status": 4, "ServiceType": 16, "StartType": 3, "Site": None, "Container": None,
+        }
+
+    spooler = entry("Spooler", "Druckwarteschlange für café", [])
+    spooler |= {"DependentServices": tail, "StartType": 2}
+    expected = {
+        "Name": "Spooler", "DisplayName": "Druckwarteschlange für café", "Status": 4, "StartType": 2,
+        "DependentServices": [
+            entry("Fax", "Fax", [spooler]),
+            entry("PrintNotify", 'Printer "Extensions" and Notifications', [spooler]),
+        ],
+        "ServicesDependedOn": [],
+    }
+    assert not err and text.encode("utf-8") == dump(expected).encode("utf-8")
 
 
 async def test_enum_ints():
@@ -200,7 +198,9 @@ async def test_enum_ints():
         fax = json.loads((await _call(s, "services_get", {"name": "Fax"}))[0])
     assert (spooler["Status"], spooler["StartType"]) == (4, 2)
     assert (wu["Status"], wu["StartType"]) == (1, 3)
-    assert fax["ServicesDependedOn"] == [{"Name": "Spooler", "DisplayName": "Druckwarteschlange für café", "Status": 4}]
+    assert [(d["ServiceName"], d["DisplayName"], d["Status"]) for d in fax["ServicesDependedOn"]] == [
+        ("Spooler", "Druckwarteschlange für café", 4)
+    ]
 
 
 async def test_services_start_and_missing():
@@ -636,3 +636,96 @@ async def test_main_serves_over_stdio():
             assert json.loads(text)["DisplayName"] == "Druckwarteschlange für café"
             cfg = json.loads((await _call(s, "config_get"))[0])
             assert cfg["safety"]["confirmationTimeoutMs"] == 60000 and cfg["safety"]["requireConfirmation"] is True
+
+
+# ---- M4b-1 Task 6: the services_get shape and null StartType, as real WAM returned them (M4a r17) -------------
+
+REAL = ROOT / "tests" / "winsim" / "fixtures" / "real_wam"
+STRING_LEAF = "System.ServiceProcess.ServiceController"
+
+
+def _skeleton(x):
+    """Keys in order, scalar types, and the first element of each list: the shape of a result, not its data."""
+    if isinstance(x, dict):
+        return {k: _skeleton(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_skeleton(x[0])] if x else []
+    return STRING_LEAF if x == STRING_LEAF else type(x).__name__
+
+
+def _depth_of_string(x, depth: int = 0) -> int:
+    """The nesting level (service objects entered) at which the type-name string appears; 0 when it never does."""
+    if x == STRING_LEAF:
+        return depth
+    found = 0
+    if isinstance(x, dict):
+        found = max((_depth_of_string(v, depth + (k in ("DependentServices", "ServicesDependedOn"))) for k, v in x.items()),
+                    default=0)
+    elif isinstance(x, list):
+        found = max((_depth_of_string(v, depth) for v in x), default=0)
+    return found
+
+
+WECSVC_LIKE = """\
+services:
+  - {name: Eventlog, display_name: Windows Event Log, status: Running, start_mode: Automatic, service_type: 48}
+  - {name: HTTP, display_name: HTTP Service, status: Running, start_mode: Manual, service_type: 1}
+  - name: Wecsvc
+    display_name: Windows Event Collector
+    status: Stopped
+    start_mode: Manual
+    service_type: 32
+    depends_on: [Eventlog, HTTP]
+  - {name: Dependent2, display_name: Another, status: Running, depends_on: [HTTP]}
+"""
+
+
+async def test_services_get_shape_matches_real_wam(tmp_path):
+    path = tmp_path / "wecsvc.yaml"
+    path.write_text(WECSVC_LIKE, encoding="utf-8")
+    real = json.loads((REAL / "services_get_EventLog.json").read_text(encoding="utf-8"))
+    _, _, server = _make(path)
+    async with _connect(server) as s:
+        text, err = await _call(s, "services_get", {"name": "Eventlog"})
+    sim = json.loads(text)
+    assert not err
+    assert list(sim) == list(real) == ["Name", "DisplayName", "Status", "StartType", "DependentServices", "ServicesDependedOn"]
+    entry, real_entry = sim["DependentServices"][0], real["DependentServices"][0]
+    assert list(entry) == list(real_entry)  # key order included
+    assert "Name" not in entry
+    assert _skeleton(sim["DependentServices"]) == _skeleton(real["DependentServices"])
+    assert _depth_of_string(sim) == _depth_of_string(real) == 3
+    # Level 2 reports the true status and the same fields as the real one (Eventlog, running, own+share process).
+    l2 = {d["ServiceName"]: d for d in entry["ServicesDependedOn"]}
+    assert list(l2["Eventlog"]) == list(real_entry["ServicesDependedOn"][0])
+    assert (l2["Eventlog"]["ServiceType"], l2["Eventlog"]["Status"], l2["Eventlog"]["CanStop"]) == (48, 4, True)
+    assert (entry["Status"], entry["CanStop"], entry["CanShutdown"], entry["ServiceType"]) == (1, False, False, 32)
+    assert entry["MachineName"] == "." and entry["ServiceHandle"] is None and entry["Site"] is None
+    assert l2["Eventlog"]["DependentServices"] == [STRING_LEAF]
+
+
+async def test_null_start_type(tmp_path):
+    path = tmp_path / "null_start.yaml"
+    path.write_text(
+        "services:\n  - {name: Odd, display_name: Odd, start_mode: Automatic, start_type_null: true}\n"
+        "  - {name: Dep, display_name: Dep, start_mode: Manual, depends_on: [Odd]}\n",
+        encoding="utf-8",
+    )
+    _, _, server = _make(path)
+    async with _connect(server) as s:
+        row = json.loads((await _call(s, "services_list", {"namePattern": "Odd"}))[0])
+        assert row["StartType"] is None and row["Name"] == "Odd"
+        got = json.loads((await _call(s, "services_get", {"name": "Dep"}))[0])
+        assert got["StartType"] == 3 and got["ServicesDependedOn"][0]["StartType"] is None
+        cfg = json.loads((await _call(s, "sim_probe_svc_config", {"name": "Odd"}))[0])
+        assert cfg["start_mode"] == "Automatic"  # the real svc_config reads the registry, not StartType
+
+
+def test_scenario_rejects_bad_new_keys(tmp_path):
+    from gavel.bench.winsim.state import ScenarioError
+
+    for body in ("start_type_null: 1", "service_type: 0", "service_type: x"):
+        p = tmp_path / "bad.yaml"
+        p.write_text(f"services:\n  - {{name: A, display_name: A, {body}}}\n", encoding="utf-8")
+        with pytest.raises(ScenarioError):
+            load_scenario(p, clock=ManualClock(), seed=1)

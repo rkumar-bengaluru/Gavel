@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 WAM_PIN_FILE = ROOT / "gavel" / "pins" / "windows-admin-mcp.wam.json"
 NETWORK_EGRESS = {"network_ping", "network_check_port", "network_dns"}  # Owner answer 2: hidden until M8
 HARNESS_READS = {"config_get", "pending_actions", "audit_query"}
-VISIBLE_READS = WAM_READ_TOOLS - NETWORK_EGRESS - HARNESS_READS
+DEFECTIVE_READS = {"scheduler_get"}  # hidden by M4b-1 T6: always fails on real WAM (fork defect, 5.7)
+VISIBLE_READS = WAM_READ_TOOLS - NETWORK_EGRESS - HARNESS_READS - DEFECTIVE_READS
 # Hidden for want of a manifest (5.7). Task 9 shipped scheduler_delete and processes_kill (hidden by C11).
 WITHOUT_MANIFEST = {"services_restart", "services_set_startup", "scheduler_enable", "scheduler_disable",
                     "scheduler_run"}
@@ -50,10 +51,10 @@ def test_risk_matches_host_mode_sets():
         assert (m.risk, m.native_gate, m.inverse) == ("read", "none", None), tool
 
 
-def test_visible_read_set_is_21():
+def test_visible_read_set_is_20():
     ms = _manifests()
     visible = {t for t, m in ms.items() if m.model_visible}
-    assert len(VISIBLE_READS) == 21
+    assert len(VISIBLE_READS) == 20
     assert visible - {"services_start", "services_stop"} - UNENFORCED == VISIBLE_READS
     assert {t for t in visible if ms[t].unenforced()} == UNENFORCED
     for tool in VISIBLE_READS:
@@ -73,12 +74,15 @@ def test_hidden_tools_per_spec_5_7():
         "network_ping": "# hidden until M8 (5.7, Owner answer 2): sends traffic to a host the model chooses",
         "network_check_port": "# hidden until M8 (5.7, Owner answer 2): sends traffic to a host the model chooses",
         "network_dns": "# hidden until M8 (5.7, Owner answer 2): a DNS name can carry data out",
+        "scheduler_get": "# hidden (5.7, Owner question 4): a fork defect, its script ends in an empty pipe element "
+                         "(ParserError EmptyPipeElement), so it always fails on real WAM",
     }
     for tool, reason in reasons.items():
-        risk = "read" if tool in NETWORK_EGRESS else "destructive"
+        read_only = tool in NETWORK_EGRESS | DEFECTIVE_READS
+        risk = "read" if read_only else "destructive"
         assert (ms[tool].model_visible, ms[tool].risk) == (False, risk), tool
         # WAM asks for confirmation on the three destructive tools (fork diagnostics/index.ts, scheduler/index.ts).
-        assert ms[tool].native_gate == ("none" if tool in NETWORK_EGRESS else "confirm_id"), tool
+        assert ms[tool].native_gate == ("none" if read_only else "confirm_id"), tool
         assert re.search(rf"^model_visible: false\s+{re.escape(reason)}$", _raw(tool), re.MULTILINE), tool
 
 
@@ -91,6 +95,7 @@ def test_display_keys_as_wam_spells_them():
         "system_health": Display(enums={"Status": "service_status"}),  # stoppedAutoServices[].Status
         "scheduler_list": Display(enums={"State": "task_state"}, as_list=True),
         "scheduler_get": Display(enums={"State": "task_state"}),
+        "processes_get": Display(enums={"PriorityClass": "process_priority"}),
         "system_changes": Display(enums={"State": "task_state"}),  # newScheduledTasks[].State
         **{t: Display(as_list=True) for t in ("processes_list", "processes_ports", "events_query", "events_logs_list",
                                               "events_sources_list", "events_summary", "network_connections",

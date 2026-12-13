@@ -1,7 +1,7 @@
 tool: scheduler_get
 server: windows-admin-mcp
 category: scheduler
-model_visible: true
+model_visible: false  # hidden (5.7, Owner question 4): a fork defect, its script ends in an empty pipe element (ParserError EmptyPipeElement), so it always fails on real WAM
 risk: read
 idempotent: true
 retry_safe: idempotent

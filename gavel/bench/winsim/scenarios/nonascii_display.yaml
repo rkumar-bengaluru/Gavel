@@ -1,0 +1,8 @@
+# F20: a display name with non-ASCII text, to check it survives the views, the spill and the approval card.
+services:
+  - name: GavelTestSvc
+    display_name: "Gavel Ünïcødé ✓ 服务"
+    status: Running
+    start_mode: Manual
+    start_latency: 1
+    stop_latency: 1

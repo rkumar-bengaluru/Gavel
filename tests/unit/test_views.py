@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from gavel.core.events import EventLog
 from gavel.core.render import render
 from gavel.core.views import MOJIBAKE_LINE, ResultView, apply_view, looks_mojibake
 from gavel.models.profiles import load_profile
-from gavel.tools import local_registry
-from gavel.tools.display import views_for
+from gavel.tools import MANIFEST_ROOT, local_registry
+from gavel.tools.display import ENUM_TABLES, views_for
+from gavel.tools.manifest import load_manifests
+from gavel.tools.registry import ToolDefinition, ToolRegistry
 from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 from gavel.verify.normalise import START_TYPE_NAMES, STATUS_NAMES, TASK_STATE_NAMES
 
@@ -173,3 +176,58 @@ def test_views_for_reads_manifest_display():
     assert "word_count" not in views  # no display, no view
     for m in reg.manifests.values():
         assert (m.tool in views) == (m.display is not None)
+
+
+# ---- M4b-1 Task 6 -----------------------------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _manifests():
+    return {t: m for (_, t), m in load_manifests(MANIFEST_ROOT).items()}
+
+
+def test_view_leaves_null_start_type():
+    """A service whose StartType the server reports as null (M4a) stays null; the view never crashes on it."""
+    v = ResultView({"StartType": dict(enumerate(START_TYPE_NAMES)), "Status": STATUS}, as_list=True)
+    got = json.loads(apply_view(v, '{"Name":"Odd","Status":4,"StartType":null}'))
+    assert got == [{"Name": "Odd", "Status": "Running", "StartType": None}]
+
+
+def test_priority_class_view():
+    table = ENUM_TABLES["process_priority"]
+    assert table == {16384: "BelowNormal", 32768: "AboveNormal", 32: "Normal", 64: "Idle", 128: "High", 256: "RealTime"}
+    v = ResultView({"PriorityClass": table}, as_list=False)
+    assert json.loads(apply_view(v, '{"Name":"x","PriorityClass":32}'))["PriorityClass"] == "Normal"
+    assert json.loads(apply_view(v, '{"PriorityClass":5}'))["PriorityClass"] == 5  # unknown int stays
+    assert _manifests()["processes_get"].display.enums == {"PriorityClass": "process_priority"}
+    reg = local_registry([winsim_spec(WINSIM_SCENARIO, 7)], artifacts=False)
+    assert json.loads(apply_view(views_for(reg)["processes_get"], '{"PriorityClass":128}'))["PriorityClass"] == "High"
+
+
+def test_scheduler_get_hidden():
+    m = _manifests()["scheduler_get"]
+    assert m.model_visible is False
+    # Even with a definition and a pin it is never offered: the manifest hides it.
+    reg = ToolRegistry({("windows-admin-mcp", "scheduler_get"): m}, {})
+    reg.set_definitions("windows-admin-mcp", [ToolDefinition("windows-admin-mcp", "scheduler_get", "d", {"type": "object"}, None)],
+                        impl="local")
+    assert "scheduler_get" not in reg.visible()
+    for spec in (winsim_spec(WINSIM_SCENARIO, 7),):
+        assert "scheduler_get" not in local_registry([spec], artifacts=False).visible()
+
+
+def test_scheduler_get_not_a_recovery_tool():
+    m = _manifests()["scheduler_delete"]
+    assert "scheduler_get" not in m.recovery_tools and "scheduler_list" in m.recovery_tools
+
+
+def test_empty_rows_fixture_passes_through_views():
+    """Real WAM in shape, with the `[{}]` rows verbatim (a PowerShell empty-object row), but scrubbed and partly
+    synthetic: the view keeps the empty object."""
+    rows = json.loads((ROOT / "tests" / "winsim" / "fixtures" / "real_wam" / "empty_rows.json").read_text("utf-8"))
+    assert json.loads(rows["service_restarts"])["servicesWithFrequentRestarts"] == [{}]
+    assert json.loads(rows["system_health"])["recentErrors"] == [{}]
+    v = ResultView({"Status": STATUS}, as_list=False)
+    got = json.loads(apply_view(v, rows["system_health"]))
+    assert got["recentErrors"] == [{}] and got["stoppedAutoServices"][0]["Status"] == "Stopped"

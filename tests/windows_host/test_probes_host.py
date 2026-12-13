@@ -111,6 +111,17 @@ def test_never_run_task_has_no_last_run(shell):
     assert info["last_result"] == 267011 and info["last_run"] is None
 
 
+def test_task_info_next_run_sentinel(shell):
+    """F25: a task with no next run reads next_run null, never a 1999 sentinel. Read-only: the first visible task
+    whose NextRunTime is empty or before 2000. The script changes only if this fails."""
+    found = _read("no_next_run_task", shell)
+    if not found:
+        pytest.skip("none found: M4b-2")
+    (task,) = found
+    info = run_probe("task_info", {"path": task["path"], "task": task["task"]}, **shell)
+    assert info["next_run"] is None, f"next_run: {info['next_run']!r}"
+
+
 def test_task_hidden_from_this_user_reads_as_missing(shell):
     """Task Scheduler answers 0x80070003 for a folder a standard user may not read (UpdateOrchestrator exists:
     its directory is listed under System32/Tasks), so task_exists is False there. Documented limit."""

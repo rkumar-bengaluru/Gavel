@@ -209,22 +209,46 @@ class _WinSim:
             "Name": s.name,
             "DisplayName": s.display_name,
             "Status": STATUS_INT[self.state.read_status(s.name) if status is None else status],
-            "StartType": START_TYPE_INT[s.start_mode],
+            "StartType": None if s.start_type_null else START_TYPE_INT[s.start_mode],
         }
 
-    def _brief(self, name: str) -> dict[str, Any]:
+    def _entry(self, name: str, level: int, *, read: bool = False) -> Any:
+        """A DependentServices / ServicesDependedOn entry: a whole ServiceController as PS 5.1 serialises it to depth 2
+        (M4a r17, tests/winsim/fixtures/real_wam). Levels 1 and 2 are objects, level 3 is the type name string.
+        Only level-1 entries are reads of that service (the delayed fault); level 2 reports the true status.
+        fidelity: CanStop and CanShutdown follow from the status alone (a Running service); real WAM also reads the
+        service's own flags, so a Running driver such as HTTP reports CanShutdown false there.
+        CanPauseAndContinue is always false here (WinSim has no pause); real services that accept it report true."""
+        if level > 2:
+            return "System.ServiceProcess.ServiceController"
         s = self.state.get(name)
         assert s is not None  # dependencies are checked at scenario load
-        return {"Name": s.name, "DisplayName": s.display_name, "Status": STATUS_INT[self.state.read_status(s.name)]}
+        status = self.state.read_status(s.name) if read else s.status
+        running = status == "Running"
+        return {
+            "CanPauseAndContinue": False,
+            "CanShutdown": running,
+            "CanStop": running,
+            "DisplayName": s.display_name,
+            "DependentServices": [self._entry(d, level + 1) for d in s.dependents],
+            "MachineName": ".",
+            "ServiceName": s.name,
+            "ServicesDependedOn": [self._entry(d, level + 1) for d in s.depends_on],
+            "ServiceHandle": None,
+            "Status": STATUS_INT[status],
+            "ServiceType": s.service_type,
+            "StartType": None if s.start_type_null else START_TYPE_INT[s.start_mode],
+            "Site": None,
+            "Container": None,
+        }
 
     def _detail(self, s: Service) -> dict[str, Any]:
         # Each DependentServices / ServicesDependedOn entry is a read of that service too: under the delayed fault
         # a services_get uses up one masked read of each listed service (tests/winsim/test_faults.py).
-        # A reduced shape: PS 5.1 serialises full ServiceController objects to depth 5. fidelity: unconfirmed (M4 traces)
         return {
             **self._row(s),
-            "DependentServices": [self._brief(d) for d in s.dependents],
-            "ServicesDependedOn": [self._brief(d) for d in s.depends_on],
+            "DependentServices": [self._entry(d, 1, read=True) for d in s.dependents],
+            "ServicesDependedOn": [self._entry(d, 1, read=True) for d in s.depends_on],
         }
 
     def _name_status(self, targets: list[Service], statuses: dict[str, str] | None = None) -> str:

@@ -35,7 +35,7 @@ inverse:
   - {harness_action: task_restore_xml,
      args: {xml: "@snapshot.task_export_xml", path: "{taskPath}", name: "{taskName}"},
      caveat: "stored credentials are lost; restore registers under the current principal"}
-recovery_tools: [scheduler_get, scheduler_list, gavel.rollback, escalate]
+recovery_tools: [scheduler_list, gavel.rollback, escalate]
 on_outcome:
   verified: allow
   mismatch: escalate                  # the task still exists: nothing to roll back, show the human
