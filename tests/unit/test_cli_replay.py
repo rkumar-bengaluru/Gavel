@@ -195,3 +195,65 @@ def test_nothing_replayed_is_refused(fake, tmp_path, capsys):
         "run ok.jsonl: skipped: not a run folder",
         "refused: no run was replayed",
     ]
+
+
+# --- M4a Task 12: exact replay exits as cut-point does (0 equal, 1 different, 2 refused) -------------------------
+
+
+def _rechain_run_started(run: Path, edit) -> None:
+    """Edit run.started's fingerprint config and re-hash the chain (so the log is not refused as broken)."""
+    import json
+
+    from gavel.core.canon import canonical, sha256_hex
+    from gavel.core.events import GENESIS
+
+    path = run / "events.jsonl"
+    prev, out = GENESIS, []
+    for line in path.read_bytes().split(b"\n"):
+        if not line:
+            continue
+        d = json.loads(line)
+        if d["kind"] == "run.started":
+            edit(d["payload"]["fingerprint"]["config"])
+        d["prev_hash"] = prev
+        d["hash"] = sha256_hex({k: v for k, v in d.items() if k != "hash"})
+        prev = d["hash"]
+        out.append(canonical(d))
+    path.write_bytes(b"\n".join(out) + b"\n")
+
+
+def test_exact_replay_refusal_exits_2(tmp_path, capsys):
+    run = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    _rechain_run_started(run, lambda config: config.update(render_policy="v1"))
+    assert main(["replay", "--exact", str(run)]) == 2
+    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M4a); re-record the run\n"
+
+
+def test_exact_replay_pre_run_divergence_exits_2(tmp_path, capsys):
+    """A profile whose hash differs is found before the run: refused (2), as cut-point reports it, not 1."""
+    run = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    _rechain_run_started(run, lambda config: config.update(profile_hash="0" * 64))
+    assert main(["replay", "--exact", str(run)]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("refused: replay diverged at step 0: expected '0000000000") and out.count("\n") == 1
+    assert not list(tmp_path.glob("rec/runs/*.replay-*"))  # nothing ran
+
+
+def test_exact_replay_divergence_while_replaying_exits_1(tmp_path, capsys, monkeypatch):
+    from gavel.intercept.contract import ReplayDivergence
+
+    def diverge(*a, **k):
+        raise ReplayDivergence(3, "a", "b")
+
+    monkeypatch.setattr("gavel.replay.exact.replay_exact", diverge)
+    assert main(["replay", "--exact", str(tmp_path / "RUN1")]) == 1
+    assert capsys.readouterr().out == "divergence: replay diverged at step 3: expected 'a', got 'b'\n"
+
+
+def test_exact_replay_crash_exits_2_without_traceback(tmp_path, capsys, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("disk\x1b gone")
+
+    monkeypatch.setattr("gavel.replay.exact.replay_exact", boom)
+    assert main(["replay", "--exact", str(tmp_path / "RUN1")]) == 2
+    assert capsys.readouterr().out == r"refused: OSError: disk\x1b gone" + "\n"

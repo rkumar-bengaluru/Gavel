@@ -32,13 +32,18 @@ from gavel.tools.registry import ToolRegistry
 from gavel.tools.servers import IMPLS, ServerSpec
 
 __all__ = [
-    "ENVELOPE_IGNORED", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable", "prepare",
-    "recorded_timeouts", "recorded_without_port", "run_replay",
+    "ENVELOPE_IGNORED", "PreRunDivergence", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable",
+    "prepare", "recorded_timeouts", "run_replay",
 ]
 
 
 class ReplayRefused(Exception):
     """The source run cannot be replayed: a broken chain (design 3.2) or a malformed run."""
+
+
+class PreRunDivergence(ReplayDivergence):
+    """A divergence prepare() finds before anything runs (budget:wall, a changed profile). Both replay modes
+    report it as refused (exit 2), not as a run that differed."""
 
 
 class ReplayApprovalPort:
@@ -217,7 +222,7 @@ def prepare(run_dir: Path) -> Source:
             f"recorded with render policy {config.get('render_policy')} (before M4a); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
-        raise ReplayDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
+        raise PreRunDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     profile_name = _field(config, "profile_name", "the fingerprint")
     try:
         profile = load_profile(profile_name)
@@ -225,7 +230,7 @@ def prepare(run_dir: Path) -> Source:
         raise ReplayRefused(f"cannot load profile {profile_name!r}: {type(exc).__name__}: {exc}") from exc
     recorded_hash = _field(config, "profile_hash", "the fingerprint")
     if profile_hash(profile) != recorded_hash:
-        raise ReplayDivergence(0, recorded_hash, profile_hash(profile))
+        raise PreRunDivergence(0, recorded_hash, profile_hash(profile))
     servers = _servers(config)
     toy_on = config.get("toy", True)  # a launch fact (gavel run: off under --impl winsim unless --toy)
     if not isinstance(toy_on, bool):
@@ -236,6 +241,8 @@ def prepare(run_dir: Path) -> Source:
     artifacts = port.get("artifacts")  # written by every M4a recording (C10); a pre-M4a one is refused above (C9)
     if not isinstance(artifacts, bool):
         raise ReplayRefused("malformed run: config.port.artifacts is not a boolean")
+    if not isinstance(port.get("approval_port"), bool):  # written by every M4a recording (Task 12)
+        raise ReplayRefused("malformed run: config.port.approval_port is not a boolean")
     return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts)
 
 
@@ -254,12 +261,6 @@ def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozen
         if e.payload.get("reason") == "host_error:timeout":
             out.setdefault(key, set()).add(n)
     return {k: frozenset(v) for k, v in out.items()}
-
-
-def recorded_without_port(recorded: Sequence[Event]) -> bool:
-    """Plan C10: the run was recorded with no approval port when any decision.made is from no_approval_port@1."""
-    return any(e.kind == kinds.DECISION_MADE and e.payload.get("interceptor") == "no_approval_port@1"
-               for e in recorded)
 
 
 def _apply_recorded_modes(
@@ -338,7 +339,7 @@ def run_replay(
         [*members, *extra_interceptors],
         log,
         Principal(user=principal, host="replay", elevation="standard", session_id=log.run_id),
-        None if recorded_without_port(recorded) else approvals,  # C10: no port live, no port in replay
+        approvals if src.config["port"]["approval_port"] else None,  # no port live, no port in replay (Task 12)
         "replay",
         clock=mint_clock,
         dispatch_clock=check_clock,

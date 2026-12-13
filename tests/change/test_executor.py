@@ -133,6 +133,20 @@ async def test_start_snapshot_expands_depends_on(tmp_path):
     assert snap.inverse == (InverseAction("services_stop", {"name": "Fax"}),)
 
 
+async def test_start_inverse_stops_depends_on_that_was_stopped(tmp_path):
+    """M4a Task 12: a depends_on entry Stopped at snapshot time is stopped again by the restore."""
+    lv = await live(tmp_path)
+    for n in ("Fax", "PrintNotify", "Spooler"):
+        lv.state.get(n).status = "Stopped"
+    try:
+        snap = await lv.executor.snapshot(call(lv.pipeline.registry, "services_start", {"name": "Fax"}), None,
+                                          step_id="s")
+    finally:
+        await lv.pipeline.aclose()
+    assert snap.inverse == (InverseAction("services_stop", {"name": "Fax"}),
+                            InverseAction("services_stop", {"name": "Spooler"}))
+
+
 async def test_snapshot_logs_blob(tmp_path):
     lv = await live(tmp_path)
     try:

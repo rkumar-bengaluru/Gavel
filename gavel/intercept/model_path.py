@@ -71,6 +71,7 @@ class ModelPathMixin:
     executor: Any
     views: Any
     artifacts: bool
+    approval_port: Any
 
     async def _gate(self, hook: Hook, step_id: str | None = None, **kw: Any) -> Deny | Halt | None:
         return _stop_verdict(await self.run_gates(hook, self._ctx(hook, step_id, **kw)))
@@ -159,6 +160,7 @@ class ModelPathMixin:
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
             "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value
+            "approval_port": self.approval_port is not None,  # M4a T12: replay builds no port when false
         }
 
     def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:

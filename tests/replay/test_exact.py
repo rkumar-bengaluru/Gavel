@@ -147,7 +147,7 @@ def test_cli_replay_refuses_broken_log(tmp_path, capsys):
 
     run_dir = record(tmp_path / "RUN1")
     _forge_append(run_dir)
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     out = capsys.readouterr().out
     assert out.startswith("refused: source log broken at seq ")
     assert "Traceback" not in out
@@ -213,7 +213,7 @@ def test_cli_replay_malformed_run_has_no_traceback(tmp_path, capsys):
     from gavel.cli.main import main
 
     run_dir = _fake_log(tmp_path / "RUNX", [("input.received", {"text": "x"})])
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out.startswith("refused: ")
 
 
@@ -222,7 +222,7 @@ def test_cli_replay_empty_log_refused(tmp_path, capsys):
 
     (tmp_path / "RUNX").mkdir()
     (tmp_path / "RUNX" / "events.jsonl").write_bytes(b"")
-    assert main(["replay", "--exact", str(tmp_path / "RUNX")]) == 1
+    assert main(["replay", "--exact", str(tmp_path / "RUNX")]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out.startswith("refused: ")
 
 
@@ -342,7 +342,7 @@ def test_replay_refuses_v1_fingerprint(tmp_path, capsys):
 
     run_dir = record(tmp_path / "RUN1")
     _edit_run_started(run_dir, lambda fp: fp.pop("v"))
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out.startswith("refused: recorded with fingerprint v1; re-record the run")
 
 
@@ -401,7 +401,7 @@ def test_replay_checks_fingerprint_version_before_budget_wall(tmp_path, capsys, 
 
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
     _edit_run_started(run_dir, edit)
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out == f"refused: recorded with fingerprint v{v}; re-record the run\n"
 
 
@@ -861,7 +861,7 @@ def test_render_policy_refusal_beats_budget_wall(tmp_path, capsys):
 
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
     _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
-    assert main(["replay", "--exact", str(run_dir)]) == 1
+    assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
     assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M4a); re-record the run\n"
 
 

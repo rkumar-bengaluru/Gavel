@@ -101,8 +101,11 @@ def test_start_manifest_mirrors_stop():
     assert (start.category, start.risk, start.model_visible) == ("services", "write", True)
     assert (start.reversibility, start.idempotent, start.retry_safe) == ("inverse_op", True, "verify_first")
     assert start.native_gate == "none"
-    assert [i.model_dump() for i in start.inverse] == [{"tool": "services_stop", "harness_action": None,
-                                                      "args": {"name": "{name}"}, "for_each": None, "caveat": None}]
+    assert [i.model_dump() for i in start.inverse] == [  # M4a Task 12: the restore covers depends_on too
+        {"tool": "services_stop", "harness_action": None, "args": {"name": "{name}"}, "for_each": None, "caveat": None},
+        {"tool": "services_stop", "harness_action": None, "args": {"name": "{d.name}"},
+         "for_each": "d in snapshot.depends_on if d.status == Stopped", "caveat": None},
+    ]
     assert start.settle == stop.settle.model_copy(update={"pending": ["StartPending"], "terminal": ["Running", "Stopped"]})
 
 

@@ -24,8 +24,9 @@ settle:                               # the mirror of services_stop
   pending: [StartPending]
   terminal: [Running, Stopped]
   stability: derived
-inverse:
+inverse:                              # the restore covers the whole snapshot scope, depends_on included
   - {tool: services_stop, args: {name: "{name}"}}
+  - {for_each: "d in snapshot.depends_on if d.status == Stopped", tool: services_stop, args: {name: "{d.name}"}}
 recovery_tools: [services_get, services_stop, gavel.rollback, escalate]
 on_outcome:
   verified: allow

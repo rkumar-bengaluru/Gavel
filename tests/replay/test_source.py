@@ -29,7 +29,7 @@ from gavel.policies import shipped_lists
 from gavel.replay.cut_point import replay_cut_point
 from gavel.replay.exact import replay_exact
 from gavel.replay.source import ReplayRefused, prepare, run_replay
-from gavel.tools import TOOLS, local_registry
+from gavel.tools import MANIFEST_ROOT, TOOLS, local_registry
 from gavel.tools.policy import load_policy_bundle
 
 PROFILE = load_profile("qwen3-8b")
@@ -220,7 +220,7 @@ def test_cli_required_member_recorded_off_has_no_traceback(tmp_path, capsys):
 
     _record(tmp_path / "RUN1")
     _edit_rows(tmp_path / "RUN1", lambda rows: [dict(r, mode="off") if r["id"] == "ledger" else r for r in rows])
-    assert main(["replay", "--exact", str(tmp_path / "RUN1")]) == 1
+    assert main(["replay", "--exact", str(tmp_path / "RUN1")]) == 2  # refused (M4a Task 12)
     out = capsys.readouterr().out
     assert out == "refused: malformed run: required interceptor ledger recorded off\n"
 
@@ -380,3 +380,50 @@ def test_run_replay_passes_the_recorded_servers_to_the_executor(tmp_path):
     out = run_replay(src, tmp_path / "out", registry, run_id="R2", executor_factory=factory)
     assert out.divergence is None
     assert seen == [{"servers": src.servers}] and src.servers and all(s.replayed for s in src.servers)
+
+
+# --- M4a Task 12: the recorded approval port (config.port.approval_port) -----------------------------------------
+
+
+def _portless_services_list(tmp_path: Path) -> Path:
+    """A run with no approval port and no escalation: one services_list, then the answer."""
+    adapter = FakeAdapter(PROFILE, [make_response(tool_calls=[ToolCallReq(id="t1", name="services_list", args={})]),
+                                    make_response(text="done")])
+    return run_scenario(tmp_path / "rec", "clean", adapter=adapter, approvals=None)
+
+
+def test_portless_run_without_escalation_replays_portless(tmp_path):
+    """No no_approval_port@1 decision was logged, yet the run had no port: replay reads config.port.approval_port
+    and builds no port, so an overlay that makes the call escalate shows the Deny live would give, not Escalate."""
+    run_dir = _portless_services_list(tmp_path)
+    events = read_events(run_dir / "events.jsonl")[0]
+    assert events[0].payload["fingerprint"]["config"]["port"]["approval_port"] is False
+    assert not any(e.kind == kinds.DECISION_MADE and e.payload["interceptor"] == "no_approval_port@1" for e in events)
+    assert replay_exact(run_dir, tmp_path / "out").equal
+    _policy(tmp_path)  # the policy root, with the shipped lists
+    raw =yaml.safe_load((MANIFEST_ROOT / "windows_admin_mcp" / "services_list.yaml").read_text(encoding="utf-8"))
+    path = tmp_path / "policy" / "manifests" / "windows_admin_mcp" / "services_list.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(yaml.safe_dump(raw | {"risk": "destructive"}), encoding="utf-8")
+    policy = load_policy_bundle(tmp_path / "policy")
+    d = replay_cut_point(run_dir, tmp_path / "cp", policy).divergence
+    assert d is not None and d.kind == "decision" and d.tool == "services_list"
+    assert d.new.startswith("Deny (no_approval_port@1: "), d.new
+
+
+@pytest.mark.parametrize("value", ["drop", "yes", None])
+def test_approval_port_field_not_boolean_refused(tmp_path, value):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+    assert read_events(run_dir / "events.jsonl")[0][0].payload["fingerprint"]["config"]["port"]["approval_port"]
+
+    def edit(dicts):
+        port = dicts[0]["payload"]["fingerprint"]["config"]["port"]
+        if value == "drop":
+            del port["approval_port"]
+        else:
+            port["approval_port"] = value
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^malformed run: config\.port\.approval_port is not a boolean$"):
+        prepare(run_dir)

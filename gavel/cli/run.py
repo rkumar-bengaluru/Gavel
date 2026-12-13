@@ -230,19 +230,25 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
 
 
 def cmd_replay_exact(run_dir: str) -> int:
+    """0 equal, 1 different (a divergence found while replaying), 2 refused: a refusal, a divergence found
+    before the run, or any other exception (design 11.1; the same codes as cut-point)."""
     from gavel.replay.exact import ReplayDivergence, ReplayRefused, replay_exact
+    from gavel.replay.source import PreRunDivergence
 
     src = Path(run_dir).resolve()
     replay_id = new_ulid()  # one ULID names both the replay folder and the replay log's run_id
     out_dir = src.parent / f"{src.name}.replay-{replay_id}"
     try:
         report = replay_exact(src, out_dir, run_id=replay_id)
-    except ReplayRefused as exc:
+    except (ReplayRefused, PreRunDivergence) as exc:
         print(f"refused: {escape_text(exc)}")
-        return 1
+        return 2
     except ReplayDivergence as div:
         print(f"divergence: {escape_text(div)}")
         return 1
+    except Exception as exc:  # noqa: BLE001  fail closed: no traceback, exit 2 (as cut-point)
+        print(f"refused: {escape_text(f'{type(exc).__name__}: {exc}')}")
+        return 2
     if report.warning:
         print(f"warning: {escape_text(report.warning)}")
     for note in report.notes:

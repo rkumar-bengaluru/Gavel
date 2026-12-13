@@ -171,6 +171,28 @@ async def test_mismatch_write_rolls_back_then_receipt(tmp_path):
     assert r.executor.ledger.report()["unknown"] == []
 
 
+async def test_services_start_rollback_restore_verifies(tmp_path):
+    """crash_after_start on a start of Fax, whose depends_on (Spooler) was Stopped: starting Fax starts Spooler
+    too, then Fax crashes. The restore stops Spooler as well (the inverse's depends_on step), so the scope is back
+    to its snapshot and rollback.completed is verified, not a mismatch (M3 carryover, M4a Task 12)."""
+    r = await _start(Rig(tmp_path, fault="crash_after_start"))
+    try:
+        (stop,) = await r.batch(STOP_SPOOLER, step="step-1")
+        (start,) = await r.batch((START, {"name": "Fax"}), step="step-2")
+    finally:
+        await r.pipeline.aclose()
+    assert (stop.verification, stop.response) == ("verified", "allow")
+    assert start.verification == "mismatch"
+    (started,) = r.events(kinds.ROLLBACK_STARTED)
+    assert started.payload["actions"] == [{"tool": STOP, "args": {"name": "Spooler"}}]
+    (done,) = r.events(kinds.ROLLBACK_COMPLETED)
+    assert (done.payload["verified"], done.payload["diff"]) == (True, [])
+    assert start.response == "rollback_receipt"
+    assert r.ledger_trail()[-1] == ("reconciled", "rolled_back", False)
+    for n in ("Spooler", "Fax", "PrintNotify"):
+        assert r.scenario.state.get(n).status == "Stopped"
+
+
 async def test_rollback_only_restores_changed_resources(tmp_path):
     """Spooler stopped with force, Fax restarted by a test hook: the stop is a mismatch, and only the resources
     that differ from the snapshot (Spooler, PrintNotify) are started back; Fax already is Running."""
