@@ -469,8 +469,15 @@ async def test_verify_replays_through_the_pipeline(tmp_path):
         await rp.aclose()
     assert rp.replay_divergence is None and rf == f
     strip = ("ts", "run_id", "hash", "prev_hash", "mode")
-    a = [{k: v for k, v in e.to_dict().items() if k not in strip} for e in lv.log.events]
-    b = [{k: v for k, v in e.to_dict().items() if k not in strip} for e in rp.log.events]
+
+    def comparable(e):  # the replay comparison ignores payload.latency_ms (it varies under load)
+        d = {k: v for k, v in e.to_dict().items() if k not in strip}
+        if isinstance(d.get("payload"), dict):
+            d["payload"] = {k: v for k, v in d["payload"].items() if k != "latency_ms"}
+        return d
+
+    a = [comparable(e) for e in lv.log.events]
+    b = [comparable(e) for e in rp.log.events]
     assert a == b
     assert any(e.kind == kinds.VERIFICATION_COMPLETED and e.step_id == "step-1" for e in lv.log.events)
 

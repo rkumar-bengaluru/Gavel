@@ -77,6 +77,7 @@ class _Spy:
 
 
 async def test_over_long_value_never_allowed():  # F23
+    _Spy.calls = 0  # class-level counter: reset per test
     long = "a" * 4097
     deny_rule = _rule("D", {"arg": {"p": {"matches": "zzz"}}}, "deny")
     allow_rule = _rule("A", {"arg": {"p": {"matches": "a"}}}, "allow")
