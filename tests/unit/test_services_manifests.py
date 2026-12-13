@@ -12,12 +12,13 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.tools import MANIFEST_ROOT, local_registry
 from gavel.tools.manifest import ServerPin, ToolManifest, load_manifests
 from gavel.tools.servers import winsim_spec
+from gavel.tools.wam import WAM_PIN
 
 ROOT = Path(__file__).resolve().parents[2]
 BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
 DESIGN = ROOT / "docs" / "design" / "gavel-design.md"
 SERVER = "windows-admin-mcp"
-PIN = ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
+PIN = ServerPin(package="windows-admin-mcp@1.1.0", commit=WAM_PIN.commit[:7])
 HIDDEN = {"confirm_action", "cancel_action", "config_get", "pending_actions", "audit_query", "config_reload"}
 SIM = {
     "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery",
@@ -77,6 +78,9 @@ def test_stop_manifest_matches_design_5_4():
     # Every other field is exactly the design's, server_pin without definition_sha256 (pins live in pin files).
     design = _design_5_4()
     assert design["server_pin"].pop("definition_sha256")
+    # The design's example names the audited commit; the manifests follow the build pin (M4a C8).
+    assert design["server_pin"]["commit"] == "35b2c93"
+    design["server_pin"]["commit"] = WAM_PIN.commit[:7]
     # D17: the design's render is pseudo-syntax ({x or "none"}, {if force: ...}); the manifest's is plain fields.
     assert '{running_dependents or "none"}' in design["preview"]["render"]
     design["preview"]["render"] = m.preview.render

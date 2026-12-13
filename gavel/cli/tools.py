@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import tempfile
 from pathlib import Path
 
 from gavel.cli.escape import escape_text
@@ -23,7 +24,16 @@ from gavel.tools.pins import (
     write_pins,
 )
 from gavel.tools.registry import ToolDefinition, pins_from_definitions
-from gavel.tools.servers import IMPLS, READ_ONLY_IMPLS, WINSIM_SCENARIO, ServerSpec, probes_spec, winsim_spec
+from gavel.tools.servers import (
+    IMPLS,
+    READ_ONLY_IMPLS,
+    WINSIM_SCENARIO,
+    ServerSpec,
+    probes_spec,
+    wam_spec,
+    winsim_spec,
+)
+from gavel.tools.wam import WamCheckoutError, check_wam_checkout
 from gavel.windows.host import is_elevated
 
 ELEVATED = "refused: read-only host mode will not run elevated; start Gavel from a non-elevated shell"
@@ -46,20 +56,40 @@ def _diff(server: str, name: str, pinned: ToolDefinition | None, live: ToolDefin
     return [escape_text(line) for line in out] or [escape_text(f"--- {old}"), escape_text(f"+++ {new}")]
 
 
-def _spec(impl: str, scenario: str | None, seed: int) -> ServerSpec:
+def _spec(impl: str, scenario: str | None, seed: int, wam_root: Path | None, state_dir: Path) -> ServerSpec:
     if impl == "probes":
         return probes_spec()
+    if impl == "wam":
+        if wam_root is None:  # main() makes --wam-root required with --impl wam
+            raise ValueError("--impl wam requires --wam-root")
+        return wam_spec(wam_root, state_dir)
     return winsim_spec(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
 
 
-def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool) -> int:
+def _list(impl: str, scenario: str | None, seed: int, wam_root: Path | None) -> list[ToolDefinition]:
+    """List the server once. WAM's config and any audit file go to a temporary state dir, removed afterwards."""
+    with tempfile.TemporaryDirectory(prefix="gavel-pin-", ignore_cleanup_errors=True) as state_dir:
+        return list(asyncio.run(Pipeline.list_definitions(_spec(impl, scenario, seed, wam_root, Path(state_dir)))))
+
+
+def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str | None = None) -> int:
     """0 when the pins are unchanged or written, 1 when the reviewer declines, 2 when refused: an elevated token
-    for a read-only impl (M4a C3, before anything is launched) or a listing that repeats a tool name."""
+    for a read-only impl (M4a C3, before anything is launched), a WAM checkout that is not the pinned build (C8)
+    or a listing that repeats a tool name. `gavel tools pin` only lists: it never sends tools/call."""
     server, _ = IMPLS[impl]
     if impl in READ_ONLY_IMPLS and is_elevated():
         print(ELEVATED)
         return 2
-    listed = list(asyncio.run(Pipeline.list_definitions(_spec(impl, scenario, seed))))
+    root = Path(wam_root).resolve() if wam_root is not None else None
+    if impl == "wam":
+        if root is None:
+            raise ValueError("--impl wam requires --wam-root")
+        try:
+            check_wam_checkout(root)
+        except WamCheckoutError as exc:  # git- and file-supplied text: escaped
+            print(escape_text(f"refused: {server} checkout is not the pinned build: {exc}"))
+            return 2
+    listed = _list(impl, scenario, seed, root)
     if (dup := duplicate_name(listed)) is not None:
         print(escape_text(f"refused: duplicate tool name from {server}: {dup}"))
         return 2

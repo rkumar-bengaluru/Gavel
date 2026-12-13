@@ -23,6 +23,7 @@ from gavel.tools.manifest import ServerPin, load_manifests
 from gavel.tools.pins import load_pinned_definitions, load_pins
 from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
 from gavel.tools.servers import ServerSpec, winsim_spec
+from gavel.tools.wam import WAM_PIN
 
 ROOT = Path(__file__).resolve().parents[2]
 BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
@@ -97,7 +98,7 @@ def test_services_read_manifests_shipped():
         m = ms[(SERVER, tool)]
         assert (m.server, m.category, m.risk, m.model_visible) == (SERVER, "services", "read", True)
         assert (m.idempotent, m.retry_safe, m.args_policy) == (True, "idempotent", {})
-        assert m.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit="35b2c93")
+        assert m.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit=WAM_PIN.commit[:7])
 
 
 async def test_committed_pins_match_winsim():

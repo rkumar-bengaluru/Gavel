@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
+from gavel.tools import wam
 from gavel.windows.ps import scripts_sha256  # hashlib over the shipped .ps1 files: runs no PowerShell
 
 WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "scenarios" / "basic.yaml"  # packaged
@@ -24,6 +25,7 @@ WINSIM_MODULE = "gavel.bench.winsim"
 # The gavel-probes server's spec env (M4a C4): never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. The MCP
 # SDK's stdio_client merges these over get_default_environment() (PATH, APPDATA, USERPROFILE, ... on win32).
 PROBES_ENV_KEYS = ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
+WAM_ENV_KEYS = ("windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")  # copied; wam_spec sets the other three
 Shell = Literal["powershell", "pwsh"]
 
 
@@ -133,7 +135,49 @@ def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> Se
     )
 
 
+def wam_spec(wam_root: Path, state_dir: Path, *, call_timeout_s: float = 60.0) -> ServerSpec:
+    """Real windows-admin-mcp, the pinned build (M4a C7): `node.exe <wam_root>\\dist\\index.js`, no npx or .cmd
+    shim, so a closed stdout is a real EOF. Writes the config into `state_dir`. The fingerprint records the build
+    identity only; node's path, the root and the state dir are environment facts. Read-only (C1), always.
+
+    It does not check the checkout: callers run `check_wam_checkout(wam_root)` first (C8)."""
+    root = Path(wam_root)
+    if not root.is_absolute():
+        raise ValueError(f"wam_root must be an absolute path, got {str(wam_root)!r}")
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        raise ValueError("SystemRoot is not set: WAM's PATH cannot be built")
+    node, node_major = wam.resolve_node()
+    config = wam.write_wam_config(state_dir)
+    # Exactly these keys (C7); never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. One absent from the parent is
+    # omitted, not invented.
+    path = f"{system_root}\\System32;{system_root}\\System32\\WindowsPowerShell\\v1.0"
+    fixed = {"SystemRoot": system_root, "PATH": path, "WINDOWS_ADMIN_MCP_CONFIG": str(config)}
+    env = tuple(sorted({**{k: os.environ[k] for k in WAM_ENV_KEYS if k in os.environ}, **fixed}.items()))
+    pin = wam.WAM_PIN
+    return ServerSpec(
+        name="windows-admin-mcp",
+        impl="wam",
+        executable=node,
+        argv=(str(root / "dist" / "index.js"),),
+        package=pin.package,
+        commit=pin.commit,
+        launch=(
+            ("package", pin.package),
+            ("commit", pin.commit),
+            ("dist_sha256", pin.dist_sha256),
+            ("sdk_version", pin.sdk_version),
+            ("zod_version", pin.zod_version),
+            ("node_major", node_major),
+            ("config_sha256", wam.config_sha256()),
+        ),
+        env=env,
+        call_timeout_s=call_timeout_s,
+    )
+
+
 IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {
     "winsim": ("windows-admin-mcp", winsim_spec),
     "probes": (PROBES_SERVER_NAME, probes_spec),
+    "wam": ("windows-admin-mcp", wam_spec),  # `gavel tools pin` only; `gavel run --impl wam` waits for M4a Task 6b
 }

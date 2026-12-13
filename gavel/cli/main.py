@@ -56,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--seed", type=int, default=7)
     tp.add_argument("--review", action="store_true", required=True, help="show the diff and ask before writing")
     tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
+    tp.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
+    tp.set_defaults(subparser=tp)
     return parser
 
 
@@ -124,9 +126,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "tools":
         from gavel.cli import tools as cli_tools
 
+        if (args.impl == "wam") != (args.wam_root is not None):
+            args.subparser.error("--impl wam requires --wam-root" if args.impl == "wam" else "--wam-root requires --impl wam")
         if (code := _check_scenario("gavel tools pin", args.scenario)) is not None:
             return code
-        return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes)
+        return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes, wam_root=args.wam_root)
     parser.print_help()
     return 0
 
