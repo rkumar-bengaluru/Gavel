@@ -351,8 +351,10 @@ class InProcessChangeExecutor:
                     payload = {**payload, "shadow": True, "also_changed": []}
             return await ports.append(kind, payload, step_id=step_id, **kw)
 
+        final = m.settle.consistency == "strong" and dispatched.transport.outcome == "returned"  # else a late commit
         finding = await settle_and_verify(
             call, m.settle, effects, invariants, rows.verified_snap(snap), read_scope, self.clock, append, stability,
+            final_read=final,
         )
         if not shadow:
             await self._close(dispatched, finding)

@@ -168,11 +168,11 @@ async def test_missing_task_or_process_fails_closed(tmp_path):
 # --- verify -------------------------------------------------------------------------------------------------
 
 
-async def _verify(f: Fake, c: ToolCall, text: str):
+async def _verify(f: Fake, c: ToolCall, text: str, outcome: str = "returned"):
     pv = await f.executor.preview(c, step_id="s")
     snap = await f.executor.snapshot(c, pv, step_id="s")
     out = await _confirmed(f, c.name, dict(c.args)) if text == "confirm" else text
-    d = DispatchResult(TransportResult(out, False, {}), 0, "k", "dispatched", snap)
+    d = DispatchResult(TransportResult(out, False, {}, outcome=outcome), 0, "k", "dispatched", snap)
     return await f.executor.verify(c, d, snap, step_id="s"), out
 
 
@@ -197,6 +197,23 @@ async def test_verify_task_deleted(tmp_path):
     assert out == "Task 't1' deleted successfully." and len(g.tasks) == 1
     assert (finding.outcome, finding.certainty) == ("mismatch", "exact")  # strong consistency: one read decides
     assert finding.diff == [{"path": "task:\\gavel\\t1.exists", "expected": False, "observed": True}]
+
+
+async def test_strong_settle_is_final_only_when_the_transport_returned(tmp_path):
+    """Fix round 1 (I1, design 6.5): a task delete is synchronous and WAM replies only after the cmdlet exits, so a
+    returned reply makes one read final. After a timeout the cmdlet may still be running (a late commit): the
+    still-present task must give unknown at the deadline, never mismatch (which would drive a rollback)."""
+    for outcome, noop, want in (("timeout", True, "unknown"), ("returned", True, "mismatch"),
+                                ("returned", False, "verified"), ("timeout", False, "verified")):
+        f = await fake_live(tmp_path / f"{outcome}-{noop}", noop=noop)
+        try:
+            finding, _ = await _verify(f, delete(f), "confirm", outcome)
+        finally:
+            await f.pipeline.aclose()
+        assert (finding.outcome, finding.certainty) == (want, "exact"), (outcome, noop)
+        polls = [e for e in f.log.events if e.kind == kinds.SETTLE_POLLED]
+        if want == "unknown":  # polled to the 5 s deadline, never closed on the first read
+            assert len(polls) > 1 and polls[-1].payload["clock_reads"][-1] >= 5
 
 
 async def test_verify_process_gone(tmp_path):

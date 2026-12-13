@@ -152,7 +152,9 @@ class McpProbes:
         xml = None
         if exists:
             got = await self.probe("task_info", args)
-            if not isinstance(got, dict) or not all(isinstance(got.get(k), str | None) for k in info)                     or not isinstance(got.get("state"), str):
+            shaped = isinstance(got, dict) and isinstance(got.get("state"), str) and all(
+                isinstance(got.get(k), str | None) for k in info)
+            if not shaped:
                 raise ProbeError("task_info", who, f"unexpected shape: {got!r}")
             info = {k: got[k] for k in info}
             exported = await self.probe("task_export_xml", args)
