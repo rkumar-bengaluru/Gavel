@@ -9,7 +9,8 @@ from pathlib import Path
 import gavel
 from gavel.tools.servers import IMPLS, WINSIM_FAULTS
 
-RUN_IMPLS = ("winsim",)  # the backends `gavel run` accepts; probes is never one (M4a Task 3), Task 6b adds wam
+# The backends `gavel run` accepts: probes is never one (M4a Task 3); wam is always read-only host mode (M4a C1).
+RUN_IMPLS = ("winsim", "wam")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--fault", choices=WINSIM_FAULTS, default=None, help="inject this WinSim fault (needs --impl winsim)")
     r.add_argument("--fault-slot", type=int, default=None, help="the eligible action the fault takes (default 1)")
     r.add_argument("--toy", action="store_true", help="keep the toy server under --impl winsim (default: off there)")
+    r.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
     r.add_argument("task")
     r.set_defaults(subparser=r)
     gr = sub.add_parser("grade", help="grade a bench run's final WinSim state")
@@ -89,6 +91,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.impl is None and (args.scenario is not None or args.seed is not None):
             args.subparser.error("--scenario/--seed require --impl")
+        if (args.impl == "wam") != (args.wam_root is not None):
+            args.subparser.error("--impl wam requires --wam-root" if args.impl == "wam" else "--wam-root requires --impl wam")
+        if args.impl == "wam" and (args.scenario is not None or args.seed is not None):
+            args.subparser.error("--scenario/--seed require --impl winsim")
         if args.impl != "winsim" and (args.fault is not None or args.fault_slot is not None):
             args.subparser.error("--fault/--fault-slot require --impl winsim")
         if args.fault_slot is not None and args.fault is None:
@@ -99,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             return code
         return cli_run.cmd_run(
             args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed,
-            fault=args.fault, fault_slot=args.fault_slot, toy=args.toy,
+            fault=args.fault, fault_slot=args.fault_slot, toy=args.toy, wam_root=args.wam_root,
         )
     if args.command == "grade":
         from gavel.cli import grade as cli_grade

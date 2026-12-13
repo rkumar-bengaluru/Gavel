@@ -36,6 +36,7 @@ from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
+from gavel.tools.host_mode import check_pipeline
 from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
 if TYPE_CHECKING:
@@ -45,7 +46,6 @@ if TYPE_CHECKING:
     from gavel.intercept.contract import Principal
     from gavel.models.base import ModelAdapter, ToolSpec
     from gavel.tools.servers import ServerSpec
-
 
 
 def _tool_outcome(out: Any) -> ToolOutcome:
@@ -107,6 +107,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         # Kept by reference: every gate and the calls this pipeline resolves must share one registry.
         self.registry = registry if registry is not None else ToolRegistry({}, {})
         validate_policy_refs(self.registry)  # a deny naming an unknown list refuses to build (PolicyError)
+        check_pipeline(self.registry, servers, run_mode)  # read-only host mode, Lock 4 (M4a C1-C3)
         self.adapter = adapter
         self._new_approval_id = id_source  # replay serves the recorded approval ids
         self.origin_run_id = origin_run_id
@@ -139,6 +140,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             write=self._append_as,  # through the per-call buffers; a harness read's result keeps actor server:<name>
             notify=self.emit,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,  # intent keys (D9)
+            read_only_servers=frozenset(s.name for s in self.servers if s.read_only),  # Lock 3 (M4a C2)
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
@@ -240,7 +242,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
     def specs(self) -> tuple[ToolSpec, ...]:
         """What the model is offered now: visible tools with an ok pin, re-read on every render."""
         return tuple(self.registry.specs())
-
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 

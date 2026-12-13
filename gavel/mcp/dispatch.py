@@ -15,6 +15,7 @@ import asyncio
 import copy
 import dataclasses
 import math
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -41,8 +42,10 @@ from gavel.mcp.limits import (
     call_deadline_s,
 )
 from gavel.mcp.transports import LocalToolTransport, RoutingTransport, ToolTransport  # noqa: F401 - re-export
+from gavel.tools.host_mode import host_allows, host_args_ok, sendable
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
+from gavel.tools.servers import WINSIM_MODULE
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
@@ -254,7 +257,11 @@ class McpTransport:
 
 @asynccontextmanager
 async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
-    """The read and write streams of one server: a stdio child process, or (tests only) spec.inproc."""
+    """The read and write streams of one server: a stdio child process, or (tests only) spec.inproc. A spec that
+    launches nothing (replayed, or no executable) and an impl-winsim spec that does not launch WinSim are refused
+    before anything starts (M4a C1)."""
+    if spec.replayed:
+        raise ServerError(f"server '{spec.name}' was rebuilt by replay: it launches nothing")
     if spec.inproc is not None:
         server: Any = spec.inproc
         options = server.create_initialization_options(NotificationOptions(tools_changed=True))
@@ -263,6 +270,10 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
             yield client
             tg.cancel_scope.cancel()
         return
+    if not spec.executable:
+        raise ServerError(f"server '{spec.name}' has no executable")
+    if spec.impl == "winsim" and not (spec.executable == sys.executable and spec.argv[:2] == ("-m", WINSIM_MODULE)):
+        raise ServerError(f"impl 'winsim' must launch {WINSIM_MODULE}")
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
     async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams
@@ -281,13 +292,15 @@ class Dispatcher:
         write: Callable[..., Awaitable[Event | None]] | None = None,
         notify: Callable[[Event], Awaitable[None]] | None = None,
         origin_run_id: str | None = None,
+        read_only_servers: frozenset[str] = frozenset(),
     ) -> None:
         """write(kind, payload, *, actor=None (the harness) | "server:<name>", notify=True, step_id, parent_seq,
         approval_id) is the Pipeline's writer (Pipeline._append_as): on behalf of its principal, in its mode,
         through its per-call buffers and observers. It writes a tool.dispatched at once and syncs it. notify
         tells observers of an event written with notify=False. Without a writer (tests), events go straight to
         the log and nobody is notified. origin_run_id is the run id of intent keys (the recorded one in replay,
-        D9; default the log's)."""
+        D9; default the log's). read_only_servers are the read-only host mode servers (M4a C2 Lock 3): only what
+        host_mode admits, with safe arguments, is ever sent to them."""
         self._transport = transport
         self._key = key
         self._log = log
@@ -299,6 +312,7 @@ class Dispatcher:
         self._origin_run_id = origin_run_id if origin_run_id is not None else log.run_id
         self._used_tickets: set[str] = set()
         self._used_tokens: set[str] = set()
+        self._read_only = frozenset(read_only_servers)
 
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
@@ -353,6 +367,8 @@ class Dispatcher:
         a str fullmatching its pattern. The read is logged as tool.dispatched and tool.result with purpose
         harness_read and its reason, so a replay serves it exactly."""
         args = {} if args is None else dict(args) if isinstance(args, dict) else None  # checked and sent: one copy
+        if key[0] in self._read_only and (refused := self._host_refusal(key, manifest, args)) is not None:
+            raise DispatchRefused(refused)  # Lock 3, before any other check (M4a C2)
         if args is None or not _harness_read_allowed(key, manifest, pin_status, args, reason):
             raise DispatchRefused("not_a_harness_read")
         server, tool = key
@@ -422,6 +438,9 @@ class Dispatcher:
                        and call.name in {step.tool for step in rollback_of.inverse or []})
         if not (model_ok or rollback_ok):
             return "ticket_purpose_mismatch"
+        if call.server in self._read_only and (refused := self._host_refusal(
+                (call.server, call.name), call.manifest, call.args)) is not None:
+            return refused  # Lock 3 (M4a C2)
         if ticket.ticket_id in self._used_tickets:
             return "ticket_reused"
         if args_hash is None or args_hash != ticket.args_hash:
@@ -501,6 +520,7 @@ class Dispatcher:
              **({"token_checked_at": checked_at} if checked_at is not None else {})},
             **envelope,
         )
+
         async def send_sub(name: str, sub_args: dict, *, step: str, first: bool = False) -> TransportResult:
             """One confirm-flow sub-call: the first request under the call's own tool.dispatched, every other
             under its own; each raw result is logged, parented to the tool.dispatched it was sent under (B1)."""
@@ -531,9 +551,18 @@ class Dispatcher:
             )
         return result, dispatched.seq
 
+    def _host_refusal(self, key: ToolKey, manifest: ToolManifest | None, args: object) -> str | None:
+        if not host_allows(key, manifest):
+            return "read_only_host"
+        return None if host_args_ok(args) else "read_only_host_arg"
+
     async def _send(
         self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
     ) -> TransportResult:
+        if server in self._read_only and not (sendable(server, name) and host_args_ok(args)):
+            # The transport boundary (Lock 3): every sub-call path, the confirm flow's included, ends here.
+            reason = "read_only_host" if not sendable(server, name) else "read_only_host_arg"
+            return TransportResult(f"error: {reason}", True, {}, "protocol_error")
         try:
             result = await self._transport.call(server, name, args, dispatched_seq=dispatched_seq, timeout_s=timeout_s)
         except ReplayDivergence:

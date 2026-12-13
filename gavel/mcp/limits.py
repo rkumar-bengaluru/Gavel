@@ -31,6 +31,7 @@ def call_deadline_s(manifest: ToolManifest, spec_timeout_s: float) -> float:
 class ServerError(Exception):
     """A server could not be opened or listed (it exited, timed out or answered with an error)."""
 
+
 def _protocol_error(text: str) -> TransportResult:
     return TransportResult(text, True, {}, "protocol_error")
 
@@ -40,6 +41,7 @@ def _leaf(exc: BaseException | None) -> BaseException | None:
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
     return exc
+
 
 @asynccontextmanager
 async def _watched(
@@ -73,6 +75,7 @@ async def _watched(
                 yield relayed, write
             finally:
                 tg.cancel_scope.cancel()
+
 
 def _harness_read_allowed(
     key: ToolKey, manifest: ToolManifest | None, pin_status: str, args: dict, reason: str

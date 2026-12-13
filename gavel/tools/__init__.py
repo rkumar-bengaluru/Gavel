@@ -24,7 +24,7 @@ def local_registry(servers: Sequence[ServerSpec] = (), *, policy: PolicyBundle |
     """A fresh registry over the shipped manifests, with the pins of the toy server and of every configured
     server read from their pin files (gavel/pins/<server>.<impl>.json). A policy bundle (replay only) replaces
     manifests with its overlays and the lists with its own. The toy definitions are set here; an
-    MCP server's arrive when the Pipeline opens it."""
+    MCP server's arrive when the Pipeline opens it. Any read-only spec marks the registry read-only (M4a C1)."""
     pins = load_pins("toy", "local")
     for spec in servers:
         pins |= load_pins(spec.name, spec.impl)
@@ -33,5 +33,7 @@ def local_registry(servers: Sequence[ServerSpec] = (), *, policy: PolicyBundle |
         manifests = {**manifests, **policy.manifests}
     registry = ToolRegistry(manifests, pins, policy.lists if policy is not None else None)
     registry.missing_pin_files = {s.name for s in servers if not has_pins(s.name, s.impl)}  # logged in tools.listed
+    if any(s.read_only for s in servers):
+        registry.mark_read_only_host()  # M4a C1: before any definition arrives
     registry.set_definitions("toy", [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()], impl="local")
     return registry

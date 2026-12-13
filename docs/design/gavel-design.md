@@ -763,6 +763,7 @@ The remaining read-only tools are visible with `risk: read`. The other state-cha
 | `requireConfirmation` can be switched off | Startup check via `config_get`; `config_reload` hidden; Gavel refuses to start if confirmation is off | `agent_startup` |
 | Default task path `\` | `taskPath` required by policy | `pre_tool_call` |
 | `Stop-Service` warning may reach stderr and be misreported as an error (audit gap, not confirmed) | An error result on a mutating tool is never final: the verifier still runs and decides the outcome | `wrap_tool` |
+| WAM read tools interpolate arguments with ASCII-only quote escaping (`escapePsString` doubles only `'`; PowerShell also takes U+2018–U+201B as quotes, so a curly quote breaks out; `diagnose_service` interpolates into a double-quoted string, where `$()` expands) | Read-only host argument floor, Lock 5 (M4a C2): every argument to a read-only server (WAM and `gavel-probes`, harness reads included), at any depth and in dict keys, must be printable ASCII with no `'`, `"`, `` ` `` or `$`; else refused `read_only_host_arg` by the floor and again by the Dispatcher and its transport boundary. Mandatory in every mode that reaches real WAM until the fork escapes arguments safely | structural floor, `wrap_tool` (Dispatcher) |
 
 Fork policy (open question 15.4): propose upstream PRs for the small fixes (the private-report fix, drop `-Force` for Start, add a timeout, UTF-8 output plus `.ToString()` enums, annotations, auditing for all writers), keep Gavel's guards regardless, and pin the npm version and commit.
 
@@ -1412,7 +1413,7 @@ Statistics reuse STFR's `stats.py` (task-cluster bootstrap, permutation test, Ho
 
 ### 11.8 Real-machine validation
 
-Destructive tests never run on the development machine. Windows 11 Home has no Windows Sandbox and no Hyper-V, so real-machine validation uses a **VM under a type-2 hypervisor** with snapshot revert between runs (open question 15.10). The VM suite: probe correctness on PowerShell 5.1 and 7, the three worked-example tools on real services, tasks and processes, encoding with a non-ASCII display name, and recording of WAM traces for the WinSim conformance suite.
+Destructive tests never run on the development machine. The dev box may run *read-only* real WAM, in read-only host mode only (owner, 2026-12-12; M4a C1–C3): `gavel run --impl wam` hides and refuses every mutating WAM tool and every unsafe argument (five locks: registry, floor, Dispatcher, startup, argument floor), never sends a mutating tool, a harness action or a confirm-flow sub-call, and refuses to run elevated. Windows 11 Home has no Windows Sandbox and no Hyper-V, so real-machine validation uses a **VM under a type-2 hypervisor** with snapshot revert between runs (open question 15.10). The VM suite: probe correctness on PowerShell 5.1 and 7, the three worked-example tools on real services, tasks and processes, encoding with a non-ASCII display name, and recording of WAM traces for the WinSim conformance suite.
 
 ---
 
@@ -1535,12 +1536,12 @@ Deliberately not used: Microsoft Agent Framework, LangChain/LangGraph, LiteLLM (
 
 ### 13.3 Windows specifics
 
-- **Development machine:** Windows 11 Home. No Windows Sandbox, no Hyper-V. The dev box runs unit tests, WinSim, replay and read-only probes only.
+- **Development machine:** Windows 11 Home. No Windows Sandbox, no Hyper-V. The dev box runs unit tests, WinSim, replay, read-only probes and *read-only* real WAM in read-only host mode (owner, 2026-12-12; M4a C1–C3): never a mutating tool, never elevated.
 - **Test VM:** type-2 hypervisor (VirtualBox or VMware Workstation) with a Windows evaluation image, snapshot-reverted per suite (15.10). Gavel, WAM and Ollama (or a host Ollama reached over the network) run inside or across.
 - **PowerShell:** probes default to `powershell.exe` 5.1; `pwsh` 7 supported; CI on both where available. Probe scripts are fixed `.ps1` files, hashed into the fingerprint, run with `-EncodedCommand`.
 - **Encoding:** UTF-8 forced in probes; `PYTHONUTF8=1` for Gavel; log files UTF-8 without BOM; a non-ASCII test fixture is mandatory.
 - **Processes:** no console windows; process-tree kill on timeout; WAM launched with an absolute `audit.path` and `requireConfirmation: true`.
-- **Elevation:** detected at startup and recorded in `Principal.elevation`. Mutations refuse to run unelevated with a clear message rather than failing inside WAM.
+- **Elevation:** detected at startup (`gavel.windows.host.is_elevated`, unknown counts as elevated) and recorded in `Principal.elevation`. Read-only host mode refuses an elevated token (M4a C3). Mutations refuse to run unelevated with a clear message rather than failing inside WAM (M4b).
 - **Paths:** `runs/` under the repo by default (configurable); paths in events are absolute and in Windows form.
 
 ---

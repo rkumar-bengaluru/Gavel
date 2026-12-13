@@ -15,6 +15,7 @@ from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
+from gavel.tools.host_mode import host_allows
 from gavel.tools.registry import DuplicateVisibleTool
 
 if TYPE_CHECKING:
@@ -80,7 +81,8 @@ class ModelPathMixin:
 
     async def agent_startup(self) -> None:
         """Open the MCP servers, write manifest.loaded, tools.listed and (for a server launched with a WinSim fault)
-        fault.armed, refuse to start unless the required bundle is present (design 4.5), do the harness reads (WAM's config_get), then run the agent_startup
+        fault.armed, refuse to start unless the required bundle is present (design 4.5), halt `read_only_host:<names>` if read-only
+        host mode would offer a tool host_allows rejects (M4a C2 Lock 4), do the harness reads (WAM's config_get), then run the agent_startup
         gates with their results as attrs["harness_reads"]. tools.listed goes through self.append, so
         observers see it. A replay opens no server: the recording's definitions fill the registry, and the
         harness reads are served from the recording (RecordedTransport)."""
@@ -110,6 +112,10 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
+        if self.registry.read_only_host:  # Lock 4 (M4a C2): nothing host_allows rejects may ever be offered
+            visible = self.registry.visible().items()
+            if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
+                raise PipelineHalted("read_only_host:" + ",".join(unsafe))
         reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
         await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads})
 

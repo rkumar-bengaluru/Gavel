@@ -1,5 +1,5 @@
 """Real windows-admin-mcp on this machine (M4a Task 5): the pinned build, launched as `node dist/index.js`, only
-lists its tools. No test here sends tools/call, so no WAM tool and no PowerShell runs. The EOF test starts its
+lists its tools (one test puts the listing in a read-only registry). No test here sends tools/call, so no WAM tool and no PowerShell runs. The EOF test starts its
 own `node -e` child and nothing else; the child exits by itself."""
 
 from __future__ import annotations
@@ -12,26 +12,14 @@ import pytest
 
 from gavel.intercept.pipeline import Pipeline
 from gavel.mcp.dispatch import McpTransport
+from gavel.tools import local_registry
+from gavel.tools.host_mode import WAM_MUTATING, WAM_READ_TOOLS, read_only_violations  # the 42 tools (plan C2)
 from gavel.tools.pins import load_pins
 from gavel.tools.registry import pins_from_definitions
 from gavel.tools.servers import ServerSpec, wam_spec
 from gavel.tools.wam import check_wam_checkout
 
 pytestmark = pytest.mark.windows_host
-
-# The 42 tools of the pinned fork (plan C2), taken from its source. Task 6b defines them in gavel.tools.host_mode.
-WAM_READ_TOOLS = frozenset({
-    "diagnose_service", "system_health", "events_query", "events_logs_list", "events_sources_list", "events_explain",
-    "events_summary", "network_ping", "network_check_port", "network_dns", "network_connections", "events_watch",
-    "services_watch", "system_changes", "error_trends", "service_restarts", "processes_list", "processes_get",
-    "processes_ports", "config_get", "pending_actions", "audit_query", "scheduler_list", "scheduler_get",
-    "scheduler_history", "services_list", "services_get",
-})
-WAM_MUTATING = frozenset({
-    "services_start", "services_stop", "services_restart", "services_set_startup", "services_bulk", "scheduler_bulk",
-    "scheduler_enable", "scheduler_disable", "scheduler_run", "scheduler_create", "scheduler_delete", "processes_kill",
-    "confirm_action", "cancel_action", "config_reload",
-})
 
 # Answers initialize and tools/list, then ends its stdout the only way a node process can on Windows: by exiting.
 # Node keeps its own handle to stdout, so fs.closeSync(1), process.stdout.destroy() and _handle.close() leave the
@@ -63,6 +51,21 @@ def test_real_wam_lists_42_tools(wam_root, tmp_path):
     assert len(names) == len(set(names)) == 42
     assert set(names) == WAM_READ_TOOLS | WAM_MUTATING and not WAM_READ_TOOLS & WAM_MUTATING
     assert pins_from_definitions(defs) == load_pins("windows-admin-mcp", "wam")  # the committed pin file
+    assert len(WAM_READ_TOOLS) == 27 and len(WAM_MUTATING) == 15
+
+
+def test_real_wam_read_only_registry_offers_no_mutating_tool(wam_root, tmp_path):
+    """Read-only host mode over the real listing (lists only; nothing is called): Lock 1 offers only WAM read
+    tools, and the shipped manifests give Lock 4 nothing to refuse."""
+    root = wam_root.resolve()
+    check_wam_checkout(root)
+    spec = wam_spec(root, tmp_path / "state")
+    registry = local_registry([spec])
+    registry.set_definitions(spec.name, asyncio.run(Pipeline.list_definitions(spec)), impl=spec.impl)
+    assert registry.read_only_host
+    offered = {name for name, key in registry.visible().items() if key[0] == spec.name}
+    assert offered and offered <= WAM_READ_TOOLS and not offered & WAM_MUTATING
+    assert read_only_violations(registry) == []
 
 
 def test_wam_stdout_close_is_eof(tmp_path):
