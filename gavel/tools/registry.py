@@ -11,6 +11,7 @@ from typing import Literal
 from gavel.core.canon import sha256_hex
 from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
+from gavel.policies.rules import PolicyRules, shipped_rules
 from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
 from gavel.tools.manifest import ToolKey, ToolManifest
 
@@ -72,7 +73,11 @@ def validate_policy_refs(
 
 class ToolRegistry:
     def __init__(
-        self, manifests: dict[ToolKey, ToolManifest], pins: Mapping[ToolKey, str], lists: PolicyLists | None = None
+        self,
+        manifests: dict[ToolKey, ToolManifest],
+        pins: Mapping[ToolKey, str],
+        lists: PolicyLists | None = None,
+        rules: PolicyRules | None = None,
     ) -> None:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
@@ -86,6 +91,7 @@ class ToolRegistry:
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time
+        self.rules = rules if rules is not None else shipped_rules()  # never None (P7)
         self.definitions: dict[ToolKey, ToolDefinition] = {}
         self.impls: dict[str, str] = {}
         self.missing_pin_files: set[str] = set()  # configured servers with no pin file: all their tools unpinned

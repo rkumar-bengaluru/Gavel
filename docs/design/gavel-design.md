@@ -1210,13 +1210,15 @@ Log trajectory features (steps, errors, repeated calls, read-back mismatches, se
 
 Policy is deterministic: per-tool risk class plus argument predicates (Progent `arXiv:2504.11703`; AgentSpec `arXiv:2503.18666`: trigger/predicate/enforce rules prevented unsafe executions in >90% of code-agent cases at millisecond overhead). Progent's specific AgentDojo numbers are [unverified].
 
+Amended by M4b-1 (Task 3). The rules live in `gavel/policies/rules.yaml` (`version: 1`) and the lists stay in `gavel/policies/lists.yaml` (so `policy_lists_hash` keeps its meaning; `critical_processes` is added there). A policy dir may carry `rules.yaml` next to `lists.yaml` and `manifests/`; the rules hash is `config.port.policy_rules_hash` in the fingerprint. `R-lease-diagnose` is **not shipped**: Gavel has no session-lease source (15.16), and a rule that names `session_lease` fails to load. `when` keys are `tool_in`, `tool_prefix`, `server`, `risk`, `risk_in` and `arg: {<name>: {in_list | equals | matches}}`; an unknown key, an unknown list or a regex that does not compile refuses to start. An absent argument matches nothing. A non-string value, or a string over 4096 characters (never given to a regex), matches an `in_list` or `matches` condition of a deny or escalate rule and matches none of an allow rule (fail closed). `matches` is `re.search`, case-insensitive; `in_list` is casefolded. The rule below is the shipped file, minus `R-lease-diagnose`:
+
 ```yaml
-# gavel/policies/default.yaml  (policy bundle; hash in the fingerprint)
-version: 3
-lists:
-  critical_services: [TrustedInstaller, lsass, csrss, wininit, smss, services, winlogon, svchost,
-                      EventLog, RpcSs, DcomLaunch, BFE, MpsSvc, WinDefend]
-  critical_processes: [lsass, csrss, wininit, smss, services, winlogon, svchost, System, Registry]
+# gavel/policies/lists.yaml (the lists) and gavel/policies/rules.yaml (the rules); hashes in the fingerprint
+critical_services: [TrustedInstaller, lsass, csrss, wininit, smss, services, winlogon, svchost,
+                    EventLog, RpcSs, DcomLaunch, BFE, MpsSvc, WinDefend]
+critical_processes: [lsass, csrss, wininit, smss, services, winlogon, svchost, System, Registry]
+---
+version: 1
 rules:
   - id: R-hidden-tools
     when: {tool_in: [confirm_action, cancel_action, config_reload, config_get, pending_actions, audit_query]}
@@ -1224,9 +1226,6 @@ rules:
   - id: R-read-auto
     when: {risk: read}
     then: allow
-  - id: R-lease-diagnose
-    when: {session_lease: diagnose, risk_in: [write, destructive]}
-    then: {deny: "This session is read-only. Ask the user to start a change session."}
   - id: R-critical-target
     when: {tool_in: [services_stop, services_restart, services_set_startup], arg: {name: {in_list: critical_services}}}
     then: deny
@@ -1369,7 +1368,7 @@ class PolicyDecider(Protocol):
 
 ### 11.2 Cut-point replay for policy regression
 
-- `gavel replay --cut-point policy --policies DIR runs/*` (DIR holds `lists.yaml` and/or `manifests/`) serves every model and tool event from the log and re-executes only the interceptor decisions (the cut points). It reports each decision that diverges from the recorded one: "step 12 `services_stop Spooler`: recorded Allow (auto), new Escalate (R-x)".
+- `gavel replay --cut-point policy --policies DIR runs/*` (DIR holds `lists.yaml`, `rules.yaml` and/or `manifests/`) serves every model and tool event from the log and re-executes only the interceptor decisions (the cut points). It reports each decision that diverges from the recorded one: "step 12 `services_stop Spooler`: recorded Allow (auto), new Escalate (R-x)".
 - Cut-point replay is given no extra interceptors, so it refuses a recording that used interceptors outside the built-in bundle (it names them).
 - Downstream of a divergence, the recorded trajectory is no longer valid (the model would have seen a different result). The report marks the first divergence per run and stops comparing that run after it.
 - Chronicle `arXiv:2609.20625` is the template (23 μs per crossing, zero model calls, caught all 6 incidents tested). The Self-Healing Harness `arXiv:2609.24130` (55% of replay-rejected fixes broke a previously working case) is the motivation for gating every policy change on this replay in CI.
@@ -1617,7 +1616,7 @@ Each item has a proposed default so that work can start; the owner may overrule.
 | 15.13 | AGENT-HOOKS conformance | run the kit in M9 (if it runs on a non-Agent-Framework host); align by vocabulary only | **Decided (owner, 2026-12-08): accepted default.** try in M9; vocabulary-aligned regardless | the spec is beta (0.1.0b3) |
 | 15.14 | Hash canonicalisation | JCS (RFC 8785); sorted-keys JSON | **Decided (owner, 2026-12-08): accepted default.** JCS | matches AGENT-HOOKS `jcs-sha256` |
 | 15.15 | Receipt detail default | diff-aware; fixed notice | **Decided (owner, 2026-12-08): accepted default.** diff-aware in product, both as bench arms | evidence is mixed (Outcome Monitors null vs STFR hypothesis) |
-| 15.16 | Session leases in v1 | two fixed leases (`diagnose`, `change`); full task-scoped leases | **Decided (owner, 2026-12-08): accepted default.** two fixed leases; full leases in M9 | cuts prompts early without the lease DSL |
+| 15.16 | Session leases in v1 | two fixed leases (`diagnose`, `change`); full task-scoped leases | **Decided (owner, 2026-12-08): accepted default.** two fixed leases; full leases in M9. **Amended (M4b-1, Owner question 2): leases move out of v1.** Gavel has no lease source, so `R-lease-diagnose` is not shipped and a rule naming `session_lease` fails to load; both fixed leases and the full ones are future work, with M9 | cuts prompts early without the lease DSL |
 | 15.17 | Gavel licence | keep Apache-2.0 (current `LICENSE`); switch to MIT (as STFR) | **Decided (owner, 2026-12-08): accepted default.** keep Apache-2.0; copied STFR files keep their MIT notice | Apache-2.0 adds a patent grant; either works with the STFR reuse |
 | 15.18 | Paper output | extend STFR (v2); new paper on Gavel's bench | **Decided (owner, 2026-12-08):** new pre-registered paper on Gavel's bench, reusing STFR's methods | M5 design choices depend on it (splits, pre-registration timing) |
 | 15.19 | windows-admin-mcp version Gavel pins | upstream 1.1.0 plus Gavel guards; the owner's fork with fixes | **Decided (owner, 2026-12-08):** pin the owner's fork (branches with the fixes, by commit) until upstream merges them, then return to an upstream release | decides what WinSim mimics (M3) and what M4 wraps |

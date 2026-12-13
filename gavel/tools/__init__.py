@@ -39,7 +39,9 @@ def local_registry(
     manifests = load_manifests(MANIFEST_ROOT)
     if policy is not None:
         manifests = {**manifests, **policy.manifests}
-    registry = ToolRegistry(manifests, pins, policy.lists if policy is not None else None)
+    registry = ToolRegistry(
+        manifests, pins, policy.lists if policy is not None else None, policy.rules if policy is not None else None
+    )
     registry.missing_pin_files = {s.name for s in servers if not has_pins(s.name, s.impl)}  # logged in tools.listed
     if any(s.read_only for s in servers):
         registry.mark_read_only_host()  # M4a C1: before any definition arrives

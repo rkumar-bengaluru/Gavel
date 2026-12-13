@@ -11,7 +11,7 @@ from gavel.tools import MANIFEST_ROOT, local_registry
 from gavel.tools.manifest import load_manifests
 from gavel.tools.policy import PolicyBundle, load_policy_bundle
 
-SHIPPED_LISTS_HASH = "e035295016357ece0f3a3902b0d20d6f873711b01838ff5f41dbdd2ad586a905"  # lists_hash() at base 74a7b87
+SHIPPED_LISTS_HASH = "56f34231ac6baebcb22d9a7668d29c2cfabcc4feaf58d753e5b36847232cc2cd"  # lists_hash() with critical_processes (M4b-1 T3)
 SERVER = "windows-admin-mcp"
 KEY = (SERVER, "services_list")
 SHIPPED_YAML = MANIFEST_ROOT / "windows_admin_mcp" / "services_list.yaml"
@@ -154,3 +154,23 @@ def test_policy_lists_are_frozen_copies():
     assert "b" not in pl.lists
     with pytest.raises(TypeError):
         pl.lists["c"] = ()  # type: ignore[index]
+
+
+def test_policy_dir_accepts_rules_yaml(tmp_path):
+    root = tmp_path / "policy"
+    _write(root / "rules.yaml", "version: 1\nrules:\n  - {id: R-x, when: {risk: read}, then: deny}\n")
+    b = load_policy_bundle(root)
+    assert [r.id for r in b.rules.rules] == ["R-x"] and b.lists is shipped_lists()
+    assert [r.id for r in local_registry(policy=b).rules.rules] == ["R-x"]
+    _write(root / "stray.txt", "x")
+    with pytest.raises(PolicyError, match="stray.txt"):
+        load_policy_bundle(root)
+
+
+def test_policy_dir_rules_must_resolve_against_its_lists(tmp_path):
+    root = _dir(tmp_path, lists={"other": ["a"]})
+    with pytest.raises(PolicyError, match="lists.yaml"):
+        load_policy_bundle(root)  # shipped rules name critical_services
+    _write(root / "rules.yaml", "version: 1\nrules:\n  - {id: R, when: {arg: {n: {in_list: nope}}}, then: deny}\n")
+    with pytest.raises(PolicyError, match="rules.yaml"):
+        load_policy_bundle(root)

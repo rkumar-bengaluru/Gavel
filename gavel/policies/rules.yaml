@@ -1,0 +1,19 @@
+# Shipped argument-policy rules (design 10.1), enforced by YamlRulesDecider. Lists live in lists.yaml.
+# R-lease-diagnose is not shipped: Gavel has no session-lease source (leases move out of v1, design 15.16).
+version: 1
+rules:
+  - id: R-hidden-tools
+    when: {tool_in: [confirm_action, cancel_action, config_reload, config_get, pending_actions, audit_query]}
+    then: deny
+  - id: R-read-auto
+    when: {risk: read}
+    then: allow
+  - id: R-critical-target
+    when: {tool_in: [services_stop, services_restart, services_set_startup], arg: {name: {in_list: critical_services}}}
+    then: deny
+  - id: R-destructive-requires-human
+    when: {risk: destructive}
+    then: escalate
+  - id: R-os-task-path
+    when: {tool_prefix: scheduler_, arg: {taskPath: {matches: '^\\Microsoft\\Windows\\'}}, risk_in: [write, destructive]}
+    then: escalate

@@ -394,3 +394,9 @@ def test_inverse_tool_with_unenforced_fields_refused_at_load():
                                          r"\(compensate\)"):
         ToolRegistry({**ms, ("windows-admin-mcp", "services_stop"): forged}, {})
     ToolRegistry(ms, {})  # as shipped: no inverse names an unenforced tool
+
+
+def test_registry_rules_default_to_shipped():  # P7
+    from gavel.policies.rules import shipped_rules
+
+    assert ToolRegistry({}, {}).rules.hash() == shipped_rules().hash()
