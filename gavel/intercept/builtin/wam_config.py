@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import ntpath
+import re
 
 from gavel.intercept.contract import DEFAULT_TIMEOUT_S, Halt, Hook, InterceptContext, Kind, Mode, Verdict
 
@@ -55,4 +56,12 @@ class WamConfigGate:
 def _absolute(audit: object) -> bool:
     """audit.path is a string with a drive or UNC root (ntpath.isabs alone accepts a rooted path with no drive)."""
     path = audit.get("path") if isinstance(audit, dict) else None
-    return isinstance(path, str) and ntpath.isabs(path) and bool(ntpath.splitdrive(path)[0])
+    if not isinstance(path, str):
+        return False
+    # splitroot, not isabs: the result is the same on every Python (isabs changed in 3.13) and a root with no tail is refused.
+    drive, root, tail = ntpath.splitroot(path)
+    return bool(root and tail and _FILE_ROOT.fullmatch(drive.replace("/", "\\")))
+
+
+# X:  |  \\?\X:  |  \\host\share  |  \\?\UNC\host\share (host is never "?" or "."; every other \\?\ and all \\.\ refused)
+_FILE_ROOT = re.compile(r"[A-Za-z]:|\\\\\?\\[A-Za-z]:|\\\\[^\\?.][^\\]*\\[^\\]+|\\\\\?\\UNC\\[^\\]+\\[^\\]+")

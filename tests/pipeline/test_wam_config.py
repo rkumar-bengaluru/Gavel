@@ -33,6 +33,10 @@ def test_gate_is_version_two():
 @pytest.mark.parametrize("path", [
     "./windows-admin-mcp-audit.jsonl", "audit.jsonl", "C:audit.jsonl", "\\rooted\\no\\drive.jsonl", "/rooted.jsonl",
     "", None, 5, ["C:\\a"],
+    # device prefixes, bare roots and drive/share roots with no file are not file paths (fix round 1)
+    "\\\\", "\\\\?\\", "\\\\.\\", "//?/", "//./", "\\\\?\\x", "\\\\.\\pipe\\x", "\\\\host\\share", "\\\\?\\C:",
+    "C:\\", "C:/", "\\\\host\\share\\", "\\\\?\\C:\\", "\\\\.\\C:\\a.jsonl", "\\\\?\\GLOBALROOT\\a",
+    "\\\\?\\UNC\\host\\share",
 ])
 async def test_relative_audit_path_halts_for_real_wam(path):
     assert await _verdict(_read(path), {SERVER: "wam"}) == Halt("wam_audit_path_relative")
@@ -44,7 +48,10 @@ async def test_missing_audit_section_halts_for_real_wam():
     assert await _verdict(read, {SERVER: "wam"}) == Halt("wam_audit_path_relative")
 
 
-@pytest.mark.parametrize("path", ["C:\\state\\wam-audit.jsonl", "D:/state/a.jsonl", "\\\\host\\share\\a.jsonl"])
+@pytest.mark.parametrize("path", [
+    "C:\\state\\wam-audit.jsonl", "D:/state/a.jsonl", "\\\\host\\share\\a.jsonl", "//host/share/a.jsonl",
+    "\\\\?\\C:\\state\\a.jsonl", "\\\\?\\UNC\\host\\share\\a.jsonl",
+])
 async def test_absolute_audit_path_passes_for_real_wam(path):
     assert await _verdict(_read(path), {SERVER: "wam"}) is None
 
