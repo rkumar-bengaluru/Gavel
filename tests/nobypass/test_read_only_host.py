@@ -321,6 +321,15 @@ async def test_floor_refuses_harness_reads_when_lock_3_is_forged_away(tmp_path, 
     finally:
         await p.aclose()
         log.close()
+    # Never silent: one decision.made deny per refused read, from the floor, under its harness-read hook.
+    denies = [(e.payload["interceptor"], e.payload["hook"], e.payload["tool"], e.payload["reason"])
+              for e in log.events if e.kind == kinds.DECISION_MADE]
+    assert denies == [
+        ("pipeline_floor@1", "gavel.wrap_tool", "sim_probe_svc_state", "read_only_host"),
+        ("pipeline_floor@1", "gavel.wrap_tool", "probe_svc_state", "read_only_host_arg"),
+        ("pipeline_floor@1", "agent_startup", "services_restart", "read_only_host"),
+    ]
+    assert all(e.payload["verdict"] == "Deny" for e in log.events if e.kind == kinds.DECISION_MADE)
 
 
 # --- Lock 4: construction and startup ----------------------------------------------------------------------

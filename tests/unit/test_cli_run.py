@@ -470,7 +470,7 @@ def not_elevated(monkeypatch):
     monkeypatch.setattr(host, "is_elevated", lambda: False)
 
 
-def _wam_stubs():
+def _wam_stubs(extra=()):
     """In-process stand-ins for real WAM and gavel-probes (impls wam and probes: read-only), listing the committed
     pin files' definitions. Returns the specs and the (server, tool) of every call they receive."""
     from mcp.server import Server
@@ -482,7 +482,7 @@ def _wam_stubs():
     calls = []
 
     def stub(server, impl):
-        defs = load_pinned_definitions(server, impl).values()
+        defs = [*load_pinned_definitions(server, impl).values(), *(extra if server == SERVER else ())]
         tools = [Tool(name=d.name, description=d.description, input_schema=d.input_schema, annotations=d.annotations)
                  for d in defs]
 
@@ -610,6 +610,28 @@ def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, ca
     floor = [e.payload for e in events if e.kind == "decision.made" and e.payload["interceptor"] == "pipeline_floor@1"]
     assert [(d["call_id"], d["reason"]) for d in floor] == [("c1", "read_only_host")]
     assert all(e.payload["host_mode"] == "read_only" for e in events if e.kind == "tools.listed")
+    capsys.readouterr()
+    assert main(["replay", "--exact", str(run_dir)]) == 0
+    assert "fidelity: equal" in capsys.readouterr().out
+
+
+def test_refused_harness_read_is_logged_and_replays_equal(tmp_path, monkeypatch, capsys, not_elevated):
+    """A WAM that also lists sim_state_dump (WinSim's shutdown read, not a WAM read tool): the floor refuses the
+    shutdown harness read, logs it as decision.made, never sends it, and the run replays equal."""
+    from gavel.tools.registry import ToolDefinition
+
+    stubs, calls = _wam_stubs([ToolDefinition(SERVER, "sim_state_dump", "dump", {"type": "object"})])
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(profile, [make_response("done")]))
+    monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
+    monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
+    runs = tmp_path / "runs"
+    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
+    assert (SERVER, "sim_state_dump") not in calls
+    (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
+    events, _ = read_events(run_dir / "events.jsonl")
+    denies = [e.payload for e in events if e.kind == "decision.made" and e.payload["tool"] == "sim_state_dump"]
+    assert [(d["interceptor"], d["hook"], d["reason"]) for d in denies] == [
+        ("pipeline_floor@1", "agent_shutdown", "read_only_host")]
     capsys.readouterr()
     assert main(["replay", "--exact", str(run_dir)]) == 0
     assert "fidelity: equal" in capsys.readouterr().out

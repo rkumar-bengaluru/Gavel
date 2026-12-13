@@ -307,7 +307,8 @@ def test_change_package_imports_no_mcp():
 
 async def test_replay_pipeline_without_executor_fails_closed(tmp_path):
     """A replay Pipeline built without executor= must not settle on MonotonicClock (it would really sleep): its
-    default executor's clock refuses every reading, so verify fails before any probe or sleep."""
+    default executor's clock refuses every reading, so verify fails before any sleep, and no probe is sent: the one
+    probe it tries is refused by the Dispatcher (nothing listed), and since M4a Task 6b that refusal is logged."""
     from gavel.change.types import DispatchResult
     from gavel.intercept.contract import Principal, TransportResult
     from gavel.intercept.pipeline import Pipeline
@@ -326,4 +327,5 @@ async def test_replay_pipeline_without_executor_fails_closed(tmp_path):
     with pytest.raises(RuntimeError, match="ReplayChangeExecutor"):
         await p.executor.verify(c, DispatchResult(TransportResult("ok", False, {}), 1, "ik", "dispatched"), snap,
                                 step_id="s")
-    assert len(log.events) == before
+    new = [(e.kind, e.payload.get("interceptor"), e.payload.get("reason")) for e in log.events[before:]]
+    assert new == [("decision.made", "dispatch@1", "not_a_harness_read")]  # logged, never dispatched

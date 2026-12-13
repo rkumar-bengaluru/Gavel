@@ -274,3 +274,5 @@ def test_floor_read_only_unknown_tool_reads_as_unavailable():
     typo = get.model_copy(update={"tool": "services_gte"})
     assert floor_refusal(_ro_call(typo, {"name": "Spooler"}), reg) == ("read_only_host", (
         "Tool 'services_gte' is not available here; Gavel is in read-only mode on this machine."))
+    odd = get.model_copy(update={"tool": "services_g" + chr(0xE9) + "t" + chr(0x202E)})  # model-supplied name
+    assert floor_refusal(_ro_call(odd, {}), reg)[1].startswith("Tool 'services_g?t?' is not available here")

@@ -28,7 +28,7 @@ from gavel.intercept.contract import (
     result_text,
 )
 from gavel.intercept.eventing import EventingMixin
-from gavel.intercept.floor import check_harness_read, floor_refusal
+from gavel.intercept.floor import floor_refusal
 from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
@@ -186,10 +186,10 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
 
     async def _probe_read(self, key: tuple[str, str], args: dict | None, reason: str = "probe") -> TransportResult:
         """Every harness read: the executor's probe reads (reason "probe"; owner decision 2, D7) and the startup and
-        shutdown ones. The floor's host check (M4a C2 Locks 2, 5), then the Dispatcher. Refusals raise."""
-        check_harness_read(self.registry, key, args)
+        shutdown ones. The floor's host check (M4a C2 Locks 2, 5), then the Dispatcher; a refusal is logged, then raises."""
         manifest, pin = self.registry.manifest(key), self.registry.pin_status(key)
-        return await self._dispatcher.harness_read(key, manifest, pin, args, reason=reason)
+        return await self._logged_harness_read(key, args, reason, lambda: self._dispatcher.harness_read(
+            key, manifest, pin, args, reason=reason))
 
     async def _harness_action(
         self, call: ToolCall, *, step_id: str | None, rollback_of: ToolCall
