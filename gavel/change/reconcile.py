@@ -24,6 +24,7 @@ from gavel.change.types import InverseAction, ProbeError, SnapshotRef, TemplateE
 from gavel.core.blobs import BlobCorrupt, BlobStore
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN
+from gavel.core.owner_lock import OwnerLock
 from gavel.intercept.contract import DispatchRefused, ToolCall, ToolOutcome
 from gavel.tools.servers import server_fp
 
@@ -67,6 +68,11 @@ class ReconcileMixin:
         self._adopted: dict[str, StoredEntry] = {}  # per intent key: the store row it was inherited from
         self._escalations: list[tuple[ToolCall, ToolOutcome]] = []
 
+    def _check_store(self, ports: ExecutorPorts) -> None:
+        """Fix round 1: a store is written only by the run that owns its run dir (its OwnerLock entered here)."""
+        if self._store is not None and (ports.run_dir is None or not OwnerLock.held_here(ports.run_dir)):
+            raise ValueError("a ledger store needs this process to hold the run dir's owner lock (D19)")
+
     def _fp(self, server: str) -> str:
         return next((server_fp(s) for s in self._servers if s.name == server), "")
 
@@ -76,15 +82,16 @@ class ReconcileMixin:
         ports: ExecutorPorts = self._bound()[0]
         call, snap = self._calls.get(entry.intent_key, (None, None))
         s = self._adopted.get(entry.intent_key)
-        if s is not None:
-            args, fp, manifest_hash = json.loads(s.args_json), s.server_fp, s.manifest_hash
+        ref = snap.ref if snap is not None else None
+        if s is not None:  # the stored snapshot ref too: the copy has the same sha256, and None never overwrites it
+            args, fp, manifest_hash, ref = json.loads(s.args_json), s.server_fp, s.manifest_hash, s.snapshot_ref
         else:
             args = call.args if call is not None else {}
             fp = self._fp(entry.server)
             manifest_hash = call.manifest.hash() if call is not None else None
         return {"run_id": ports.origin_run_id, "run_dir": str(ports.run_dir or ""),
                 "step_id": self._step_of.get(entry.intent_key), "args": args, "server_fp": fp,
-                "manifest_hash": manifest_hash, "snapshot_ref": snap.ref if snap is not None else None}
+                "manifest_hash": manifest_hash, "snapshot_ref": ref}
 
     def take_escalations(self) -> list[tuple[ToolCall, ToolOutcome]]:
         """The escalations inherit() and reconcile_open() queued (F3: escalate only), oldest first; emptied."""
@@ -125,6 +132,9 @@ class ReconcileMixin:
 
     async def _adopt(self, s: StoredEntry) -> None:
         ports: ExecutorPorts = self._bound()[0]
+        if self._store is not None and not self._store.claim(s.intent_key, from_run=s.run_id,
+                                                             run_id=ports.origin_run_id, run_dir=ports.run_dir or ""):
+            return  # F3: another run claimed it first (atomically, before anything is logged)
         server = next((x.name for x in self._servers if server_fp(x) == s.server_fp), s.server)
         try:
             args: dict | None = s.args
@@ -144,9 +154,14 @@ class ReconcileMixin:
                 snap = None
         key = s.intent_key
         self._step_of[key], self._adopted[key] = None, s
-        if call is not None:
+        # Only a call whose manifest and args are the ones the entry was opened with is ever verified again (here or
+        # by reconcile_open): a changed manifest's verifier is not trusted, so such an entry stays unknown for the run
+        # and only the owner's `gavel ledger close` resolves it.
+        trusted = call is not None and manifest is not None and manifest.hash() == s.manifest_hash \
+            and sha256_hex(call.args) == s.args_hash
+        if trusted and call is not None:
             self._calls[key] = (call, snap)
-        entry = await self.ledger.adopt(s, server=server, blobs=blobs)
+        entry = await self.ledger.adopt(s, server=server, blobs=blobs, carded=call is not None)
         if s.failure_phase == "env_reverted":  # P18: logged once, escalated as an inherited unknown, then closed
             self._escalate(call, "unknown", None)
             if self._store is not None:
@@ -156,10 +171,9 @@ class ReconcileMixin:
             await self.ledger.advance(key, "expired")
             return
         finding = None
-        if call is not None and manifest is not None and manifest.hash() == s.manifest_hash \
-                and sha256_hex(call.args) == s.args_hash:
+        if trusted and call is not None:
             finding = await self._reconcile_entry(key, call, snap, step_id=None)
-        elif entry.state == "dispatched":  # the manifest changed: the old verifier cannot be trusted, so unknown
+        elif entry.state == "dispatched":  # the manifest or args changed: the old verifier cannot be trusted
             await self.ledger.close(key, "unknown")
         self._escalate(call, finding.outcome if finding is not None else "unknown", finding)
 

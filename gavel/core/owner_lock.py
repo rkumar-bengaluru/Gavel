@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import IO, Self
 
 LOCK_NAME = ".owner.lock"
+_HELD: set[str] = set()  # the lock files this process holds now through an entered OwnerLock (held_here)
 
 
 def _lock(f: IO[bytes]) -> None:
@@ -27,6 +28,15 @@ def _lock(f: IO[bytes]) -> None:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def _unlock(f: IO[bytes]) -> None:
+    """Release byte 0 before the handle closes (on Windows closing alone leaves the release to the OS, later)."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def lock_is_held(path: Path) -> bool:
     """Whether some live handle holds the lock file `path`: try a non-blocking lock and release it at once. A lock
     file that does not exist is not held (its owner never took it, or its folder is gone)."""
@@ -38,12 +48,14 @@ def lock_is_held(path: Path) -> bool:
     except OSError:
         return True  # it exists but cannot be opened: assume a live owner (fail closed: nothing is adopted)
     try:
-        _lock(f)
-    except OSError:
-        return True
+        try:
+            _lock(f)
+        except OSError:
+            return True
+        _unlock(f)
+        return False
     finally:
         f.close()
-    return False
 
 
 class OwnerLock:
@@ -65,18 +77,29 @@ class OwnerLock:
             f.close()
             raise
         self._f = f
+        _HELD.add(str(self.path.resolve()))
         return self
 
     def release(self) -> None:
         if self._f is not None:
-            self._f.close()  # closing the handle releases the lock
-            self._f = None
+            _HELD.discard(str(self.path.resolve()))
+            try:
+                _unlock(self._f)
+            finally:
+                self._f.close()  # closing the handle releases the lock
+                self._f = None
 
     def __enter__(self) -> Self:
         return self.acquire()
 
     def __exit__(self, *exc: object) -> None:
         self.release()
+
+    @staticmethod
+    def held_here(run_dir: Path) -> bool:
+        """Whether this process holds `<run_dir>/.owner.lock` through an entered OwnerLock (fix round 1: what a
+        ledger store's executor requires)."""
+        return str((Path(run_dir) / LOCK_NAME).resolve()) in _HELD
 
     @staticmethod
     def is_held(run_dir: Path) -> bool:

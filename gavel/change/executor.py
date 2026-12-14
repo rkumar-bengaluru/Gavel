@@ -87,6 +87,7 @@ class InProcessChangeExecutor(ReconcileMixin):
     def bind(self, ports: ExecutorPorts) -> None:
         if self._ports is not None:
             raise RuntimeError("executor is already bound")
+        self._check_store(ports)
         self._ports = ports
         default = self._probes_factory is McpProbes
         self._probes = McpProbes.for_servers(ports.read, self._servers) if default else self._probes_factory(ports.read)

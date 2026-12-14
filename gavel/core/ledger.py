@@ -5,7 +5,8 @@ holds a request" and "WAM may have executed" need opposite recovery, so the ledg
 entry opens at `requested` (B5) and moves only along TRANSITIONS; anything else raises LedgerError. The ledger
 lives in memory and in the log (ledger.opened / ledger.advanced / ledger.reconciled), and, given a store, in
 `<runs_dir>/ledger.sqlite` (M4b-1 D18: upserted before each open or advance is logged, and after each reconcile, so
-a crash leaves the store at least as open as the log).
+a crash leaves the store at least as open as the log, except an advance to expired or cancelled, where nothing ran:
+the store may show it before the log does).
 """
 
 from __future__ import annotations
@@ -130,6 +131,8 @@ class Ledger:
         self._by_key: dict[str, LedgerEntry] = {}  # the latest entry per intent key
         self._rerequested: set[int] = set()  # ids of entries that used their one expired -> requested
         self._sent: set[int] = set()  # ids of entries whose first tool.dispatched the Dispatcher began to write
+        self._reverted: list[LedgerEntry] = []  # adopted env_reverted entries (logged, closed, never kept open)
+        self._carded: dict[str, bool] = {}  # per env_reverted key: whether a card could show it
 
     def _get(self, key: str) -> LedgerEntry:
         entry = self._by_key.get(key)
@@ -155,8 +158,8 @@ class Ledger:
             self._store.upsert(entry, **self._context(entry))
 
     def __len__(self) -> int:
-        """How many entries were ever opened (cancelled and expired ones included)."""
-        return len(self._entries)
+        """How many entries were ever opened (cancelled and expired ones included, and adopted env_reverted ones)."""
+        return len(self._entries) + len(self._reverted)
 
     def hook(self, key: str) -> LedgerHook:
         """A LedgerHook bound to the entry of `key` (what Dispatcher.call is given)."""
@@ -183,12 +186,14 @@ class Ledger:
         self._by_key[key] = entry
         return entry
 
-    async def adopt(self, stored: StoredEntry, *, server: str | None = None,
-                    blobs: dict[str, str] | None = None) -> LedgerEntry:
+    async def adopt(self, stored: StoredEntry, *, server: str | None = None, blobs: dict[str, str] | None = None,
+                    carded: bool = True) -> LedgerEntry:
         """D19: take over a dead run's open entry in its stored state, logged as ledger.opened{..., state,
         failure_phase, manifest_hash, inherited_from: {run_id, intent_key}} (with `blobs`: its args and the copied
         snapshot). `server` is the configured server with the entry's fingerprint (default: the stored name). An
-        env_reverted entry is logged but not kept: the machine it described is gone (the executor closes it)."""
+        env_reverted entry is logged but not kept open: the machine it described is gone (the executor closes it).
+        It is listed in report()["env_reverted"], so it is never closed unseen, with `carded` false when no card
+        could show it (no manifest, or unreadable args)."""
         old = self._by_key.get(stored.intent_key)
         if old is not None and old.state in OPEN:
             raise LedgerError(f"intent {stored.intent_key} is already open ({old.state})")
@@ -207,6 +212,9 @@ class Ledger:
         if phase != "env_reverted":
             self._entries.append(entry)
             self._by_key[entry.intent_key] = entry
+        else:
+            self._reverted.append(entry)
+            self._carded[entry.intent_key] = carded
         return entry
 
     def _check(self, entry: LedgerEntry, to: str, failure_phase: str | None) -> None:
@@ -281,4 +289,6 @@ class Ledger:
                 out["unverified"].append(e.to_json())
             elif e.state in OPEN:
                 out["unknown"].append(e.to_json())
+        if self._reverted:  # D19, P18: inherited entries an environment revert closed (listed only when there are any)
+            out["env_reverted"] = [{**e.to_json(), "carded": self._carded[e.intent_key]} for e in self._reverted]
         return out

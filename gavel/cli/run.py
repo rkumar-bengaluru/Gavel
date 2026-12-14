@@ -92,6 +92,8 @@ def _report_lines(finished: dict) -> list[str]:
     lines.append("ledger: " + ", ".join(f"{len(v)} {k}" for k, v in groups.items()))
     for kind in ("unverified", "unknown"):
         lines.extend(_entry_line(kind, e) for e in groups[kind])
+    reverted = ledger.get("env_reverted")  # D19: inherited entries an environment revert closed
+    lines.extend(_entry_line("env_reverted", e) for e in (reverted if isinstance(reverted, list) else []))
     return lines
 
 

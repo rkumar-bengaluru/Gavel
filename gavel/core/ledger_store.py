@@ -1,7 +1,8 @@
 """The persisted ledger (M4b-1 D18, D19): `<runs_dir>/ledger.sqlite`, an index of every run's ledger entries.
 
 The Ledger upserts an entry here before it logs each open or advance, and after each reconcile, so a crash leaves
-the store at least as open as the log. The next run inherits a crashed run's open entries from it, but only from a
+the store at least as open as the log, except an advance to expired or cancelled (nothing ran), which the store may
+show before the log does. The next run inherits a crashed run's open entries from it, but only from a
 dead owner (its `<run_dir>/.owner.lock` can be taken) on an identical server fingerprint. Replay never opens it.
 Each call opens its own connection and closes it, so no handle outlives the call (sqlite's file lock included).
 """
@@ -112,6 +113,23 @@ class LedgerStore:
     def all_open(self) -> list[StoredEntry]:
         """Every open entry, whatever its owner (`gavel ledger list`)."""
         return self._rows(_OPEN, list(OPEN_STATES))
+
+    def claim(self, intent_key: str, *, from_run: str, run_id: str, run_dir: str | Path) -> bool:
+        """F3: take one dead run's open entry for `run_id`, atomically (BEGIN IMMEDIATE): True only when it was
+        still open and still `from_run`'s, so of two runs adopting one entry exactly one gets it."""
+        db = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = db.execute(f"UPDATE entries SET run_id = ?, run_dir = ? WHERE intent_key = ? AND run_id = ? "
+                                 f"AND {_OPEN}", [run_id, str(run_dir), intent_key, from_run, *OPEN_STATES])
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            return cur.rowcount == 1
+        finally:
+            db.close()
 
     def get(self, intent_key: str) -> StoredEntry | None:
         rows = self._rows("intent_key = ?", [intent_key])

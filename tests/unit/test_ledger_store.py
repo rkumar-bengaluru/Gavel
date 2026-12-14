@@ -155,3 +155,27 @@ def test_server_fp_is_the_spec_fingerprint_hash(tmp_path):
     assert server_fp(a) != server_fp(winsim_spec(WINSIM_SCENARIO, 7, state_file=tmp_path / "y.json"))
     assert server_fp(a) != server_fp(winsim_spec(WINSIM_SCENARIO, 7))
     assert len(server_fp(a)) == 64
+
+
+def test_claim_is_atomic_and_single(tmp_path):
+    """F3 (fix round 1): claim moves a dead run's open entry to the claiming run only while it is still that dead
+    run's and still open; a second claimer, or a claim of a closed entry, gets False."""
+    store = LedgerStore(tmp_path / "ledger.sqlite")
+    _entry(store, "k1", "RUN0", tmp_path / "RUN0")
+    other = LedgerStore(tmp_path / "ledger.sqlite")  # another run's handle on the same file
+    assert store.claim("k1", from_run="RUN0", run_id="RUNA", run_dir=tmp_path / "RUNA") is True
+    assert other.claim("k1", from_run="RUN0", run_id="RUNB", run_dir=tmp_path / "RUNB") is False
+    row = store.get("k1")
+    assert (row.run_id, row.run_dir, row.state) == ("RUNA", str(tmp_path / "RUNA"), "dispatched")
+    store.close("k1", by="owner")
+    assert store.claim("k1", from_run="RUNA", run_id="RUNC", run_dir=tmp_path / "RUNC") is False
+    assert store.claim("nope", from_run="RUN0", run_id="RUNA", run_dir=tmp_path) is False
+
+
+def test_owner_lock_held_here(tmp_path):
+    run = tmp_path / "RUN1"
+    assert not OwnerLock.held_here(run)
+    with OwnerLock(run):
+        assert OwnerLock.held_here(run) and OwnerLock.is_held(run)
+        assert OwnerLock.is_held(run)  # a probe releases only its own try, never the holder's lock
+    assert not OwnerLock.held_here(run) and not OwnerLock.is_held(run)

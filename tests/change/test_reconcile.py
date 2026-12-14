@@ -15,6 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort
 
 from gavel.approval.port import ApprovalDecision
@@ -34,7 +35,7 @@ from gavel.core.ledger_store import LedgerStore
 from gavel.core.owner_lock import OwnerLock
 from gavel.core.ulid import new_ulid
 from gavel.intercept.bundle import required_interceptors
-from gavel.intercept.contract import Principal
+from gavel.intercept.contract import Principal, ReplayDivergence
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
@@ -69,6 +70,7 @@ class Run:
         self.spec = _spec(server, scenario_file, state_file, impl)
         self.registry = local_registry([self.spec])
         self.run_id = new_ulid()
+        self.owner = OwnerLock(runs / self.run_id).acquire()  # a live run owns its run dir (fix round 1)
         self.log = EventLog.create(runs / self.run_id, self.run_id)
         self.store = LedgerStore(runs / "ledger.sqlite")
         self.executor = InProcessChangeExecutor(self.registry, clock=machine.clock, servers=[self.spec],
@@ -100,8 +102,11 @@ class Run:
         return [e.payload for e in self.events(kinds.APPROVAL_REQUESTED) if e.payload.get("kind") == "post_execution"]
 
     async def close(self) -> None:
-        await self.pipeline.aclose()
-        self.log.close()
+        try:
+            await self.pipeline.aclose()
+            self.log.close()
+        finally:
+            self.owner.release()  # from here the run is a dead owner
 
 
 @dataclass
@@ -118,13 +123,15 @@ def _scenario() -> Machine:
 
 
 def _seed(store: LedgerStore, runs: Path, run_id: str, *, state: str, name: str = "Spooler", fp: str,
-          manifest_hash: str | None = None, call_id: str = "c1", phase: str | None = None) -> str:
+          manifest_hash: str | None = None, call_id: str = "c1", phase: str | None = None,
+          args_hash: str | None = None, tool: str = STOP) -> str:
     """What a crashed run leaves in the store: one open services_stop entry."""
     args = {**STOP_ARGS, "name": name}
-    key = intent_key(run_id, STOP, args, f"appr-{run_id}-{name}")
+    key = intent_key(run_id, tool, args, f"appr-{run_id}-{name}")
     if manifest_hash is None:
         manifest_hash = local_registry().manifest((WAM, STOP)).hash()
-    store.upsert(LedgerEntry(key, call_id, WAM, STOP, sha256_hex(args), name, state, phase),  # type: ignore[arg-type]
+    store.upsert(LedgerEntry(key, call_id, WAM, tool, args_hash or sha256_hex(args), name, state,  # type: ignore[arg-type]
+                             phase),
                  run_id=run_id, run_dir=runs / run_id, step_id="step-1", args=args, server_fp=fp,
                  manifest_hash=manifest_hash, snapshot_ref=None)
     return key
@@ -132,6 +139,12 @@ def _seed(store: LedgerStore, runs: Path, run_id: str, *, state: str, name: str 
 
 def _fp(state_file: Path, scenario_file: Path = WINSIM_SCENARIO) -> str:
     return server_fp(_spec(None, scenario_file, state_file))
+
+
+def _ports(append, run_id: str, tmp_path: Path) -> ExecutorPorts:
+    """Ports for an executor tested on its own: nothing it reads or writes reaches a server."""
+    return ExecutorPorts(read=None, act=None, append=append, put_blob=lambda o: "b",  # type: ignore[arg-type]
+                         put_bytes=lambda b: "b", origin_run_id=run_id, run_dir=tmp_path / run_id)
 
 
 async def _replay_equal(live: Run, tmp_path: Path) -> None:
@@ -233,9 +246,9 @@ async def test_winsim_entry_not_inherited_by_other_fingerprint(tmp_path):
         async def append(kind: str, payload: dict, _events: list = events, **_: object) -> None:
             _events.append((kind, payload))
 
-        executor.bind(ExecutorPorts(read=None, act=None, append=append, put_blob=lambda o: "b",  # type: ignore[arg-type]
-                                    put_bytes=lambda b: "b", origin_run_id="RUNX", run_dir=tmp_path / "RUNX"))
-        await executor.inherit()
+        with OwnerLock(tmp_path / "RUNX"):
+            executor.bind(_ports(append, "RUNX", tmp_path))
+            await executor.inherit()
         assert events == [] and len(executor.ledger) == 0, kw
     assert store.get(key).state == "wam_pending" and store.get(key).run_id == "RUN0"
     r = await Run(tmp_path, _scenario(), state_file=x).start()
@@ -348,21 +361,134 @@ async def test_env_revert_invalidates_and_closes(tmp_path):
         await r3.close()
 
 
-async def test_manifest_changed_entry_stays_unknown(tmp_path):
-    """An inherited dispatched entry recorded under another manifest is not re-verified (the old verifier cannot be
-    trusted): it closes unknown, stays open and escalates."""
+@pytest.mark.parametrize("changed", ["manifest", "args"])
+async def test_manifest_changed_entry_stays_unknown(tmp_path, changed):
+    """An inherited dispatched entry recorded under another manifest (or whose stored args no longer hash to its
+    args_hash) is never verified again in this run (the old verifier cannot be trusted): it closes unknown,
+    escalates, and the next batch start does not read it either (fix round 1). Spooler is Running, so a re-read
+    would close it mismatch and release the gates."""
     x = tmp_path / "x.json"
     store = LedgerStore(tmp_path / "ledger.sqlite")
-    key = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x), manifest_hash="0" * 64)
+    kw = {"manifest_hash": "0" * 64} if changed == "manifest" else {"args_hash": "1" * 64}
+    key = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x), **kw)
     r = await Run(tmp_path, _scenario(), state_file=x).start()
     try:
         (opened,) = r.inherited()
-        assert opened["manifest_hash"] == "0" * 64
+        assert opened["manifest_hash"] == kw.get("manifest_hash", local_registry().manifest((WAM, STOP)).hash())
         (rec,) = r.events(kinds.LEDGER_RECONCILED)
         assert (rec.payload["intent_key"], rec.payload["outcome"]) == (key, "unknown")
-        assert not [e for e in r.events(kinds.SETTLE_POLLED) if e.payload.get("reconcile")]
-        assert r.executor.ledger.entry(key).state == "unknown"
         assert r.post_cards()[0]["response"] == "escalate"
+        await r.batch(("services_get", {"name": "Spooler"}), step="step-1")
+        await r.batch(("services_get", {"name": "Spooler"}), step="step-2")
+        assert not [e for e in r.events(kinds.SETTLE_POLLED) if e.payload.get("reconcile")]  # never re-read
+        assert not r.events(kinds.VERIFICATION_COMPLETED)
+        assert len(r.events(kinds.LEDGER_RECONCILED)) == 1 and r.executor.ledger.entry(key).state == "unknown"
+        assert r.executor.ledger.report()["unknown"][0]["intent_key"] == key  # the gates still hold
     finally:
         await r.close()
     assert store.get(key).state == "unknown" and store.get(key).closed_by is None
+
+
+async def test_two_runs_adopt_one_entry_exactly_once(tmp_path):
+    """F3: two live runs that both found the same dead entry: the store's atomic claim lets exactly one adopt it;
+    the other logs nothing about it."""
+    x = tmp_path / "x.json"
+    store = LedgerStore(tmp_path / "ledger.sqlite")
+    key = _seed(store, tmp_path, "RUN0", state="wam_pending", fp=_fp(x))
+    logs: dict[str, list] = {"RUNA": [], "RUNB": []}
+    executors = {}
+    with OwnerLock(tmp_path / "RUNA"), OwnerLock(tmp_path / "RUNB"):
+        for run_id, run_log in logs.items():
+            ex = InProcessChangeExecutor(local_registry(), servers=[_spec(None, WINSIM_SCENARIO, x)],
+                                         store=LedgerStore(tmp_path / "ledger.sqlite"))
+
+            async def append(kind: str, payload: dict, _log: list = run_log, **_: object) -> None:
+                _log.append((kind, payload))
+
+            ex.bind(_ports(append, run_id, tmp_path))
+            executors[run_id] = ex
+        stale = {run_id: ex._inheritable() for run_id, ex in executors.items()}  # both see it, before either adopts
+        assert [[s.intent_key for s in v] for v in stale.values()] == [[key], [key]]
+        for run_id, ex in executors.items():
+            for s in stale[run_id]:
+                await ex._adopt(s)
+    assert [k for k, _ in logs["RUNA"]] == [kinds.LEDGER_OPENED, kinds.LEDGER_ADVANCED] and logs["RUNB"] == []
+    assert len(executors["RUNA"].ledger) == 1 and len(executors["RUNB"].ledger) == 0
+    assert (store.get(key).run_id, store.get(key).state) == ("RUNA", "expired")
+
+
+def test_store_needs_the_owner_lock(tmp_path):
+    """Fix round 1: an executor with a store refuses to bind unless this process holds the run dir's owner lock."""
+    ex = InProcessChangeExecutor(local_registry(), store=LedgerStore(tmp_path / "ledger.sqlite"))
+
+    async def append(kind: str, payload: dict, **_: object) -> None: ...
+
+    with pytest.raises(ValueError, match="owner lock"):
+        ex.bind(_ports(append, "RUNA", tmp_path))
+    with OwnerLock(tmp_path / "RUNA"):
+        ex.bind(_ports(append, "RUNA", tmp_path))
+
+
+async def test_env_reverted_without_a_card_is_reported(tmp_path):
+    """Minor 1: an env_reverted entry no card can show (its tool has no manifest here) is still logged, listed in
+    the run's final report as env_reverted (carded false), and then closed in the store."""
+    x = tmp_path / "x.json"
+    store = LedgerStore(tmp_path / "ledger.sqlite")
+    key = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x), tool="services_frobnicate")
+    store.invalidate(_fp(x), reason="env_reverted")
+    r = await Run(tmp_path, _scenario(), state_file=x).start()
+    try:
+        (opened,) = r.inherited()
+        assert (opened["intent_key"], opened["failure_phase"]) == (key, "env_reverted") and r.post_cards() == []
+        (listed,) = r.pipeline.final_report()["ledger"]["env_reverted"]
+        assert (listed["intent_key"], listed["tool"], listed["carded"]) == (key, "services_frobnicate", False)
+        assert r.executor.ledger.report()["unknown"] == []
+    finally:
+        await r.close()
+    assert store.get(key).closed_by == "env_reverted"
+
+
+async def test_pre_task11_recording_diverges_rather_than_drifts(tmp_path, monkeypatch):
+    """Minor 7: a recording made without the batch-start reconcile (built honestly: the same run recorded with
+    reconcile_open switched off, as before Task 11) carries an unknown entry into step 2. Its exact replay asks the
+    recording for the reconcile read it never made, and reports a divergence instead of drifting."""
+    sc = _scenario()
+    with monkeypatch.context() as m:
+        async def no_reconcile(self, step_id):  # what a pre-Task-11 executor did at a batch start: nothing
+            return None
+
+        m.setattr(InProcessChangeExecutor, "reconcile_open", no_reconcile)
+        live = await Run(tmp_path, sc, state_file=tmp_path / "x.json", fault="late_commit").start()
+        try:
+            (res,) = await live.batch((STOP, STOP_ARGS), step="step-1")
+            assert res.verification == "unknown"
+            sc.clock.advance(200.0)
+            await live.batch(("services_get", {"name": "Spooler"}), step="step-2")
+            assert not [e for e in live.events(kinds.SETTLE_POLLED) if e.payload.get("reconcile")]
+        finally:
+            await live.close()
+    recorded = live.log.events
+    registry = local_registry([live.spec])
+    executor = ReplayChangeExecutor(registry, recorded, servers=[live.spec], recorded_blobs=live.log.blobs)
+    approvals = ReplayApprovalPort(recorded)
+    mint, check = recorded_token_clocks(recorded)
+    log = EventLog.create(tmp_path / "replay")
+    budgets, state = Budgets(tokens=10**9), BudgetState()
+    p = Pipeline(
+        required_interceptors(registry, budgets, state, executor), log, PRINCIPAL, approvals, "replay", clock=mint,
+        dispatch_clock=check, registry=registry, servers=[live.spec], recorded=recorded, recorded_blobs=live.log.blobs,
+        origin_run_id=live.log.run_id, executor=executor, id_source=approvals.next_id,
+    )
+    raised = None
+    try:
+        await p.append(kinds.RUN_STARTED, recorded[0].payload)
+        await p.agent_startup()
+        for step, req in (("step-1", (STOP, STOP_ARGS)), ("step-2", ("services_get", {"name": "Spooler"}))):
+            await p.tool_batch([ToolCallReq(id="c1", name=req[0], args=dict(req[1]))], step_id=step)
+    except ReplayDivergence as exc:
+        raised = exc
+    finally:
+        await p.aclose()
+        log.close()
+    assert raised is not None or p.replay_divergence is not None or executor.clock.divergence is not None
+    assert not compare_events(recorded, log.events).equal
