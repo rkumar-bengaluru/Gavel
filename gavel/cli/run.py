@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import getpass
 import json
+import re
 import socket
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
+import yaml
 from rich.console import Console
 
 from gavel.approval.cli import CLIApprovalPort
@@ -30,7 +33,7 @@ from gavel.intercept.contract import Interceptor, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.cache import ModelCache
 from gavel.models.factory import make_adapter
-from gavel.models.profiles import ModelProfile, load_profile
+from gavel.models.profiles import ARMS, ModelProfile, ProfileError, load_profile
 from gavel.tools import TOOLS, local_registry
 from gavel.tools.host_mode import ReadOnlyHostViolation, check_pipeline
 from gavel.tools.registry import DuplicateVisibleTool, ToolRegistry
@@ -114,10 +117,37 @@ def _servers(
     return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, 7 if seed is None else seed, **extra)]
 
 
+class _Yaml12Loader(yaml.SafeLoader):
+    """YAML where only true/false are booleans: `thinking=off` is the string "off", not False (YAML 1.1)."""
+
+
+_Yaml12Loader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in rs if tag != "tag:yaml.org,2002:bool"]
+    for ch, rs in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_Yaml12Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+                                    list("tTfF"))
+
+
+def parse_overrides(arm: str | None, sets: list[str]) -> dict[str, Any]:
+    """`--arm` then each `--set KEY=VALUE` (the value a YAML scalar or flow mapping; a later key wins) as profile
+    overrides. ValueError for a malformed pair."""
+    out: dict[str, Any] = dict(ARMS[arm]) if arm is not None else {}
+    for item in sets:
+        key, eq, raw = item.partition("=")
+        if not eq or not key.strip():
+            raise ValueError(f"--set needs KEY=VALUE, got {item!r}")
+        try:
+            out[key.strip()] = yaml.load(raw, Loader=_Yaml12Loader)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"--set {key.strip()}: not a YAML value: {raw!r}") from exc
+    return out
+
+
 def cmd_run(
     profile_name: str, task: str, runs_dir: str, cache: bool, *, impl: str | None = None,
     scenario: str | None = None, seed: int | None = None, fault: str | None = None, fault_slot: int | None = None,
-    toy: bool = False, wam_root: str | None = None,
+    toy: bool = False, wam_root: str | None = None, overrides: dict[str, Any] | None = None,
 ) -> int:
     """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child.
     `--impl wam` refuses (exit 2, before a log exists) an elevated token (M4a C3), a checkout that is not the
@@ -125,7 +155,11 @@ def cmd_run(
     if impl == "wam" and windows_host.is_elevated():  # C3: checked first, before anything else is read
         print(ELEVATED)
         return 2
-    profile = load_profile(profile_name)
+    try:
+        profile = load_profile(profile_name, overrides)
+    except ProfileError as exc:  # fail closed, before a log exists
+        print(escape_text(f"refused: {exc}"))
+        return 2
     root = Path(wam_root).resolve() if wam_root is not None else None
     if impl == "wam":
         try:
@@ -155,14 +189,14 @@ def cmd_run(
     owner = OwnerLock(run_dir).acquire()  # D19: first, for the run's whole life (a dead owner's entries are inherited)
     try:
         return _run_owned(profile, profile_name, task, runs_dir, cache, registry, servers, toy_on, fault, run_id,
-                          run_dir)
+                          run_dir, overrides or {})
     finally:
         owner.release()
 
 
 def _run_owned(
     profile: ModelProfile, profile_name: str, task: str, runs_dir: str, cache: bool, registry: ToolRegistry,
-    servers: list[ServerSpec], toy_on: bool, fault: str | None, run_id: str, run_dir: Path,
+    servers: list[ServerSpec], toy_on: bool, fault: str | None, run_id: str, run_dir: Path, overrides: dict[str, Any],
 ) -> int:
     """cmd_run's run, while it holds the run's owner lock."""
     log = EventLog.create(run_dir, run_id)
@@ -198,7 +232,8 @@ def _run_owned(
                 principal=principal,
                 budgets=budgets,
                 budget_state=state,
-                extra_fingerprint={"profile_name": profile_name, "toy": toy_on},
+                extra_fingerprint={"profile_name": profile_name, "toy": toy_on,
+                                   **({"profile_overrides": dict(sorted(overrides.items()))} if overrides else {})},
             )
         )
     except BundleMissing as exc:

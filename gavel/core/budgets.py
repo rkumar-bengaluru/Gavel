@@ -14,6 +14,13 @@ class Budgets:
     parse_failures: int = 3
 
 
+def budgets_record(b: Budgets, token_budget: int) -> dict:
+    """The fingerprint's `config.budgets` (D3): {} while steps, tokens and parse_failures are the defaults."""
+    d = {"steps": b.steps, "tokens": b.tokens, "parse_failures": b.parse_failures}
+    base = Budgets(tokens=token_budget)
+    return {} if d == {"steps": base.steps, "tokens": base.tokens, "parse_failures": base.parse_failures} else {"budgets": d}
+
+
 @dataclass
 class BudgetState:
     started: float = field(default_factory=time.monotonic)

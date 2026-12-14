@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from gavel.core import kinds
-from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.budgets import Budgets, BudgetState, budgets_record
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.fingerprint import collect_fingerprint
@@ -108,7 +108,7 @@ async def _run(
         "sampling": profile.sampling,
         "profile_hash": profile_hash(profile),
         "port": port.fingerprint(),
-    } | (extra_fingerprint or {})
+    } | budgets_record(budgets, profile.token_budget) | (extra_fingerprint or {})
     fingerprint = collect_fingerprint(config)
     state.start()  # the wall budget measures the run, not harness setup (adapter import, pipeline build)
     emit(kinds.RUN_STARTED, {"fingerprint": fingerprint})

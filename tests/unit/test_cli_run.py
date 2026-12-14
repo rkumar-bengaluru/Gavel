@@ -673,3 +673,24 @@ def test_impl_wam_startup_refusal_is_reported(tmp_path, monkeypatch, capsys, not
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
     assert capsys.readouterr().out.startswith("refused to start: read_only_host:services_start,services_stop\n")
     assert calls == []
+
+
+def test_cli_set_parses_yaml_scalars_and_maps():
+    from gavel.cli.run import parse_overrides
+
+    got = parse_overrides("D", ["exposure_k=12", "think_budget={selection: 512}", "thinking=off", "seed=11",
+                                "exposure=all"])
+    assert got["exposure_k"] == 12 and got["think_budget"] == {"selection": 512}
+    assert got["thinking"] == "off" and got["seed"] == 11 and parse_overrides(None, ["x=true"]) == {"x": True}
+    assert got["tool_format"] == "nlt_two_phase" and got["exposure"] == "all"  # --set wins over the arm
+    assert parse_overrides(None, []) == {}
+    with pytest.raises(ValueError, match="KEY=VALUE"):
+        parse_overrides(None, ["novalue"])
+    with pytest.raises(ValueError, match="YAML"):
+        parse_overrides(None, ["k={a"])
+
+
+def test_run_refuses_a_bad_set_before_a_log(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "--set", "oops", "x"])
+    assert "KEY=VALUE" in capsys.readouterr().err

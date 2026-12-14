@@ -33,6 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--fault-slot", type=int, default=None, help="the eligible action the fault takes (default 1)")
     r.add_argument("--toy", action="store_true", help="keep the toy server under --impl winsim (default: off there)")
     r.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
+    r.add_argument("--arm", choices=("A", "B", "C", "D"), default=None, help="the 2x2 cell's tool format and exposure (7.3)")
+    r.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override a profile field (YAML value); repeatable, recorded in the fingerprint")
     r.add_argument("task")
     r.set_defaults(subparser=r)
     gr = sub.add_parser("grade", help="grade a bench run's final WinSim state")
@@ -112,9 +115,14 @@ def main(argv: list[str] | None = None) -> int:
             args.subparser.error("--fault-slot must be >= 1")
         if (code := _check_scenario("gavel run", args.scenario)) is not None:
             return code
+        try:
+            overrides = cli_run.parse_overrides(args.arm, args.set)
+        except ValueError as exc:
+            args.subparser.error(str(exc))
         return cli_run.cmd_run(
             args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed,
             fault=args.fault, fault_slot=args.fault_slot, toy=args.toy, wam_root=args.wam_root,
+            overrides=overrides,
         )
     if args.command == "grade":
         from gavel.cli import grade as cli_grade

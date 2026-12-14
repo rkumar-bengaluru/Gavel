@@ -16,6 +16,10 @@ from typing import Any
 
 from gavel.tools.registry import ToolDefinition, ToolRegistry
 
+# The M6a test profile (Owner answer C): `qwen3-8b` loaded with these overrides. The shipped qwen3 profiles stay
+# frontier, so no test file or recording is touched; replay rebuilds it from the recorded `profile_overrides`.
+SMALL_TEST: dict[str, str] = {"size_class": "small", "thinking": "off"}
+
 HOST_INFO = "sim_probe_host_info"
 HOST_INFO_DEF = ToolDefinition("windows-admin-mcp", HOST_INFO, "Test fake: host facts read at startup (elevated).",
                                {"type": "object", "properties": {}, "required": []}, None)

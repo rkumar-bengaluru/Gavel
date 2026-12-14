@@ -1000,25 +1000,41 @@ Two tool-interface findings shape this layer. Native JSON function calling is no
 ### 7.1 Model profiles
 
 ```yaml
-# gavel/profiles/qwen3-8b-q4.yaml
-id: qwen3-8b-q4
-provider: ollama_native            # ollama_native | openai_compat | anthropic
-model: "qwen3:8b-q4_K_M"
-size_class: small                  # small | frontier
-context: {num_ctx: 32768, working_target: 20000}   # set num_ctx explicitly (Ollama's small default is a known failure cause)
-tool_format: nlt_two_phase         # native | nlt_two_phase | text_fallback
-exposure: category_then_tools      # all | category_then_tools | topk
-exposure_k: null                   # set once from completeness@k on the golden set (7.2), about 10–16; then fixed, never tuned
-candidate_order: seeded_shuffle    # fixed | seeded_shuffle (phase-1 candidate list; seed logged, 7.3)
+# gavel/profiles/qwen3-8b.yaml, with the M6 fields at the values a small profile would choose
+name: qwen3-8b
+provider: ollama                   # ollama | openai_compat | anthropic
+model: "qwen3:8b"
+num_ctx: 16384                     # set explicitly (Ollama's small default is a known failure cause)
+size_class: small                  # small | frontier (default frontier)
+tool_format: nlt_two_phase         # native | nlt_two_phase | text_fallback (default native)
+exposure: category_then_tools      # all | category_then_tools (default all); topk is refused at load
+exposure_k: null                   # 1-64; set once from completeness@k on the golden set (7.2), about 10-16; then fixed, never tuned
+candidate_order: seeded_shuffle    # fixed | seeded_shuffle (phase-1 candidate list; seed logged, 7.3); rotate:<n> only for probes
 arg_mode: null                     # schema_constrained | prompt_json_validated | think_then_constrain; no default until the M6 bench decides (7.3)
 arg_context: full                  # full | minimal (IFFC-style argument call, 7.3; benched)
 thinking: null                     # off | selection_only | both; a bench arm, no default until the bench decides (7.3)
 think_budget: null                 # {selection, arguments}: thinking-token cap per phase; required when thinking is on; set by the bench
-context_policy: {mask_window: 4, remask_every: 3, failed_call_render: describe}   # echo | describe (7.6); spill_tokens / preview_lines: top-level, optional (§8.4)
-price: {input_per_mtok: 0, output_per_mtok: 0}
+context_policy: {failed_call_render: echo}   # echo | describe (7.6); spill_tokens / preview_lines: top-level, optional (8.4)
 ```
 
-The frontier profile uses `tool_format: native`, `exposure: all`, `candidate_order: fixed`, `mask_window: 10`. No shipped profile sets `spill_tokens` or `preview_lines`, so every profile uses the defaults, 2000 and 20 (§8.4, M4a C10). A profile with a `null` field that its `tool_format` needs refuses to load outside the bench, which runs every arm explicitly (fail closed: no silent default). `arg_mode` replaces the earlier `args_decoding: json_schema | gbnf | none`: how the grammar is applied (Ollama `format` with a JSON schema, or llama.cpp GBNF) is now an adapter detail of `schema_constrained` and `think_then_constrain`, not a profile choice. The profile hash is in the config fingerprint. Profiles are chosen by model id and logged in `run.started`.
+Shipped names differ from the first sketch of this section: `name` (not `id`), `provider: ollama` (not `ollama_native`) and `num_ctx` (not `context: {num_ctx, working_target}`) are kept. Not in the profile: `mask_window` and `remask_every` (masking is M7) and `price` (M5, with the cost tracker).
+
+The frontier profile uses `tool_format: native`, `exposure: all`, `candidate_order: fixed`. No shipped profile sets `spill_tokens` or `preview_lines`, so every profile uses the defaults, 2000 and 20 (8.4, M4a C10). Every field added in schema v2 is left out of the profile hash while it equals its default, so a shipped profile hashes as it did before.
+
+A profile refuses to load (`ProfileError`, fail closed: no silent default) when a field its format needs is `null`, or when its fields contradict each other:
+
+| `tool_format` | Needs | Must be |
+|---|---|---|
+| `native` | nothing | `arg_mode` null; `arg_context` `full`; `thinking` null, `off` or `both` (`selection_only` has no meaning for one call) |
+| `nlt_two_phase` | `arg_mode`, `thinking` | `size_class: small` |
+| `text_fallback` | `thinking` `off` or `both` | `arg_mode` null; `arg_context` `full`; `size_class: small` |
+
+- `size_class: small` on `ollama` needs `thinking`: Ollama thinks, uncapped, when `think` is omitted.
+- `exposure: category_then_tools` needs `exposure_k` and `size_class: small`. `candidate_order: seeded_shuffle` needs `sampling.seed`.
+- `thinking` `selection_only` or `both` needs `think_budget` for the phases it thinks in (`both` on `nlt_two_phase`: selection and arguments).
+- `anthropic`: `native`, `thinking` null, `failed_call_render: echo` only (the provider blocks would echo the call). `openai_compat`: `thinking` null or `off`. `schema_constrained` and `think_then_constrain` need `ollama` or `openai_compat`.
+
+Overrides: `load_profile(name, overrides)` applies a mapping of the v2 fields and `seed` (which sets `sampling.seed`) before checking; any other key is refused. `gavel run --arm A|B|C|D` fills `tool_format`, `exposure` and, for C and D, `candidate_order` (the 2x2 of 7.3; `ARMS` never sets `thinking`), and `--set KEY=VALUE` (a YAML scalar or flow mapping, repeatable, after `--arm`) sets any other. Non-empty overrides are recorded in the fingerprint as `config.profile_overrides`, and budgets that differ from the defaults as `config.budgets`, so replay rebuilds the exact profile and budgets. `arg_mode` replaces the earlier `args_decoding: json_schema | gbnf | none`: how the grammar is applied (Ollama `format` with a JSON schema, or llama.cpp GBNF) is an adapter detail of `schema_constrained` and `think_then_constrain`, not a profile choice. The profile hash is in the config fingerprint. Profiles are chosen by model id and logged in `run.started`.
 
 ### 7.2 Per-model tool exposure (`gavel.tools_list` + `pre_model_call`)
 
