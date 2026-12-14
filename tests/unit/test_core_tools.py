@@ -145,8 +145,8 @@ def test_search_tools_never_returns_hidden_unpinned_or_unavailable(tmp_path):
         assert listed <= shown and not listed & never
 
 
-# local_registry().bundle_hash() at c2e15f4, before the core manifests existed (controller ruling, Task 4).
-FRONTIER_BUNDLE_HASH = "00ef8417698b3daf9dce7c740d628b809c7fc46ff5c7ef6bf8416c99ad797566"
+# local_registry().bundle_hash() without the core manifests; re-pinned in Task 5 (exposure_closure on four manifests).
+FRONTIER_BUNDLE_HASH = "3ce56aba7db300d19541594b99b16aaeb38cebd70dd7696308d751aab0aaf447"
 # pins_hash at c2e15f4: local_registry() and local_registry(artifacts=True), as `gavel run` builds it (ruling R6).
 FRONTIER_PINS_HASH = "831f37cbecb28283ab3cad2649190fe88bfc3b87599919f5979b434f9e6c83a0"
 FRONTIER_ARTIFACTS_PINS_HASH = "6c125272cb4586615d9f3ac0d4299f67816124d3e40431617f1a8736ccf2ed93"

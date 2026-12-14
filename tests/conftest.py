@@ -173,6 +173,7 @@ class DirectPort:
         self.views = {}  # GovernedPort is runtime_checkable: the loop renders with port.views (C9)
         self.catalogue = tuple(  # F9: GovernedPort.catalogue (M6 D6), category gavel, closure empty
             CatalogueEntry(s.name, "gavel", "read", (), summary_of(s.description), s.description) for s in self.specs)
+        self.aliases: dict[str, str] = {}  # F9: GovernedPort.aliases (M6 D6, Task 5)
 
     async def agent_startup(self) -> None:
         hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}

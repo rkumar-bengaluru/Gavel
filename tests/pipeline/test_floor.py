@@ -21,7 +21,7 @@ WAM = {k: m for k, m in load_manifests(MANIFEST_ROOT).items() if k[0] == "window
 
 
 def visible(tool):
-    return WAM[("windows-admin-mcp", tool)].model_copy(update={"model_visible": True})
+    return WAM[("windows-admin-mcp", tool)].model_copy(update={"model_visible": True, "exposure_closure": []})  # alone in its registry
 
 
 def stub_preview(ex):

@@ -13,7 +13,7 @@ from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.policies.rules import PolicyRules, shipped_rules
 from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
-from gavel.tools.manifest import EXECUTOR, ToolKey, ToolManifest
+from gavel.tools.manifest import EXECUTOR, ManifestError, ToolKey, ToolManifest
 from gavel.tools.proof import AWAITING_VM_PROOF
 from gavel.tools.servers import ARG_GUARDED_IMPLS
 
@@ -73,6 +73,22 @@ def validate_policy_refs(
             if name is None or name not in lists:
                 src = (sources or {}).get(key, default_source)
                 raise PolicyError(f"{src}: " * (src is not None) + f"{key[0]}/{key[1]} {what} names no known list")
+    validate_closures(registry)
+
+
+def validate_closures(registry: ToolRegistry) -> None:
+    """Every `exposure_closure` member must be a manifest of the declaring tool's server that is model-visible with
+    risk read, and a read declares none (ManifestError, at Pipeline construction). Closure goes through
+    model-visible reads only: a probe or hidden tool is never exposed this way (D6, owner decision 15.11)."""
+    for (server, tool), m in registry.manifests.items():
+        if m.exposure_closure and m.risk == "read":
+            raise ManifestError(f"{server}/{tool}: a read tool declares no exposure_closure")
+        for name in m.exposure_closure:
+            member = registry.manifests.get((server, name))
+            if member is None:
+                raise ManifestError(f"{server}/{tool}: exposure_closure names unknown tool {name!r}")
+            if not member.model_visible or member.risk != "read":
+                raise ManifestError(f"{server}/{tool}: exposure_closure member {name!r} must be a model-visible read")
 
 
 class ToolRegistry:

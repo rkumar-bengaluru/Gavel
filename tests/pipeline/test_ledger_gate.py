@@ -320,7 +320,7 @@ class _ToWildcard:
 async def test_refusal_inside_send_cancels_entry(tmp_path):
     """The floor's re-check inside send refuses a wildcard target after the executor opened the entry: the entry
     is cancelled pre_dispatch, and the report lists nothing."""
-    m = load_manifests(MANIFEST_ROOT)[(WAM, STOP)].model_copy(update={"model_visible": True})
+    m = load_manifests(MANIFEST_ROOT)[(WAM, STOP)].model_copy(update={"model_visible": True, "exposure_closure": []})
     reg = registry_of([m])
     log = EventLog.create(tmp_path / "run")
     ex = InProcessChangeExecutor(reg)

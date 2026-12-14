@@ -97,6 +97,11 @@ class GovernedPort(Protocol):
         """The visible tools, by the name the model sees (M6 D6); re-read on every call. The core tools search it."""
         ...
 
+    @property
+    def aliases(self) -> Mapping[str, str]:
+        """Alias -> canonical tool name (M6 D14); empty until overlays set aliases."""
+        ...
+
     async def agent_startup(self) -> None:
         """Write tools.listed, then run the agent_startup gates."""
         ...

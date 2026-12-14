@@ -332,6 +332,7 @@ class ToolManifest(BaseModel):
     server: str
     category: str
     model_visible: bool
+    exposure_closure: list[str] = []  # M6 D6: model-visible reads of the same server exposed with this tool
     risk: Literal["read", "write", "destructive"]
     server_pin: ServerPin | None = None
     reversibility: Literal["snapshot_restore", "inverse_op", "compensate", "irreversible"] | None = None

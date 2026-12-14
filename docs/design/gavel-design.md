@@ -522,7 +522,7 @@ Layer: tool manifest, consumed at `gavel.tools_list`, `pre_tool_call` and `gavel
 |---|---|---|---|
 | `tool`, `server`, `server_pin` | name; server; package version, commit, pinned definition hash | `ToolPin` | ETDI `arXiv:2506.01333` |
 | `category` | services, events, scheduler, processes, network, diagnostics, observability, gavel | exposure routing (7.2) | MCP-Zero `arXiv:2506.01056` |
-| `exposure_closure` | model-visible read tools exposed whenever this tool is (for example `services_get` with `services_stop`); an unknown or hidden name refuses to load | dependency closure (7.2) | set completeness `arXiv:2610.41905` |
+| `exposure_closure` | model-visible read tools exposed whenever this tool is (for example `services_get` with `services_stop`); a member must be a manifest of the same server that is `model_visible` with `risk: read`, and a read declares none, else it refuses to load (`validate_closures`, at Pipeline construction); shipped: `services_stop` and `services_start` bring `services_get`, `processes_kill` brings `processes_get` and `processes_list`, `scheduler_delete` brings `scheduler_list`; the catalogue lists only the members visible at that moment, so closure never exposes a hidden tool | dependency closure (7.2) | set completeness `arXiv:2610.41905` |
 | `model_visible` | `true` / `false` / `profiles: [frontier]` | `ManifestGate`, `tools_list` | audit Q3 (hide `confirm_action`) |
 | `risk` | `read` / `write` / `destructive` | policy, approval, concurrency | Claude SDK read-only-concurrent rule (landscape report) |
 | `reversibility` | `snapshot_restore` / `inverse_op` / `compensate` / `irreversible` | `Rollback`, `ApprovalGate` | execution layer Q3 |
@@ -579,6 +579,7 @@ server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "35b2c93", definition_sha256: "<pinned at first approval>"}
 category: services
 model_visible: true
+exposure_closure: [services_get]
 risk: destructive
 reversibility: inverse_op
 idempotent: true                      # stopping a Stopped service changes nothing
@@ -642,6 +643,7 @@ tool: scheduler_delete
 server: windows-admin-mcp
 category: scheduler
 model_visible: true
+exposure_closure: [scheduler_list]
 risk: destructive
 reversibility: snapshot_restore       # Export-ScheduledTask XML -> Register-ScheduledTask -Xml
 idempotent: true                      # effect-level; the second call errors "not found"
@@ -706,6 +708,7 @@ tool: processes_kill
 server: windows-admin-mcp
 category: processes
 model_visible: true
+exposure_closure: [processes_get, processes_list]
 risk: destructive
 reversibility: irreversible           # relaunch from the snapshot is offered to the human only (compensate)
 idempotent: true                      # effect-level: a dead process stays dead

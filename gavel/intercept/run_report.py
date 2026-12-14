@@ -59,11 +59,17 @@ class RunReportMixin:
     def catalogue(self) -> tuple[CatalogueEntry, ...]:
         """The visible tools, by the name the model sees, re-read on every call (D6). The core tools search only
         this, so they never name a hidden, unpinned, unavailable, unenforced or awaiting-proof tool (D26)."""
-        out = []
-        for name, key in sorted(self.registry.visible().items()):
+        visible, out = self.registry.visible(), []
+        for name, key in sorted(visible.items()):
             m, text = self.registry.manifests[key], self.registry.definitions[key].description
-            out.append(CatalogueEntry(name, m.category, m.risk, (), summary_of(text), text))  # closure: Task 5
+            closure = tuple(c for c in m.exposure_closure if visible.get(c) == (key[0], c))  # only what is visible now
+            out.append(CatalogueEntry(name, m.category, m.risk, closure, summary_of(text), text))
         return tuple(out)
+
+    @property
+    def aliases(self) -> Mapping[str, str]:
+        """Alias -> canonical tool name (D14); empty until the overlay aliases arrive (Task 16)."""
+        return {}
 
     @property
     def core_offered(self) -> list[tuple[str, ToolKey]]:

@@ -3,6 +3,7 @@ server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
 category: processes
 model_visible: true  # hidden all the same: awaiting VM proof (D14) and unenforced fields (5.7, C11, D26)
+exposure_closure: [processes_get, processes_list]  # the model-visible reads its preconditions need (M6 D6)
 risk: destructive
 reversibility: irreversible           # relaunch from the snapshot is offered to the human only (compensate)
 idempotent: true                      # effect-level: a dead process stays dead
