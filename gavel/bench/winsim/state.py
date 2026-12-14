@@ -473,6 +473,18 @@ def _reads(path: Path, doc: dict) -> dict[str, str]:
     return out
 
 
+def reads_sha256(path: Path) -> str | None:
+    """Controller ruling R8: the identity of a scenario's `reads:` override files, which its own sha256 does not
+    cover: sha256 of the JSON list of [tool, sha256 of the file's bytes], in tool order. None without overrides.
+    The scenario is checked as load_scenario checks its reads (ScenarioError)."""
+    doc: Any = yaml.safe_load(Path(path).read_bytes().decode("utf-8")) or {}
+    reads = _reads(path, doc if isinstance(doc, dict) else {})
+    if not reads:
+        return None
+    rows = [[tool, hashlib.sha256(Path(reads[tool]).read_bytes()).hexdigest()] for tool in sorted(reads)]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
     """Load a scenario file strictly: the path may be user-supplied (python -m gavel.bench.winsim --scenario)."""
     raw = Path(path).read_bytes()

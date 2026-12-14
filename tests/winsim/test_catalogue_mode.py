@@ -19,6 +19,7 @@ from gavel.bench.winsim.state import ScenarioError, load_scenario
 from gavel.tools import MANIFEST_ROOT
 from gavel.tools.manifest import load_manifests
 from gavel.tools.pins import load_pinned_definitions
+from gavel.tools.servers import winsim_spec
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = ROOT / "gavel" / "bench" / "winsim" / "scenarios"
@@ -168,3 +169,35 @@ async def test_non_services_mutation_refused_no_state_change(tmp_path, tool, arg
         assert is_error and text == f"WinSim does not simulate {tool}: the call was refused and nothing changed."
         assert await _call(s, "pending_actions") == ("No pending actions.", False)  # no confirmation was opened
     assert state_file.read_bytes() == before and sc.state.transitions == []
+
+
+def _override_scenario(folder: Path, text: str) -> Path:
+    folder.mkdir()
+    (folder / "mine.json").write_text(json.dumps({"text": text}), encoding="utf-8")
+    path = folder / "scenario.yaml"
+    path.write_text(CATALOGUE_BASIC.read_text(encoding="utf-8") + "reads:\n  events_query: mine.json\n", encoding="utf-8")
+    return path
+
+
+def test_reads_overrides_are_a_launch_fact(tmp_path):
+    """Ruling R8: override content is in the fingerprint (reads_sha256); a scenario without overrides is unchanged."""
+    a = winsim_spec(_override_scenario(tmp_path / "a", "one"), 7, catalogue="full").fingerprint()["launch"]
+    b = winsim_spec(_override_scenario(tmp_path / "b", "two"), 7, catalogue="full").fingerprint()["launch"]
+    assert a["scenario_sha256"] == b["scenario_sha256"]  # the scenario files are byte-identical
+    assert len(a["reads_sha256"]) == 64 and a["reads_sha256"] != b["reads_sha256"]
+    for path in (CATALOGUE_BASIC, SCENARIOS / "basic.yaml"):
+        for mode in ("services", "full"):
+            launch = winsim_spec(path, 7, catalogue=mode).fingerprint()["launch"]
+            assert "reads_sha256" not in launch
+    assert list(winsim_spec(SCENARIOS / "basic.yaml", 7).fingerprint()["launch"]) == [
+        "module", "seed", "time_scale", "require_confirmation", "scenario_sha256", "fault", "fault_slot"]
+
+
+async def test_override_read_failing_at_answer_time_is_a_tool_error(tmp_path):
+    path = _override_scenario(tmp_path / "s", "fine")
+    _, server = _server(path, catalogue="full")
+    (tmp_path / "s" / "mine.json").unlink()  # gone after load
+    async with _connect(server) as s:
+        assert await _call(s, "events_query") == (
+            "WinSim could not read the fixture for events_query: FileNotFoundError", True)
+        assert await _call(s, "events_summary") == (_fixture("events_summary"), False)  # the server still serves

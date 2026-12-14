@@ -80,4 +80,8 @@ def answer(tool: str, args: dict[str, Any], reads: Mapping[str, str]) -> tuple[s
         raise KeyError(f"{tool} is not a WinSim fixture read")
     if tool == "processes_get" and not args.get("name") and "pid" not in args:  # the fork's own check
         return "Either 'name' or 'pid' must be provided.", True
-    return fixture_text(Path(reads[tool]) if tool in reads else READS_DIR / f"{tool}.json"), False
+    path = Path(reads[tool]) if tool in reads else READS_DIR / f"{tool}.json"
+    try:
+        return fixture_text(path), False
+    except (OSError, ValueError) as e:  # a fixture gone or damaged since load: a tool error, never a crash (R8)
+        return f"WinSim could not read the fixture for {tool}: {type(e).__name__}", True
