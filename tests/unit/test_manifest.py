@@ -18,6 +18,8 @@ from gavel.tools.manifest import (
 from gavel.tools.servers import PROBES_SERVER_NAME
 
 BASE = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "read"}
+# A process target with a mutating risk: where TargetResolve and the precheck run (Task 8 review, D26).
+PROC = {**BASE, "risk": "destructive", "snapshot": {"probes": ["proc_snapshot"], "scope": ["process:{pid}@{start_time}"]}}
 
 
 def write(root, server_dir, tool, body, fname=None):
@@ -324,7 +326,7 @@ def test_worked_example_fields_are_typed():
 def test_args_rules_lifted_out_of_args_policy():
     pk = _shipped("processes_kill")
     assert set(pk.args_policy) == {"pid", "name", "force"}  # argument names only
-    m = ToolManifest(**BASE, args_policy={"pid": {"type": "integer"}, "one_of": ["pid", "name"], "max_targets": 3,
+    m = ToolManifest(**PROC, args_policy={"pid": {"type": "integer"}, "one_of": ["pid", "name"], "max_targets": 3,
                                           "deny_resolved_names": "@lists/x"})
     assert set(m.args_policy) == {"pid"}
     assert (m.args_rules.one_of, m.args_rules.max_targets, m.args_rules.deny_resolved_names) == (
@@ -369,7 +371,7 @@ def test_unenforced_names_each_field_present():
         "compensate", "dispatch_precheck", "transform"]
     assert _shipped("scheduler_delete").unenforced(none) == [
         "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
-    m = ToolManifest(**BASE, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
+    m = ToolManifest(**PROC, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
     assert m.unenforced(none) == ["args_policy.n.min", "transform"]
     shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced(none)]
     assert sorted(m.tool for m in shipped) == ["processes_kill", "scheduler_delete"]
@@ -428,3 +430,37 @@ def test_misspelt_precheck_probe_refused_at_load(tmp_path):
     write(tmp_path, "one", "t", yaml_of(**over))
     with pytest.raises(ManifestError, match=r"(?s)t\.yaml.*dispatch_precheck"):
         load_manifests(tmp_path)
+
+
+def _plan(scope):
+    return {"probes": ["proc_snapshot"], "scope": [scope]} if scope else None
+
+
+@pytest.mark.parametrize(("field", "extra", "risk", "scope"), [
+    ("dispatch_precheck", {"dispatch_precheck": {"probes": ["proc_alive"]}}, "read", "process:{pid}@{start_time}"),
+    ("dispatch_precheck", {"dispatch_precheck": {"probes": ["svc_state"]}}, "write", "service:{name}"),
+    ("dispatch_precheck", {"dispatch_precheck": {"probes": ["proc_alive"]}}, "destructive", None),
+    ("args_rules.deny_resolved_names", {"args_rules": {"deny_resolved_names": "@lists/critical_processes"}},
+     "destructive", "task:{taskPath}{taskName}"),
+    ("args_rules.max_targets", {"args_rules": {"max_targets": 5}}, "write", "service:{name}"),
+    ("args_rules.max_targets", {"args_rules": {"max_targets": 5}}, "read", "process:{pid}@{start_time}"),
+    ("transform", {"transform": {"name_to_pids": True}}, "read", "process:{pid}@{start_time}"),
+    ("transform", {"transform": {"name_to_pids": True}}, "destructive", "task:{taskPath}{taskName}"),
+])
+def test_enforced_fields_refused_where_their_enforcer_never_runs(field, extra, risk, scope):
+    """Task 8 review (D26): the precheck runs only in executor.dispatch (never a read) on a task or process target,
+    and TargetResolve only on a process target; declared elsewhere a field would count as enforced with nothing
+    checking it, so the manifest is refused at load, naming the field."""
+    with pytest.raises(ValidationError, match=re.escape(f"t: {field} needs risk other than read")):
+        ToolManifest(**{**BASE, "risk": risk, "snapshot": _plan(scope), **extra})
+
+
+def test_enforced_fields_load_where_their_enforcer_runs():
+    ToolManifest(**{**BASE, "risk": "destructive", "snapshot": _plan("task:{taskPath}{taskName}"),
+                    "dispatch_precheck": {"probes": ["task_running_instances"]}})
+    ToolManifest(**{**BASE, "risk": "destructive", "snapshot": _plan("process:{pid}@{start_time}"),
+                    "dispatch_precheck": {"probes": ["proc_alive"]}, "transform": {"name_to_pids": True},
+                    "args_rules": {"deny_resolved_names": "@lists/critical_processes", "max_targets": 5}})
+    shipped = load_manifests(MANIFEST_ROOT)
+    assert shipped[(WAM, "processes_kill")].transform is not None
+    assert shipped[(WAM, "scheduler_delete")].dispatch_precheck is not None

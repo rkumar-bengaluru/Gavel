@@ -742,8 +742,7 @@ async def test_same_process_killed_twice_across_steps(tmp_path):
     """Step 1's kill of 4242 is left unknown; step 2 kills 4242 with DIFFERENT args (force true, then false), so only
     the target can match: LedgerGate escalates open_ledger_same_resource and the backstop refuses it without a token.
     A task pair that differs only in an extra argument is caught the same way."""
-    from fakes.taskproc import FakeProc, FakeTask, taskproc_rig
-    from test_task_process_rows import task_xml
+    from fakes.taskproc import FakeProc, FakeTask, task_xml, taskproc_rig
 
     t0 = "2026-12-01T10:00:00.1234567Z"
     folder = "\\gavel\\"

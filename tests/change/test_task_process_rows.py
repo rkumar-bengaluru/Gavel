@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from change_fixtures import PRINCIPAL, live
-from fakes.taskproc import FakeProc, FakeTask, taskproc_registry, taskproc_server
+from fakes.taskproc import FakeProc, FakeTask, task_xml, taskproc_registry, taskproc_server
 from rich.console import Console
 
 from gavel.approval.cards import build_card
@@ -33,18 +33,6 @@ from gavel.tools.servers import ServerSpec
 WAM = "windows-admin-mcp"
 FIXTURE = Path(__file__).parent / "fixtures" / "task_export_real.xml"
 START = "2026-12-01T10:00:00.1234567Z"
-
-
-def task_xml(command: str = "C:\\x.exe", arguments: str = "/q", user: str = "gavel",
-             level: str = "LeastPrivilege") -> str:
-    return f"""<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="{TASK_NS}">
-  <RegistrationInfo><URI>\\gavel\\t1</URI></RegistrationInfo>
-  <Triggers><TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>{user}</UserId><RunLevel>{level}</RunLevel></Principal></Principals>
-  <Settings><Enabled>true</Enabled></Settings>
-  <Actions Context="Author"><Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec></Actions>
-</Task>"""
 
 
 DOCTYPE_XML = '<?xml version="1.0"?><!DOCTYPE t [<!ELEMENT t ANY>]><t/>'

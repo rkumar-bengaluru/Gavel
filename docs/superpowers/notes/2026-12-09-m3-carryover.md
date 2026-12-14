@@ -118,6 +118,10 @@ M3c marks: **[M3c Tn]** means task n of `docs/superpowers/plans/2026-12-12-gavel
 - **qwen3:8b reuses `call_0` at every step (M4a Task 15).** Gavel keys model calls by `(step_id, call_id)` everywhere (handles `art:<step>:<call>`, the live test's checks), so this is safe. Recorded so that no later code keys by `call_id` alone. **[Note]**
 - **`processes_get` `PriorityClass` is a raw int (M4a Task 8).** No display table names `ProcessPriorityClass` yet; recorded as open in §5.8. **[M4b]**
 
+## Added by M4b-1 (2026-12-14)
+
+- **The fork does not check start time at confirm (M4b-1 Task 8, known gap).** `processes_kill` resolves its pids when the request is made and stores them as `resolvedPids`. At `confirm_action` it runs `Stop-Process -Id <pids>` with no start-time check (src/modules/processes/index.ts:121-133). Gavel's dispatch precheck re-checks pid and start_time (`proc_alive`) just before the confirm flow, but a pid reused between that precheck and the fork's `Stop-Process` is not caught. Measure the window in the VM and decide whether the fork needs a start-time argument. **[M4b-2]**
+
 ## M3b deferred (from the ledger)
 
 Carried from the M3b final whole-branch review (`.superpowers/sdd/2026-12-10-gavel-m3b/final-fix-wave.md`, "Carry list"), so they outlive the gitignored ledger. Each lands at the milestone in its tag.

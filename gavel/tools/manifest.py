@@ -360,6 +360,26 @@ class ToolManifest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _enforced_where_the_code_runs(self) -> ToolManifest:
+        """D26 (Task 8 review): a field is enforced only where its enforcer runs. The dispatch precheck runs in
+        executor.dispatch (never reached by a read) on a task or process target; TargetResolve acts on a process
+        target. Declared anywhere else the field would count as enforced while nothing checks it: refuse at load."""
+        scope = self.snapshot.scope if self.snapshot is not None else []
+        kind = scope[0].partition(":")[0] if scope else "service"
+        rules = self.args_rules
+        for field, declared, kinds in (
+            ("dispatch_precheck", self.dispatch_precheck is not None, ("task", "process")),
+            ("args_rules.deny_resolved_names", rules is not None and rules.deny_resolved_names is not None,
+             ("process",)),
+            ("args_rules.max_targets", rules is not None and rules.max_targets is not None, ("process",)),
+            ("transform", self.transform is not None, ("process",)),
+        ):
+            if declared and (self.risk == "read" or kind not in kinds):
+                raise ValueError(f"{self.tool}: {field} needs risk other than read and a {' or '.join(kinds)} "
+                                 f"snapshot scope (it has risk {self.risk}, scope kind {kind})")
+        return self
+
+    @model_validator(mode="after")
     def _verifier_needs_settle(self) -> ToolManifest:
         """A verifier with no settle spec has no deadline or poll to read it with (after the snapshot check)."""
         if self.verifier is not None and self.settle is None:

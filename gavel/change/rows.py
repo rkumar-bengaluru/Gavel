@@ -362,6 +362,8 @@ async def run_precheck(call: ToolCall, snap: SnapshotRef | None, probes: Any, *,
         return "unresolved_name", f"'{call.name}' needs one pid; Gavel will not send it by name."
     deny_ref = m.args_rules.deny_resolved_names if m.args_rules is not None else None
     kind = kind_of(m)
+    if kind == "service" and (m.dispatch_precheck is not None or deny_ref is not None):
+        raise TemplateError(f"{call.name}: a dispatch precheck on a service target is not supported")  # fail closed
     if kind == "service" or (m.dispatch_precheck is None and deny_ref is None):
         return None
     key = resource_target(call, snap)

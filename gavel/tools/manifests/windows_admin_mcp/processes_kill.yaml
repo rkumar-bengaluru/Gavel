@@ -14,7 +14,7 @@ args_policy:
   one_of: [pid, name]
   deny_resolved_names: "@lists/critical_processes"   # applied after resolution, so PID targets are covered
   max_targets: 5                      # Gavel enforces WAM's unenforced limit
-native_gate: confirm_id               # the fork gates it (src/safety.ts): Gavel runs the confirm flow (M4b-1 T8)
+native_gate: confirm_id               # the fork gates it (src/modules/processes/index.ts:127-133): Gavel runs the confirm flow (M4b-1 T8)
 transform:
   name_to_pids: true                  # TargetResolve (priority 35, M4b-1 D7) resolves the name via
                                       # proc_snapshot: exactly one match becomes {pid}, a SEMANTIC transform

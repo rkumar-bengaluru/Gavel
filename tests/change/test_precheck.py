@@ -144,3 +144,15 @@ def test_unsupported_precheck_probe_fails_closed():
     c = ToolCall.from_req(ToolCallReq(id="c1", name="processes_kill", args={"pid": 4242}), bad)
     with pytest.raises(TemplateError):
         precheck(c, snap(PROC_KEY, PROC_ROW))
+
+
+def test_declared_precheck_on_a_service_target_fails_closed():
+    """Belt and braces with the manifest's load check (Task 8 review): a precheck that reaches a service target
+    (a manifest built past validation) raises TemplateError rather than passing the call unchecked."""
+    from gavel.tools.manifest import DispatchPrecheck
+
+    stop = SVC.manifest((WAM, "services_stop"))
+    forged = stop.model_construct(**{**dict(stop), "dispatch_precheck": DispatchPrecheck(probes=["svc_state"])})
+    c = ToolCall.from_req(ToolCallReq(id="c1", name="services_stop", args={"name": "Spooler"}), forged)
+    with pytest.raises(TemplateError, match="service target"):
+        precheck(c, None)

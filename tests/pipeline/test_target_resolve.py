@@ -200,8 +200,9 @@ async def test_resolved_name_casefold_and_exe(tmp_path, by):
 
 
 async def test_pid_swapped_between_approval_and_snapshot(tmp_path):
-    """F1: proc_snapshot pid:4242 is read by TargetResolve, the preview, TargetResolve again on the re-chain, then
-    the snapshot (the 3rd read here: approved by pid, so the preview comes after the first gate read)."""
+    """F1: for a call by pid, proc_snapshot is read 1st by TargetResolve (in the gate chain, before approval), 2nd
+    by the preview (with proc_alive, for the card), and 3rd by the snapshot after approval. A pid call has no
+    transform, so there is no re-chain read. The swap lands before the 3rd read."""
     calc = FakeProc(4242, "calc.exe", "C:\\Windows\\calc.exe", "calc.exe", T1, "gavel")
     rig = await taskproc_rig(tmp_path, [], [notepad()], swap_before_snapshot=swap_process(3, calc))
     try:
@@ -235,7 +236,7 @@ async def test_pid_reuse_refused_at_precheck(tmp_path):
 
 async def test_task_recreated_between_approval_and_snapshot(tmp_path):
     """F1, at the executor (scheduler_delete stays hidden until Task 9): the same path and name, other Actions."""
-    from test_task_process_rows import task_xml
+    from fakes.taskproc import task_xml
 
     other = FakeTask("\\gavel\\", "t1", task_xml(command="C:\\evil.exe"))
     rig = await taskproc_rig(tmp_path, [FakeTask("\\gavel\\", "t1", task_xml())], [],
@@ -323,7 +324,7 @@ async def test_precheck_reapplies_resolved_name_deny(tmp_path):
 
 
 async def test_running_task_refused_at_precheck(tmp_path):
-    from test_task_process_rows import task_xml
+    from fakes.taskproc import task_xml
 
     task = FakeTask("\\gavel\\", "t1", task_xml())
     rig = await taskproc_rig(tmp_path, [task], [])

@@ -134,7 +134,9 @@ async def run_wraps(
     enforce wrap's result replaces the inner one (inner_result is None when call_next never ran); it is logged as
     an enforce Substitute, except for a POLICY_NEUTRAL wrap: a cache hit must log nothing, or a cached run
     would record events that an uncached replay cannot reproduce (replay equality). Raises WrapFailed when an enforce wrap
-    raised from its own code.
+    raised from its own code. An enforce wrap's DispatchRefused propagates as a refusal, not a host_error, and nothing
+    is logged for it here: a wrap that raises DispatchRefused must already have logged its refusal (as the executor's
+    _refuse does, a decision.made by precheck@1, before SnapshotWrap's identity check raises).
     """
     hook = ctx.hook
 

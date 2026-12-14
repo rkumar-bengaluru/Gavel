@@ -30,6 +30,7 @@ from mcp.server import Server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from fakes import HOST_INFO, HOST_INFO_DEF, host_info_text, unproven_registry
+from gavel.change.rows import TASK_NS
 from gavel.policies import shipped_lists
 from gavel.tools import MANIFEST_ROOT
 from gavel.tools.manifest import load_manifests
@@ -396,3 +397,16 @@ async def taskproc_rig(tmp_path: Any, tasks: list[FakeTask], procs: list[FakePro
     await pipeline.append(kinds.RUN_STARTED, {"fingerprint": {"config": {"port": pipeline.fingerprint()}}})
     await pipeline.agent_startup()
     return TaskprocRig(pipeline, executor, log, fake, port, tasks, procs)
+
+
+def task_xml(command: str = "C:\\x.exe", arguments: str = "/q", user: str = "gavel",
+             level: str = "LeastPrivilege") -> str:
+    """A minimal exported task XML (namespaced, one Exec action), shared by the change and pipeline tests."""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="{TASK_NS}">
+  <RegistrationInfo><URI>\\gavel\\t1</URI></RegistrationInfo>
+  <Triggers><TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><RunLevel>{level}</RunLevel></Principal></Principals>
+  <Settings><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec></Actions>
+</Task>"""

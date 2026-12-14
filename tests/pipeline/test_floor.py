@@ -14,7 +14,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.policies import PolicyError, PolicyLists, shipped_lists
 from gavel.tools import MANIFEST_ROOT
-from gavel.tools.manifest import ToolManifest, load_manifests
+from gavel.tools.manifest import ManifestTransform, ToolManifest, load_manifests
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 WAM = {k: m for k, m in load_manifests(MANIFEST_ROOT).items() if k[0] == "windows-admin-mcp"}
@@ -297,7 +297,8 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
     from gavel.intercept.floor import floor_refusal
 
     stop = WAM[("windows-admin-mcp", "services_stop")]
-    forged = ToolManifest.model_validate({**stop.model_dump(), "transform": {"name_to_pids": True}})
+    # model_construct: since Task 8 the load check refuses transform on a service (D26); the floor must still hold
+    forged = stop.model_construct(**{**dict(stop), "transform": ManifestTransform(name_to_pids=True)})
     assert forged.unenforced(frozenset({"policy_gate"})) == ["transform"]
     reg = registry_of([forged])
     call = ToolCall.from_req(req("services_stop", name="Spooler"), forged)

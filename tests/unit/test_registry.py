@@ -413,7 +413,8 @@ def test_validate_policy_refs_checks_allow_and_resolved_names():
     def reg_with(manifest):
         return ToolRegistry({(manifest.server, manifest.tool): manifest}, {})
 
-    base = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "read"}
+    base = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "destructive",
+            "snapshot": {"probes": ["proc_snapshot"], "scope": ["process:{pid}@{start_time}"]}}  # D26: a process
     ok = ToolManifest.model_validate({**base, "args_policy": {"a": {"allow": "@lists/critical_services"},
                                                               "deny_resolved_names": "@lists/critical_processes"}})
     validate_policy_refs(reg_with(ok))

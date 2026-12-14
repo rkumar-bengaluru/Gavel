@@ -107,8 +107,9 @@ class Pipeline(
         self._ticket_mint = TicketMint(self._key)
         self.servers = tuple(servers)
         names = [s.name for s in self.servers]
-        if len(set(names)) != len(names) or {"toy", "gavel"} & set(names):  # the local servers' names
-            raise ValueError(f"server names must be unique and not 'toy' or 'gavel': {names}")
+        if len(set(names)) != len(names) or {"toy", "gavel"} & set(names) or any(s.impl == "local" for s in servers):
+            raise ValueError(f"server names must be unique and not 'toy' or 'gavel', and impl 'local' is reserved for "
+                             f"Gavel's in-process servers (no elevation check, D25): {names}")
         self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
         # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
         self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
