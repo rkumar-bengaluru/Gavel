@@ -53,10 +53,10 @@ SCRIPT: list[list[tuple[str, dict]] | str] = [
 ]
 
 
-def fake_model() -> Any:
-    """A FakeAdapter serving SCRIPT."""
+def fake_model(steps: list[list[tuple[str, dict]] | str] | None = None) -> Any:
+    """A FakeAdapter serving `steps` (default SCRIPT)."""
     script, n = [], 0
-    for step in SCRIPT:
+    for step in SCRIPT if steps is None else steps:
         if isinstance(step, str):
             script.append(make_response(text=step))
             continue
@@ -89,17 +89,19 @@ def human() -> HumanPort:
 def run_scenario(
     root: Path, fault: str, *, adapter: Any, approvals: Any, inproc: bool = True, seed: int = 7, slot: int = 1,
     call_timeout_s: float = 0.5, modes: Mapping[str, Mode] = {}, profile_name: str = PROFILE_NAME,
+    scenario_file: Path | None = None,
 ) -> Path:
     """Run the task under `fault` (armed at `slot`) and return the run dir (runs/<run_id> under root). `modes`
     sets required members' modes by id (bench mode allows shadow, design 4.9)."""
     # In process, WinSim runs on a ManualClock: its sleeps cost no real time, which is time_scale 0 (the same launch
     # fact, with the same shape, that `gavel run` records; out of process the server sleeps in real time, 1.0).
-    spec = winsim_spec(TASK.scenario, seed, time_scale=0.0 if inproc else 1.0, fault=fault, fault_slot=slot,
+    scenario_path = TASK.scenario if scenario_file is None else scenario_file
+    spec = winsim_spec(scenario_path, seed, time_scale=0.0 if inproc else 1.0, fault=fault, fault_slot=slot,
                        call_timeout_s=call_timeout_s)
     clock: ManualClock | None = None
     if inproc:
         clock = ManualClock()
-        scenario = load_scenario(TASK.scenario, clock=clock, seed=seed)
+        scenario = load_scenario(scenario_path, clock=clock, seed=seed)
         spec = dataclasses.replace(spec, inproc=build_server(scenario, fault=FaultSpec(fault, slot, seed)))
     profile = load_profile(profile_name)
     registry = local_registry([spec], artifacts=True)  # as `gavel run`: the artifact tools are on (C10)

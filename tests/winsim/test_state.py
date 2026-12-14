@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from gavel.bench.winsim.clock import ManualClock, RealClock
-from gavel.bench.winsim.state import Service, SimError, WinSimState, load_scenario
+from gavel.bench.winsim.state import Service, SimError, WinSimState, load_scenario, sim_now
 
 BASIC = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
 
@@ -281,3 +286,216 @@ def test_load_scenario_accepts_all_fields(tmp_path):
         "     recovery_restart: null, start_latency: 1, stop_latency: 0.5, crash_after_start_p: 0, crash_delay: 2}\n",
     )()
     assert sc.state.get("a").start_mode == "Disabled"
+
+
+# --- the state file (M4b-1 D17, F22, P13) ---------------------------------------------------------------------
+
+
+def test_state_file_round_trip(tmp_path):
+    """Stop Spooler, save; a new WinSim on the file has it Stopped (Fax and PrintNotify too). A scenario with other
+    services refuses the file. Pending confirmations are never saved."""
+    path = tmp_path / "state.json"
+    _, sc = _load()
+    asyncio.run(sc.state.stop("Spooler", force=True))
+    sc.state.save_state(path)
+    assert not (tmp_path / "state.json.tmp").exists()  # written beside it, then os.replace
+    _, again = _load()
+    assert again.state.get("Spooler").status == "Running"
+    again.state.load_state(path)
+    assert [again.state.get(n).status for n in ("Spooler", "Fax", "PrintNotify", "W32Time")] == [
+        "Stopped", "Stopped", "Stopped", "Running"]
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert set(doc) == {"format", "services", "pending", "generation", "seq", "clock_now", "saved_wall", "rate"}
+    other = load_scenario(_write(tmp_path, "services:\n  - {name: Spooler, display_name: S}\n"), clock=ManualClock(),
+                          seed=1)
+    with pytest.raises(ValueError, match="services differ"):
+        other.state.load_state(path)
+
+
+def _write(tmp_path: Path, body: str) -> Path:
+    p = tmp_path / "other.yaml"
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+class _RateOne(ManualClock):
+    """A ManualClock that a state file records as moving with wall time (RealClock's rate), for the rate-1 case."""
+
+    rate = 1.0
+
+
+def _late_commit(path: Path, clock: ManualClock) -> dict:
+    """At sim 100 (wall 5000) Spooler goes StopPending, its commit due at sim 130; saved."""
+    sc = load_scenario(BASIC, clock=clock, seed=1)
+    clock.advance(100.0)
+    sc.state.begin_late(["Spooler"], "StopPending", "Stopped", due=130.0)
+    sc.state.save_state(path, wall=lambda: 5000.0)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _restarted(path: Path, wall: float):
+    clock = ManualClock()
+    sc = load_scenario(BASIC, clock=clock, seed=1)
+    sc.state.load_state(path, wall=lambda: wall)
+    sc.state.advance()
+    return clock, sc
+
+
+def test_pending_deadline_survives_a_restart(tmp_path):
+    """P13: the deadline is saved with clock_now, saved_wall and the clock's rate (sim s per wall s). A restarted
+    WinSim primes its clock to clock_now + (now_wall - saved_wall) * rate, so the downtime counts at rate 1 and does
+    not at rate 0 (a ManualClock never moves with wall time)."""
+    path = tmp_path / "state.json"
+    doc = _late_commit(path, _RateOne())
+    assert (doc["clock_now"], doc["saved_wall"], doc["rate"]) == (100.0, 5000.0, 1.0)
+    assert [(p["kind"], p["service"], p["due"], p["to"]) for p in doc["pending"]] == [
+        ("commit", "Spooler", 130.0, "Stopped")]
+    clock, sc = _restarted(path, 5020.0)  # 20 s of downtime: sim 120, still pending
+    assert clock.now() == 120.0 == sim_now(doc, 5020.0) and sc.state.read_status("Spooler") == "StopPending"
+    clock.advance(sim_now(doc, 5030.0) - clock.now())
+    sc.state.advance()
+    assert sc.state.read_status("Spooler") == "Stopped"
+    clock, sc = _restarted(path, 5031.0)  # restarted after the deadline: committed at once
+    assert clock.now() == 131.0 and sc.state.read_status("Spooler") == "Stopped"
+    frozen = _late_commit(path, ManualClock())  # rate 0: wall time does not move the sim
+    assert frozen["rate"] == 0.0
+    clock, sc = _restarted(path, 9000.0)
+    assert clock.now() == 100.0 == sim_now(frozen, 9000.0) and sc.state.read_status("Spooler") == "StopPending"
+    clock.advance(30.0)
+    sc.state.advance()
+    assert sc.state.read_status("Spooler") == "Stopped"
+    assert (RealClock(0).rate, RealClock(5).rate, ManualClock().rate) == (1.0, 1.0, 0.0)
+
+
+def test_real_clock_prime():
+    c = RealClock(0)
+    c.prime(250.0)
+    assert 250.0 <= c.now() < 260.0
+
+
+def _locked(lock: Path) -> bool:
+    """Whether another process holds the owner lock (msvcrt on Windows, fcntl elsewhere)."""
+    with open(lock, "a+b") as f:
+        f.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            return True
+    return False
+
+
+def _until(cond, limit_s: float) -> bool:
+    end = time.monotonic() + limit_s
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+def test_state_file_lock_held_while_running(tmp_path):
+    """D17: while WinSim runs, <state-file>.lock cannot be taken; within 10 s of its stdin closing it can. A second
+    WinSim on the same file refuses to start."""
+    state = tmp_path / "state.json"
+    lock = tmp_path / "state.json.lock"
+    argv = [sys.executable, "-m", "gavel.bench.winsim", "--scenario", str(BASIC), "--seed", "1", "--time-scale", "0",
+            "--state-file", str(state)]
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        assert _until(lambda: state.exists() and lock.exists() and _locked(lock), 30), "WinSim never took the lock"
+        second = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        assert second.returncode != 0 and b"in use" in second.stderr
+        assert proc.stdin is not None
+        proc.stdin.close()
+        assert _until(lambda: not _locked(lock), 10), "the lock outlived WinSim's stdin"
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_winsim_fingerprint_unchanged_without_state_file(tmp_path):
+    """F22: no state file, no launch fact: the fingerprint is the M4a one, byte for byte. With one it gains only
+    state_file (16 hex, no path); argv gains --state-file."""
+    import hashlib
+
+    from gavel.core.canon import canonical
+    from gavel.tools.servers import winsim_spec
+
+    sha = hashlib.sha256(BASIC.read_bytes()).hexdigest()
+    m4a = {"name": "windows-admin-mcp", "impl": "winsim", "package": "gavel.bench.winsim", "commit": None,
+           "launch": {"module": "gavel.bench.winsim", "seed": 7, "time_scale": 0, "require_confirmation": True,
+                      "scenario_sha256": sha, "fault": "clean", "fault_slot": 1}}
+    plain = winsim_spec(BASIC, 7, time_scale=0)
+    assert canonical(plain.fingerprint()) == canonical(m4a) and "--state-file" not in plain.argv
+    with_file = winsim_spec(BASIC, 7, time_scale=0, state_file=tmp_path / "s.json")
+    fp = with_file.fingerprint()
+    assert set(fp["launch"]) - set(m4a["launch"]) == {"state_file"}
+    assert {k: v for k, v in fp["launch"].items() if k != "state_file"} == m4a["launch"]
+    assert re.fullmatch(r"[0-9a-f]{16}", fp["launch"]["state_file"])
+    assert str(tmp_path) not in json.dumps(fp)
+    assert with_file.argv[-2:] == ("--state-file", str(tmp_path / "s.json"))
+
+
+def test_bad_state_file_names_the_state_file(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text("{}", encoding="utf-8")
+    argv = [sys.executable, "-m", "gavel.bench.winsim", "--scenario", str(BASIC), "--seed", "1", "--state-file", str(state)]
+    done = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    assert done.returncode != 0
+    assert f"state file {state}".encode() in done.stderr and b"scenario" not in done.stderr.split(b"error:")[-1]
+
+
+def test_winsim_owner_lock_unlocks_before_close(tmp_path, monkeypatch):
+    """Final review M5: WinSim's state-file lock releases byte 0 explicitly before its handle closes (on Windows,
+    closing alone leaves the release to the OS, later), so a revert right after a WinSim exits is not refused."""
+    from gavel.bench.winsim.__main__ import owner_lock
+
+    seen: list[object] = []
+    if sys.platform == "win32":
+        import msvcrt
+
+        real = msvcrt.locking
+
+        def locking(fd, mode, n):
+            seen.append(mode)
+            return real(fd, mode, n)
+
+        monkeypatch.setattr(msvcrt, "locking", locking)
+        want = [msvcrt.LK_NBLCK, msvcrt.LK_UNLCK]
+    else:
+        import fcntl
+
+        real = fcntl.flock
+
+        def flock(fd, op):
+            seen.append(op)
+            return real(fd, op)
+
+        monkeypatch.setattr(fcntl, "flock", flock)
+        want = [fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_UN]
+    with owner_lock(tmp_path / "s.json") as f:
+        assert seen == want[:1]
+        handle = f
+    assert seen == want and handle.closed
+
+
+def test_sim_now_never_goes_back_before_the_saved_clock():
+    """Final review M11: a wall clock behind the file's saved_wall (a clock step back, another machine) never puts
+    WinSim time before the clock_now it saved, so a pending deadline already reached stays reached."""
+    from gavel.bench.winsim.state import sim_now
+
+    doc = {"clock_now": 100.0, "saved_wall": 1000.0, "rate": 2.0}
+    assert sim_now(doc, 1010.0) == 120.0
+    assert sim_now(doc, 900.0) == 100.0

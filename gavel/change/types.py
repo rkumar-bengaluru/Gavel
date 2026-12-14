@@ -10,6 +10,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
@@ -34,11 +35,16 @@ class Preview:
 
 @dataclass(frozen=True)
 class InverseAction:
+    """One derived inverse action: a tool on the call's server, or (harness_action set, M4b-1 D12) a harness action,
+    sent to gavel/change/actions.py::harness_action_key; its `tool` is then the action's name."""
+
     tool: str
     args: dict
+    harness_action: str | None = None
 
     def to_json(self) -> dict:
-        return {"tool": self.tool, "args": dict(self.args)}
+        out = {"tool": self.tool, "args": dict(self.args)}
+        return out if self.harness_action is None else {**out, "harness_action": self.harness_action}
 
 
 @dataclass(frozen=True)
@@ -112,7 +118,8 @@ class ExecutorPorts:
     action (a rollback action of rollback_of, Task 13b) under a rollback ticket, through the executor's dispatch.
     append: Pipeline.append. put_blob: the run's BlobStore.put_json (returns the blob's sha256). put_bytes: its
     BlobStore.put, for raw text such as a traceback (stored as wraps and gates store one).
-    origin_run_id: the run id intent keys use (the recorded one in replay, D9)."""
+    origin_run_id: the run id intent keys use (the recorded one in replay, D9). run_dir: the run's folder, which the
+    persisted ledger records per entry (M4b-1 D18, D19: where the owner lock and the snapshot blobs are)."""
 
     read: Callable[[ToolKey, dict], Awaitable[TransportResult]]
     act: HarnessAction
@@ -120,6 +127,7 @@ class ExecutorPorts:
     put_blob: Callable[[Any], str]
     put_bytes: Callable[[bytes], str]
     origin_run_id: str
+    run_dir: Path | None = None
 
 
 class ShadowWrite(Exception):
@@ -205,6 +213,8 @@ class ChangeExecutor(Protocol):
     ) -> DispatchResult: ...
 
     def dispatched_for(self, step_id: str | None, call_id: str) -> DispatchResult | None: ...
+
+    def held_snapshot(self, call: ToolCall) -> tuple[bool, SnapshotRef | None]: ...
 
     async def abandon(self, step_id: str | None, call_id: str) -> None: ...
 

@@ -175,10 +175,10 @@ def test_hidden_wam_tools_never_reach_winsim(turns):
         result, log, server_calls = asyncio.run(_run_wam(turns, Path(tmp) / "run"))
     assert result.status == "completed", log.events[-1].payload
     # Gavel's own startup read and shutdown state dump, and nothing the model asked for
-    assert server_calls == [("config_get", {}), ("sim_state_dump", {})]
+    assert server_calls == [("config_get", {}), ("sim_probe_host_info", {}), ("sim_state_dump", {})]
     dispatched = [e.payload for e in log.events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
-        ("harness_read", "config_get"), ("harness_read", "sim_state_dump"),
+        ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"), ("harness_read", "sim_state_dump"),
     ]
     results = {e.payload["call_id"]: e.payload for e in log.events if e.kind == "tool.result" and "call_id" in e.payload}
     for k, turn in enumerate(turns):

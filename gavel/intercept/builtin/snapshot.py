@@ -13,6 +13,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
+from gavel.change.rows import kind_of
 from gavel.intercept.contract import DEFAULT_TIMEOUT_S, Hook, InterceptContext, Kind, Mode, ToolOutcome
 
 if TYPE_CHECKING:
@@ -70,9 +71,10 @@ class SnapshotWrap:
                 return ToolOutcome(status="not_executed", error=TARGET_SET_CHANGED)
             return await call_next(ctx)
         snap = await self.executor.snapshot(call, approved, step_id=ctx.step_id, shadow=shadow)
-        if approved is not None:
+        if approved is not None and kind_of(call.manifest) == "service":
             # The call was approved against this preview (design 4.7): a target set that changed since is refused,
-            # and so is one either side cannot state (fail closed).
+            # and so is one either side cannot state (fail closed). A task or a process call has no target set:
+            # the executor checks its identity against the approved preview instead (P1, D8).
             before = _running(approved.facts.get("running_dependents"))
             now = _snapshot_running(snap, call.args.get("name"))
             if before is None or now is None or before != now:

@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.approval.cards import build_card, build_escalation_card
+from gavel.change.rows import compensate_text
 from gavel.change.types import ProbeError, TemplateError
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
@@ -213,9 +214,12 @@ class ApprovalMixin:
             return
         self.escalations_requested += 1
         approval_id = self._new_approval_id()  # replay serves it from the recorded approval.requested
+        ran = self.executor.dispatched_for(ctx.step_id, call.id)  # D14: compensate is filled from its snapshot
+        held, snap = self.executor.held_snapshot(call)  # M2: an inherited or re-reconciled call's own snapshot first
         card = build_escalation_card(
             call, outcome, self.executor.ledger.report()["unknown"], self.escalations_requested,
             self.max_escalations, elapsed_s=self.executor.settle_elapsed(ctx.step_id, call.id),
+            compensate=compensate_text(call, snap if held else ran.snapshot if ran is not None else None),
         )
         await self.append(
             kinds.APPROVAL_REQUESTED,
@@ -246,9 +250,10 @@ class ApprovalMixin:
             tool=call.name,
             args_hash=call.args_hash,
             manifest_hash=call.manifest.hash(),
-            policy_hash=sha256_hex(
-                sorted(f"{i.id}@{i.version}" for i in self.interceptors if i.id not in POLICY_NEUTRAL)
-            ),
+            policy_hash=sha256_hex([  # D4: the active interceptors, the rules and the lists
+                sorted(f"{i.id}@{i.version}" for i in self.interceptors if i.id not in POLICY_NEUTRAL),
+                self.registry.rules.hash(), self.registry.lists.hash(),
+            ]),
             preview_hash=preview_hash,
             approver=approver,
             expires_at=self.clock() + 300,

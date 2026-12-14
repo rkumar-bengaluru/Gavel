@@ -6,16 +6,21 @@ Standalone: imports nothing from the rest of gavel.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
 import random
 import re
+import time
 import uuid
-from dataclasses import dataclass, field, fields
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from gavel.bench.winsim import oob
 from gavel.bench.winsim.clock import SimClock
 
 
@@ -74,6 +79,7 @@ class UnknownService(SimError):
 # A scenario starts every service settled; pending states only arise from start and stop.
 STATUSES = ("Running", "Stopped")
 START_MODES = ("Boot", "System", "Automatic", "Manual", "Disabled")
+STATE_FORMAT = "winsim-state/1"  # the --state-file document (D17)
 
 
 @dataclass
@@ -94,6 +100,8 @@ class Service:
     crash_delay: float = 0.0
     recovery_non_crash: bool = False  # the FailureActionsOnNonCrashFailures flag
     triggers: list[dict] = field(default_factory=list)  # each {type, action: start|stop, subtype}
+    service_type: int = 16  # ServiceType flags (16 own process, 32 share process, 48 both, 1 kernel driver)
+    start_type_null: bool = False  # services_list/services_get show "StartType": null; the probes keep start_mode
 
 
 @dataclass
@@ -270,25 +278,87 @@ class WinSimState:
         self._move(svc, "Stopped", "stop")
 
     def advance(self) -> None:
-        """Apply scheduled crashes, recovery restarts and late commits that are due at clock.now(), in due order."""
-        now = self._clock.now()
-        while True:
-            due = sorted((e for e in self._events if e.due <= now), key=lambda e: (e.due, e.seq))
-            if not due:
-                return
-            ev = due[0]
-            self._events.remove(ev)
-            svc = self._services[ev.service.lower()]
-            if ev.generation != self._generation[svc.name.lower()]:
-                continue
-            if ev.kind == "crash" and svc.status == "Running":
-                self._move(svc, "Stopped", "crash", ev.due)
-                if svc.recovery_restart is not None:
-                    self._schedule(ev.due + svc.recovery_restart, "recovery", svc)
-            elif ev.kind == "commit":
-                self._move(svc, ev.to, "late_commit", ev.due)
-            elif ev.kind == "recovery" and svc.status == "Stopped":
-                self._move(svc, "Running", "recovery", ev.due)  # fidelity: unconfirmed (M4 traces): a recovered service never re-crashes
+        """Apply scheduled crashes, recovery restarts and late commits that are due at clock.now(), in due order,
+        by oob.settle: the one rule, which an out-of-band reader of the state file applies too (F28)."""
+        moves, pending, self._seq = oob.settle(
+            {s.name: s.status for s in self._services.values()},
+            {self._services[k].name: g for k, g in self._generation.items()},
+            [asdict(e) for e in self._events], self._seq,
+            {s.name: s.recovery_restart for s in self._services.values()}, self._clock.now(),
+        )
+        self._events = [_Event(**e) for e in pending]
+        for m in moves:
+            self._move(self._services[m["service"].lower()], m["to"], m["cause"], m["t"])
+
+    def oob_view(self) -> dict[str, Any]:
+        """The state view oob.probe reads (gavel.bench.winsim.oob): each service's scenario fields, true status
+        (never a masked read), generation and pending events."""
+        pending: dict[str, list[dict]] = {}
+        for e in self._events:
+            pending.setdefault(e.service, []).append(asdict(e))
+        return {"services": {key: {
+            "name": s.name, "display_name": s.display_name, "status": s.status, "start_mode": s.start_mode,
+            "delayed_auto": s.delayed_auto, "depends_on": list(s.depends_on), "dependents": list(s.dependents),
+            "recovery_restart": s.recovery_restart, "recovery_non_crash": s.recovery_non_crash,
+            "triggers": [dict(t) for t in s.triggers], "generation": self._generation[key],
+            "pending": pending.get(s.name, []),
+        } for key, s in self._services.items()}}
+
+    # ---- the state file (D17) ------------------------------------------------------------------------------------
+
+    def dump_state(self, *, wall: Callable[[], float] = time.time) -> dict[str, Any]:
+        """What --state-file holds: each service's status and start mode, and the pending deadlines (crashes,
+        recovery restarts, late commits) in this WinSim's clock, with `clock_now` (that clock now), `saved_wall`
+        (wall time now) and `rate` (the clock's sim seconds per wall second: 1 for RealClock, 0 for ManualClock; P13).
+        The clock is per process, so its time at wall time w is clock_now + (w - saved_wall) * rate (sim_now): a
+        restarted WinSim primes its own clock to that, downtime included, and so does a reader outside it.
+        Pending confirmations are never saved: they die with the process, as WAM's do."""
+        return {
+            "format": STATE_FORMAT,
+            "services": [{"name": s.name, "status": s.status, "start_mode": s.start_mode}
+                         for s in sorted(self._services.values(), key=lambda s: s.name.lower())],
+            "pending": [{"due": e.due, "seq": e.seq, "kind": e.kind, "service": e.service, "generation": e.generation,
+                         "to": e.to} for e in self._events],
+            "generation": {self._services[k].name: g for k, g in self._generation.items()},
+            "seq": self._seq,
+            "clock_now": self._clock.now(),
+            "saved_wall": wall(),
+            "rate": float(self._clock.rate),
+        }
+
+    def save_state(self, path: Path, *, wall: Callable[[], float] = time.time) -> None:
+        """Write dump_state() atomically: a temporary file beside it, then os.replace."""
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.dump_state(wall=wall), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def load_state(self, path: Path, *, wall: Callable[[], float] = time.time) -> None:
+        """Take the services' status and start mode and the pending deadlines from a state file, and prime the clock
+        to the file's sim time now (sim_now at wall()). The file's service set must equal the scenario's (ValueError otherwise)."""
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("format") != STATE_FORMAT:
+            raise ValueError(f"state file {path}: not a WinSim state file (format {STATE_FORMAT})")
+        rows = {r["name"].lower(): r for r in doc["services"]}
+        if set(rows) != set(self._services):
+            raise ValueError(f"state file {path}: its services differ from the scenario's: "
+                             f"{sorted(set(rows) ^ set(self._services))}")
+        for key, row in rows.items():
+            if row["status"] not in (*STATUSES, "StartPending", "StopPending") or row["start_mode"] not in START_MODES:
+                raise ValueError(f"state file {path}: bad status or start mode for {row['name']!r}")
+            self._services[key].status, self._services[key].start_mode = row["status"], row["start_mode"]
+        self._events = [_Event(float(e["due"]), int(e["seq"]), e["kind"], self._services[e["service"].lower()].name,
+                               int(e["generation"]), e.get("to", "")) for e in doc["pending"]]
+        self._generation = {k: int(doc["generation"].get(self._services[k].name, 0)) for k in self._services}
+        self._seq = int(doc["seq"])
+        self._clock.prime(sim_now(doc, wall()))
+
+
+def sim_now(doc: dict[str, Any], now_wall: float) -> float:
+    """P13: a state file's WinSim time at wall time now_wall, read from outside the process that saved it. Never
+    before the saved clock_now (a wall clock behind saved_wall moves nothing back: final review M11)."""
+    clock_now = float(doc["clock_now"])
+    return max(clock_now, clock_now + (now_wall - float(doc["saved_wall"])) * float(doc["rate"]))
 
 
 @dataclass
@@ -296,6 +366,9 @@ class Scenario:
     state: WinSimState
     definition_changes: list[DefinitionChange]
     sha256: str
+    # D25: what sim_probe_host_info reports as `elevated` (default true). A test may set None (the read is not
+    # served at all) or a non-bool on the loaded object, to see Gavel fail closed; a scenario file holds a bool.
+    elevated: Any = True
 
 
 class ScenarioError(ValueError):
@@ -337,6 +410,11 @@ def _check_service(where: str, d: Any) -> None:
     deps = d.get("depends_on", [])
     if not isinstance(deps, list) or not all(isinstance(x, str) for x in deps):
         raise ScenarioError(f"{where}: depends_on must be a list of service names")
+    if not isinstance(d.get("start_type_null", False), bool):
+        raise ScenarioError(f"{where}: start_type_null must be a boolean")
+    st = d.get("service_type", 16)
+    if isinstance(st, bool) or not isinstance(st, int) or st < 1:
+        raise ScenarioError(f"{where}: service_type must be a positive integer, got {st!r}")
     if not isinstance(d.get("recovery_non_crash", False), bool):
         raise ScenarioError(f"{where}: recovery_non_crash must be a boolean")
     trigs = d.get("triggers", [])
@@ -376,7 +454,9 @@ def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
     """Load a scenario file strictly: the path may be user-supplied (python -m gavel.bench.winsim --scenario)."""
     raw = Path(path).read_bytes()
     doc: Any = yaml.safe_load(raw.decode("utf-8")) or {}
-    _check_keys("scenario", doc, {"services", "definition_changes"}, set())
+    _check_keys("scenario", doc, {"services", "definition_changes", "elevated"}, set())
+    if not isinstance(doc.get("elevated", True), bool):
+        raise ScenarioError(f"scenario: elevated must be a boolean, got {doc['elevated']!r}")
     svc_docs, change_docs = _list(doc, "services"), _list(doc, "definition_changes")
     seen: dict[str, str] = {}
     for i, s in enumerate(svc_docs):
@@ -388,4 +468,5 @@ def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
         _check_change(f"definition_changes[{i}]", c)
     services = [Service(**s) for s in svc_docs]
     changes = [DefinitionChange(**c) for c in change_docs]
-    return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest())
+    return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest(),
+                    doc.get("elevated", True))

@@ -177,6 +177,19 @@
       },
       "hash": "bfad272557c59c663941ba21a0481580d2718262ebd4725c3dd55d883a7665f6"
     },
+    "sim_probe_host_info": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: host facts read at startup; elevated is the scenario's elevated key.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "sim_probe_host_info"
+      },
+      "hash": "ba539c74e91767f34398774befa472ee254eea19ba3d0c1f5eb550cc7d021532"
+    },
     "sim_probe_svc_config": {
       "definition": {
         "annotations": null,

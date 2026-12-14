@@ -935,3 +935,49 @@ def test_replay_builds_artifact_tools_only_when_recorded(tmp_path):
     assert report.equal, report.first_diff
     events, _ = read_events(tmp_path / "out" / "events.jsonl")
     assert not any(e.kind == "tools.listed" and e.payload["server"] == "gavel" for e in events)
+
+
+def test_bench_run_with_shadowed_policy_gate_replays_equal(tmp_path, monkeypatch):
+    """Final review I5 (D26 amended): a bench run with PolicyGate in shadow binds only the enforcing ids, so a tool
+    whose declared field policy_gate enforces is hidden; its replay keeps the recorded modes and binds the same ids,
+    so the startup tools.listed (and the whole stream) replays equal."""
+    from gavel.bench.winsim.clock import ManualClock
+    from gavel.bench.winsim.server import build_server
+    from gavel.bench.winsim.state import load_scenario
+    from gavel.core import kinds
+    from gavel.tools import manifest as manifest_module
+    from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
+
+    real = manifest_module.ToolManifest.declared
+
+    def declared(self):  # services_get stands for a visible tool with a policy_gate field (only hidden ones have one)
+        out = real(self)
+        return sorted([*out, ("args_policy.name.max", "policy_gate")]) if self.tool == "services_get" else out
+
+    monkeypatch.setattr(manifest_module.ToolManifest, "declared", declared)
+    clock = ManualClock()
+    spec = dataclasses.replace(winsim_spec(WINSIM_SCENARIO, 7, time_scale=0.0),
+                               inproc=build_server(load_scenario(WINSIM_SCENARIO, clock=clock, seed=7)))
+    profile = load_profile("qwen3-8b")
+    adapter = FakeAdapter(profile, [make_response(tool_calls=[ToolCallReq(id="call_0", name="services_list", args={})]),
+                                    make_response("listed")])
+    registry = local_registry([spec])
+    registry.set_definitions("toy", [], impl="local")
+    log = EventLog.create(tmp_path / "RUN1", "RUN1")
+    state = BudgetState()
+    ex = InProcessChangeExecutor(registry, clock=clock)
+    interceptors = required_interceptors(registry, Budgets(tokens=profile.token_budget), state, ex)
+    (gate,) = [i for i in interceptors if i.id == "policy_gate"]
+    gate.mode = "shadow"
+    pipeline = Pipeline(interceptors, log, Principal(user="user:t", host="h", elevation="standard", session_id="s"),
+                        ScriptedApprovalPort([]), run_mode="bench", registry=registry, servers=[spec], adapter=adapter,
+                        executor=ex)
+    result = asyncio.run(run("list", profile=profile, port=pipeline, log=log, principal="user:t",
+                             extra_fingerprint={"profile_name": "qwen3-8b", "toy": False}, budget_state=state))
+    log.close()
+    assert result.status == "completed", log.events[-1].payload
+    assert "policy_gate" not in registry.enforced and "services_get" not in registry.visible()
+    assert "services_list" in registry.visible()
+    assert any(e.kind == kinds.TOOLS_LISTED for e in log.events)
+    report = replay_exact(tmp_path / "RUN1", tmp_path / "out")
+    assert report.equal, report.first_diff

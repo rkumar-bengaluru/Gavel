@@ -60,6 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
     tp.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
     tp.set_defaults(subparser=tp)
+    lg = sub.add_parser("ledger", help="the persisted ledger of open entries (<runs-dir>/ledger.sqlite)")
+    lg_sub = lg.add_subparsers(dest="ledger_command", metavar="<subcommand>", required=True)
+    ll = lg_sub.add_parser("list", help="print the open entries")
+    ll.add_argument("--runs-dir", default="runs")
+    lc = lg_sub.add_parser("close", help="close one open entry by hand (the owner, at a terminal)")
+    lc.add_argument("intent_key", metavar="INTENT_KEY")
+    lc.add_argument("--runs-dir", default="runs")
     return parser
 
 
@@ -139,6 +146,12 @@ def main(argv: list[str] | None = None) -> int:
         if (code := _check_scenario("gavel tools pin", args.scenario)) is not None:
             return code
         return cli_tools.cmd_pin(args.impl, args.scenario, args.seed, args.yes, wam_root=args.wam_root)
+    if args.command == "ledger":
+        from gavel.cli import ledger as cli_ledger
+
+        if args.ledger_command == "list":
+            return cli_ledger.cmd_list(args.runs_dir)
+        return cli_ledger.cmd_close(args.intent_key, args.runs_dir)
     parser.print_help()
     return 0
 

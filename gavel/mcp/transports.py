@@ -2,16 +2,62 @@
 
 LocalToolTransport runs the in-process functions of the local servers (toy, and Gavel's artifact tools); RoutingTransport routes a call by server. Only the
 Dispatcher (gavel/mcp/dispatch.py) calls them: nothing outside gavel/mcp holds one but the Pipeline, which hands
-them to its Dispatcher.
+them to its Dispatcher. ServerBook is McpTransport's per-server bookkeeping, which needs no SDK (M4b-1 P22).
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Callable, Mapping
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from gavel.intercept.contract import TransportResult, result_text
+
+if TYPE_CHECKING:
+    from gavel.tools.servers import ServerSpec
+
+MAX_RESTARTS = 1  # D16: at most one restart per server per run
+
+
+class ServerBook:
+    """McpTransport's bookkeeping for each server, kept out of dispatch.py (no SDK, no session, no process):
+
+    - specs: the ServerSpecs by name; exited: the servers that are gone (process ended, stdout closed, stopped);
+    - faults: one future per call in flight (a line the SDK cannot parse carries no request id, so a transport fault
+      fails every call then in flight on that server: any of them may be the one it answered);
+    - unresponsive and restarts (D16, F15): only a timeout marks a server unresponsive, and the transport restarts it
+      at the next batch boundary, at most MAX_RESTARTS times; one more timeout marks it exited instead."""
+
+    def __init__(self) -> None:
+        self.specs: dict[str, ServerSpec] = {}
+        self.exited: set[str] = set()
+        self.faults: dict[str, set[asyncio.Future[Exception]]] = {}
+        self.unresponsive: set[str] = set()
+        self.restarts: dict[str, int] = {}
+
+    def timed_out(self, server: str) -> bool:
+        """A call to the server timed out (F15: the only trigger). True when its restart is used up: it is exited
+        now, and the caller stops it."""
+        if self.restarts.get(server, 0) >= MAX_RESTARTS:
+            self.unresponsive.discard(server)
+            self.exited.add(server)
+            return True
+        self.unresponsive.add(server)
+        return False
+
+    def needs_restart(self) -> list[str]:
+        """The servers to restart at the next batch boundary, by name (an exited one is not restarted)."""
+        return sorted(s for s in self.unresponsive if s not in self.exited)
+
+    def take_restart(self, server: str) -> bool:
+        """Spend the server's restart; False when it was used up already (the server is then exited)."""
+        self.unresponsive.discard(server)
+        if self.restarts.get(server, 0) >= MAX_RESTARTS:
+            self.exited.add(server)
+            return False
+        self.restarts[server] = self.restarts.get(server, 0) + 1
+        return True
 
 
 class ToolTransport(Protocol):

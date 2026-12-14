@@ -88,6 +88,16 @@ class RecordedTransport:
     async def close(self) -> None:
         return None
 
+    def needs_restart(self, step_id: str | None = None) -> list[str]:
+        """D16: the servers the recording restarted at this step (its tools.listed with restarted true)."""
+        return sorted({e.payload["server"] for e in self._recorded if e.kind == kinds.TOOLS_LISTED
+                       and e.step_id is not None and e.step_id == step_id and e.payload.get("restarted") is True})
+
+    async def restart(self, server: str) -> list[ToolDefinition]:
+        from gavel.mcp.dispatch import ServerError
+
+        raise ServerError(f"server '{server}': replay restarts nothing (the recorded tools.listed are applied)")
+
     def _event(self, events: Sequence[Event], seq: int) -> Event | None:
         if not 0 <= seq < len(events):
             return None

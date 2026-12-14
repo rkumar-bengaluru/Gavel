@@ -1,0 +1,7 @@
+tool: sim_probe_proc_snapshot
+server: windows-admin-mcp
+category: processes
+model_visible: false  # a simulated probe (the test fake now, WinSim in M5), read by the harness only (D15)
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
+harness_read: {at: probe, args: {target: '^(pid:[0-9]{1,10}|name:[A-Za-z0-9_.\-]{1,128})$'}}

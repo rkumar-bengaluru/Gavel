@@ -29,7 +29,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
 from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
 from gavel.tools.registry import ToolRegistry
-from gavel.tools.servers import IMPLS, ServerSpec
+from gavel.tools.servers import REPLAY_IMPLS, ServerSpec
 
 __all__ = [
     "ENVELOPE_IGNORED", "PreRunDivergence", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable",
@@ -180,9 +180,9 @@ def _servers(config: dict) -> list[ServerSpec]:
     for row in rows:
         impl = _field(row, "impl", "a recorded server")
         name = _field(row, "name", "a recorded server")
-        if impl not in IMPLS:
+        if impl not in REPLAY_IMPLS:  # D27: the test fake's impl too, never offered to `tools pin`
             raise ReplayRefused(f"unknown server impl {impl!r}")
-        if IMPLS[impl][0] != name:
+        if name not in REPLAY_IMPLS[impl]:
             raise ReplayRefused(f"server {name!r} is not served by impl {impl!r}")
         launch = _field(row, "launch", "a recorded server", dict)
         commit = row.get("commit")
@@ -216,6 +216,12 @@ def prepare(run_dir: Path) -> Source:
     ):  # D9: the transport serves a substituted result by its call_id
         raise ReplayRefused("recorded before M3b (tool.dispatched has no call_id); re-record the run")
     config = _field(fp, "config", "the fingerprint", dict)
+    port = config.get("port")
+    if isinstance(port, dict) and "executor" in port and "policy_rules_hash" not in port:  # D5, after M3b's check
+        raise ReplayRefused("recorded before M4b-1 (no PolicyGate); re-record the run")
+    rows = port.get("interceptors") if isinstance(port, dict) and "executor" in port else None
+    if isinstance(rows, list) and not any(isinstance(r, dict) and r.get("id") == "target_resolve" for r in rows):
+        raise ReplayRefused("recorded before M4b-1 T8 (no TargetResolve); re-record the run")  # P9
     # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
     if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(
@@ -235,7 +241,6 @@ def prepare(run_dir: Path) -> Source:
     toy_on = config.get("toy", True)  # a launch fact (gavel run: off under --impl winsim unless --toy)
     if not isinstance(toy_on, bool):
         raise ReplayRefused("malformed run: the fingerprint's toy is not a boolean")
-    port = config.get("port")
     if not isinstance(port, dict) or "executor" not in port:  # recorded before M3b Task 10; malformed: divergence
         raise ReplayRefused("recorded without config.port.executor (before M3b); re-record the run")
     executor = port["executor"]  # what ReplayChangeExecutor reads (_recorded_executor), checked before anything runs
@@ -325,13 +330,14 @@ def run_replay(
     recorded = src.recorded
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12).
-    executor = executor_factory(registry, recorded, servers=src.servers)  # the probe server live used (Task 3)
+    recorded_blobs = BlobStore(src.run_dir / "blobs")
+    # The probe server live used (Task 3); inherited ledger entries and their snapshots come from the recording (D19).
+    executor = executor_factory(registry, recorded, servers=src.servers, recorded_blobs=recorded_blobs)
     budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     members = required_interceptors(registry, budgets, state, executor)
     _apply_recorded_modes(src.config, members, extra_interceptors, src.servers)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
-    recorded_blobs = BlobStore(src.run_dir / "blobs")
     adapter = RecordedAdapter(recorded, recorded_blobs, src.profile)
     approvals = ReplayApprovalPort(recorded)
     mint_clock, check_clock = recorded_token_clocks(recorded)

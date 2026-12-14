@@ -1,0 +1,43 @@
+{
+  "impl": "actions",
+  "server": "gavel-actions",
+  "tools": {
+    "action_task_restore_xml": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Gavel harness action: register a scheduled task again from the XML its snapshot exported (Register-ScheduledTask -Xml, never forced; stored credentials are not restored). Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "pattern": "^[^\\\\/:*?\"<>|\\[\\]]{1,238}$",
+              "type": "string"
+            },
+            "path": {
+              "pattern": "^\\\\([^\\\\/:*?\"<>|\\[\\]]+\\\\)*$",
+              "type": "string"
+            },
+            "xml": {
+              "maxLength": 262144,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "path",
+            "xml"
+          ],
+          "type": "object"
+        },
+        "name": "action_task_restore_xml"
+      },
+      "hash": "3841275e8536943d0a570d6ac7e7b10bcb9c7f080b705988b63f2d90c14b5cd9"
+    }
+  }
+}

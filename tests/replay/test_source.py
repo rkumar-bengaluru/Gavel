@@ -368,7 +368,8 @@ def test_run_replay_passes_the_recorded_servers_to_the_executor(tmp_path):
         registry.set_definitions("toy", [], impl="local")
     out = run_replay(src, tmp_path / "out", registry, run_id="R2", executor_factory=factory)
     assert out.divergence is None
-    assert seen == [{"servers": src.servers}] and src.servers and all(s.replayed for s in src.servers)
+    assert [k["servers"] for k in seen] == [src.servers] and src.servers and all(s.replayed for s in src.servers)
+    assert seen[0]["recorded_blobs"].root == src.run_dir / "blobs"  # D19: inherited entries come from the recording
 
 
 # --- M4a Task 12: the recorded approval port (config.port.approval_port) -----------------------------------------
@@ -415,4 +416,89 @@ def test_approval_port_field_not_boolean_refused(tmp_path, value):
 
     _rechain(run_dir, edit)
     with pytest.raises(ReplayRefused, match=r"^malformed run: config\.port\.approval_port is not a boolean$"):
+        prepare(run_dir)
+
+
+# --- D5: recordings made before M4b-1 ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("load", [prepare, lambda d: replay_exact(d, d.parent / "rp"),
+                                  lambda d: replay_cut_point(d, d.parent / "cp", _policy(d.parent))])
+def test_pre_m4b1_recording_refused(tmp_path, load):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+
+    def edit(dicts):
+        port = dicts[0]["payload"]["fingerprint"]["config"]["port"]
+        del port["policy_rules_hash"]
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1 \(no PolicyGate\); re-record the run$"):
+        load(run_dir)
+
+
+def test_pre_m4b1_refusal_comes_before_render_policy(tmp_path):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+
+    def edit(dicts):
+        config = dicts[0]["payload"]["fingerprint"]["config"]
+        del config["port"]["policy_rules_hash"]
+        config["render_policy"] = "v2"
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1"):
+        prepare(run_dir)
+
+
+# --- M4b-1 Task 7 (D27, F8): replay of test-fake runs -----------------------------------------------------------
+
+
+def _row(impl: str, name: str) -> dict:
+    return {"impl": impl, "name": name, "package": "taskproc-fake", "commit": None, "launch": {}}
+
+
+def test_replay_accepts_test_impl_only_with_known_server():
+    from gavel.replay.source import _servers
+    from gavel.tools.servers import IMPLS, PROBES_SERVER_NAME, REPLAY_IMPLS
+
+    for name in ("windows-admin-mcp", PROBES_SERVER_NAME, "gavel-actions"):
+        [spec] = _servers({"port": {"servers": [_row("test", name)]}})
+        assert (spec.name, spec.impl, spec.replayed, spec.read_only) == (name, "test", True, False)
+    with pytest.raises(ReplayRefused, match=r"^server 'other' is not served by impl 'test'$"):
+        _servers({"port": {"servers": [_row("test", "other")]}})
+    with pytest.raises(ReplayRefused, match=r"^server 'gavel-probes' is not served by impl 'winsim'$"):
+        _servers({"port": {"servers": [_row("winsim", PROBES_SERVER_NAME)]}})  # IMPLS entries keep one name
+    with pytest.raises(ReplayRefused, match=r"^unknown server impl 'nope'$"):
+        _servers({"port": {"servers": [_row("nope", "windows-admin-mcp")]}})
+    assert {k: v for k, v in REPLAY_IMPLS.items() if k != "test"} == {
+        impl: frozenset({name}) for impl, (name, _) in IMPLS.items()}
+
+
+def test_pin_choices_exclude_test(capsys):
+    from gavel.cli.main import main
+    from gavel.tools.servers import IMPLS
+
+    assert "test" not in IMPLS
+    with pytest.raises(SystemExit) as exc:
+        main(["tools", "pin", "--impl", "test"])
+    assert exc.value.code == 2 and "invalid choice: 'test'" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "--impl", "test", "hello"])
+    assert exc.value.code == 2
+
+
+# --- M4b-1 Task 8 (P9): recordings made before TargetResolve ---------------------------------------------------
+
+
+def test_pre_t8_recording_refused(tmp_path):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+
+    def edit(dicts):
+        port = dicts[0]["payload"]["fingerprint"]["config"]["port"]
+        port["interceptors"] = [r for r in port["interceptors"] if r["id"] != "target_resolve"]
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1 T8 \(no TargetResolve\); re-record the run$"):
         prepare(run_dir)

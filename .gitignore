@@ -158,6 +158,9 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+# Gavel's environment-controller package and its tests (M4b-1 D20), not a virtualenv
+!/gavel/env/
+!/tests/env/
 
 # Conda environments
 conda-meta/

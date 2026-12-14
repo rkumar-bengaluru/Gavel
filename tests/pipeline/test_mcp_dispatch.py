@@ -492,12 +492,20 @@ def test_inproc_only_in_tests():
 
 
 def test_server_spec_name_cannot_shadow_the_local_route(tmp_path):
-    def spec(name):
-        return ServerSpec(name=name, impl="x", executable="", argv=(), package="p", commit=None, launch=())
+    def spec(name, impl="x"):
+        return ServerSpec(name=name, impl=impl, executable="", argv=(), package="p", commit=None, launch=())
 
     for servers in ([spec("toy")], [spec("a"), spec("a")]):
         with pytest.raises(ValueError):
             Pipeline([], EventLog.create(tmp_path / f"run-{len(servers)}"), PRINCIPAL, None, servers=servers)
+
+
+def test_configured_server_cannot_claim_impl_local(tmp_path):
+    """impl 'local' is Gavel's own in-process route, exempt from the elevation check (D25): never a configured spec."""
+    spec = ServerSpec(name="windows-admin-mcp", impl="local", executable="", argv=(), package="p", commit=None,
+                      launch=())
+    with pytest.raises(ValueError, match="impl 'local' is reserved"):
+        Pipeline([], EventLog.create(tmp_path / "run"), PRINCIPAL, None, servers=[spec])
 
 
 def test_server_errlog_is_chosen_at_launch(monkeypatch):

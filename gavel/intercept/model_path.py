@@ -13,6 +13,7 @@ from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.elevation import host_facts
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 from gavel.tools.artifacts import artifact_tools
@@ -66,7 +67,8 @@ class ModelPathMixin:
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
     tool_lists: ToolLists
-    _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
+    _run_harness_reads: Callable[..., Awaitable[dict[str, dict]]]
+    escalate_reconciled: Callable[[str | None], Awaitable[bool]]
     aclose: Callable[[], Awaitable[None]]
     executor: Any
     views: Any
@@ -116,13 +118,30 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
+        await self._startup_checks(None)
+        await self.executor.inherit()  # D19: after the startup gates, never on a restart; F3: escalate only
+        if await self.escalate_reconciled(None):
+            raise PipelineHalted(self.halted or "escalated")
+
+    async def after_restart(self, server: str) -> None:
+        """D16, F15: a restarted server's requested and wam_pending entries expire, then _startup_checks for it (with
+        attrs["restart"]). A Halt halts the run."""
+        await self.executor.on_server_restarted(server)
+        await self._startup_checks(server)
+
+    async def _startup_checks(self, only: str | None) -> None:
+        """Lock 4 over everything visible, the startup harness reads of every server (or `only`) with their host
+        facts (D25), then the agent_startup gates."""
         if self.registry.read_only_host:  # Lock 4 (M4a C2): nothing host_allows rejects may ever be offered
             visible = self.registry.visible().items()
             if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
                 raise PipelineHalted("read_only_host:" + ",".join(unsafe))
-        reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
-        servers = {s.name: s.impl for s in self.servers}  # wam_config (C13) keys on "WAM configured", not on the read
-        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads, "servers": servers})
+        reads = await self._run_harness_reads("startup", only)  # replay: a read the recording cannot serve raises
+        for server, facts in host_facts(reads).items():  # D25: each target's recorded elevation, for gate and precheck
+            self.executor.set_host_facts(server, facts)
+        servers = {s.name: s.impl for s in self.servers if only in (None, s.name)}  # wam_config keys on these (C13)
+        attrs = {"harness_reads": reads, "servers": servers, **({"restart": only} if only else {})}
+        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs=attrs)
 
     def _load_recorded_servers(self) -> None:
         """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""
@@ -157,6 +176,7 @@ class ModelPathMixin:
             "manifest_bundle_hash": self.registry.bundle_hash(),
             "pins_hash": self.registry.pins_hash(),
             "policy_lists_hash": self.registry.lists.hash(),
+            "policy_rules_hash": self.registry.rules.hash(),  # M4b-1 (D4); a recording without it is refused (D5)
             "servers": [s.fingerprint() for s in self.servers],
             "executor": self.executor.fingerprint(),
             "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value

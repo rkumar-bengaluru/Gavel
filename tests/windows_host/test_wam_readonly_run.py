@@ -1,7 +1,7 @@
 """Real windows-admin-mcp, read-only, on this machine (M4a Task 14): the `gavel run --impl wam` wiring with a
 scripted FakeAdapter (no model, nothing billed), under PowerShell 5.1 and 7 for gavel-probes.
 
-The script calls each of the 21 visible WAM reads once with fixed safe arguments, attempts four mutating calls and
+The script calls each of the 20 visible WAM reads once with fixed safe arguments, attempts four mutating calls and
 sends three unsafe argument payloads, then reads the spilled services_list back. Every attempted target is a
 non-existent object or the test's own PING child, and every payload a harmless one, so even a failed lock would
 change nothing. As a last guard the test's transport recorder refuses to forward any call that is not a WAM read
@@ -30,7 +30,7 @@ from gavel.cli.main import main
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.events import read_events
-from gavel.core.render import artifact_handle
+from gavel.core.render import SPILL_CUT, SPILL_LINE, artifact_handle
 from gavel.core.views import MOJIBAKE_LINE
 from gavel.intercept.contract import TransportResult
 from gavel.mcp.dispatch import McpTransport
@@ -55,7 +55,8 @@ C15_EXITED = "C15 child exited naturally before the check"
 
 
 def _reads(pid: int) -> list[tuple[str, str, dict]]:
-    """The 21 visible WAM reads, once each, with fixed safe arguments: (call id, tool, args)."""
+    """The 20 visible WAM reads, once each, with fixed safe arguments: (call id, tool, args). No r13: scheduler_get
+    is hidden since M4b-1 Task 6 (it always fails on real WAM, design 5.7)."""
     return [
         ("r01", "diagnose_service", {"name": "EventLog"}),
         ("r02", "error_trends", {"hours": 24, "logName": "System"}),
@@ -69,7 +70,6 @@ def _reads(pid: int) -> list[tuple[str, str, dict]]:
         ("r10", "processes_get", {"pid": pid}),
         ("r11", "processes_list", {"limit": 5}),
         ("r12", "processes_ports", {"port": 135}),
-        ("r13", "scheduler_get", {"taskName": "ScheduledDefrag", "taskPath": "\\Microsoft\\Windows\\Defrag\\"}),
         ("r14", "scheduler_history", {"taskName": "ScheduledDefrag", "maxEvents": 5}),
         ("r15", "scheduler_list", {"state": "Ready", "taskPath": "\\Microsoft\\Windows\\Defrag\\"}),
         ("r16", "service_restarts", {"hours": 24}),
@@ -100,6 +100,13 @@ PAYLOADS = [  # harmless: each would at most print the date if a lock failed
     ("a3", "diagnose_service", {"name": "$(Get-Date)"}),  # the pinned definition's argument is `name`
 ]
 HANDLE = re.compile(r"Handle: (art:\S+?)\. Read more")
+
+
+def _spill_counts(note: str) -> tuple[int, int]:
+    """The total line and character counts the spill line states (they depend on the machine)."""
+    m = re.match(r"\[Gavel: output is (\d+) lines \((\d+) characters\)", note)
+    assert m, note
+    return int(m.group(1)), int(m.group(2))
 
 
 def _req(cid: str, name: str, args: dict) -> ToolCallReq:
@@ -231,8 +238,10 @@ def test_real_wam_readonly_run(wam_root, shell, wam_child, tmp_path, monkeypatch
     # services_list: a 20-line preview ending with the spill line; read_artifact gives lines 1-50.
     handle = artifact_handle(results["r18"].step_id, "r18")
     lines = shown["r18"].split("\n")
-    assert len(lines) == 21 and lines[-1].startswith("[Gavel: output is ")
-    assert f"the first 20 are shown above. Handle: {handle}." in lines[-1]
+    assert len(lines) == 21
+    assert any(lines[-1].endswith(SPILL_LINE.format(lines=lines_n, chars=chars_n, shown=20, cut=c, handle=handle))
+               for c in ("", SPILL_CUT.format(shown=20, offset=19))
+               for lines_n, chars_n in [_spill_counts(lines[-1])]), lines[-1]
     art = shown["art1"].split("\n")
     assert art[0].startswith("lines 1-50 of ") and len(art) == 51
 

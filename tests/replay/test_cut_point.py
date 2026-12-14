@@ -145,7 +145,8 @@ def test_list_change_reports_first_decision_divergence(tmp_path):
     d = r.divergence
     assert d.kind == "decision" and d.tool == "services_stop" and '"Spooler"' in d.args
     assert d.new.startswith("Deny (pipeline_floor@1:") and not d.recorded.startswith("Deny")
-    assert d.recorded == "Escalate (approval_gate@1: destructive tool)"
+    # PolicyGate (priority 60) escalates before ApprovalGate (90): the outcome names the first escalation (M4b-1)
+    assert d.recorded == "Escalate (policy_gate@1: policy:escalate_if_true:force,R-destructive-requires-human)"
     assert d.new == "Deny (pipeline_floor@1: critical_target)"
     assert d.step_id == "step-2" and d.args == '{"force": true, "name": "Spooler"}'
     assert r.calls == 1  # services_get, compared equal before the divergence
@@ -176,8 +177,9 @@ def test_new_escalation_reports_escalate_without_hanging(tmp_path):
     r = _replay_in_thread(run, tmp_path / "cp", policy)  # returns (no hang); approvals are the recorded ones
     d = r.divergence
     assert d.kind == "decision" and d.tool == "services_list" and d.step_id == "step-3"
-    assert d.new.startswith("Escalate (") and d.recorded == "Allow (auto)"
-    assert d.new == "Escalate (approval_gate@1: destructive tool)"
+    # R-read-auto made PolicyGate's Allow the recorded outcome; R-destructive-requires-human escalates now (M4b-1)
+    assert d.new.startswith("Escalate (") and d.recorded == "Allow (policy_gate@1)"
+    assert d.new == "Escalate (policy_gate@1: policy:R-destructive-requires-human)"
 
 
 def test_only_first_divergence_reported(tmp_path):
@@ -296,3 +298,23 @@ def test_truncated_source_carries_its_warning(tmp_path):
     assert r.divergence is not None and r.divergence.recorded == "end of log"
     clean = replay_cut_point(_record(tmp_path / "b", "clean"), tmp_path / "cp2", _policy(tmp_path, lists=SHIPPED_LISTS))
     assert clean.warning is None
+
+
+def test_cut_point_new_rule_lists_divergence(tmp_path):
+    """A --policies dir whose rules.yaml adds a deny for services_start: the first services_start is the first
+    divergence, named by PolicyGate's rule id; the changed policy_rules_hash alone is no divergence (D5)."""
+    from gavel.policies.rules import RULES_PATH
+
+    run = _record(tmp_path, "clean")
+    root = tmp_path / "policy-rules"
+    root.mkdir()
+    deny = "  - id: R-no-start\n    when: {tool_in: [services_start]}\n    then: {deny: no starts today}\n"
+    (root / "rules.yaml").write_text(RULES_PATH.read_text(encoding="utf-8") + deny, encoding="utf-8")
+    r = replay_cut_point(run, tmp_path / "cp", load_policy_bundle(root))
+    d = r.divergence
+    assert d is not None and d.kind == "decision" and d.tool == "services_start" and d.step_id == "step-4"
+    assert d.new == "Deny (policy_gate@1: policy:R-no-start)" and not d.recorded.startswith("Deny")
+    assert d.args == '{"name": "Spooler"}'
+    recorded_fp = _events(run)[0].payload["fingerprint"]["config"]["port"]
+    replayed_fp = _events(r.replay_dir)[0].payload["fingerprint"]["config"]["port"]
+    assert recorded_fp["policy_rules_hash"] != replayed_fp["policy_rules_hash"]

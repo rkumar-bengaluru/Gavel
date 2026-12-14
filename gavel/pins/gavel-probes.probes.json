@@ -10,7 +10,7 @@
           "openWorldHint": false,
           "readOnlyHint": true
         },
-        "description": "Gavel host facts: the PowerShell version and edition and the OS build number, read at startup. Harness-only.",
+        "description": "Gavel host facts: the PowerShell version and edition, the OS build number and whether the token is elevated, read at startup. Harness-only.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {},
@@ -19,7 +19,7 @@
         },
         "name": "probe_host_info"
       },
-      "hash": "fa6d9ef695c7a71e6820081e5dab9fd86175df6962e9196f617b2c893cba6187"
+      "hash": "68d96c6a5dba604212350a05cf8a7cec0ebbedb117d68e3a11b71bf4b305abe5"
     },
     "probe_proc_alive": {
       "definition": {

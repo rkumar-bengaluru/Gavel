@@ -10,12 +10,17 @@ from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.budget import BudgetGate
 from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.manifest_gate import ManifestGate
+from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.builtin.rollback import RollbackWrap
 from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
 from gavel.intercept.builtin.snapshot import SnapshotWrap
+from gavel.intercept.builtin.target_resolve import TargetResolve
 from gavel.intercept.builtin.tool_pin import ToolPin
 from gavel.intercept.builtin.wam_config import WamConfigGate
 from gavel.intercept.contract import Interceptor
+from gavel.intercept.elevation import ElevationDecider
+from gavel.intercept.manifest_args import ManifestArgsDecider
+from gavel.policies.rules import YamlRulesDecider
 
 if TYPE_CHECKING:
     from gavel.change.types import ChangeExecutor
@@ -23,12 +28,13 @@ if TYPE_CHECKING:
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
-# M3 adds these members (design 4.5) as they land: policy_gate (M4, D20).
-# The constant never lists an interceptor that does not exist yet.
+# The required bundle (design 4.5); policy_gate joined in M4b-1 (plan D2), target_resolve in Task 8 (D7).
 REQUIRED_BUNDLE: dict[str, type] = {
     "manifest_gate": ManifestGate,
     "tool_pin": ToolPin,
     "arg_validate": ArgValidate,
+    "target_resolve": TargetResolve,
+    "policy_gate": PolicyGate,
     "approval_gate": ApprovalGate,
     "budget": BudgetGate,
     "ledger": LedgerGate,
@@ -79,6 +85,10 @@ def required_interceptors(
         ManifestGate(registry),
         ToolPin(registry),
         ArgValidate(registry),
+        TargetResolve(executor, registry),
+        # D25: the elevation decider is third; a PolicyGate built elsewhere without it has the precheck's backstop.
+        PolicyGate(registry, [ManifestArgsDecider(registry), YamlRulesDecider(registry.rules, registry.lists),
+                              ElevationDecider(executor)]),
         ApprovalGate(registry),
         BudgetGate(budgets, state),
         LedgerGate(executor),

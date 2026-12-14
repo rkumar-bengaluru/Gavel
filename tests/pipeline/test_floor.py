@@ -14,7 +14,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.policies import PolicyError, PolicyLists, shipped_lists
 from gavel.tools import MANIFEST_ROOT
-from gavel.tools.manifest import ToolManifest, load_manifests
+from gavel.tools.manifest import ManifestTransform, ToolManifest, load_manifests
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 WAM = {k: m for k, m in load_manifests(MANIFEST_ROOT).items() if k[0] == "windows-admin-mcp"}
@@ -297,8 +297,9 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
     from gavel.intercept.floor import floor_refusal
 
     stop = WAM[("windows-admin-mcp", "services_stop")]
-    forged = ToolManifest.model_validate({**stop.model_dump(), "transform": {"name_to_pids": True}})
-    assert forged.unenforced() == ["transform"]
+    # model_construct: since Task 8 the load check refuses transform on a service (D26); the floor must still hold
+    forged = stop.model_construct(**{**dict(stop), "transform": ManifestTransform(name_to_pids=True)})
+    assert forged.unenforced(frozenset({"policy_gate"})) == ["transform"]
     reg = registry_of([forged])
     call = ToolCall.from_req(req("services_stop", name="Spooler"), forged)
     for visible_only in (False, True):
@@ -306,3 +307,51 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
         assert refusal is not None and refusal[0] == "tool_not_available", visible_only
     plain = registry_of([WAM[("windows-admin-mcp", "services_stop")]])
     assert floor_refusal(call, plain, visible_only=False) is None  # the same call, enforced manifest: dispatchable
+
+
+# --- M4b-1 Task 4 (D6): one_of and the guarded arguments ----------------------------------------------------------
+
+
+def _kill_floor(monkeypatch, **args):
+    """processes_kill is hidden by C11 (unenforced fields, D26) and by AWAITING_VM_PROOF (D14), and stays so: the
+    floor test patches the fields empty and uses tests/fakes.unproven_registry (M4b-1 Task 7)."""
+    from gavel.intercept.floor import floor_refusal
+
+    kill = visible("processes_kill")
+    assert kill.unenforced(frozenset({"policy_gate"}))  # still refused as tool_not_available without the patch
+    reg = registry_of([kill], unproven=True)
+    call = ToolCall.from_req(req("processes_kill", **args), kill)
+    unpatched = floor_refusal(call, reg)
+    assert unpatched is not None and unpatched[0] == "tool_not_available"
+    with monkeypatch.context() as mp:
+        mp.setattr(ToolManifest, "unenforced", lambda self, enforced: [])
+        proven_only = floor_refusal(call, registry_of([kill]))  # the proof gate alone still refuses it
+        assert proven_only is not None and proven_only[0] == "tool_not_available"
+        return floor_refusal(call, reg)
+
+
+def test_pid_only_processes_kill_passes_floor(monkeypatch):
+    assert _kill_floor(monkeypatch, pid=9) is None
+
+
+def test_guarded_present_arg_still_guarded(monkeypatch):
+    got = _kill_floor(monkeypatch, pid=9, name="no*")
+    assert got is not None and got[0] == "wildcard_target"
+
+
+def test_absent_one_of_member_needs_another_present(monkeypatch):
+    got = _kill_floor(monkeypatch)
+    assert got is not None and got[0] == "wildcard_target"
+    got = _kill_floor(monkeypatch, pid=9, Name="x")  # a respelled key is not an absent one
+    assert got is not None and got[0] == "wildcard_target"
+
+
+def test_hidden_destructive_tools_stay_refused():
+    from gavel.intercept.floor import floor_refusal
+
+    for tool, args in (("processes_kill", {"pid": 9}),
+                       ("scheduler_delete", {"taskName": "t", "taskPath": "\\mine\\"})):
+        m = visible(tool)
+        assert m.unenforced(frozenset({"policy_gate"})), tool
+        reg = registry_of([m])
+        assert floor_refusal(ToolCall.from_req(req(tool, **args), m), reg)[0] == "tool_not_available", tool

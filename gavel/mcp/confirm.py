@@ -60,8 +60,13 @@ def parse_confirmation(text: str, tool: str) -> Confirmation | None:
     return Confirmation(cid, target, preview)
 
 
-def expected_params(args: dict) -> dict:
-    """The params WAM stores for the request: JSON.stringify drops a force that was not given."""
+def expected_params(args: dict, tool: str | None = None) -> dict:
+    """The params WAM stores for the request: JSON.stringify drops a force that was not given. processes_kill is
+    the one per-tool rule (R5): the fork stores {name?, pid, force, resolvedPids} with force defaulted to false and
+    an undefined name dropped, so a pid-only kill (the only kind Gavel sends, D7) stores exactly
+    {pid, force, resolvedPids: [pid]}. Every other tool keeps its exact args."""
+    if tool == "processes_kill":
+        return {"pid": args.get("pid"), "force": args.get("force", False), "resolvedPids": [args.get("pid")]}
     out = copy.deepcopy(args)
     if out.get("force") is None:
         out.pop("force", None)
@@ -158,7 +163,7 @@ async def run_confirm_flow(
     parented to it. The first request is re-sent once (step "rerequest") when WAM answers the confirm
     "expired"; the approval binds the args hash, not WAM's id (6.8)."""
     del first_seq  # the closure carries it; named here for the reader of the log
-    params = expected_params(args)
+    params = expected_params(args, call.name)
     step, first = "request", True
     while True:
         req = await send_sub(call.name, args, step=step, first=first)

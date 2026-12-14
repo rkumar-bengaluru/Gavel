@@ -1,1 +1,2 @@
 gavel/prompts/** text eol=lf
+tests/replay/fixtures/** text eol=lf

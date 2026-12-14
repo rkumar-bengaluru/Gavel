@@ -1,0 +1,32 @@
+"""Test-only fakes (M4b-1 D14, D15, D25).
+
+`unproven_registry` is the one place that builds a ToolRegistry with `allow_unproven=True`, so a test can reach a
+tool that is hidden until VM proof (gavel/tools/proof.py). A static test holds this
+(tests/nobypass/test_static.py::test_allow_unproven_only_in_the_helper): the keyword appears nowhere else.
+
+`HOST_INFO_DEF` and `host_info_text` are the one shared way an in-process fake with a mutating tool serves the
+target's elevation (P16): Gavel refuses every mutation unless a startup `sim_probe_host_info` read says
+`elevated: true` (D25, fail closed), so such a fake lists HOST_INFO_DEF and answers it with host_info_text().
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from gavel.tools.registry import ToolDefinition, ToolRegistry
+
+HOST_INFO = "sim_probe_host_info"
+HOST_INFO_DEF = ToolDefinition("windows-admin-mcp", HOST_INFO, "Test fake: host facts read at startup (elevated).",
+                               {"type": "object", "properties": {}, "required": []}, None)
+
+
+def host_info_text(elevated: Any = True) -> str:
+    """What a fake answers to sim_probe_host_info: {"elevated": <value>} (a non-bool tests fail-closed)."""
+    return json.dumps({"elevated": elevated})
+
+
+def unproven_registry(*args: Any, **kw: Any) -> ToolRegistry:
+    """A ToolRegistry (same arguments) that does not hide the AWAITING_VM_PROOF tools. Their declared fields still
+    count (D26): a tool stays hidden until bind_enforcers names every enforcer it needs."""
+    return ToolRegistry(*args, **kw, allow_unproven=True)

@@ -119,7 +119,8 @@ def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
     assert events[-1].payload["status"] == "completed"
     dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
-        ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+        ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"),  # D25: the target's elevation
+        ("model_call", "services_list"), ("model_call", "services_get"),
         ("harness_read", "sim_state_dump"),
     ]
     results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
@@ -194,7 +195,7 @@ def test_cli_run_interrupt_leaves_no_child(tmp_path, monkeypatch, capsys):
     events, _ = read_events(run_dir / "events.jsonl")
     assert events[-1].payload["status"] == "interrupted"
     assert [e.payload.get("tool") or e.payload["name"] for e in events if e.kind == "tool.result"] == [
-        "config_get", "services_list",
+        "config_get", "sim_probe_host_info", "services_list",
     ]
 
 
@@ -623,9 +624,9 @@ def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, ca
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
     from gavel.tools.host_mode import ARTIFACT_TOOLS, WAM_READ_TOOLS
 
-    hidden_reads = {"config_get", "pending_actions", "audit_query", "network_ping", "network_check_port",
+    hidden_reads = {"config_get", "pending_actions", "audit_query", "scheduler_get", "network_ping", "network_check_port",
                     "network_dns"}  # harness reads and the network egress tools (Task 8)
-    # the 21 visible reads, and the two artifact tools (local, read-only; C10)
+    # the 20 visible reads, and the two artifact tools (local, read-only; C10)
     assert {t.name for t in adapter.requests[0].tools} == (WAM_READ_TOOLS - hidden_reads) | ARTIFACT_TOOLS
     assert (SERVER, "services_stop") not in calls and (SERVER, "services_get") in calls
     (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]

@@ -18,8 +18,8 @@ Response = Literal[
 ESCALATING: frozenset[str] = frozenset(
     {"rollback_escalate", "receipt_escalate", "escalate", "ledger_escalate", "halt_escalate"}
 )
-# Until M4 (scheduler XML restore) only inverse_op counts as reversible (owner decision, 2026-12-12).
-REVERSIBLE = ("inverse_op",)
+# inverse_op, and snapshot_restore from M4b-1 (D13: the scheduler XML restore runs as a gavel-actions harness action).
+REVERSIBLE = ("inverse_op", "snapshot_restore")
 
 # Columns: a reversible write, a reversible destructive call, an irreversible one (risk read is answered first).
 _MISMATCH_EXACT: dict[str, Response] = {"write": "rollback_receipt", "destructive": "rollback_escalate",
@@ -30,12 +30,17 @@ _UNKNOWN: dict[str, Response] = {"write": "ledger_receipt", "destructive": "ledg
                                  "irreversible": "ledger_escalate"}
 
 
-def plan_response(risk: str, reversibility: str | None, outcome: str, certainty: str) -> Response:
-    """Design 6.7, exactly. An outcome or certainty outside the table raises ValueError (never a guess)."""
+def plan_response(risk: str, reversibility: str | None, outcome: str, certainty: str, inherited: bool = False
+                  ) -> Response:
+    """Design 6.7, exactly. An outcome or certainty outside the table raises ValueError (never a guess). An inherited
+    outcome (M4b-1 D19, F3: an entry a dead run left open, or one re-reconciled after its own call's response) is
+    escalate, never a rollback or a retry: nobody in this run approved that call for one."""
     if outcome not in ("verified", "mismatch", "unknown") or certainty not in ("exact", "heuristic"):
         raise ValueError(f"no 6.7 response for outcome {outcome!r}, certainty {certainty!r}")
     if outcome == "verified":
         return "allow"
+    if inherited:
+        return "escalate"
     if risk == "read":
         return "receipt"
     if risk not in ("write", "destructive"):

@@ -21,22 +21,22 @@ from gavel.intercept.contract import (
     InterceptContext,
     Interceptor,
     ReplayDivergence,
-    Substitute,
     ToolCall,
     ToolOutcome,
     TransportResult,
-    result_text,
 )
+from gavel.intercept.denials import DenyMixin
 from gavel.intercept.eventing import EventingMixin
 from gavel.intercept.floor import floor_refusal
 from gavel.intercept.gates import GateChainMixin
 from gavel.intercept.history import HistoryView
 from gavel.intercept.model_path import ModelPathMixin
+from gavel.intercept.outcomes import _outcome_error, _tool_outcome, _tool_replaced
+from gavel.intercept.run_report import RunReportMixin
 from gavel.intercept.tickets import DispatchTicket, TicketMint
 from gavel.intercept.tool_lists import REFUSAL_ID, REFUSAL_REASON, ToolLists
 from gavel.intercept.wraps import run_wraps, select_wraps
 from gavel.mcp.dispatch import Dispatcher, LocalToolTransport, McpTransport, RoutingTransport, ToolTransport
-from gavel.tools.display import views_for
 from gavel.tools.host_mode import check_pipeline
 from gavel.tools.registry import ToolDefinition, ToolRegistry, validate_policy_refs
 
@@ -44,30 +44,14 @@ if TYPE_CHECKING:
     from gavel.approval.port import ApprovalPort
     from gavel.change.types import ChangeExecutor
     from gavel.core.events import Event, EventLog
-    from gavel.core.views import ResultView
     from gavel.intercept.contract import Principal
-    from gavel.models.base import ModelAdapter, ToolSpec
+    from gavel.models.base import ModelAdapter
     from gavel.tools.servers import ServerSpec
 
 
-def _tool_outcome(out: Any) -> ToolOutcome:
-    if isinstance(out, Substitute):
-        return ToolOutcome(status="unknown", transport=result_text(out.result))
-    if not isinstance(out, ToolOutcome):
-        raise TypeError(f"wrap returned {type(out).__name__}")
-    return out
-
-
-def _outcome_error(out: ToolOutcome) -> str | None:
-    return (out.error or out.status) if out.status in ("error", "not_executed") else None
-
-
-def _tool_replaced(out: ToolOutcome, inner: ToolOutcome | None) -> bool:
-    """A wrap that only annotates (keeps the inner transport result) is not a substitute."""
-    return inner is None or out.transport is not inner.transport
-
-
-class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPathMixin):
+class Pipeline(
+    BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPathMixin, DenyMixin, RunReportMixin
+):
     def __init__(
         self,
         interceptors: Sequence[Interceptor],
@@ -108,6 +92,9 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self.escalations_requested = 0
         # Kept by reference: every gate and the calls this pipeline resolves must share one registry.
         self.registry = registry if registry is not None else ToolRegistry({}, {})
+        # D26: a declared field is enforced only by an interceptor in mode enforce, in every run mode (a replay keeps
+        # the recorded modes, so it binds what its recording bound and shows the same tools).
+        self.registry.bind_enforcers(i.id for i in self.interceptors if i.mode == "enforce")
         validate_policy_refs(self.registry)  # a deny naming an unknown list refuses to build (PolicyError)
         check_pipeline(self.registry, servers, run_mode)  # read-only host mode, Lock 4 (M4a C1-C3)
         self.adapter = adapter
@@ -121,9 +108,12 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         self._ticket_mint = TicketMint(self._key)
         self.servers = tuple(servers)
         names = [s.name for s in self.servers]
-        if len(set(names)) != len(names) or {"toy", "gavel"} & set(names):  # the local servers' names
-            raise ValueError(f"server names must be unique and not 'toy' or 'gavel': {names}")
-        self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
+        if len(set(names)) != len(names) or {"toy", "gavel"} & set(names) or any(s.impl == "local" for s in servers):
+            raise ValueError(f"server names must be unique and not 'toy' or 'gavel', and impl 'local' is reserved for "
+                             f"Gavel's in-process servers (no elevation check, D25): {names}")
+        self.tool_lists = ToolLists(  # list_changed, and the restarts (D16): bound callables, never the transport
+            lambda server: self._mcp.list(server), recorded, recorded_blobs,
+            needs_restart=lambda step_id: self._mcp.needs_restart(step_id), restarter=lambda s: self._mcp.restart(s))
         # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
         self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
         tools = self._with_artifacts(tools, artifacts, transport)  # C10: read_artifact and grep_artifact, over this log
@@ -144,6 +134,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             notify=self.emit,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,  # intent keys (D9)
             read_only_servers=frozenset(s.name for s in self.servers if s.read_only),  # Lock 3 (M4a C2)
+            servers=self.servers,
         )
         # What the innermost layer produced, per (step_id, call_id): only that outcome counts as dispatched.
         self._produced: dict[tuple[str | None, str], tuple[int, TransportResult]] = {}
@@ -156,7 +147,7 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             raise ValueError("an interceptor holds another executor: pass the Pipeline the same executor=")
         self.executor.bind(ExecutorPorts(
             read=self._probe_read, act=self._harness_action, append=self.append, put_blob=self.log.blobs.put_json,
-            put_bytes=self.log.blobs.put,
+            put_bytes=self.log.blobs.put, run_dir=log.run_dir,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,
         ))
 
@@ -170,12 +161,17 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         for server, defs in (await self._mcp.open(self.servers)).items():
             self.registry.set_definitions(server, defs, impl=impl[server])
 
-    async def _run_harness_reads(self, at: str) -> dict[str, dict]:
-        """The configured servers' harness reads declared for `at` (manifest harness_read; owner decision 2), keyed
-        "server/tool". A refused read, or a tool its server does not define (never sent), is an error entry, so
-        a gate that needs it fails closed."""
+    async def _restart_servers(self, step_id: str | None) -> list[tuple[str, bool]]:
+        """D16: restart the unresponsive servers (replay: apply the recorded restarts); the batch's after_restart."""
+        return await self.tool_lists.restart(self.registry, self.append, self.log.blobs, step_id,
+                                             replay=self.run_mode == "replay")
+
+    async def _run_harness_reads(self, at: str, only: str | None = None) -> dict[str, dict]:
+        """The configured servers' (or only one's) harness reads declared for `at` (manifest harness_read; owner
+        decision 2), keyed "server/tool". A refused read, or a tool its server does not define (never sent), is an
+        error entry, so a gate that needs it fails closed."""
         out: dict[str, dict] = {}
-        configured = {s.name for s in self.servers}
+        configured = {s.name for s in self.servers if only in (None, s.name)}
         for key in (k for k in self.registry.harness_reads(at) if k[0] in configured):
             if key not in self.registry.definitions:
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": "not_defined"}
@@ -215,15 +211,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
         d = await self.executor.dispatch(call, None, None, send, step_id=step_id)
         return d.transport, d.dispatched_seq
 
-    def final_report(self) -> dict:
-        """The ledger's verified / unverified / unknown lists for run.finished (6.9, B9); {} with no entry.
-        Never raises: an unreadable ledger is reported as such, never as an empty one."""
-        try:
-            ledger = self.executor.ledger
-            return {"ledger": ledger.report()} if len(ledger) else {}
-        except Exception as exc:  # noqa: BLE001 - the run is being sealed: say what failed, fail closed
-            return {"ledger": {"error": f"{type(exc).__name__}: {exc}"}}
-
     @property
     def replay_divergence(self) -> ReplayDivergence | None:
         """Replay: the first transport call the recording could not serve (replay_exact raises it)."""
@@ -241,16 +228,6 @@ class Pipeline(BatchMixin, ApprovalMixin, GateChainMixin, EventingMixin, ModelPa
             return (await transport.open([spec]))[spec.name]
         finally:
             await transport.close()
-
-    @property
-    def specs(self) -> tuple[ToolSpec, ...]:
-        """What the model is offered now: visible tools with an ok pin, re-read on every render."""
-        return tuple(self.registry.specs())
-
-    @property
-    def views(self) -> dict[str, ResultView]:
-        """How each tool's results are shown to the model (C9): from the run's manifests, so fixed for the run."""
-        return views_for(self.registry)
 
     # --- wrap_tool nesting and dispatch -------------------------------------------------
 

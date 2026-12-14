@@ -18,6 +18,8 @@ from gavel.tools.manifest import (
 from gavel.tools.servers import PROBES_SERVER_NAME
 
 BASE = {"tool": "t", "server": "s", "category": "c", "model_visible": True, "risk": "read"}
+# A process target with a mutating risk: where TargetResolve and the precheck run (Task 8 review, D26).
+PROC = {**BASE, "risk": "destructive", "snapshot": {"probes": ["proc_snapshot"], "scope": ["process:{pid}@{start_time}"]}}
 
 
 def write(root, server_dir, tool, body, fname=None):
@@ -271,7 +273,7 @@ def test_spec_worked_examples_agree_with_the_table():
 def test_on_outcome_disagreements_names_each_key():
     ok = {"verified": "allow", "mismatch": "rollback_then_escalate", "unknown": "ledger_escalate"}
     assert on_outcome_disagreements("destructive", "inverse_op", ok) == []
-    bad = on_outcome_disagreements("destructive", "snapshot_restore", ok)
+    bad = on_outcome_disagreements("destructive", "compensate", ok)
     assert len(bad) == 1 and "mismatch" in bad[0]
 
 
@@ -324,7 +326,7 @@ def test_worked_example_fields_are_typed():
 def test_args_rules_lifted_out_of_args_policy():
     pk = _shipped("processes_kill")
     assert set(pk.args_policy) == {"pid", "name", "force"}  # argument names only
-    m = ToolManifest(**BASE, args_policy={"pid": {"type": "integer"}, "one_of": ["pid", "name"], "max_targets": 3,
+    m = ToolManifest(**PROC, args_policy={"pid": {"type": "integer"}, "one_of": ["pid", "name"], "max_targets": 3,
                                           "deny_resolved_names": "@lists/x"})
     assert set(m.args_policy) == {"pid"}
     assert (m.args_rules.one_of, m.args_rules.max_targets, m.args_rules.deny_resolved_names) == (
@@ -361,17 +363,64 @@ def test_verifier_requires_settle():
 
 
 def test_unenforced_names_each_field_present():
-    assert ToolManifest(**BASE).unenforced() == []
-    assert _shipped("services_stop").unenforced() == [] and _shipped("services_start").unenforced() == []
-    assert _shipped("processes_kill").unenforced() == [
+    none = frozenset()  # nothing bound: every declared C11 field is unenforced (D26)
+    assert ToolManifest(**BASE).unenforced(none) == []
+    assert _shipped("services_stop").unenforced(none) == [] and _shipped("services_start").unenforced(none) == []
+    assert _shipped("processes_kill").unenforced(none) == [
         "args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
         "compensate", "dispatch_precheck", "transform"]
-    assert _shipped("scheduler_delete").unenforced() == [
+    assert _shipped("scheduler_delete").unenforced(none) == [
         "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
-    m = ToolManifest(**BASE, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
-    assert m.unenforced() == ["args_policy.n.min", "transform"]
-    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced()]
+    m = ToolManifest(**PROC, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
+    assert m.unenforced(none) == ["args_policy.n.min", "transform"]
+    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced(none)]
     assert sorted(m.tool for m in shipped) == ["processes_kill", "scheduler_delete"]
+
+
+def test_empty_enforcer_tuple_is_refused(monkeypatch):
+    """Fix round 2: an empty tuple would make `frozenset() <= enforced` true, a field enforced by nothing."""
+    from gavel.tools import manifest
+    from gavel.tools.manifest import ENFORCERS, check_enforcers, enforcer_ids
+
+    check_enforcers(ENFORCERS)  # the shipped table passes (it also ran at import)
+    assert enforcer_ids("policy_gate") == {"policy_gate"} and enforcer_ids(("a", "b")) == {"a", "b"}
+    for bad in ((), ("",), ""):
+        with pytest.raises(ValueError, match="at least one interceptor id"):
+            enforcer_ids(bad)
+    with pytest.raises(ValueError):
+        check_enforcers({**ENFORCERS, "compensate": ()})
+    monkeypatch.setattr(manifest, "ENFORCERS", {**ENFORCERS, "inverse.harness_action": ()})
+    with pytest.raises(ValueError):  # and at use: an empty value never reads as enforced
+        _shipped("scheduler_delete").unenforced(frozenset())
+
+
+def test_unenforced_follows_the_enforcer_table():
+    """D26: a field is unenforced unless its enforcer id is bound. Task 8 landed target_resolve and the executor's
+    fields; Task 9 the harness-action inverse (the rollback chain, fix round 1), and the "unimplemented" staging id is gone."""
+    from gavel.tools import manifest
+    from gavel.tools.manifest import ENFORCERS, EXECUTOR
+
+    assert ENFORCERS == {
+        "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
+        "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
+        "args_rules.one_of": "policy_gate", "args_rules.deny_resolved_names": "target_resolve",
+        "args_rules.max_targets": "target_resolve", "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
+        "compensate": ("rollback", "settle_verify", "snapshot"), "inverse.harness_action": ("rollback", "settle_verify", "snapshot"),
+    }
+    assert not hasattr(manifest, "UNIMPLEMENTED") and not hasattr(ToolManifest, "unimplemented")
+    m = ToolManifest(**BASE, args_policy={"n": {"type": "integer", "min": 0, "max": 9, "enum": [1]},
+                                          "s": {"allow": "@lists/critical_services", "escalate_if_matches": "x"}})
+    assert m.unenforced(frozenset()) == ["args_policy.n.enum", "args_policy.n.max", "args_policy.n.min",
+                                         "args_policy.s.allow", "args_policy.s.escalate_if_matches"]
+    assert m.unenforced(frozenset({"policy_gate"})) == []
+    sched = _shipped("scheduler_delete")
+    assert sched.unenforced(frozenset({"policy_gate"})) == ["dispatch_precheck", "inverse.harness_action"]
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR})) == ["inverse.harness_action"]  # not the executor
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR, "rollback", "settle_verify"})) == [
+        "inverse.harness_action"]  # every id of a tuple must enforce
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR, "rollback", "settle_verify", "snapshot"})) == []
+    with pytest.raises(TypeError):
+        sched.unenforced()  # no default: a caller must say what enforces
 
 
 def test_escalate_if_matches_must_compile():
@@ -390,9 +439,9 @@ def test_shipped_manifests_still_load_and_agree_with_6_7():
 def test_design_records_c11_and_m4b():
     text = SPEC.read_text(encoding="utf-8")
     s57 = text[text.index("### 5.7 "):text.index("### 5.8 ")]
-    assert "C11" in s57 and "`scheduler_delete`" in s57 and "`processes_kill`" in s57 and "until M4b" in s57
+    assert "C11" in s57 and "`scheduler_delete`" in s57 and "`processes_kill`" in s57 and "AWAITING_VM_PROOF" in s57
     s67 = text[text.index("### 6.7 "):text.index("### 6.8 ")]
-    assert "Until M4b (scheduler XML restore)" in s67 and "Until M4 (" not in s67
+    assert "so does `snapshot_restore` (D13" in s67 and "Until M4" not in s67
 
 
 def test_misspelt_precheck_probe_refused_at_load(tmp_path):
@@ -402,3 +451,73 @@ def test_misspelt_precheck_probe_refused_at_load(tmp_path):
     write(tmp_path, "one", "t", yaml_of(**over))
     with pytest.raises(ManifestError, match=r"(?s)t\.yaml.*dispatch_precheck"):
         load_manifests(tmp_path)
+
+
+def _plan(scope):
+    return {"probes": ["proc_snapshot"], "scope": [scope]} if scope else None
+
+
+@pytest.mark.parametrize(("field", "extra", "risk", "scope"), [
+    ("dispatch_precheck", {"dispatch_precheck": {"probes": ["proc_alive"]}}, "read", "process:{pid}@{start_time}"),
+    ("dispatch_precheck", {"dispatch_precheck": {"probes": ["svc_state"]}}, "write", "service:{name}"),
+    ("dispatch_precheck", {"dispatch_precheck": {"probes": ["proc_alive"]}}, "destructive", None),
+    ("args_rules.deny_resolved_names", {"args_rules": {"deny_resolved_names": "@lists/critical_processes"}},
+     "destructive", "task:{taskPath}{taskName}"),
+    ("args_rules.max_targets", {"args_rules": {"max_targets": 5}}, "write", "service:{name}"),
+    ("args_rules.max_targets", {"args_rules": {"max_targets": 5}}, "read", "process:{pid}@{start_time}"),
+    ("transform", {"transform": {"name_to_pids": True}}, "read", "process:{pid}@{start_time}"),
+    ("transform", {"transform": {"name_to_pids": True}}, "destructive", "task:{taskPath}{taskName}"),
+])
+def test_enforced_fields_refused_where_their_enforcer_never_runs(field, extra, risk, scope):
+    """Task 8 review (D26): the precheck runs only in executor.dispatch (never a read) on a task or process target,
+    and TargetResolve only on a process target; declared elsewhere a field would count as enforced with nothing
+    checking it, so the manifest is refused at load, naming the field."""
+    with pytest.raises(ValidationError, match=re.escape(f"t: {field} needs risk other than read")):
+        ToolManifest(**{**BASE, "risk": risk, "snapshot": _plan(scope), **extra})
+
+
+def test_enforced_fields_load_where_their_enforcer_runs():
+    ToolManifest(**{**BASE, "risk": "destructive", "snapshot": _plan("task:{taskPath}{taskName}"),
+                    "dispatch_precheck": {"probes": ["task_running_instances"]}})
+    ToolManifest(**{**BASE, "risk": "destructive", "snapshot": _plan("process:{pid}@{start_time}"),
+                    "dispatch_precheck": {"probes": ["proc_alive"]}, "transform": {"name_to_pids": True},
+                    "args_rules": {"deny_resolved_names": "@lists/critical_processes", "max_targets": 5}})
+    shipped = load_manifests(MANIFEST_ROOT)
+    assert shipped[(WAM, "processes_kill")].transform is not None
+    assert shipped[(WAM, "scheduler_delete")].dispatch_precheck is not None
+
+
+# --- M4b-1 Task 9: `implements` (D12, F4) -----------------------------------------------------------------------
+
+_ACTION = {"server": "gavel-actions", "category": "scheduler", "model_visible": False, "risk": "write",
+           "implements": "task_restore_xml"}
+
+
+@pytest.mark.parametrize("over", [
+    {"tool": "services_stop", "server": "windows-admin-mcp"},  # a WAM mutating tool
+    {"tool": "scheduler_list", "server": "windows-admin-mcp"},  # a WAM read tool
+    {"tool": "restore_xml"},  # not action_<a> or sim_action_<a>
+    {"tool": "action_other"},  # names another action
+    {"tool": "action_task_restore_xml", "model_visible": True},  # visible
+    {"tool": "action_task_restore_xml", "risk": "read"},  # not a write
+    {"tool": "action_task_restore_xml", "risk": "destructive"},
+])
+def test_implements_rejected_on_wam_tools(tmp_path, over):
+    """F4: `implements` only on a hidden write named action_<a> or sim_action_<a>, never on a WAM tool, so a
+    --policies overlay cannot aim a rollback ticket at a WAM tool."""
+    fields = {**_ACTION, **over}
+    with pytest.raises(ValidationError, match="implements"):
+        ToolManifest(**fields)
+    write(tmp_path, "d", fields["tool"], yaml.safe_dump(fields))
+    with pytest.raises(ManifestError, match="implements"):
+        load_manifests(tmp_path)
+
+
+def test_implements_accepted_on_the_action_tools():
+    for tool, server in (("action_task_restore_xml", "gavel-actions"), ("sim_action_task_restore_xml", WAM)):
+        assert ToolManifest(**{**_ACTION, "tool": tool, "server": server}).implements == "task_restore_xml"
+    shipped = load_manifests(MANIFEST_ROOT)
+    assert shipped[("gavel-actions", "action_task_restore_xml")].implements == "task_restore_xml"
+    assert shipped[(WAM, "sim_action_task_restore_xml")].implements == "task_restore_xml"
+    assert [m.tool for m in shipped.values() if m.implements is not None] == [
+        "action_task_restore_xml", "sim_action_task_restore_xml"]

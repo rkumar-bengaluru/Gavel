@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -20,6 +20,27 @@ class PolicyError(Exception):
     """The policy data is unusable (fail closed): a deny names a list that does not exist."""
 
 
+class StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a repeated mapping key instead of keeping the last: manifests, rules.yaml and
+    lists.yaml all load with it, so a duplicate key never silently overrides policy."""
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if not isinstance(key, Hashable):  # e.g. `? [a, b]`: a YAMLError, never a bare TypeError
+                raise yaml.constructor.ConstructorError(None, None, f"unhashable key {key!r}", key_node.start_mark)
+            if key in seen:
+                raise yaml.YAMLError(f"duplicate key {key!r}")
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
+def load_strict(text: str) -> object:
+    """yaml.load with StrictLoader (a SafeLoader)."""
+    return yaml.load(text, Loader=StrictLoader)
+
+
 @dataclass(frozen=True, eq=True, unsafe_hash=False)  # eq without hash: unhashable on purpose (it holds a mapping)
 class PolicyLists:
     """Named lists of strings (a shipped file or a replacement bundle's `lists.yaml`)."""
@@ -34,7 +55,7 @@ class PolicyLists:
     @classmethod
     def load(cls, path: Path) -> PolicyLists:
         try:
-            raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            raw = load_strict(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             raise PolicyError(f"{path}: {exc}") from exc
         if not isinstance(raw, dict) or not all(

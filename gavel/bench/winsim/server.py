@@ -26,6 +26,7 @@ from mcp.types import (
     Tool,
 )
 
+from gavel.bench.winsim import oob
 from gavel.bench.winsim.faults import FaultPlan, FaultSpec, inject, would_start, would_stop
 from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService, glob_match
 from gavel.bench.winsim.wam_text import (
@@ -143,6 +144,9 @@ class _WinSim:
             *json.loads(TOOLS_FILE.read_text(encoding="utf-8")),
             *json.loads(SIM_TOOLS_FILE.read_text(encoding="utf-8")),
         ]
+        self.elevated = scenario.elevated
+        if self.elevated is None:  # D25 tests: no host_info read at all (fail closed)
+            self.tools = [t for t in self.tools if t["name"] != "sim_probe_host_info"]
         self.by_name = {t["name"]: t for t in self.tools}
         for t in self.tools:
             _check_schema(t["name"], t["inputSchema"])
@@ -169,6 +173,8 @@ class _WinSim:
             "sim_probe_svc_triggers": self.probe_triggers,
             "sim_state_dump": self.state_dump,
         }
+        if self.elevated is not None:
+            self.handlers["sim_probe_host_info"] = self.probe_host_info
         assert set(self.handlers) == set(self.by_name)
 
     # ---- tools/list and tools/call -------------------------------------------------------------------------
@@ -209,22 +215,46 @@ class _WinSim:
             "Name": s.name,
             "DisplayName": s.display_name,
             "Status": STATUS_INT[self.state.read_status(s.name) if status is None else status],
-            "StartType": START_TYPE_INT[s.start_mode],
+            "StartType": None if s.start_type_null else START_TYPE_INT[s.start_mode],
         }
 
-    def _brief(self, name: str) -> dict[str, Any]:
+    def _entry(self, name: str, level: int, *, read: bool = False) -> Any:
+        """A DependentServices / ServicesDependedOn entry: a whole ServiceController as PS 5.1 serialises it to depth 2
+        (M4a r17, tests/winsim/fixtures/real_wam). Levels 1 and 2 are objects, level 3 is the type name string.
+        Only level-1 entries are reads of that service (the delayed fault); level 2 reports the true status.
+        fidelity: CanStop and CanShutdown follow from the status alone (a Running service); real WAM also reads the
+        service's own flags, so a Running driver such as HTTP reports CanShutdown false there.
+        CanPauseAndContinue is always false here (WinSim has no pause); real services that accept it report true."""
+        if level > 2:
+            return "System.ServiceProcess.ServiceController"
         s = self.state.get(name)
         assert s is not None  # dependencies are checked at scenario load
-        return {"Name": s.name, "DisplayName": s.display_name, "Status": STATUS_INT[self.state.read_status(s.name)]}
+        status = self.state.read_status(s.name) if read else s.status
+        running = status == "Running"
+        return {
+            "CanPauseAndContinue": False,
+            "CanShutdown": running,
+            "CanStop": running,
+            "DisplayName": s.display_name,
+            "DependentServices": [self._entry(d, level + 1) for d in s.dependents],
+            "MachineName": ".",
+            "ServiceName": s.name,
+            "ServicesDependedOn": [self._entry(d, level + 1) for d in s.depends_on],
+            "ServiceHandle": None,
+            "Status": STATUS_INT[status],
+            "ServiceType": s.service_type,
+            "StartType": None if s.start_type_null else START_TYPE_INT[s.start_mode],
+            "Site": None,
+            "Container": None,
+        }
 
     def _detail(self, s: Service) -> dict[str, Any]:
         # Each DependentServices / ServicesDependedOn entry is a read of that service too: under the delayed fault
         # a services_get uses up one masked read of each listed service (tests/winsim/test_faults.py).
-        # A reduced shape: PS 5.1 serialises full ServiceController objects to depth 5. fidelity: unconfirmed (M4 traces)
         return {
             **self._row(s),
-            "DependentServices": [self._brief(d) for d in s.dependents],
-            "ServicesDependedOn": [self._brief(d) for d in s.depends_on],
+            "DependentServices": [self._entry(d, 1, read=True) for d in s.dependents],
+            "ServicesDependedOn": [self._entry(d, 1, read=True) for d in s.depends_on],
         }
 
     def _name_status(self, targets: list[Service], statuses: dict[str, str] | None = None) -> str:
@@ -457,52 +487,33 @@ class _WinSim:
 
     # ---- WinSim-only probes (design 5.3): read by the harness through manifest harness_read, never model-visible --
 
-    def _probe_target(self, args: dict[str, Any]) -> Service | None:
-        name = args["name"]
-        return None if _is_wildcard(name) else self.state.get(name)
-
-    async def _probe(self, args: dict[str, Any], build: Callable[[Service], Any]) -> CallToolResult:
-        svc = self._probe_target(args)
-        if svc is None:
+    async def _probe(self, probe: str, args: dict[str, Any]) -> CallToolResult:
+        """oob.probe over this WinSim's live state (F28: the one implementation), with its reads as WinSim makes them
+        (a masked read under the delayed fault uses one up). The state was advanced to now as this call began."""
+        try:
+            out = oob.probe(self.state.oob_view(), probe, args, now=self.clock.now(), read=self.state.read_status)
+        except oob.ProbeNotFound:
             return _text(f"not_found: {args['name']}", error=True)
-        return _text(dump(build(svc)))
+        return _text(dump(out))
 
     async def probe_state(self, args: dict[str, Any]) -> CallToolResult:
-        return await self._probe(args, lambda s: {"name": s.name, "status": self.state.read_status(s.name)})
+        return await self._probe("svc_state", args)
 
     async def probe_config(self, args: dict[str, Any]) -> CallToolResult:
-        return await self._probe(
-            args,
-            lambda s: {
-                "name": s.name,
-                "display_name": s.display_name,
-                "start_mode": s.start_mode,
-                "delayed_auto": s.delayed_auto,
-                "start_name": "LocalSystem",
-                "path_name": None,
-                # What services_start's scope, effects and inverse expand (B7). fidelity: M4 probe reads (Get-Service X).ServicesDependedOn
-                "depends_on": [self.state.get(d).name for d in s.depends_on],  # canonical case, as the loader matches
-            },
-        )
+        return await self._probe("svc_config", args)
 
     async def probe_dependents(self, args: dict[str, Any]) -> CallToolResult:
-        # fidelity: differs from the real probe: .NET DependentServices (EnumDependentServices) is transitive,
-        # direct and indirect dependents; this is the direct dependents only
-        return await self._probe(
-            args, lambda s: [{"name": d, "status": self.state.read_status(d)} for d in s.dependents]
-        )
+        return await self._probe("svc_dependents", args)
 
     async def probe_recovery(self, args: dict[str, Any]) -> CallToolResult:
-        def build(s: Service) -> dict[str, Any]:
-            actions = [] if s.recovery_restart is None else [{"type": "restart", "delay_ms": js_round(s.recovery_restart * 1000)}]
-            return {"actions": actions, "reset_s": 86400, "non_crash_failures": s.recovery_non_crash}
-
-        return await self._probe(args, build)
+        return await self._probe("svc_recovery", args)
 
     async def probe_triggers(self, args: dict[str, Any]) -> CallToolResult:
-        return await self._probe(
-            args, lambda s: [{"type": t["type"], "action": t["action"], "subtype": t["subtype"]} for t in s.triggers]
-        )
+        return await self._probe("svc_triggers", args)
+
+    async def probe_host_info(self, args: dict[str, Any]) -> CallToolResult:
+        """D25: the scenario's `elevated`, as gavel-probes' probe_host_info reports the real token's."""
+        return _text(dump({"elevated": self.elevated}))
 
     async def state_dump(self, args: dict[str, Any]) -> CallToolResult:
         return _text(
@@ -537,7 +548,9 @@ def build_server(
     blocklist: list[str] | None = None,
     on_call: Callable[[str, dict], None] | None = None,
     fault: FaultSpec | None = None,
+    after_call: Callable[[str], None] | None = None,
 ) -> Server:
+    """after_call(name) runs once each tools/call is answered (python -m gavel.bench.winsim saves its state file)."""
     sim = _WinSim(
         scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist,
         FaultSpec() if fault is None else fault,
@@ -555,6 +568,8 @@ def build_server(
         finally:  # every tools/call counts, even one that raised
             if sim.after_call(params.name):
                 await ctx.session.send_tool_list_changed()  # before the result, so the client hears it first
+            if after_call is not None:
+                after_call(params.name)
 
     return Server(SERVER_NAME, version=SERVER_VERSION, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 

@@ -53,8 +53,9 @@ def tools() -> list[Tool]:
              input_schema=_schema(dict(spec.args)), annotations=_READ_ONLY)
         for name, spec in PROBES.items()
     ]
-    out.append(Tool(name=HOST_INFO_TOOL, description="Gavel host facts: the PowerShell version and edition and the "
-                    "OS build number, read at startup. Harness-only.", input_schema=_schema({}),
+    out.append(Tool(name=HOST_INFO_TOOL, description="Gavel host facts: the PowerShell version and edition, the "
+                    "OS build number and whether the token is elevated, read at startup. Harness-only.",
+                    input_schema=_schema({}),
                     annotations=_READ_ONLY))
     return out
 

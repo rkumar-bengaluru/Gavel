@@ -93,9 +93,9 @@ class _Settle:
     """One settle_and_verify run: its clock readings not yet logged, its attempts and its last observation."""
 
     def __init__(self, call: ToolCall, effects: list[tuple[str, Effect]], read_scope: Any, clock: SettleClock,
-                 append: Any, settle: Settle, stability: Stability) -> None:
+                 append: Any, settle: Settle, stability: Stability, final_read: bool) -> None:
         self.call, self.effects, self.read_scope, self.clock, self.append = call, effects, read_scope, clock, append
-        self.settle, self.stability = settle, stability
+        self.settle, self.stability, self.final_read = settle, stability, final_read
         self.resources = list(dict.fromkeys(res for res, _ in effects))
         self.reads: list[float] = []
         self.attempts = 0
@@ -131,8 +131,9 @@ class _Settle:
                 kind = "pending"
             elif not diff:
                 kind = "match"
-            else:
-                kind = "terminal" if all(s in self.settle.terminal for s in statuses) else "other"
+            else:  # final_read: one read is authoritative (see settle_and_verify), so a non-match is final
+                final = self.final_read or all(s in self.settle.terminal for s in statuses)
+                kind = "terminal" if final else "other"
         if self.t0 is None:
             self.t0 = self.tick()
         t = self.tick()
@@ -167,18 +168,23 @@ class _Settle:
 async def settle_and_verify(
     call: ToolCall, settle: Settle, effects: list[tuple[str, Effect]], invariants: list[tuple[str, Effect]],
     snap: SnapshotRef | None, read_scope: Callable[[], Awaitable[dict[str, dict]]], clock: SettleClock,
-    append: Callable[[str, dict], Awaitable[Any]], stability: Stability,
+    append: Callable[[str, dict], Awaitable[Any]], stability: Stability, *, final_read: bool = False,
 ) -> Finding:
     """Design 6.5. Pending means not yet; a settled wrong state is mismatch (exact); past the deadline, unknown
     (never mismatch). On a match, re-read every poll.max_ms for the whole window (D15): any non-match is mismatch
     (exact). Then collateral over the snapshot scope: mismatch (heuristic). A probe that cannot be reached is
-    unknown at once; a probe the server answered with an error is a non-pending poll."""
+    unknown at once; a probe the server answered with an error is a non-pending poll.
+
+    final_read: the first read already shows the final state, so any non-match is mismatch at once. The caller sets
+    it only for a strong-consistency tool whose transport returned (a task delete, M4b-1 D9): the cmdlet is
+    synchronous and WAM replies only after it exits. After a timeout or a lost reply the cmdlet may still be
+    running (a late commit), so the eventual path applies and the deadline gives unknown, never mismatch."""
     # The manifest refuses these at load (gavel/tools/manifest.py); a second lock for a Settle built in code.
     p = settle.poll
     if not (_finite(settle.deadline_s) and _finite(stability.seconds) and _finite(p.initial_ms) and p.initial_ms > 0
             and _finite(p.backoff) and p.backoff >= 1 and (p.max_ms is None or (_finite(p.max_ms) and p.max_ms > 0))):
         raise ValueError(f"settle times must be finite and bounded: {settle!r}, {stability!r}")
-    run = _Settle(call, effects, read_scope, clock, append, settle, stability)
+    run = _Settle(call, effects, read_scope, clock, append, settle, stability, final_read)
     delay = settle.poll.initial_ms / 1000
     deadline: float | None = None
     while True:

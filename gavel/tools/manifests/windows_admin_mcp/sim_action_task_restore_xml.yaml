@@ -1,0 +1,7 @@
+tool: sim_action_task_restore_xml
+server: windows-admin-mcp
+category: scheduler
+model_visible: false  # the simulated harness action (the test fake now, WinSim in M5): rollback tickets only (D12, P5)
+risk: write
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
+implements: task_restore_xml

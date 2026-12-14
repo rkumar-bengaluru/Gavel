@@ -319,8 +319,10 @@ class Observer(Interceptor, Protocol):
 
 
 class DispatchRefused(Exception):
-    """The Dispatcher refused a ticket (defined here so batch.py can catch it without importing gavel.mcp)."""
+    """The Dispatcher refused a ticket (defined here so batch.py can catch it without importing gavel.mcp), or the
+    executor refused the call before sending it (D8). model_message, when set, is what the model is shown."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, model_message: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.model_message = model_message

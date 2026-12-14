@@ -113,9 +113,11 @@ def _cut_comparable(e: Event) -> dict[str, Any]:
         if isinstance(port, dict):
             port.pop("manifest_bundle_hash", None)
             port.pop("policy_lists_hash", None)
+            port.pop("policy_rules_hash", None)
         d["payload"] = {**payload, "fingerprint": fp}
     elif e.kind == kinds.APPROVAL_RESOLVED and isinstance(payload.get("token"), dict):
-        d["payload"] = {**payload, "token": {k: v for k, v in payload["token"].items() if k != "manifest_hash"}}
+        d["payload"] = {**payload, "token": {k: v for k, v in payload["token"].items()
+                                       if k not in ("manifest_hash", "policy_hash")}}
     elif e.kind == kinds.MANIFEST_LOADED:
         d["payload"] = {k: v for k, v in payload.items() if k != "bundle_hash"}
     return d

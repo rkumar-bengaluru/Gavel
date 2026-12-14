@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from gavel.core.canon import sha256_hex
+from gavel.policies import StrictLoader as _StrictLoader  # shared with rules.yaml and lists.yaml
 from gavel.policies import list_name
 
 ToolKey = tuple[str, str]  # (server, tool)
@@ -29,6 +31,46 @@ ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery",
 # The keys of a manifest's args_policy that are rules over the arguments, not argument names (5.6): lifted into
 # args_rules at load, so every args_policy loop still sees only arguments.
 _RULE_KEYS = ("one_of", "deny_resolved_names", "max_targets")
+
+
+# D26: the interceptor id(s) that enforce each C11 field. A field counts as enforced only while every one of its ids
+# is in the chain in a mode that enforces (ToolRegistry.bind_enforcers). EXECUTOR is the change executor's dispatch,
+# which runs the precheck on every non-read call (failing closed without a snapshot): always in the chain
+# (bind_enforcers adds it). The post-execution card that carries `compensate` and the rollback that sends a harness
+# action happen only on RollbackWrap's planned response, over SettleVerifyWrap's finding and SnapshotWrap's snapshot:
+# a shadowed (or absent) one of the three never offers the compensation nor runs the restore, so each field needs
+# all three. Every C11 field has an enforcer from M4b-1 Task 9 on: the "unimplemented" staging id is gone.
+EXECUTOR = "executor"
+# The tools a manifest's `implements` may never name (F4): every tool of the pinned WAM fork (host_mode's
+# WAM_READ_TOOLS | WAM_MUTATING, checked lazily there since host_mode imports this module).
+_IMPLEMENTS_PREFIXES = ("action_", "sim_action_")
+ENFORCERS: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
+    "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
+    "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
+    "args_rules.one_of": "policy_gate",
+    "args_rules.deny_resolved_names": "target_resolve", "args_rules.max_targets": "target_resolve",
+    "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
+    "compensate": ("rollback", "settle_verify", "snapshot"),
+    "inverse.harness_action": ("rollback", "settle_verify", "snapshot"),
+})
+
+
+def enforcer_ids(by: str | tuple[str, ...]) -> frozenset[str]:
+    """The interceptor ids an ENFORCERS value names: all must enforce for its field to count as enforced. An empty
+    tuple (or an empty id) is refused: `frozenset() <= enforced` would count the field enforced by nothing."""
+    ids = (by,) if isinstance(by, str) else tuple(by)
+    if not ids or not all(isinstance(i, str) and i for i in ids):
+        raise ValueError(f"an ENFORCERS value must name at least one interceptor id, got {by!r}")
+    return frozenset(ids)
+
+
+def check_enforcers(table: Mapping[str, str | tuple[str, ...]]) -> None:
+    """Every value of an enforcer table names at least one id (ValueError otherwise); run on ENFORCERS at import."""
+    for by in table.values():
+        enforcer_ids(by)
+
+
+check_enforcers(ENFORCERS)
 
 
 class ServerPin(BaseModel):
@@ -51,19 +93,33 @@ class ArgPolicy(BaseModel):
     default: Any = None
     escalate_if_true: str | None = None
     min: int | None = None  # unenforced in M4a (C11)
-    escalate_if_matches: str | None = None  # unenforced in M4a (C11)
+    max: int | float | None = None  # enforced only by ManifestArgsDecider (D3): listed unenforced until the gate runs
+    enum: list | None = None  # as max
+    allow: str | None = None  # a list ref; as max
+    escalate_if_matches: str | None = None  # unenforced in M4a (C11); matched with re.IGNORECASE
 
     @field_validator("deny")
     @classmethod
     def _deny_is_list_ref(cls, v: str | None) -> str | None:
         return _list_ref("deny", v)
 
+    @field_validator("allow")
+    @classmethod
+    def _allow_is_list_ref(cls, v: str | None) -> str | None:
+        return _list_ref("allow", v)
+
+    @model_validator(mode="after")
+    def _escalate_if_true_is_boolean(self) -> ArgPolicy:
+        if self.escalate_if_true is not None and self.type != "boolean":
+            raise ValueError("escalate_if_true needs type: boolean")
+        return self
+
     @field_validator("escalate_if_matches")
     @classmethod
     def _pattern_compiles(cls, v: str | None) -> str | None:
         if v is not None:
             try:
-                re.compile(v)
+                re.compile(v, re.IGNORECASE)
             except re.error as exc:
                 raise ValueError(f"escalate_if_matches: bad pattern: {exc}") from exc
         return v
@@ -91,7 +147,7 @@ class ArgsRules(BaseModel):
 
 
 class DispatchPrecheck(BaseModel):
-    """Probes re-run at dispatch and the facts they must show (5.5, 5.6). Unenforced in M4a (C11)."""
+    """Probes re-run at dispatch and the facts they must show (5.5, 5.6), enforced by the executor (D8)."""
 
     model_config = _STRICT
 
@@ -100,7 +156,7 @@ class DispatchPrecheck(BaseModel):
 
 
 class ManifestTransform(BaseModel):
-    """A semantic argument transform (5.6). Unenforced in M4a (C11)."""
+    """A semantic argument transform (5.6), enforced by TargetResolve (M4b-1 D7)."""
 
     model_config = _STRICT
 
@@ -108,7 +164,7 @@ class ManifestTransform(BaseModel):
 
 
 class Compensate(BaseModel):
-    """What the human is offered when there is no inverse (5.6). Unenforced in M4a (C11)."""
+    """What the human is offered when there is no inverse (5.6): shown on the post-execution card (D14)."""
 
     model_config = _STRICT
 
@@ -198,7 +254,7 @@ class Settle(BaseModel):
 
 
 class InverseStep(BaseModel):
-    """One inverse action: a tool call or a harness action (5.5; harness actions are M4b, so unenforced, C11)."""
+    """One inverse action: a tool call or a harness action (5.5; a harness action runs on gavel-actions, M4b-1 D12)."""
 
     model_config = _STRICT
 
@@ -263,7 +319,7 @@ class Display(BaseModel):
 
     model_config = _STRICT
 
-    enums: dict[str, Literal["service_status", "service_start_mode", "task_state"]] = {}
+    enums: dict[str, Literal["service_status", "service_start_mode", "task_state", "process_priority"]] = {}
     as_list: bool = False
 
 
@@ -299,6 +355,7 @@ class ToolManifest(BaseModel):
     on_outcome: OnOutcome | None = None
     harness_read: HarnessRead | None = None
     display: Display | None = None
+    implements: str | None = None  # M4b-1 D12: the harness action this hidden write tool serves (F4: validated)
 
     @model_validator(mode="before")
     @classmethod
@@ -321,11 +378,52 @@ class ToolManifest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _implements_only_on_an_action_tool(self) -> ToolManifest:
+        """F4: `implements` ties a hidden write tool named action_<a> or sim_action_<a> to the harness action <a>, and
+        nothing else: never a WAM tool, never a visible or non-write manifest. So a --policies overlay cannot aim a
+        rollback ticket at a WAM tool by declaring `implements` on it."""
+        a = self.implements
+        if a is None:
+            return self
+        from gavel.tools.host_mode import (  # lazily: host_mode imports this module
+            WAM_MUTATING,
+            WAM_READ_TOOLS,
+        )
+
+        if self.tool in WAM_READ_TOOLS | WAM_MUTATING:
+            raise ValueError(f"{self.tool}: implements is never allowed on a windows-admin-mcp tool")
+        if self.tool not in {f"{p}{a}" for p in _IMPLEMENTS_PREFIXES}:
+            raise ValueError(f"{self.tool}: implements {a!r} needs the tool to be named action_{a} or sim_action_{a}")
+        if self.risk != "write" or self.model_visible is not False:
+            raise ValueError(f"{self.tool}: implements is only for a hidden write (risk: write, model_visible: false)")
+        return self
+
+    @model_validator(mode="after")
     def _verified_change_has_snapshot(self) -> ToolManifest:
         """A mutating tool that is verified must also be snapshotted: without the capture there is no collateral
         or invariant check, so the 6.7 "mismatch, heuristic" row could never fire (fail at load, not at run)."""
         if self.risk != "read" and (self.settle is not None or self.verifier is not None) and self.snapshot is None:
             raise ValueError(f"{self.tool}: a mutating tool that declares settle or verifier must declare snapshot")
+        return self
+
+    @model_validator(mode="after")
+    def _enforced_where_the_code_runs(self) -> ToolManifest:
+        """D26 (Task 8 review): a field is enforced only where its enforcer runs. The dispatch precheck runs in
+        executor.dispatch (never reached by a read) on a task or process target; TargetResolve acts on a process
+        target. Declared anywhere else the field would count as enforced while nothing checks it: refuse at load."""
+        scope = self.snapshot.scope if self.snapshot is not None else []
+        kind = scope[0].partition(":")[0] if scope else "service"
+        rules = self.args_rules
+        for field, declared, kinds in (
+            ("dispatch_precheck", self.dispatch_precheck is not None, ("task", "process")),
+            ("args_rules.deny_resolved_names", rules is not None and rules.deny_resolved_names is not None,
+             ("process",)),
+            ("args_rules.max_targets", rules is not None and rules.max_targets is not None, ("process",)),
+            ("transform", self.transform is not None, ("process",)),
+        ):
+            if declared and (self.risk == "read" or kind not in kinds):
+                raise ValueError(f"{self.tool}: {field} needs risk other than read and a {' or '.join(kinds)} "
+                                 f"snapshot scope (it has risk {self.risk}, scope kind {kind})")
         return self
 
     @model_validator(mode="after")
@@ -348,18 +446,30 @@ class ToolManifest(BaseModel):
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
 
-    def unenforced(self) -> list[str]:
-        """The declared fields M4a does not enforce, sorted. A tool with any is never model-visible (C11): a
-        declared but unenforced field would be a fail-open (the M3 on_outcome precedent)."""
+    def declared(self) -> list[tuple[str, str | tuple[str, ...]]]:
+        """(field, enforcer id or ids) for each C11 field this manifest declares, sorted by field (D26)."""
         out = [f"args_policy.{arg}.{f}" for arg, pol in self.args_policy.items()
-               for f in ("min", "escalate_if_matches") if getattr(pol, f) is not None]
+               for f in ("min", "max", "enum", "allow", "escalate_if_matches") if getattr(pol, f) is not None]
         if (rules := self.args_rules) is not None:
             out += ["args_rules.one_of"] * bool(rules.one_of)
             out += [f"args_rules.{f}" for f in ("deny_resolved_names", "max_targets") if getattr(rules, f) is not None]
         out += [f for f in ("compensate", "dispatch_precheck", "transform") if getattr(self, f) is not None]
         if any(step.harness_action is not None for step in self.inverse or []):
             out.append("inverse.harness_action")
-        return sorted(out)
+        return sorted((f, ENFORCERS[_generic(f)]) for f in out)
+
+    def unenforced(self, enforced: frozenset[str]) -> list[str]:
+        """The declared C11 fields whose enforcer is not in `enforced` (the interceptor ids that enforce in this
+        chain, D26), sorted. A tool with any is never model-visible (C11): a declared but unenforced field would be
+        a fail-open (the M3 on_outcome precedent). There is no default: a caller must say what enforces."""
+        return [f for f, by in self.declared() if not enforcer_ids(by) <= enforced]
+
+
+
+def _generic(field: str) -> str:
+    """args_policy.<arg>.<f> -> args_policy.<f>, the ENFORCERS key; any other field is its own key."""
+    parts = field.split(".")
+    return f"args_policy.{parts[2]}" if parts[0] == "args_policy" else field
 
 
 def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: Mapping[str, str]) -> list[str]:
@@ -376,21 +486,6 @@ def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: M
             problems.append(f"on_outcome.{outcome} is {declared!r}, but the 6.7 table the code applies "
                             f"(risk {risk}, reversibility {reversibility}) gives {applied!r}")
     return problems
-
-
-class _StrictLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a repeated mapping key instead of keeping the last."""
-
-    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
-        seen = set()
-        for key_node, _ in node.value:
-            key = self.construct_object(key_node, deep=True)
-            if not isinstance(key, Hashable):  # e.g. `? [a, b]`: a YAMLError, never a bare TypeError
-                raise yaml.constructor.ConstructorError(None, None, f"unhashable key {key!r}", key_node.start_mark)
-            if key in seen:
-                raise yaml.YAMLError(f"duplicate key {key!r}")
-            seen.add(key)
-        return super().construct_mapping(node, deep)
 
 
 def load_manifests(root: Path) -> dict[ToolKey, ToolManifest]:

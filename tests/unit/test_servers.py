@@ -31,7 +31,7 @@ def test_probes_spec_is_read_only_and_portable(monkeypatch):
     monkeypatch.setenv("POWERSHELL_EXE", "C:\\evil.exe")
     spec = probes_spec()
     assert IMPLS["probes"] == (PROBES_SERVER_NAME, probes_spec) and PROBES_SERVER_NAME == "gavel-probes"
-    assert READ_ONLY_IMPLS == frozenset({"wam", "probes"})
+    assert READ_ONLY_IMPLS == frozenset({"wam", "probes", "actions"})  # P4, F11: gavel-actions is read-only here
     assert spec.read_only is True and spec.replayed is False
     assert (spec.name, spec.impl, spec.package, spec.commit) == ("gavel-probes", "probes", "gavel.windows", None)
     assert spec.executable == sys.executable
@@ -102,3 +102,13 @@ def test_mislabelled_spec_is_read_only():
 def test_replayed_does_not_change_equality():
     a = _spec("winsim", sys.executable, ())
     assert a == dataclasses.replace(a, replayed=True)
+
+
+def test_read_only_impls_include_actions():
+    """P4, F11, D24': actions is read-only (on the laptop it is read-only host mode); Lock 5 guards wam and probes,
+    and exempts actions (base64 JSON parameters, never interpolated)."""
+    from gavel.tools.servers import ARG_GUARDED_IMPLS, actions_spec
+
+    assert READ_ONLY_IMPLS == frozenset({"wam", "probes", "actions"})
+    assert ARG_GUARDED_IMPLS == frozenset({"wam", "probes"})
+    assert actions_spec().read_only is True and actions_spec(list_only=True).read_only is True

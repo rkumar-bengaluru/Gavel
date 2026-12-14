@@ -565,3 +565,79 @@ async def test_network_egress_tools_refused(tmp_path):
               and e.payload.get("call_id") in {r.id for r in reqs}}
     assert {(i, d["interceptor"], d["effective"], d["reason"], d["tool"]) for i, d in denied.items()} == {
         (r.id, "pipeline_floor@1", "Deny", "read_only_host", r.name) for r in reqs}
+
+
+# --- M4b-1 Task 9: gavel-actions never runs here (D12, F11) -----------------------------------------------------
+
+
+def test_read_only_host_refuses_actions():
+    """host_allows admits no gavel-actions tool: its manifests are writes on a server outside the name clause."""
+    from gavel.tools.host_mode import host_allows, sendable
+
+    for key in (("gavel-actions", "action_task_restore_xml"), (WAM, "sim_action_task_restore_xml")):
+        assert host_allows(key, SHIPPED[key]) is False, key
+        assert not sendable(*key)
+    forged = SHIPPED[("gavel-actions", "action_task_restore_xml")].model_copy(update={"risk": "read",
+                                                                                      "implements": None})
+    assert host_allows(("gavel-actions", "action_task_restore_xml"), forged) is False  # the name clause still refuses
+
+
+def test_actions_impl_is_read_only_host(tmp_path, monkeypatch):
+    """F11: actions_spec() is read-only, so a Pipeline configured with it is read-only host mode (nothing is
+    launched here: the Pipeline is only built); `gavel tools pin --impl actions` refuses an elevated token (exit 2)
+    before launching anything."""
+    from gavel.cli import tools as cli_tools
+    from gavel.tools.servers import actions_spec
+
+    spec = actions_spec(list_only=True)
+    assert spec.read_only is True and actions_spec().read_only is True
+    log = EventLog.create(tmp_path / "run")
+    registry = local_registry([spec])
+    p = _pipeline(log, [spec], registry=registry)
+    assert p.registry.read_only_host is True
+    log.close()
+    launched: list = []
+    monkeypatch.setattr(cli_tools, "is_elevated", lambda: True)
+    monkeypatch.setattr(cli_tools.Pipeline, "list_definitions", staticmethod(lambda s: launched.append(s)))
+    assert cli_tools.cmd_pin("actions", None, 0, yes=True) == 2
+    assert launched == []
+
+
+def test_pin_launches_actions_only_list_only(monkeypatch):
+    """F11: the pin's spec for impl actions is the list-only server; nothing else is launched."""
+    from gavel.cli import tools as cli_tools
+
+    spec = cli_tools._spec("actions", None, 0, None, Path("."))
+    assert spec.impl == "actions" and spec.argv[-1] == "--list-only" and dict(spec.launch)["list_only"] is True
+
+
+async def test_harness_restore_action_never_sent_in_read_only_mode(tmp_path):
+    """A rollback restore aimed at gavel-actions on this machine is refused by the floor (read_only_host) and never
+    reaches the transport, even with a valid rollback ticket path."""
+    from gavel.tools.servers import actions_spec
+
+    specs = [*_specs(), actions_spec(list_only=True)]
+    log = EventLog.create(tmp_path / "run")
+    registry = local_registry(specs)
+    p = _pipeline(log, specs[:2], registry=registry)  # the in-process stubs; actions only marks the registry
+    sent = _record(p)
+    try:
+        await p.agent_startup()
+        from gavel.tools.registry import ToolDefinition
+
+        registry.set_definitions("gavel-actions", [ToolDefinition("gavel-actions", "action_task_restore_xml", "d",
+                                                                  {"type": "object"})], impl="actions")
+        sched = SHIPPED[(WAM, "scheduler_delete")]
+        action = ToolCall.from_req(ToolCallReq(id="r1", name="action_task_restore_xml",
+                                               args={"xml": "<Task/>", "path": "\\gavel\\", "name": "t1"}),
+                                   SHIPPED[("gavel-actions", "action_task_restore_xml")])
+        action = ToolCall(action.id, "gavel-actions", action.name, action.args, action.args_hash, action.manifest)
+        original = ToolCall.from_req(ToolCallReq(id="c1", name="scheduler_delete",
+                                                 args={"taskPath": "\\gavel\\", "taskName": "t1"}), sched)
+        before = list(sent)
+        with pytest.raises(DispatchRefused, match="read_only_host"):
+            await p._harness_action(action, step_id="st", rollback_of=original)
+        assert sent == before
+    finally:
+        await p.aclose()
+        log.close()

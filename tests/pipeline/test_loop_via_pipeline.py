@@ -342,7 +342,8 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     monkeypatch.setattr(cli_run, "required_interceptors", lambda *a, **k: [])
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
-    missing = "approval_gate, arg_validate, budget, ledger, manifest_gate, rollback, settle_verify, snapshot, tool_pin"
+    missing = ("approval_gate, arg_validate, budget, ledger, manifest_gate, policy_gate, rollback, settle_verify, "
+               "snapshot, target_resolve, tool_pin")
     assert f"refused to start: missing {missing}" in capsys.readouterr().out
 
 
@@ -380,7 +381,7 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     adapter = FakeAdapter(profile, [make_response(tool_calls=[c1]), make_response("three words")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: adapter)
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), "count"]) == 0
-    (run_dir,) = list((tmp_path / "runs").iterdir())
+    (run_dir,) = [p for p in (tmp_path / "runs").iterdir() if p.is_dir()]  # not ledger.sqlite (D18)
     recorded, _ = read_events(run_dir / "events.jsonl")
     assert "tool.dispatched" in [e.kind for e in recorded]
 
@@ -563,7 +564,8 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
             {"id": i, "version": "2" if i == "wam_config" else "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
-                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("ledger", "gate", 40),
+                ("target_resolve", "transform", 35),
+                ("approval_gate", "gate", 90), ("budget", "gate", 10), ("ledger", "gate", 40), ("policy_gate", "gate", 60),
                 ("wam_config", "gate", 10), ("snapshot", "wrap", 20), ("rollback", "wrap", 30),
                 ("settle_verify", "wrap", 40),
             ]

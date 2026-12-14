@@ -85,6 +85,15 @@
     }
   },
   {
+    "name": "sim_probe_host_info",
+    "description": "WinSim only: host facts read at startup; elevated is the scenario's elevated key.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
     "name": "sim_state_dump",
     "description": "WinSim only: the whole simulated state (clock, services, transitions, faults).",
     "inputSchema": {

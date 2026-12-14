@@ -63,7 +63,8 @@ def test_startup_probe_read_replays_equal(shell, tmp_path):
     assert (dispatched.kind, res.kind) == (kinds.TOOL_DISPATCHED, kinds.TOOL_RESULT)
     assert dispatched.payload["reason"] == "startup" and res.payload["is_error"] is False, res.payload
     facts = json.loads(res.payload["text"])
-    assert set(facts) == {"ps_version", "ps_edition", "os_build"}
+    assert set(facts) == {"ps_version", "ps_edition", "os_build", "elevated"}  # elevated: M4b-1 T8 (D25)
+    assert isinstance(facts["elevated"], bool)
     assert facts["ps_version"].startswith("5.1" if shell["shell"] == "powershell" else "7.")
     assert facts["ps_edition"] == ("Desktop" if shell["shell"] == "powershell" else "Core")
     report = replay_exact(run_dir, tmp_path / "replay")

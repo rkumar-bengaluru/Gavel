@@ -1,0 +1,7 @@
+tool: sim_probe_host_info
+server: windows-admin-mcp
+category: diagnostics
+model_visible: false  # a simulated probe (WinSim, the test fake), read by the harness only (D25)
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
+harness_read: {at: startup}  # the target's elevation, for the elevation gate and the dispatch precheck (D25)

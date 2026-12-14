@@ -9,11 +9,17 @@ step_id (a ledger event, the step of the call that opened its entry).
 from __future__ import annotations
 
 import contextlib
-import json
 import traceback
 from typing import TYPE_CHECKING, Any, Literal
 
+from gavel.change import actions as harness  # not `actions`: that names a rollback's own list below
+from gavel.change import rows
 from gavel.change.probes import McpProbes, Probes
+from gavel.change.reconcile import ReconcileMixin  # D18, D19: the store context, inherit, reconcile_open
+from gavel.change.rows import ROW_PROBES as _ROW_PROBES
+from gavel.change.rows import restore_settle, service_preview, service_row
+from gavel.change.rows import scope_row as _scope_row
+from gavel.change.rows import shown as _shown
 from gavel.change.settle import derive_stability, settle_and_verify
 from gavel.change.templates import derive_inverse, expand_effects, expand_resources, render_preview
 from gavel.change.types import (
@@ -22,7 +28,6 @@ from gavel.change.types import (
     InverseAction,
     MonotonicClock,
     Preview,
-    ProbeError,
     Receipt,
     RollbackResult,
     SettleClock,
@@ -34,41 +39,21 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN, Ledger, intent_key
 from gavel.intercept.contract import DispatchRefused, Hook, ToolCall
-from gavel.tools.manifest import Effect
+from gavel.tools.servers import PROBES_SERVER_NAME
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from gavel.core.ledger import LedgerHook
+    from gavel.core.ledger_store import LedgerStore
     from gavel.intercept.contract import ApprovalToken, Finding, TransportResult
-    from gavel.tools.manifest import Settle
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
-
-# What the scope row of a resource holds: each probe's fields, merged (svc_dependents under "dependents").
-_ROW_PROBES = ("svc_state", "svc_config", "svc_dependents")
-
 
 YOU_MAY = "stop and call escalate(reason) if you cannot make progress"
 
 
-def _joined(names: list[str]) -> str:
-    return ", ".join(names) if names else "none"
-
-
-def _shown(v: Any) -> str:
-    """A receipt value: a string as it is, anything else as JSON."""
-    return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-
-
-def _scope_row(snap: SnapshotRef, name: Any) -> dict | None:
-    if not isinstance(name, str):
-        return None
-    key = f"service:{name}".lower()
-    return next((r for k, r in snap.scope.items() if k.lower() == key), None)
-
-
-class InProcessChangeExecutor:
+class InProcessChangeExecutor(ReconcileMixin):
     authority: Literal["gavel", "broker"] = "gavel"
 
     def __init__(
@@ -78,6 +63,7 @@ class InProcessChangeExecutor:
         clock: SettleClock | None = None,
         probes_factory: Callable[..., Probes] = McpProbes,
         servers: Sequence[ServerSpec] = (),
+        store: LedgerStore | None = None,  # D18: <runs_dir>/ledger.sqlite (live runs only; replay never opens it)
     ) -> None:
         self.registry = registry
         self.clock: SettleClock = clock if clock is not None else MonotonicClock()
@@ -94,14 +80,17 @@ class InProcessChangeExecutor:
         self._dispatched: dict[tuple[str | None, str], DispatchResult] = {}
         self._step_of: dict[str, str | None] = {}
         self._elapsed: dict[tuple[str | None, str], float] = {}  # each verification's elapsed_s, for its receipt
+        self._host: dict[str, dict] = {}  # D25: each server's recorded startup host_info facts (set_host_facts)
+        self._init_reconcile(store)
 
     def bind(self, ports: ExecutorPorts) -> None:
         if self._ports is not None:
             raise RuntimeError("executor is already bound")
+        self._check_store(ports)
         self._ports = ports
         default = self._probes_factory is McpProbes
         self._probes = McpProbes.for_servers(ports.read, self._servers) if default else self._probes_factory(ports.read)
-        self._ledger = Ledger(self._ledger_append)  # the executor owns the run's ledger (design 4.11)
+        self._ledger = Ledger(self._ledger_append, self._store, self._store_context if self._store else None)
 
     @property
     def ledger(self) -> Ledger:
@@ -109,13 +98,49 @@ class InProcessChangeExecutor:
             raise RuntimeError("executor is not bound to a pipeline")
         return self._ledger
 
-    async def _ledger_append(self, kind: str, payload: dict) -> Any:
+    async def _ledger_append(self, kind: str, payload: dict, **kw: Any) -> Any:
         """A ledger event, under the step of the call that opened its entry."""
         ports, _ = self._bound()
-        return await ports.append(kind, payload, step_id=self._step_of.get(payload.get("intent_key", "")))
+        return await ports.append(kind, payload, step_id=self._step_of.get(payload.get("intent_key", "")), **kw)
 
     def fingerprint(self) -> dict:
         return {"id": "inprocess", "authority": "gavel"}
+
+    def set_host_facts(self, server: str, facts: Mapping[str, Any]) -> None:
+        """A server's startup host_info read (D25; the Pipeline hands over the recorded reads, so replay agrees)."""
+        self._host[server] = dict(facts)
+
+    def host_elevated(self, server: str) -> bool | None:
+        """D25: the target's own host_info read, else gavel-probes'. No read, a failed read or a non-bool is None: not
+        elevated (fail closed). An impl `local` server (Gavel's own in-process tools) has no target machine: True."""
+        if self.registry.impls.get(server) == "local":
+            return True
+        value = self._host.get(server, self._host.get(PROBES_SERVER_NAME, {})).get("elevated")
+        return value if isinstance(value, bool) else None
+
+    async def on_server_restarted(self, server: str) -> None:
+        """D16: the server was restarted, so its confirmation ids died with it and nothing they held ran: its
+        requested and wam_pending entries expire. dispatched and unknown ones never do (C8). Its host facts went too
+        (the Pipeline reads them again)."""
+        self._host.pop(server, None)
+        for e in self.ledger.report()["unknown"]:  # every open entry, oldest first
+            if e["server"] == server and e["state"] in ("requested", "wam_pending"):
+                await self.ledger.advance(e["intent_key"], "expired")
+
+    async def resolve_processes(self, target: str, *, step_id: str | None) -> list[dict]:
+        """One proc_snapshot harness read, `name:<n>` or `pid:<p>` (TargetResolve, D7); a failure raises. step_id
+        is unused: the Dispatcher logs a harness read under the call being gated."""
+        return await self._bound()[1].process(target)
+
+    async def _refuse(self, call: ToolCall, step_id: str | None, by: str, reason: str, text: str | None = None) -> None:
+        """A refusal before anything is opened or sent, logged as a decision.made of `by`, then DispatchRefused."""
+        ports, _ = self._bound()
+        await ports.append(kinds.DECISION_MADE, {
+            "interceptor": by, "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,
+            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": call.args_hash, "tool": call.name,
+            "call_id": call.id,
+        }, step_id=step_id)
+        raise DispatchRefused(reason, model_message=text)
 
     def _bound(self) -> tuple[ExecutorPorts, Probes]:
         if self._ports is None or self._probes is None:
@@ -124,22 +149,13 @@ class InProcessChangeExecutor:
 
     # --- probing --------------------------------------------------------------------------------------
 
-    async def _row(self, probes: Probes, plan: list[str], name: str) -> dict[str, Any]:
-        """One resource's fields from the plan's row probes, in plan order; the reported names must agree."""
-        row: dict[str, Any] = {}
-        for probe in (p for p in plan if p in _ROW_PROBES):
-            value = await getattr(probes, probe)(name)
-            if probe == "svc_dependents":
-                row["dependents"] = value
-                continue
-            if "name" in row and value["name"] != row["name"]:
-                raise ProbeError(probe, name, f"reported {value['name']!r}, not {row['name']!r}")
-            row |= value
-        if "name" not in row:
-            raise TemplateError("the plan has no probe that reports the service name")
-        if name.lower() != row["name"].lower():
-            raise ProbeError(plan[0], name, f"reported another service: {row['name']!r}")
-        return row
+    _row = staticmethod(service_row)  # a method, so a test can arm a fault on it
+
+    async def _read(self, probes: Probes, plan: list[str], res: str) -> dict:
+        """One scope resource's row now: a service through _row, a task or a process by its kind (D9)."""
+        if res.startswith("service:"):
+            return await self._row(probes, plan, res.removeprefix("service:"))
+        return await rows.read_resource(probes, res)
 
     # --- preview (design 6.2) -------------------------------------------------------------------------
 
@@ -150,31 +166,16 @@ class InProcessChangeExecutor:
         plan = call.manifest.preview
         if plan is None or plan.render is None:
             raise TemplateError(f"{call.name} has no preview template")
-        name = call.args.get("name")
-        if not isinstance(name, str):
-            raise TemplateError("the call has no service name")
+        kind = rows.kind_of(call.manifest)
         probe_list = [*plan.probes, *([] if "svc_dependents" in plan.probes else ["svc_dependents"])]
-        row = await self._row(probes, probe_list, name)
-        dependents = [{"name": d["name"], "status": d["status"]} for d in row["dependents"]]
-        force = call.args.get("force", False)
-        if not isinstance(force, bool):
-            raise TemplateError(f"force must be a boolean, got {force!r}")
-        facts: dict[str, Any] = {k: row[k] for k in ("name", "display_name", "status", "start_mode") if k in row}
-        facts |= {
-            "dependents": dependents,
-            "running_dependents": [d["name"] for d in dependents if d["status"] == "Running"],
-            "force": force,
-        }
-        running = _joined(facts["running_dependents"])
-        values = {k: str(v) for k, v in facts.items() if isinstance(v, str | bool | int | float)}
-        values |= {
-            "dependents": _joined([d["name"] for d in dependents]),
-            "running_dependents": running,
-            "force_note": f"-Force will also stop: {running}" if force else "Will fail if running dependents exist.",
-        }
+        key, row = await rows.read_target(call, probes, probe_list, self._row)
+        if kind == "service":
+            facts, values = service_preview(row, call.args)
+            scope = {key: {**row, "dependents": facts["dependents"]}}
+            undo = derive_inverse(call.manifest.inverse or [], {**call.args, "name": facts["name"]}, scope)
+        else:  # D9-D11: a task or a process; its inverse is a harness action (Task 9) or none
+            (facts, values), undo = rows.resource_preview(kind, row), ()
         text = render_preview(plan.render, values).rstrip("\n")
-        scope = {f"service:{facts['name']}": {**row, "dependents": dependents}}
-        undo = derive_inverse(call.manifest.inverse or [], {**call.args, "name": facts["name"]}, scope)
         pv = Preview(
             facts=facts, text=text, undo=tuple(" ".join([a.tool, *map(str, a.args.values())]) for a in undo),
             hash=sha256_hex(facts),
@@ -209,18 +210,14 @@ class InProcessChangeExecutor:
         m = call.manifest
         if m.snapshot is None:
             raise TemplateError(f"{call.name} has no snapshot plan")
-        name = call.args.get("name")
-        if not isinstance(name, str):
-            raise TemplateError("the call has no service name")
-        target = await self._row(probes, list(m.snapshot.probes), name)
+        target_key, target = await rows.read_target(call, probes, list(m.snapshot.probes), self._row)
+        approved = self.cached_preview(step_id, call.id, call.args_hash)  # identity only (D8, F1): the human's view
+        if rows.identity_change(rows.kind_of(m), approved.facts if approved else None, target) is not None:
+            await self._refuse(call, step_id, "precheck@1", "target_changed", rows.TARGET_CHANGED)
         resources = expand_resources(list(m.snapshot.scope), call.args, target)
-        target_key = f"service:{target['name']}"
         scope: dict[str, dict] = {}
-        for res in resources:  # every expanded resource is service:<name> (templates.py)
-            if res == target_key:
-                scope[res] = target
-            else:
-                scope[res] = await self._row(probes, list(m.snapshot.probes), res.removeprefix("service:"))
+        for res in resources:  # service:<name>, task:<path><name> or process:<pid>@<start_time> (templates.py)
+            scope[res] = target if res == target_key else await self._read(probes, list(m.snapshot.probes), res)
         if target_key not in scope:
             raise TemplateError(f"the snapshot scope does not include the target {target_key}")
         recovery: dict = {}
@@ -228,8 +225,8 @@ class InProcessChangeExecutor:
         if m.settle is not None and m.settle.stability == "derived":
             recovery = await probes.svc_recovery(target["name"])
             triggers = await probes.svc_triggers(target["name"])
-        inverse = derive_inverse(m.inverse or [], {**call.args, "name": target["name"]}, scope)
-        reversible = m.reversibility == "inverse_op" and bool(inverse)
+        inverse = derive_inverse(m.inverse, {**call.args, "name": target["name"]}, scope) if m.inverse else ()
+        reversible = harness.reversible(m, inverse, self._servers)  # D13: needs a key and to fit (F9, F30)
         inv_json = [a.to_json() for a in inverse]
         ref = ports.put_blob(
             {"scope": scope, "inverse": inv_json, "reversible": reversible, "recovery": recovery, "triggers": triggers}
@@ -240,6 +237,8 @@ class InProcessChangeExecutor:
             step_id=step_id,
             blobs={"snapshot": ref},
         )
+        if m.reversibility == "snapshot_restore" and not reversible:  # D13: no restore, so no change (refused)
+            await self._refuse(call, step_id, "snapshot@1", "not_reversible", harness.NOT_REVERSIBLE)
         snap = SnapshotRef(ref=ref, scope=scope, inverse=inverse, reversible=reversible, recovery=recovery,
                            triggers=triggers)
         self._snaps[(step_id, call.id)] = snap
@@ -270,8 +269,13 @@ class InProcessChangeExecutor:
         key = intent_key(ports.origin_run_id, call.name, call.args, token.approval_id if token is not None else None)
         try:
             await self._backstop(call, key, step_id, approved=token is not None)
-            self._step_of[key] = step_id
-            await ledger.open(key, call)
+            refusal = await rows.run_precheck(call, snap, self._bound()[1], elevated=self.host_elevated(call.server),
+                                              lists=self.registry.lists)  # D8, D25: nothing opened or sent yet
+            if refusal is not None:
+                await self._refuse(call, step_id, "precheck@1", *refusal)
+            self._step_of[key], self._calls[key] = step_id, (call, snap)  # D19: what a later reconcile reads
+            pv = self.cached_preview(step_id, call.id, call.args_hash)
+            await ledger.open(key, call, target=rows.resource_target(call, snap, pv))  # F7: the scope key, else name
             self._keys[slot] = key
             try:
                 tr, seq = await send(ledger.hook(key))
@@ -297,22 +301,14 @@ class InProcessChangeExecutor:
           was opened in this same step (a sibling of this batch, which the gate could not see: a batch gates
           every call before it dispatches any; 9.5), or when the call carries no approval. An enforcing gate
           escalates every cross-step one, so only a call the human approved passes; a shadowed gate does not."""
-        ports, _ = self._bound()
         old = self.ledger.entry(key)
         reason = "unknown_outcome_open" if old is not None and old.state in OPEN else None
-        target = call.args.get("name")
-        if reason is None and isinstance(target, str):
-            others = [e for e in self.ledger.open_on_target(call.server, target) if e.intent_key != key]
-            if others and (not approved or any(self._step_of.get(e.intent_key) == step_id for e in others)):
-                reason = "open_ledger_same_resource"
-        if reason is None:
-            return
-        await ports.append(kinds.DECISION_MADE, {
-            "interceptor": "ledger@1", "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,
-            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": call.args_hash, "tool": call.name,
-            "call_id": call.id,
-        }, step_id=step_id)
-        raise DispatchRefused(reason)
+        others = [e["intent_key"] for e in self.ledger.report()["unknown"] if e["server"] == call.server
+                  and e["intent_key"] != key and rows.same_resource(call, e["target"])]  # P2: by the resource
+        if reason is None and others and (not approved or any(self._step_of.get(k) == step_id for k in others)):
+            reason = "open_ledger_same_resource"
+        if reason is not None:
+            await self._refuse(call, step_id, "ledger@1", reason)
 
     def sent_intent(self, step_id: str | None, call_id: str) -> str | None:
         """The intent key of this call's entry if it is open and its tool.dispatched was begun (it may have run)."""
@@ -345,7 +341,9 @@ class InProcessChangeExecutor:
     async def _effect_facts(self, call: ToolCall, snap: SnapshotRef | None, probes: Probes, plan: list[str],
                             step_id: str | None) -> dict[str, Any]:
         """What the effect templates expand from: the target's pre-change row (the snapshot's, else the cached
-        preview's facts, else a read now), with running_dependents."""
+        preview's facts, else a read now), with running_dependents. A task or process: target_facts (D9)."""
+        if rows.kind_of(call.manifest) != "service":
+            return rows.target_facts(call, snap, self.cached_preview(step_id, call.id, call.args_hash))
         name = call.args.get("name")
         if not isinstance(name, str):
             raise TemplateError("the call has no service name")
@@ -387,7 +385,7 @@ class InProcessChangeExecutor:
         resources = list(dict.fromkeys([*(snap.scope if snap else []), *(r for r, _ in effects)]))
 
         async def read_scope() -> dict[str, dict]:
-            return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in resources}
+            return {res: rows.verified_row(res, await self._read(probes, plan, res)) for res in resources}
 
         async def append(kind: str, payload: dict, **kw: Any) -> Any:
             if kind == kinds.VERIFICATION_COMPLETED:
@@ -396,8 +394,10 @@ class InProcessChangeExecutor:
                     payload = {**payload, "shadow": True, "also_changed": []}
             return await ports.append(kind, payload, step_id=step_id, **kw)
 
+        final = m.settle.consistency == "strong" and dispatched.transport.outcome == "returned"  # else a late commit
         finding = await settle_and_verify(
-            call, m.settle, effects, invariants, snap, read_scope, self.clock, append, stability,
+            call, m.settle, effects, invariants, rows.verified_snap(snap), read_scope, self.clock, append, stability,
+            final_read=final,
         )
         if not shadow:
             await self._close(dispatched, finding)
@@ -410,6 +410,10 @@ class InProcessChangeExecutor:
         plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
         out = []
         for a in snap.inverse:
+            if a.harness_action is not None:  # a task restore: only when the task is gone (D13)
+                if (await self._read(probes, plan, harness.restore_target(a))).get("exists") is not True:
+                    out.append(a)
+                continue
             name = a.args.get("name")
             before = _scope_row(snap, name)
             if not isinstance(name, str) or before is None:
@@ -417,21 +421,6 @@ class InProcessChangeExecutor:
             if (await self._row(probes, plan, name)).get("status") != before.get("status"):
                 out.append(a)
         return out
-
-    def _restore_settle(self, call: ToolCall, actions: list[InverseAction], snap: SnapshotRef) -> tuple[Settle, str]:
-        """What the restore settles on: the inverse tool's settle spec (the first action's, else the first inverse
-        step's), with every pending and terminal status of the original call's, and the longer deadline."""
-        m = call.manifest
-        tool = (actions or list(snap.inverse))[0].tool if (actions or snap.inverse) else call.name
-        inv = self.registry.manifest((call.server, tool))
-        base = inv.settle if inv is not None and inv.settle is not None else m.settle
-        if base is None or m.settle is None:
-            raise TemplateError(f"no settle spec to verify the restore of {call.name}")
-        return base.model_copy(update={
-            "pending": list(dict.fromkeys([*base.pending, *m.settle.pending])),
-            "terminal": list(dict.fromkeys([*base.terminal, *m.settle.terminal])),
-            "deadline_s": max(base.deadline_s, m.settle.deadline_s),
-        }), tool
 
     async def rollback(
         self, call: ToolCall, finding: Finding, snap: SnapshotRef | None, *, step_id: str | None, shadow: bool = False
@@ -474,21 +463,22 @@ class InProcessChangeExecutor:
                        probes: Probes, step_id: str | None) -> Finding:
         for n, a in enumerate(actions):
             args = dict(a.args)
-            manifest = self.registry.manifest((call.server, a.tool))
-            if manifest is None:
-                raise TemplateError(f"the inverse tool {a.tool} has no manifest")
-            action = ToolCall(id=f"{call.id}:rollback:{n}", server=call.server, name=a.tool, args=args,
+            h = a.harness_action  # D12: a harness action goes to its key here (gavel-actions, or sim_action_*)
+            key = harness.harness_action_key(h, self._servers) if h is not None else (call.server, a.tool)
+            manifest = self.registry.manifest(key) if key is not None else None
+            if key is None or manifest is None:
+                raise TemplateError(f"the inverse {a.tool} has no manifest here")
+            action = ToolCall(id=f"{call.id}:rollback:{n}", server=key[0], name=key[1], args=args,
                               args_hash=sha256_hex(args), manifest=manifest)
             # Refused or failed: its entry is already honest (cancelled or unknown); the restore's read-back decides.
             with contextlib.suppress(Exception):
                 await ports.act(action, step_id=step_id, rollback_of=call)
-        settle, tool = self._restore_settle(call, actions, snap)
-        effects = [(res, Effect(resource=res, field="status", equals=row.get("status")))
-                   for res, row in snap.scope.items()]
+        settle, tool = restore_settle(self.registry, call, actions, snap)
+        effects = harness.restore_effects(snap.scope)  # a task: exists again with the snapshot's xml_core_hash (D12)
         plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
 
         async def read_scope() -> dict[str, dict]:
-            return {res: await self._row(probes, plan, res.removeprefix("service:")) for res in snap.scope}
+            return {res: await self._read(probes, plan, res) for res in snap.scope}
 
         async def append(kind: str, payload: dict, **kw: Any) -> Any:
             return await ports.append(kind, {**payload, "rollback": True}, step_id=step_id, **kw)

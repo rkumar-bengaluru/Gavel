@@ -50,9 +50,10 @@ class Rig:
     """A Pipeline (required bundle, the executor on the shared ManualClock) over an in-process WinSim."""
 
     def __init__(self, tmp_path, *, fault: str | None = None, run_mode: str = "live", shadow: tuple = (),
-                 script=None) -> None:
+                 script=None, elevated: Any = True) -> None:
         self.clock = ManualClock()
         self.scenario = load_scenario(WINSIM_SCENARIO, clock=self.clock, seed=7)
+        self.scenario.elevated = elevated  # D25: what WinSim's sim_probe_host_info reports (None: not served)
         server = build_server(self.scenario, fault=FaultSpec(fault) if fault else None)
         self.spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
                                call_timeout_s=0.5, inproc=server)
@@ -296,14 +297,14 @@ def test_response_table(outcome, certainty, column, expected):
     risk, rev = COLUMNS[column]
     assert plan_response(risk, rev, outcome, certainty) == expected
     if column == "irreversible":  # every non-reversible reversibility, and a write, is the same column
-        for risk2, rev2 in itertools.product(("write", "destructive"),
-                                             (None, "irreversible", "snapshot_restore", "compensate")):
+        for risk2, rev2 in itertools.product(("write", "destructive"), (None, "irreversible", "compensate")):
             assert plan_response(risk2, rev2, outcome, certainty) == expected
-    if column in ("write_reversible", "destructive_reversible"):  # only inverse_op is reversible (6.7)
+    if column in ("write_reversible", "destructive_reversible"):  # inverse_op and, from M4b-1, snapshot_restore (D13)
         assert plan_response(risk, "inverse_op", outcome, certainty) == expected
+        assert plan_response(risk, "snapshot_restore", outcome, certainty) == expected
 
 
-@pytest.mark.parametrize("rev", ["snapshot_restore", "compensate", None, "irreversible"])
+@pytest.mark.parametrize("rev", ["compensate", None, "irreversible"])
 def test_non_inverse_reversibility_uses_irreversible_column(rev):
     assert plan_response("destructive", rev, "mismatch", "exact") == "escalate"
     assert plan_response("write", rev, "mismatch", "exact") == "escalate"

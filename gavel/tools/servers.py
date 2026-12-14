@@ -15,12 +15,23 @@ from pathlib import Path
 from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
+from gavel.core.canon import sha256_hex
 from gavel.tools import wam
-from gavel.windows.ps import scripts_sha256  # hashlib over the shipped .ps1 files: runs no PowerShell
+from gavel.windows.ps import (  # hashlib over the shipped .ps1 files: runs no PowerShell
+    ACTION_SCRIPTS_ROOT,
+    scripts_sha256,
+)
 
 WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "scenarios" / "basic.yaml"  # packaged
 PROBES_SERVER_NAME = "gavel-probes"
-READ_ONLY_IMPLS = frozenset({"wam", "probes"})  # a real machine behind them: read-only host mode (M4a C1)
+ACTIONS_SERVER_NAME = "gavel-actions"
+# A real machine behind them: read-only host mode (M4a C1). `actions` too (M4b-1 F11): gavel-actions changes the
+# machine it runs on, so any configuration with it on this laptop is read-only and refuses every one of its tools.
+READ_ONLY_IMPLS = frozenset({"wam", "probes", "actions"})
+# Lock 5 by impl (M4b-1 D24'): every call to a server with one of these impls has its arguments checked, in every mode.
+# M4b-2 adds vm_wam and vm_probes here. `actions` is exempt: its parameters ride base64 JSON and are never
+# interpolated (M4a C6), and restore XML holds quotes. winsim and test are not guarded.
+ARG_GUARDED_IMPLS = frozenset({"wam", "probes"})
 WINSIM_MODULE = "gavel.bench.winsim"
 # The gavel-probes server's spec env (M4a C4): never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. The MCP
 # SDK's stdio_client merges these over get_default_environment() (PATH, APPDATA, USERPROFILE, ... on win32).
@@ -72,6 +83,32 @@ class ServerSpec:
         }
 
 
+def server_fp(spec: ServerSpec) -> str:
+    """M4b-1 D18: the server fingerprint a ledger entry is opened on, sha256_hex(JCS(spec.fingerprint())): its impl
+    plus its launch facts (the scenario hash and the D17 state-file identity for WinSim, the WAM_PIN fields for real
+    WAM). Crash inheritance (D19) matches it exactly, so a WinSim entry is never inherited by real WAM, nor the reverse."""
+    return sha256_hex(spec.fingerprint())
+
+
+def machine_id(spec: ServerSpec) -> str | None:
+    """The identity of the machine behind `spec`, whatever its other launch facts (seed, fault, ...): what an
+    environment revert invalidates by (D19). WinSim's is its state file's identity (`winsim:<state_file id>`); M4b-2
+    adds the guest identity. None when Gavel knows no identity (a WinSim with no state file, a test fake, real WAM)."""
+    if spec.impl == "winsim":
+        sf = dict(spec.launch).get("state_file")
+        return f"winsim:{sf}" if isinstance(sf, str) else None
+    return None
+
+
+def persists(spec: ServerSpec) -> bool:
+    """Whether the machine behind `spec` outlives the run (D19: only such a server's entries are stored and
+    inherited). A WinSim without a state file is a fresh machine every launch and a test fake is in-process, so
+    neither does; real WAM and the other real impls do."""
+    if spec.impl == "test":
+        return False
+    return spec.impl != "winsim" or machine_id(spec) is not None
+
+
 def winsim_spec(
     scenario: Path,
     seed: int,
@@ -81,9 +118,12 @@ def winsim_spec(
     fault: str = "clean",
     fault_slot: int = 1,
     call_timeout_s: float = 60.0,
+    state_file: Path | None = None,
 ) -> ServerSpec:
     """WinSim standing in for windows-admin-mcp, launched as `python -m gavel.bench.winsim`. The fault and its
-    slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters."""
+    slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters. A state
+    file (D17) adds the launch fact `state_file`, the first 16 hex of the sha256 of its resolved path (an identity,
+    never the path); without one there is no such fact, so every other WinSim fingerprint is unchanged (F22)."""
     if fault not in WINSIM_FAULTS:
         raise ValueError(f"unknown WinSim fault {fault!r}; expected one of {list(WINSIM_FAULTS)}")
     if isinstance(fault_slot, bool) or not isinstance(fault_slot, int) or fault_slot < 1:
@@ -97,6 +137,7 @@ def winsim_spec(
         argv=(
             "-m", module, "--scenario", str(scenario), "--seed", str(seed), "--time-scale", str(time_scale),
             "--require-confirmation", confirm, "--fault", fault, "--fault-slot", str(fault_slot),
+            *(("--state-file", str(state_file)) if state_file is not None else ()),
         ),
         package=module,
         commit=None,
@@ -108,9 +149,15 @@ def winsim_spec(
             ("scenario_sha256", hashlib.sha256(Path(scenario).read_bytes()).hexdigest()),  # as WinSim hashes it
             ("fault", fault),
             ("fault_slot", fault_slot),
+            *((("state_file", state_file_id(state_file)),) if state_file is not None else ()),
         ),
         call_timeout_s=call_timeout_s,
     )
+
+
+def state_file_id(state_file: Path) -> str:
+    """F22: a WinSim state file's identity in the fingerprint: sha256 of its resolved path, first 16 hex."""
+    return hashlib.sha256(str(Path(state_file).resolve()).encode("utf-8")).hexdigest()[:16]
 
 
 def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> ServerSpec:
@@ -135,6 +182,36 @@ def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> Se
         package="gavel.windows",
         commit=None,
         launch=(("shell", shell), ("scripts_sha256", scripts_sha256())),
+        env=env,
+    )
+
+
+def actions_spec(shell: Shell = "powershell", *, list_only: bool = False, pwsh_path: str | None = None) -> ServerSpec:
+    """The Gavel-owned gavel-actions server (M4b-1 D12), launched as `python -m gavel.windows.actions`: the harness
+    actions, which change the machine they run on. Its env is probes_spec's. `list_only` serves the tool list with
+    handlers that refuse every call (F11): the only mode `gavel tools pin --impl actions` launches. Without it the
+    server refuses to start unless the guest marker exists, which it never does on the laptop. For pwsh the path is
+    resolved once here, as for probes_spec; a list-only server needs none. The fingerprint records the shell, the
+    action scripts' hash and list_only."""
+    if shell not in ("powershell", "pwsh"):
+        raise ValueError(f"unknown shell {shell!r}; expected powershell or pwsh")
+    argv: tuple[str, ...] = ("-m", "gavel.windows.actions", "--shell", shell)
+    if shell == "pwsh" and not list_only:
+        path = pwsh_path or shutil.which("pwsh")
+        if not path:
+            raise ValueError("pwsh not found: pass pwsh_path or put pwsh on PATH")
+        argv += ("--pwsh-path", path)
+    if list_only:
+        argv += ("--list-only",)
+    env = (("PYTHONUTF8", "1"), *((k, os.environ[k]) for k in PROBES_ENV_KEYS if k in os.environ))
+    return ServerSpec(
+        name=ACTIONS_SERVER_NAME,
+        impl="actions",
+        executable=sys.executable,
+        argv=argv,
+        package="gavel.windows.actions",
+        commit=None,
+        launch=(("shell", shell), ("scripts_sha256", scripts_sha256(ACTION_SCRIPTS_ROOT)), ("list_only", list_only)),
         env=env,
     )
 
@@ -184,4 +261,11 @@ IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {
     "winsim": ("windows-admin-mcp", winsim_spec),
     "probes": (PROBES_SERVER_NAME, probes_spec),
     "wam": ("windows-admin-mcp", wam_spec),  # `gavel tools pin` only; `gavel run --impl wam` waits for M4a Task 6b
+    "actions": (ACTIONS_SERVER_NAME, actions_spec),  # `gavel tools pin` only, and only --list-only (F11)
+}
+# D27: replay only. Each IMPLS entry with its one server name, plus the test fake's impl (tests/fakes), which may serve
+# any of these names. "test" is never in IMPLS, which feeds the `gavel tools pin --impl` and `gavel run` choices.
+REPLAY_IMPLS: dict[str, frozenset[str]] = {
+    **{impl: frozenset({name}) for impl, (name, _) in IMPLS.items()},
+    "test": frozenset({"windows-admin-mcp", PROBES_SERVER_NAME, ACTIONS_SERVER_NAME}),
 }

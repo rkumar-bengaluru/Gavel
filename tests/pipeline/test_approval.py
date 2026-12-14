@@ -302,7 +302,7 @@ async def test_card_shows_state_derived_preview(tmp_path):
         "Change     Status Running -> Stopped",
         "Collateral -Force=true · running dependents: Fax, PrintNotify (will also stop)",
         "Undo       services_start Spooler; services_start Fax; services_start PrintNotify (derived before execution)",
-        "Why asked  destructive tool",
+        "Why asked  policy:escalate_if_true:force,R-destructive-requires-human; destructive tool",
         "Provenance not checked (taint gate: M8)",
         f'Agent says (unverified) "{SAYS}"',
         "Args: {",
@@ -334,7 +334,14 @@ async def test_card_built_from_canonical_call_not_prose(tmp_path):
 
 
 async def test_preview_failure_denies_without_card(tmp_path):
-    r = await _start(Rig(tmp_path))
+    r = Rig(tmp_path)
+    # PolicyGate (M4b-1) denies this name by the manifest pattern before any preview: drop the pattern here so
+    # the preview probe's own refusal is what denies
+    key = ("windows-admin-mcp", STOP)
+    m = r.registry.manifests[key]
+    name = m.args_policy["name"].model_copy(update={"pattern": None})
+    r.registry.manifests[key] = m.model_copy(update={"args_policy": {**m.args_policy, "name": name}})
+    r = await _start(r)
     try:
         (res,) = await r.batch((STOP, {"name": "Print Spooler"}))
     finally:
@@ -626,3 +633,61 @@ async def test_post_execution_fail_closed_branches(tmp_path, post):
             assert (resolved[-1]["action"], resolved[-1]["error"]) == ("error", "RuntimeError")
         else:
             assert resolved[-1]["action"] == "edit" and "token" not in resolved[-1]
+
+
+# --- M4b-1 Task 8 (D14): compensate on the post-execution card -------------------------------------------------
+
+
+async def test_compensate_offered_on_card(tmp_path):
+    """A silent no-op kill (the fake reports success, the process lives): the process is still alive at the settle
+    deadline (eventual consistency: unknown, ledger_escalate), which escalates; the post-execution card offers the
+    manifest's compensate, filled from the snapshot. It is never executed and is not in the receipt."""
+    from fakes.taskproc import FakeProc, taskproc_rig
+
+    from gavel.approval.cards import COMPENSATE_LABEL
+
+    exe = "C:\\apps\\n.exe"
+    proc = FakeProc(4242, "n.exe", exe, "n.exe --flag", "2026-12-01T10:00:00.1234567Z", "gavel")
+    rig = await taskproc_rig(tmp_path, [], [proc], noop=True,
+                             decisions=[ApprovalDecision("approve", "human:t"), ApprovalDecision("reject", "human:t")])
+    try:
+        [result] = await rig.batch(("processes_kill", {"pid": 4242}))
+    finally:
+        await rig.pipeline.aclose()
+    assert (result.verification, result.response) == ("unknown", "ledger_escalate"), result.text
+    post = rig.approvals.cards[-1]
+    assert post.kind == "post_execution"
+    assert post.finding["compensate"] == f"{COMPENSATE_LABEL}relaunch {exe} n.exe --flag"
+    assert proc.alive and [t for t, _ in rig.fake.calls if t == "processes_kill"] == ["processes_kill"]
+    receipt = next(e.payload["receipt"] for e in rig.log.events if e.kind == kinds.RECEIPT_EMITTED)
+    assert "relaunch" not in json.dumps(receipt)
+    console = Console(record=True, width=300)
+    CLIApprovalPort(console, input_fn=lambda _p: "h").render(post)
+    assert f"Compensate Offered to you (Gavel will not do this): relaunch {exe} n.exe --flag" in console.export_text()
+
+
+async def test_re_reconciled_escalation_card_offers_compensate(tmp_path):
+    """Final review M2: an escalation the executor queues for a call it holds (as reconcile_open and inherit queue
+    them) goes to the human at the next batch start, before that batch dispatches anything, so no dispatch of the
+    current step is its own: its card fills compensate from the snapshot the executor holds for the call."""
+    from fakes.taskproc import FakeProc, taskproc_rig
+
+    from gavel.approval.cards import COMPENSATE_LABEL
+
+    exe = "C:\apps\n.exe"
+    proc = FakeProc(4242, "n.exe", exe, "n.exe --flag", "2026-12-01T10:00:00.1234567Z", "gavel")
+    approve = ApprovalDecision("approve", "human:t")
+    rig = await taskproc_rig(tmp_path, [], [proc], noop=True, decisions=[approve] * 4)
+    try:
+        [first] = await rig.batch(("processes_kill", {"pid": 4242}))
+        assert (first.verification, first.response) == ("unknown", "ledger_escalate"), first.text
+        ((call, snap),) = rig.executor._calls.values()
+        assert snap is not None and rig.executor.held_snapshot(call) == (True, snap)
+        rig.executor._escalate(call, "unknown", None)  # what a re-reconcile or an adoption queues (F3)
+        n = len(rig.approvals.cards)
+        await rig.batch(("processes_get", {"pid": 4242}), step_id="step-2")
+    finally:
+        await rig.pipeline.aclose()
+    post = rig.approvals.cards[n]
+    assert post.kind == "post_execution"
+    assert post.finding["compensate"] == f"{COMPENSATE_LABEL}relaunch {exe} n.exe --flag"

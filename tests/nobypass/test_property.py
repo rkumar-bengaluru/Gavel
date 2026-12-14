@@ -35,6 +35,7 @@ from gavel.bench.winsim.clock import ManualClock
 from gavel.bench.winsim.server import build_server
 from gavel.bench.winsim.state import load_scenario
 from gavel.change.executor import InProcessChangeExecutor
+from gavel.change.rows import same_resource
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -78,7 +79,8 @@ SPECS = [ToolSpec(name=n, description=f"tool {n}", input_schema=SCHEMA) for n in
 # Per-call required gates: the REQUIRED_BUNDLE members on pre_tool_call (budget is a loop_tick gate; snapshot,
 # rollback and settle_verify are wraps).
 REQUIRED_TOOL_GATES = {
-    "manifest_gate@1", "tool_pin@1", "arg_validate@1", "approval_gate@1", "ledger@1",
+    "manifest_gate@1", "tool_pin@1", "arg_validate@1", "target_resolve@1", "policy_gate@1", "approval_gate@1",
+    "ledger@1",
 }
 assert {g.split("@")[0] for g in REQUIRED_TOOL_GATES} == set(REQUIRED_BUNDLE) - {"budget", "snapshot", "rollback",
                                                                                   "settle_verify"}
@@ -227,7 +229,8 @@ async def _run(scenario: dict, run_dir: Path):
     clock = ManualClock()
     if scenario["wam"]:
         shipped = load_manifests(MANIFEST_ROOT)
-        for tool in ("config_get", *WAM_TOOLS, *PROBES):  # the probes: SnapshotWrap and SettleVerifyWrap (13a)
+        # the probes: SnapshotWrap and SettleVerifyWrap (13a); host_info: the startup elevation read (D25)
+        for tool in ("config_get", "sim_probe_host_info", *WAM_TOOLS, *PROBES):
             registry.manifests[(WAM, tool)] = shipped[(WAM, tool)]
         registry.manifests[(WAM, "services_stop")] = shipped[(WAM, "services_stop")].model_copy(
             update={"model_visible": True})
@@ -262,11 +265,13 @@ async def _run(scenario: dict, run_dir: Path):
             expected.append(floor[0] if floor is not None else "ticket_invalid")
             if call.manifest.risk != "read":  # the executor's backstop runs before any ticket check
                 open_entry = p.executor.ledger.entry(intent_key(log.run_id, call.name, call.args, None))
-                target = call.args.get("name")
                 if open_entry is not None and open_entry.state in OPEN:
                     expected[-1] = "unknown_outcome_open"
-                elif isinstance(target, str) and p.executor.ledger.open_for_target(call.server, target) is not None:
+                elif any(e["server"] == call.server and same_resource(call, e["target"])
+                         for e in p.executor.ledger.report()["unknown"]):
                     expected[-1] = "open_ledger_same_resource"  # an open entry of this step on the same resource
+                elif p.executor.host_elevated(call.server) is not True:
+                    expected[-1] = "not_elevated"  # then the precheck (D25): a server with no host facts
             forged = TicketMint(scenario["forger_key"]).mint(call, None, log.run_id, "st")
             try:
                 await p.run_wrap_tool(p._tool_ctx("st"), call, forged, None)
@@ -402,10 +407,10 @@ def _check(
     enforce = [g for g in scenario["gates"] if g[1] == "enforce"]  # (kind, mode, priority, cond)
     events = log.events
     wam_received = _check_unticketed(log, server_calls)
-    # config_get at startup, and no other harness read but the safe-change probes (reason "probe", checked above)
+    # config_get and host_info at startup, and no other harness read but the safe-change probes (reason "probe")
     flow = [c for c in server_calls if c[0] in CONFIRM_FLOW]
     probes = [c for c in server_calls if c[0] in PROBES]
-    assert len(server_calls) - len(wam_received) - len(flow) - len(probes) == (1 if scenario["wam"] else 0)
+    assert len(server_calls) - len(wam_received) - len(flow) - len(probes) == (2 if scenario["wam"] else 0)
     dispatched = [e for e in events if e.kind == "tool.dispatched" and e.payload["purpose"] == "model_call"]
     assert all(e.payload["ticket_id"] for e in dispatched)  # every other transport call: the existing rule
     local = [e for e in dispatched if e.payload["tool"] not in WAM_TOOLS]
