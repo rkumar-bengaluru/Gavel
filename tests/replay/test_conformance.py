@@ -56,9 +56,10 @@ SCALE = 0.3
 N = 8  # traces per side in the end-to-end tests (min_n lowered to match; the exact p of two disjoint 8s is 1.6e-4)
 
 
-async def record(runs: Path, name: str, *, seed: int, scenario: Path = WINSIM_SCENARIO) -> Path:
+async def record(runs: Path, name: str, *, seed: int, scenario: Path = WINSIM_SCENARIO,
+                 scale: float = SCALE) -> Path:
     """One run: services_stop Dhcp through the pipeline on a fresh WinSim; returns its run dir."""
-    clock = RealClock(SCALE)
+    clock = RealClock(scale)
     server = build_server(load_scenario(scenario, clock=clock, seed=seed))
     spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="gavel.bench.winsim", commit=None,
                       launch=winsim_spec(scenario, seed).launch, call_timeout_s=10, inproc=server)
@@ -84,6 +85,15 @@ async def many(tmp_path: Path, n: int, *, seed: int, scenario: Path = WINSIM_SCE
     out: list[Trace] = []
     for i in range(n):
         out += traces(await record(tmp_path, f"s{seed}-{scenario.stem}-{i}", seed=seed, scenario=scenario))
+    return out
+
+
+async def interleaved(tmp_path: Path, n: int, a: tuple[int, Path], b: tuple[int, Path], scale: float):
+    """n runs of each arm, alternating a, b, a, b ... so a slow stretch of the machine hits both arms alike."""
+    out: tuple[list[Trace], list[Trace]] = ([], [])
+    for i in range(n):
+        for side, (seed, scenario) in enumerate((a, b)):
+            out[side].extend(traces(await record(tmp_path, f"{side}-{i}", seed=seed, scenario=scenario, scale=scale)))
     return out
 
 
@@ -144,13 +154,13 @@ def test_ties_use_the_permutation_p_value():
     assert d == pytest.approx(0.25)
     assert ks_exact_p(0.25, 20, 20, {35, 40}) == Fraction(2 * math.comb(35, 15), math.comb(40, 20))
     assert p == pytest.approx(0.0471, abs=5e-5)
-    assert p != pytest.approx(float(ks_exact_p(0.25, 20, 20)), abs=1e-3)
+    assert p != pytest.approx(float(ks_exact_p(0.25, 20, 20, None)), abs=1e-3)
 
 
 def test_exact_ks_small_value_written_out():
     # n = m = 2: of the 6 merge orders only AABB and BBAA reach D = 1, so P(D >= 1) = 1/3
-    assert ks_exact_p(1.0, 2, 2) == Fraction(1, 3)
-    assert ks_exact_p(0.0, 2, 2) == 1
+    assert ks_exact_p(1.0, 2, 2, None) == Fraction(1, 3)
+    assert ks_exact_p(0.0, 2, 2, None) == 1
 
 
 def test_exact_agrees_with_asymptotic_at_larger_n():
@@ -161,7 +171,7 @@ def test_exact_agrees_with_asymptotic_at_larger_n():
         d = k / n
         ne = n * m / (n + m)
         asym = kolmogorov_sf((ne**0.5 + 0.12 + 0.11 / ne**0.5) * d)
-        assert float(ks_exact_p(d, n, m)) == pytest.approx(asym, abs=0.04)
+        assert float(ks_exact_p(d, n, m, None)) == pytest.approx(asym, abs=0.04)
 
 
 def test_exact_used_below_threshold(monkeypatch):
@@ -192,7 +202,7 @@ async def test_traces_read_a_real_run(tmp_path):
     assert (t.tool, t.condition, t.shape, t.is_error, t.transitions) == (
         "services_stop", "clean", '{"Name": "string", "Status": "int"}', False, ("Stopped", "outcome:verified"))
     # the confirm_action dispatch's own latency: stop_latency 1 s * SCALE, plus wall overhead (no upper bound asserted)
-    assert t.duration_s is not None and t.duration_s >= 1.0 * SCALE * 0.9
+    assert t.duration_s is not None and 1.0 * SCALE * 0.9 <= t.duration_s < 1.0 * SCALE + 0.5
     events = [json.loads(line) for line in (tmp_path / "r" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert events[0]["kind"] == kinds.RUN_STARTED
 
@@ -202,8 +212,7 @@ async def test_winsim_vs_winsim_conforms(tmp_path):
     for seed in (7, 8):
         sc = load_scenario(WINSIM_SCENARIO, clock=RealClock(SCALE), seed=seed)
         assert sc.state.get("Dhcp").stop_latency == 1
-    a = await many(tmp_path, N, seed=7)
-    b = await many(tmp_path, N, seed=8)
+    a, b = await interleaved(tmp_path, N, (7, WINSIM_SCENARIO), (8, WINSIM_SCENARIO), SCALE)
     # ...but wall-clock durations jitter, so the two samples are two draws from one distribution and a KS test at
     # 0.05 would reject 5% of the time by construction. alpha = 0.001 makes a false failure a 1-in-1000 event.
     (row,) = compare(a, b, alpha=0.001, min_n=N)
@@ -212,8 +221,7 @@ async def test_winsim_vs_winsim_conforms(tmp_path):
 
 
 async def test_perturbed_latency_fails_ks(tmp_path):
-    a = await many(tmp_path, N, seed=7)
-    slow = await many(tmp_path, N, seed=7, scenario=SLOW)
+    a, slow = await interleaved(tmp_path, N, (7, WINSIM_SCENARIO), (7, SLOW), 0.5)  # 500 ms against 1.5 s
     assert min(t.duration_s for t in slow) > max(t.duration_s for t in a)  # disjoint, so D = 1 and p = 2 / C(16, 8)
     (row,) = compare(a, slow, min_n=N)
     assert row.shape_ok and row.transitions_ok and row.ks_p == pytest.approx(2 / math.comb(2 * N, N))
@@ -262,3 +270,33 @@ def test_definite_mismatch_beats_insufficient():
 
 def test_array_element_shapes_are_canonical():
     assert text_shape('[1, "a"]') == text_shape('["a", 1]')
+
+
+RECORDING = Path(__file__).resolve().parents[2] / "runs" / "01M9K2FY6MMZTTP29YJVDVFSAB"
+
+
+@pytest.mark.skipif(not RECORDING.exists(), reason="runs/ is gitignored; the recording is local")
+def test_real_gavel_run_duration_is_the_confirm_action_span():
+    # seq 58 (confirm_action dispatched) to seq 59 (its raw result) is 3.03 s; the loop's own model_call result
+    # (seq 138) is written after settle and would give 8.09 s. The second call (services_start, no confirm flow
+    # in this recording) has no raw result, so its duration is None.
+    first, *rest = traces(RECORDING)
+    assert first.tool == "services_stop" and first.duration_s == pytest.approx(3.03, abs=0.05)
+    assert all(t.duration_s is None or 0 <= t.duration_s < 60 for t in rest)
+
+
+@pytest.mark.skipif(not RECORDING.exists(), reason="runs/ is gitignored; the recording is local")
+def test_duration_none_without_a_returned_confirm_result(monkeypatch):
+    events, _ = conformance.read_events(RECORDING / "events.jsonl")
+    for e in events:  # edited in memory (the file's hash chain is untouched)
+        if e.kind == kinds.TOOL_RESULT and e.payload.get("step") == "confirm_action":
+            e.payload["transport_outcome"] = "timeout"
+    monkeypatch.setattr(conformance, "read_events", lambda path: (events, None))
+    assert traces(RECORDING)[0].duration_s is None
+
+
+def test_min_n_counts_timed_values():
+    full = synth([1.0 + 0.01 * i for i in range(20)])
+    mostly_untimed = synth([1.0] * 5 + [None] * 15)
+    assert compare(full, mostly_untimed)[0].verdict == "insufficient"
+    assert compare(mostly_untimed, full)[0].verdict == "insufficient"
