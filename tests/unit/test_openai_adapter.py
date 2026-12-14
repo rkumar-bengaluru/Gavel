@@ -173,3 +173,10 @@ def test_openai_compat_response_format():
 def test_openai_compat_no_response_format_by_default():
     p = _adapter(lambda r: httpx.Response(200, json={})).build_payload(_req())
     assert "response_format" not in p
+
+
+@pytest.mark.parametrize("think", [True, False])
+def test_openai_compat_refuses_think(think):
+    a = _adapter(lambda r: httpx.Response(200, json={}))
+    with pytest.raises(ValueError):
+        a.build_payload(_req().model_copy(update={"think": think}))

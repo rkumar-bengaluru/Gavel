@@ -30,6 +30,8 @@ class OpenAICompat:
         )
 
     def build_payload(self, req: ModelRequest) -> dict:
+        if req.think is not None:
+            raise ValueError("OpenAICompat has no think mapping; refusing rather than dropping it")
         messages: list[dict] = [{"role": "system", "content": req.system}]
         for m in req.messages:
             if m.role == "assistant":
