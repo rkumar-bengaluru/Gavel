@@ -66,6 +66,11 @@ class OpenAICompat:
                 }
                 for t in req.tools
             ]
+        if req.response_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": req.response_schema, "strict": True},
+            }
         return payload
 
     async def complete(self, req: ModelRequest) -> ModelResponse:

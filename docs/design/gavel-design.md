@@ -1093,6 +1093,9 @@ class ModelAdapter(Protocol):
 ```
 
 - `OllamaNative` (`/api/chat`: `num_ctx`, `format` JSON schema, seed; STFR's `OllamaChat` retry/backoff pattern), `OpenAICompat` (llama.cpp server, vLLM, LM Studio, OpenAI) and `Anthropic` (official SDK).
+- `ModelRequest` also carries `phase`, `part` (which phase of a step and which part of its prompt this call is) and `think`; `ModelResponse` carries `thinking` and `Usage` an estimated `thinking` count. Each is left out of the serialised request or response while unset, so requests that do not use them hash exactly as before (`response_schema` is not new and stays in every dump as `null`).
+- `response_schema` maps to Ollama's `format` and to OpenAI-compatible `response_format` (`json_schema`, `strict: true`); the Anthropic adapter refuses it. `think` maps to Ollama's `think`, and `think: false` is sent explicitly, never omitted. `done_reason: length` (Ollama) and `finish_reason: length` (OpenAI-compatible) both become `stop_reason "max_tokens"`.
+- Ollama reports no separate thinking count, so `usage.thinking` is estimated as `ceil(len(thinking) / 4)`. Ollama's `eval_count` already includes thinking, so `usage.output` stays `eval_count` and the token budget charges input plus output only; thinking is logged separately and never added a second time.
 - Raw message control is kept: no framework rewrites the messages. A native harmony-format harness reproduced gpt-oss-20b's published SWE-bench score while Chat Completions conversion was lossy (`arXiv:2604.00362`).
 - Provider-side context features (server-side tool-result clearing and compaction on the Anthropic API) are off by default, because they break "the prompt is a view of the log". Open question 15.8.
 

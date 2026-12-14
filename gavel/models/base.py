@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from typing import Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_serializer
 
 from gavel.core.canon import sha256_hex
 from gavel.models.profiles import ModelProfile
+
+
+def _drop_empty(data: dict, names: tuple[str, ...]) -> dict:
+    # Only fields M6 added are dropped while unset, so M4b-1 dumps and hashes stay byte-identical (P3).
+    return {k: v for k, v in data.items() if not (k in names and v in (None, ""))}
 
 
 class ToolSpec(BaseModel):
@@ -48,6 +53,13 @@ class ModelRequest(BaseModel):
     seed: int | None
     sampling: dict
     response_schema: dict | None = None
+    phase: str | None = None
+    part: str | None = None
+    think: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def _ser(self, handler):
+        return _drop_empty(handler(self), ("phase", "part", "think"))
 
 
 class Usage(BaseModel):
@@ -56,6 +68,11 @@ class Usage(BaseModel):
     input: int
     output: int
     cached_input: int = 0
+    thinking: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _ser(self, handler):
+        return _drop_empty(handler(self), ("thinking",))
 
 
 class ModelResponse(BaseModel):
@@ -70,6 +87,11 @@ class ModelResponse(BaseModel):
     model: str
     provider_blocks: list[dict] | None
     raw: dict
+    thinking: str = ""
+
+    @model_serializer(mode="wrap")
+    def _ser(self, handler):
+        return _drop_empty(handler(self), ("thinking",))
 
 
 def request_hash(req: ModelRequest) -> str:

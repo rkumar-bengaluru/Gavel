@@ -158,3 +158,18 @@ async def test_not_found():
     a = _adapter(lambda r: httpx.Response(404, json={"error": {"message": "nope"}}))
     with pytest.raises(ModelUnavailable):
         await a.complete(_req())
+
+
+def test_openai_compat_response_format():
+    p = _adapter(lambda r: httpx.Response(200, json={})).build_payload(
+        _req().model_copy(update={"response_schema": SCHEMA})
+    )
+    assert p["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "response", "schema": SCHEMA, "strict": True},
+    }
+
+
+def test_openai_compat_no_response_format_by_default():
+    p = _adapter(lambda r: httpx.Response(200, json={})).build_payload(_req())
+    assert "response_format" not in p

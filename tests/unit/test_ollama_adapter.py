@@ -157,3 +157,49 @@ async def test_live_qwen3_8b():
     )
     r = await OllamaNative(p).complete(req)
     assert r.usage.output > 0
+
+
+def test_ollama_maps_schema_and_think():
+    p = _adapter(_ok({})).build_payload(_req().model_copy(update={"response_schema": SCHEMA, "think": True}))
+    assert p["format"] == SCHEMA and p["think"] is True
+
+
+def test_think_off_sent_explicitly():
+    p = _adapter(_ok({})).build_payload(_req().model_copy(update={"think": False}))
+    assert p["think"] is False
+
+
+def test_plain_payload_has_no_format_or_think():
+    p = _adapter(_ok({})).build_payload(_req())
+    assert "format" not in p and "think" not in p
+
+
+async def test_ollama_reads_thinking_and_length():
+    body = {
+        "message": {"content": "", "thinking": "x" * 9},
+        "done_reason": "length",
+        "prompt_eval_count": 5,
+        "eval_count": 50,
+    }
+    r = await _adapter(_ok(body)).complete(_req())
+    assert r.thinking == "x" * 9 and r.usage.thinking == 3
+    assert r.stop_reason == "max_tokens"
+
+
+async def test_thinking_not_double_counted():
+    body = {
+        "message": {"content": "a", "thinking": "y" * 800},
+        "done_reason": "stop",
+        "prompt_eval_count": 10,
+        "eval_count": 300,
+    }
+    r = await _adapter(_ok(body)).complete(_req())
+    assert r.usage.output == 300 and r.usage.thinking == 200
+    # the token budget charges input + output only (F22); thinking is inside eval_count already
+    assert r.usage.input + r.usage.output == 310
+    assert r.stop_reason == "end_turn"
+
+
+async def test_no_thinking_leaves_usage_thinking_none():
+    r = await _adapter(_ok({"message": {"content": "a"}, "eval_count": 3})).complete(_req())
+    assert r.thinking == "" and r.usage.thinking is None
