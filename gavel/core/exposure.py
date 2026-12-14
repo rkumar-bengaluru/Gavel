@@ -86,7 +86,8 @@ def parse_categories(text: str, known: Sequence[str]) -> tuple[tuple[str, ...], 
     found = tuple(dict.fromkeys(m.group(0).lower() for m in pattern.finditer(text)))
     if not found:
         return (), "failed"
-    return found[:2], "strict" if _SEPARATORS.fullmatch(pattern.sub(" ", text)) else "recovered"
+    strict = len(found) <= 2 and _SEPARATORS.fullmatch(pattern.sub(" ", text))  # a third name is cut: not strict
+    return found[:2], "strict" if strict else "recovered"
 
 
 def expose(
@@ -96,6 +97,8 @@ def expose(
     name, the tool and its closure members form a group, added whole while the non-core tools number at most k and
     skipped whole otherwise. Then each searched name still in the catalogue joins as a group, exempt from k (F14);
     each one no longer there is `search_dropped`. Closure members outside the catalogue are never shown."""
+    if categories and k < 0:
+        raise ValueError(f"exposure_k must be at least 0, not {k}")
     by_name = {e.name: e for e in catalogue}
     shown: dict[str, None] = {}  # insertion-ordered set: no set or hash order decides anything (D7)
     heads: set[str] = set()
@@ -141,6 +144,8 @@ def searched_names(events: Sequence[Event], step_id: str) -> tuple[str, ...]:
             rows = json.loads(p["text"])["tools"]
         except (KeyError, TypeError, ValueError):
             continue  # not a tool list: nothing joins (fail closed)
+        if not isinstance(rows, list):
+            continue
         out.update((r["name"], None) for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str))
     return tuple(out)
 
@@ -159,6 +164,8 @@ def core_hash(specs: Sequence[ToolSpec]) -> str:
 def order_seed(run_seed: int, step_id: str, phase: str) -> int:
     """The seed of one call's candidate order, from the run seed (profile sampling.seed), the step and the phase (D7).
     52 bits, so it is a JCS-safe integer; a run seed JCS cannot hash raises ValueError."""
+    if type(run_seed) is not int:  # None, bool and float are refused, never coerced (fail closed)
+        raise ValueError(f"the run seed must be an int, not {type(run_seed).__name__}")
     return int(sha256_hex([run_seed, step_id, phase])[:_SEED_HEX], 16)
 
 

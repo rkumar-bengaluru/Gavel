@@ -74,7 +74,7 @@ def test_category_parse_strict_recovered_failed():
 
 def test_category_parse_edges():
     assert parse_categories("Services and EVENTS\n", KNOWN) == (("services", "events"), "strict")
-    assert parse_categories("events, events, services, network", KNOWN) == (("events", "services"), "strict")
+    assert parse_categories("events, events, services", KNOWN) == (("events", "services"), "strict")
     assert parse_categories("services.", KNOWN) == (("services",), "recovered")
     assert parse_categories("gavel, services", KNOWN) == (("services",), "recovered")  # gavel is never a choice
     assert parse_categories("servicesx and myevents", KNOWN) == ((), "failed")  # whole words only
@@ -89,6 +89,16 @@ def test_closure_never_split_from_its_tool():  # P11: exact tuples, so the test 
 
 def _entry(name: str, category: str, closure: tuple[str, ...] = ()) -> CatalogueEntry:
     return CatalogueEntry(name, category, "write" if closure else "read", closure, name, name)
+
+
+def test_more_than_two_categories_is_recovered():  # R10: the third name is cut, so the answer was not followed
+    assert parse_categories("events, events, services, network", KNOWN) == (("events", "services"), "recovered")
+
+
+def test_negative_k_refused():  # R10
+    with pytest.raises(ValueError):
+        expose(CAT, ["services"], k=-1)
+    assert expose(CAT, [], k=-1, searched=["events_query"]).tools == ("events_query",)  # k unused: no categories
 
 
 def test_group_over_k_skipped_whole():
@@ -140,6 +150,15 @@ def _result(seq: int, step_id: str, name: str, tools: list[str], **kw) -> Event:
     return _event(seq, kinds.TOOL_RESULT, step_id, payload, kw.pop("actor", "server:gavel"))
 
 
+def test_searched_names_malformed_tools_join_nothing():  # R10: a tools value that is not a list
+    events = [_result(1, "s1", "search_tools", [], payload={"text": json.dumps({"tools": {"name": "x"}})}),
+              _result(2, "s1", "search_tools", [], payload={"text": json.dumps({"tools": "services_stop"})}),
+              _result(3, "s1", "search_tools", [], payload={"text": json.dumps({"tools": 5})}),  # TypeError before R10
+              _result(4, "s1", "search_tools", [], payload={"text": json.dumps({"tools": None})}),
+              _result(5, "s1", "list_category", ["events_query"])]
+    assert searched_names(events, "s2") == ("events_query",)
+
+
 def test_searched_names_from_earlier_steps_only():
     events = [
         _event(0, kinds.INPUT_RECEIVED, None, {"text": "go"}),
@@ -180,6 +199,12 @@ def test_seeded_order_is_a_permutation_and_stable():
     assert sorted(seeded_order(N, 42)) == sorted(N) and seeded_order(N, 42) == GOLDEN_ORDER_42
     assert seeded_order(N, 42) == _independent_order(N, 42) and seeded_order(N, 43) != seeded_order(N, 42)
     assert seeded_order((), 42) == () and seeded_order(("a",), 42) == ("a",)
+
+
+@pytest.mark.parametrize("seed", [None, True, False, 42.0, "42"])
+def test_order_seed_refuses_non_int_seed(seed):  # R10: never coerced
+    with pytest.raises(ValueError):
+        order_seed(seed, "s1", "selection")
 
 
 def test_order_seed_derivation():
