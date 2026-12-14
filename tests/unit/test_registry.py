@@ -288,12 +288,14 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "sim_probe_task_exists", "sim_probe_task_info", "sim_probe_task_export_xml",  # M4b-1 Task 7 (D15)
         "sim_probe_task_running_instances", "sim_probe_proc_snapshot", "sim_probe_proc_alive",
         "sim_probe_host_info",  # M4b-1 Task 8 (D25)
+        "sim_action_task_restore_xml",  # M4b-1 Task 9 (D12, P5)
     ]
     wam = sorted(wam)
     probes = sorted([f"probe_{n}" for n in (
         "host_info", "proc_alive", "proc_snapshot", "svc_config", "svc_dependents", "svc_events_since", "svc_recovery",
         "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info", "task_running_instances")])
     assert loaded["tools"] == [["gavel", "grep_artifact"], ["gavel", "read_artifact"],  # M4a Task 11 (C10)
+                               ["gavel-actions", "action_task_restore_xml"],  # M4b-1 Task 9 (D12)
                                *(["gavel-probes", t] for t in probes), ["toy", "word_count"],
                                *(["windows-admin-mcp", t] for t in wam)]  # every shipped manifest, sorted
     assert loaded["bundle_hash"] == fp["config"]["port"]["manifest_bundle_hash"]
@@ -386,18 +388,23 @@ async def test_manifest_gate_denies_an_unenforced_tool():
     assert isinstance(verdict, Deny) and verdict.reason == "tool_not_available"
 
 
-def test_inverse_tool_with_unenforced_fields_refused_at_load():
-    """C11: no manifest's inverse may name a tool that is hidden as unenforced, so a rollback never reaches one."""
+def test_rollback_to_an_unenforced_tool_refused_by_the_floor():
+    """C11 (D26, P3): the construct-time check went with the "unimplemented" id; a rollback still never reaches a
+    tool with an unenforced field, because the floor's available() check refuses it (visible_only=False too)."""
+    from gavel.intercept.contract import ToolCall
+    from gavel.intercept.floor import floor_refusal
     from gavel.tools import MANIFEST_ROOT
     from gavel.tools.manifest import load_manifests
 
     ms = load_manifests(MANIFEST_ROOT)
-    stop = ms[("windows-admin-mcp", "services_stop")]
-    forged = ToolManifest.model_validate({**stop.model_dump(), "inverse": [{"harness_action": "x", "args": {}}]})  # unimplemented
-    with pytest.raises(ValueError, match="services_start: inverse tool 'services_stop' declares unenforced fields "
-                                         r"\(inverse\.harness_action\)"):
-        ToolRegistry({**ms, ("windows-admin-mcp", "services_stop"): forged}, {})
-    ToolRegistry(ms, {})  # as shipped: no inverse names an unenforced tool
+    start = ms[("windows-admin-mcp", "services_start")]
+    forged = ToolManifest.model_validate({**start.model_dump(), "args_policy": {"name": {"min": 1}}})
+    reg = ToolRegistry({**ms, ("windows-admin-mcp", "services_start"): forged}, {})  # loads: no construct-time check
+    reg.set_definitions("windows-admin-mcp", [ToolDefinition("windows-admin-mcp", "services_start", "d", {})],
+                        impl="winsim")
+    reg.bind_enforcers([])  # policy_gate absent: args_policy.name.min is unenforced
+    call = ToolCall("c1", "windows-admin-mcp", "services_start", {"name": "x"}, "h", forged)
+    assert floor_refusal(call, reg, visible_only=False)[0] == "tool_not_available"
 
 
 def test_registry_rules_default_to_shipped():  # P7
@@ -504,7 +511,7 @@ def test_unenforced_follows_bound_enforcers(monkeypatch):
     assert _listed(reg, "processes_kill")["unenforced"] == [
         "args_rules.deny_resolved_names", "args_rules.max_targets", "transform"]
     full = _registry_with_wam_definitions(unproven_registry, enforcers=("policy_gate", "target_resolve"))
-    assert "processes_kill" in full.visible() and "scheduler_delete" not in full.visible()  # its inverse: unimplemented
+    assert "processes_kill" in full.visible() and "scheduler_delete" in full.visible()  # Task 9: all enforced
     assert "processes_kill" not in _registry_with_wam_definitions(enforcers=("policy_gate", "target_resolve")).visible()
     # Every field mapped to policy_gate: visible only while policy_gate is bound, and only without the proof gate.
     monkeypatch.setattr(manifest_module, "ENFORCERS", dict.fromkeys(manifest_module.ENFORCERS, "policy_gate"))
@@ -516,10 +523,10 @@ def test_unenforced_follows_bound_enforcers(monkeypatch):
     assert "processes_kill" not in _registry_with_wam_definitions().visible()  # the proof gate still holds
 
 
-def test_unimplemented_is_never_bound():
+def test_executor_is_always_bound_and_enforces_the_harness_action():
     reg = _registry_with_wam_definitions(enforcers=("policy_gate", "unimplemented"))
-    assert reg.enforced == frozenset({"policy_gate", "executor"})  # the executor is always bound (D8)
-    assert reg.manifest(SCHED).unenforced(reg.enforced) == ["inverse.harness_action"]
+    assert reg.enforced == frozenset({"policy_gate", "unimplemented", "executor"})  # the executor always (D8)
+    assert reg.manifest(SCHED).unenforced(reg.enforced) == []  # Task 9: the executor enforces the inverse
 
 
 def test_pipeline_binds_the_enforcing_interceptor_ids(tmp_path):

@@ -63,7 +63,7 @@ async def fake_live(tmp_path: Path, *, xml: str | None = None, noop: bool = Fals
                       launch=(), call_timeout_s=5, inproc=server)
     registry = taskproc_registry()
     log = EventLog.create(tmp_path / "fake")
-    executor = InProcessChangeExecutor(registry, clock=ManualClock())
+    executor = InProcessChangeExecutor(registry, clock=ManualClock(), servers=[spec])  # harness_action_key (D12)
     pipeline = Pipeline(
         required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), executor), log, PRINCIPAL, None,
         registry=registry, servers=[spec], executor=executor,
@@ -115,7 +115,9 @@ async def test_scheduler_delete_preview_and_snapshot(tmp_path):
     row = snap.scope["task:\\gavel\\t1"]
     assert row["xml"] == task_xml() and row["xml_core_hash"] == pv.facts["xml_core_hash"]
     assert (row["running_instances"], row["state"]) == (0, "Ready")
-    assert snap.reversible is False and snap.inverse == ()  # the harness-action restore lands in Task 9
+    assert snap.reversible is True  # Task 9: the harness-action restore, from the exported XML (D12, D13)
+    assert [a.to_json() for a in snap.inverse] == [{"tool": "task_restore_xml", "harness_action": "task_restore_xml",
+                                                    "args": {"xml": task_xml(), "path": "\\gavel\\", "name": "t1"}}]
     reads = [e.payload["tool"] for e in f.log.events if e.kind == kinds.TOOL_DISPATCHED
              and e.payload.get("reason") == "probe"]
     assert reads[:4] == ["sim_probe_task_exists", "sim_probe_task_info", "sim_probe_task_export_xml",

@@ -1,0 +1,6 @@
+tool: action_task_restore_xml
+server: gavel-actions
+category: scheduler
+model_visible: false  # a harness action: reached only by a rollback ticket for its exact key (M4b-1 D12, F4)
+risk: write           # Register-ScheduledTask -Xml, never forced; read-only host mode refuses it (F11)
+implements: task_restore_xml

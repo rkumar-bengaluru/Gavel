@@ -34,11 +34,16 @@ class Preview:
 
 @dataclass(frozen=True)
 class InverseAction:
+    """One derived inverse action: a tool on the call's server, or (harness_action set, M4b-1 D12) a harness action,
+    sent to gavel/change/actions.py::harness_action_key; its `tool` is then the action's name."""
+
     tool: str
     args: dict
+    harness_action: str | None = None
 
     def to_json(self) -> dict:
-        return {"tool": self.tool, "args": dict(self.args)}
+        out = {"tool": self.tool, "args": dict(self.args)}
+        return out if self.harness_action is None else {**out, "harness_action": self.harness_action}
 
 
 @dataclass(frozen=True)

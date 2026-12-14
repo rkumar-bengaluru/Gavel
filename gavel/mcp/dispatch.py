@@ -45,7 +45,7 @@ from gavel.mcp.transports import LocalToolTransport, RoutingTransport, ToolTrans
 from gavel.tools.host_mode import host_args_ok, sendable
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
-from gavel.tools.servers import WINSIM_MODULE
+from gavel.tools.servers import ARG_GUARDED_IMPLS, WINSIM_MODULE
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
@@ -273,6 +273,8 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
         raise ServerError(f"server '{spec.name}' has no executable")
     if spec.impl == "winsim" and not (spec.executable == sys.executable and spec.argv[:2] == ("-m", WINSIM_MODULE)):
         raise ServerError(f"impl 'winsim' must launch {WINSIM_MODULE}")
+    if spec.impl == "actions" and spec.argv[-1:] != ("--list-only",):  # F11: on this machine it only ever lists
+        raise ServerError("impl 'actions' launches only with --list-only")
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
     async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams
@@ -313,8 +315,9 @@ class Dispatcher:
         self._used_tickets: set[str] = set()
         self._used_tokens: set[str] = set()
         self._read_only = frozenset(read_only_servers)
-        self._servers = tuple(servers)  # M4b-1 Task 9 reads them in check_ticket
-        self._arg_guarded = frozenset(sp.name for sp in self._servers if sp.impl == "wam")  # Lock 5's servers
+        self._servers = tuple(servers)  # check_ticket: where a harness action may go (D12, F4)
+        # Lock 5's servers (D24', F5): derived from the specs' impls, never passed in, so no construction forgets it.
+        self._arg_guarded = frozenset(sp.name for sp in self._servers if sp.impl in ARG_GUARDED_IMPLS)
 
     def __repr__(self) -> str:  # never reveal the key
         return "Dispatcher(<key>)"
@@ -504,9 +507,11 @@ class Dispatcher:
     async def _send(
         self, server: str, name: str, args: dict, *, dispatched_seq: int, timeout_s: float | None = None
     ) -> TransportResult:
-        if server in self._read_only and not (sendable(server, name) and host_args_ok(args)):
-            # The transport boundary (Lock 3): every sub-call path, the confirm flow's included, ends here.
-            reason = "read_only_host" if not sendable(server, name) else "read_only_host_arg"
+        reason = "read_only_host" if server in self._read_only and not sendable(server, name) else None
+        if reason is None and (server in self._read_only or server in self._arg_guarded) and not host_args_ok(args):
+            reason = "read_only_host_arg" if server in self._read_only else "unsafe_arg"  # Lock 5 (D24')
+        if reason is not None:
+            # The transport boundary (Locks 3 and 5): every sub-call path, the confirm flow's included, ends here.
             await self._write(  # a drift past _check, made visible under the tool.dispatched it was sent under
                 kinds.DECISION_MADE,
                 {"interceptor": INTERCEPTOR_ID, "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,

@@ -16,11 +16,21 @@ from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
 from gavel.tools import wam
-from gavel.windows.ps import scripts_sha256  # hashlib over the shipped .ps1 files: runs no PowerShell
+from gavel.windows.ps import (  # hashlib over the shipped .ps1 files: runs no PowerShell
+    ACTION_SCRIPTS_ROOT,
+    scripts_sha256,
+)
 
 WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "scenarios" / "basic.yaml"  # packaged
 PROBES_SERVER_NAME = "gavel-probes"
-READ_ONLY_IMPLS = frozenset({"wam", "probes"})  # a real machine behind them: read-only host mode (M4a C1)
+ACTIONS_SERVER_NAME = "gavel-actions"
+# A real machine behind them: read-only host mode (M4a C1). `actions` too (M4b-1 F11): gavel-actions changes the
+# machine it runs on, so any configuration with it on this laptop is read-only and refuses every one of its tools.
+READ_ONLY_IMPLS = frozenset({"wam", "probes", "actions"})
+# Lock 5 by impl (M4b-1 D24'): every call to a server with one of these impls has its arguments checked, in every mode.
+# M4b-2 adds vm_wam and vm_probes here. `actions` is exempt: its parameters ride base64 JSON and are never
+# interpolated (M4a C6), and restore XML holds quotes. winsim and test are not guarded.
+ARG_GUARDED_IMPLS = frozenset({"wam", "probes"})
 WINSIM_MODULE = "gavel.bench.winsim"
 # The gavel-probes server's spec env (M4a C4): never PSModulePath, NODE_OPTIONS or POWERSHELL_EXE. The MCP
 # SDK's stdio_client merges these over get_default_environment() (PATH, APPDATA, USERPROFILE, ... on win32).
@@ -139,6 +149,36 @@ def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> Se
     )
 
 
+def actions_spec(shell: Shell = "powershell", *, list_only: bool = False, pwsh_path: str | None = None) -> ServerSpec:
+    """The Gavel-owned gavel-actions server (M4b-1 D12), launched as `python -m gavel.windows.actions`: the harness
+    actions, which change the machine they run on. Its env is probes_spec's. `list_only` serves the tool list with
+    handlers that refuse every call (F11): the only mode `gavel tools pin --impl actions` launches. Without it the
+    server refuses to start unless the guest marker exists, which it never does on the laptop. For pwsh the path is
+    resolved once here, as for probes_spec; a list-only server needs none. The fingerprint records the shell, the
+    action scripts' hash and list_only."""
+    if shell not in ("powershell", "pwsh"):
+        raise ValueError(f"unknown shell {shell!r}; expected powershell or pwsh")
+    argv: tuple[str, ...] = ("-m", "gavel.windows.actions", "--shell", shell)
+    if shell == "pwsh" and not list_only:
+        path = pwsh_path or shutil.which("pwsh")
+        if not path:
+            raise ValueError("pwsh not found: pass pwsh_path or put pwsh on PATH")
+        argv += ("--pwsh-path", path)
+    if list_only:
+        argv += ("--list-only",)
+    env = (("PYTHONUTF8", "1"), *((k, os.environ[k]) for k in PROBES_ENV_KEYS if k in os.environ))
+    return ServerSpec(
+        name=ACTIONS_SERVER_NAME,
+        impl="actions",
+        executable=sys.executable,
+        argv=argv,
+        package="gavel.windows.actions",
+        commit=None,
+        launch=(("shell", shell), ("scripts_sha256", scripts_sha256(ACTION_SCRIPTS_ROOT)), ("list_only", list_only)),
+        env=env,
+    )
+
+
 def wam_spec(wam_root: Path, state_dir: Path, *, call_timeout_s: float = 60.0) -> ServerSpec:
     """Real windows-admin-mcp, the pinned build (M4a C7): `node.exe <wam_root>\\dist\\index.js`, no npx or .cmd
     shim, so a closed stdout is a real EOF. Writes the config into `state_dir`. The fingerprint records the build
@@ -184,10 +224,11 @@ IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {
     "winsim": ("windows-admin-mcp", winsim_spec),
     "probes": (PROBES_SERVER_NAME, probes_spec),
     "wam": ("windows-admin-mcp", wam_spec),  # `gavel tools pin` only; `gavel run --impl wam` waits for M4a Task 6b
+    "actions": (ACTIONS_SERVER_NAME, actions_spec),  # `gavel tools pin` only, and only --list-only (F11)
 }
 # D27: replay only. Each IMPLS entry with its one server name, plus the test fake's impl (tests/fakes), which may serve
 # any of these names. "test" is never in IMPLS, which feeds the `gavel tools pin --impl` and `gavel run` choices.
 REPLAY_IMPLS: dict[str, frozenset[str]] = {
     **{impl: frozenset({name}) for impl, (name, _) in IMPLS.items()},
-    "test": frozenset({"windows-admin-mcp", PROBES_SERVER_NAME, "gavel-actions"}),
+    "test": frozenset({"windows-admin-mcp", PROBES_SERVER_NAME, ACTIONS_SERVER_NAME}),
 }

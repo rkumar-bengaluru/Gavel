@@ -57,14 +57,28 @@ def _read_only_host(call: ToolCall, key: ToolKey | None, manifest: ToolManifest 
     return None
 
 
+def _unsafe_arg(call: ToolCall, key: ToolKey | None, registry: ToolRegistry) -> tuple[str, str] | None:
+    """Lock 5 by impl (D24'): a call to a server whose impl is argument-guarded (registry.arg_guarded), in every
+    mode, whose arguments could leave WAM's PowerShell quoting. In read-only host mode the reason stays
+    read_only_host_arg (the read-only check above already gives it for these servers); otherwise unsafe_arg."""
+    if key is None or key[0] not in registry.arg_guarded or (arg := host_args_bad(call.args)) is None:
+        return None
+    return "read_only_host_arg" if registry.read_only_host else "unsafe_arg", (
+        f"Argument '{shown_ascii(arg)}' of '{shown_ascii(call.name)}' contains characters Gavel will not pass to "
+        "windows-admin-mcp (quotes, $, backtick or non-ASCII).")
+
+
 def check_harness_read(registry: ToolRegistry, key: ToolKey, args: object) -> None:
     """Locks 2 and 5 for a harness read (M4a C2: "harness reads included"), before the Dispatcher's Lock 3: in
-    read-only host mode, raise DispatchRefused for a read host_allows rejects or arguments Lock 5 rejects."""
+    read-only host mode, raise DispatchRefused for a read host_allows rejects or arguments Lock 5 rejects; in any
+    mode, unsafe_arg for a read of an argument-guarded server with such arguments (D24')."""
     if registry.read_only_host:
         if not host_allows(key, registry.manifest(key)):
             raise DispatchRefused("read_only_host")
         if host_args_bad(args) is not None:
             raise DispatchRefused("read_only_host_arg")
+    if key[0] in registry.arg_guarded and host_args_bad(args) is not None:
+        raise DispatchRefused("unsafe_arg")
 
 
 def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool = True) -> tuple[str, str] | None:
@@ -81,6 +95,8 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
         key = (call.server, name) if (call.server, name) in registry.definitions else None
     manifest = registry.manifest(key) if key is not None else None
     if registry.read_only_host and (refusal := _read_only_host(call, key, manifest)) is not None:
+        return refusal
+    if (refusal := _unsafe_arg(call, key, registry)) is not None:  # Lock 5 by impl, every mode (D24')
         return refusal
     if key is None or manifest is None or not registry.available(key):  # C11, D14, D26
         return "tool_not_available", unavailable_text(registry, name)

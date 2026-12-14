@@ -29,6 +29,7 @@ from gavel.tools.servers import (
     READ_ONLY_IMPLS,
     WINSIM_SCENARIO,
     ServerSpec,
+    actions_spec,
     probes_spec,
     wam_spec,
     winsim_spec,
@@ -59,6 +60,8 @@ def _diff(server: str, name: str, pinned: ToolDefinition | None, live: ToolDefin
 def _spec(impl: str, scenario: str | None, seed: int, wam_root: Path | None, state_dir: Path) -> ServerSpec:
     if impl == "probes":
         return probes_spec()
+    if impl == "actions":  # F11: only the list-only server, which runs no script and refuses every call
+        return actions_spec(list_only=True)
     if impl == "wam":
         return wam_spec(wam_root, state_dir)  # type: ignore[arg-type]  # cmd_pin has refused a missing root
     return winsim_spec(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
@@ -66,7 +69,7 @@ def _spec(impl: str, scenario: str | None, seed: int, wam_root: Path | None, sta
 
 def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str | None = None) -> int:
     """0 when the pins are unchanged or written, 1 when the reviewer declines, 2 when refused: an elevated token
-    for a read-only impl (M4a C3, before anything is launched), a WAM checkout that is not the pinned build (C8),
+    for a read-only impl (M4a C3, before anything is launched; `actions` included, F11), a WAM checkout that is not the pinned build (C8),
     a spec that cannot be built (ValueError) or a listing that repeats a tool name. `gavel tools pin` only lists: it never sends tools/call."""
     server, _ = IMPLS[impl]
     if impl in READ_ONLY_IMPLS and is_elevated():

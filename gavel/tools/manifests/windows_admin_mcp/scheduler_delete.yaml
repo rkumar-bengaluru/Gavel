@@ -2,7 +2,7 @@ tool: scheduler_delete
 server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
 category: scheduler
-model_visible: true  # hidden all the same: awaiting VM proof (D14) and unenforced fields (5.7, C11, D26)
+model_visible: true  # hidden all the same: awaiting VM proof (D14); a field whose enforcer is absent hides it too (D26)
 risk: destructive
 reversibility: snapshot_restore       # Export-ScheduledTask XML -> Register-ScheduledTask -Xml
 idempotent: true                      # effect-level; the second call errors "not found"
@@ -38,5 +38,6 @@ inverse:
 recovery_tools: [scheduler_list, gavel.rollback, escalate]
 on_outcome:
   verified: allow
-  mismatch: escalate                  # the task still exists: nothing to roll back, show the human
+  mismatch: rollback_then_escalate    # task gone but an instance still runs: restore it, then show the human;
+                                      # the task still exists: nothing to roll back, escalate (M4b-1 D13)
   unknown:  ledger_escalate

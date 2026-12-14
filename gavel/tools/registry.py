@@ -13,8 +13,9 @@ from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.policies.rules import PolicyRules, shipped_rules
 from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
-from gavel.tools.manifest import EXECUTOR, UNIMPLEMENTED, ToolKey, ToolManifest
+from gavel.tools.manifest import EXECUTOR, ToolKey, ToolManifest
 from gavel.tools.proof import AWAITING_VM_PROOF
+from gavel.tools.servers import ARG_GUARDED_IMPLS
 
 
 class DuplicateVisibleTool(Exception):
@@ -87,12 +88,6 @@ class ToolRegistry:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
                 raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
-        for key, m in manifests.items():  # C11: a rollback must never reach a tool that is hidden as unenforced
-            for step in m.inverse or []:  # P3: before bind_enforcers, so the fields nothing can ever enforce
-                target = manifests.get((m.server, step.tool)) if step.tool is not None else None
-                if target is not None and target.unimplemented():
-                    raise ValueError(f"{key[0]}/{key[1]}: inverse tool {step.tool!r} declares unenforced fields "
-                                     f"({', '.join(target.unimplemented())})")
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time
@@ -111,9 +106,9 @@ class ToolRegistry:
 
     def bind_enforcers(self, ids: Iterable[str]) -> None:
         """Set the enforcing interceptor ids (the Pipeline, at construction, before anything calls visible()).
-        UNIMPLEMENTED is never bound: it marks fields whose enforcing code has not landed (D26). EXECUTOR is always
-        bound: every Pipeline has a change executor, whose dispatch runs the precheck (D8)."""
-        self._enforced = (frozenset(ids) | {EXECUTOR}) - {UNIMPLEMENTED}
+        EXECUTOR is always bound: every Pipeline has a change executor, whose dispatch runs the precheck (D8). A
+        rollback to a tool with an unenforced field is refused by the floor's available() check (C11, D26)."""
+        self._enforced = frozenset(ids) | {EXECUTOR}
 
     def awaiting_proof(self, key: ToolKey) -> bool:
         """Hidden and refused until proven on a real machine (D14, gavel/tools/proof.py)."""
@@ -123,6 +118,11 @@ class ToolRegistry:
         """A manifest whose declared fields are all enforced in this chain, and not awaiting proof (C11, D14, D26)."""
         m = self.manifests.get(key)
         return m is not None and not m.unenforced(self._enforced) and not self.awaiting_proof(key)
+
+    @property
+    def arg_guarded(self) -> frozenset[str]:
+        """Lock 5's servers (D24'): those whose recorded impl is in ARG_GUARDED_IMPLS (from self.impls)."""
+        return frozenset(s for s, impl in self.impls.items() if impl in ARG_GUARDED_IMPLS)
 
     @property
     def read_only_host(self) -> bool:

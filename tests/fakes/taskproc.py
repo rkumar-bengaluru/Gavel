@@ -9,8 +9,10 @@ processes_kill, scheduler_list, processes_list, the confirm flow and config_get,
 and sim_probe_proc_* probes (their manifests ship in gavel/tools/manifests/windows_admin_mcp). Result texts follow
 the pinned fork's source (src/modules/scheduler/index.ts, src/modules/processes/index.ts, src/safety.ts): the
 confirm flow's stored params included, so a processes_kill request stores {pid, force, resolvedPids} as WAM does.
-Task 9 adds sim_action_task_restore_xml, together with its manifest (P5). `noop=True` makes every confirmed
-action report success and change nothing (a silent drop), for the verifier's mismatch path. `elevated` is what its
+It serves sim_action_task_restore_xml too, the simulated harness action (its manifest ships with it, P5): it registers
+the task again from the XML, and fails, never overwriting, when a task is already there (no -Force). `noop=True`
+makes every confirmed action report success and change nothing (a silent drop), for the verifier's mismatch path.
+`instances` holds running instances of tasks that no longer exist (a delete does not stop a running instance). `elevated` is what its
 sim_probe_host_info startup read reports (D25; None: the tool is not served at all).
 
 Hooks change the fake's state just before it answers the n-th read of one probe (`on_read`), so a test can make the
@@ -50,6 +52,8 @@ _SIM = {
     "sim_probe_proc_snapshot": ("Test fake: processes by pid:<n> or name:<n>.", {"target": {"type": "string"}}),
     "sim_probe_proc_alive": ("Test fake: whether pid is running and started at start_time.",
                              {"pid": {"type": "string"}, "start_time": {"type": "string"}}),
+    "sim_action_task_restore_xml": ("Test fake: register a task again from its exported XML, never forced.",
+                                    {"xml": {"type": "string"}, "path": {"type": "string"}, "name": {"type": "string"}}),
 }
 SIM_DEFS = [
     *(ToolDefinition(WAM, name, desc, {"type": "object", "properties": props, "required": sorted(props)}, None)
@@ -100,6 +104,7 @@ class _Fake:
         self.tasks, self.procs, self.noop, self.elevated = tasks, procs, noop, elevated
         self.pending: dict[str, tuple[str, dict, str, Callable[[], Awaitable[str]]]] = {}
         self.calls: list[tuple[str, dict]] = []
+        self.instances: dict[tuple[str, str], int] = {}  # running instances of tasks that are gone (path, name)
         self._n = 0
         self._hooks: list[tuple[str, int, Callable[[_Fake], None]]] = []
         wam = load_pinned_definitions(WAM, "wam")
@@ -114,6 +119,7 @@ class _Fake:
             "sim_probe_task_export_xml": self.task_export_xml,
             "sim_probe_task_running_instances": self.task_running_instances,
             "sim_probe_proc_snapshot": self.proc_snapshot, "sim_probe_proc_alive": self.proc_alive,
+            "sim_action_task_restore_xml": self.task_restore_xml,
         }
         if elevated is not None:
             self.handlers[HOST_INFO] = self.host_info
@@ -265,9 +271,20 @@ class _Fake:
 
     async def task_running_instances(self, args: dict) -> CallToolResult:
         t = self._task(args["path"], args["task"])
-        n = t.running if t is not None else 0
+        n = t.running if t is not None else self.instances.get((args["path"], args["task"]), 0)
         return _text(_dump([{"instance_guid": f"{{fake-{i}}}", "current_action": None, "engine_pid": 7000 + i}
                             for i in range(n)]))
+
+    # --- the simulated harness action (M4b-1 D12) ---------------------------------------------------------------
+
+    async def task_restore_xml(self, args: dict) -> CallToolResult:
+        path, name, xml = args["path"], args["name"], args["xml"]
+        if self._task(path, name) is not None:  # Register-ScheduledTask without -Force
+            return _text("script_error: Microsoft.Management.Infrastructure.CimException "
+                         "HRESULT 0x800700b7,Register-ScheduledTask", error=True)
+        if not self.noop:
+            self.tasks.append(FakeTask(path, name, xml))
+        return _text(json.dumps({"registered": True, "path": path, "name": name}, separators=(",", ":")))
 
     async def proc_snapshot(self, args: dict) -> CallToolResult:
         kind, _, value = args["target"].partition(":")
@@ -331,9 +348,9 @@ def taskproc_spec(tasks: list[FakeTask], procs: list[FakeProc], *, noop: bool = 
 
 
 def taskproc_registry() -> ToolRegistry:
-    """The shipped manifests, pinned for the fake's tools (the WAM pins and the probes' own), not hiding the
-    AWAITING_VM_PROOF tools. scheduler_delete's unimplemented harness_action inverse (D26) still hides it from the
-    model; processes_kill is offered once target_resolve is bound."""
+    """The shipped manifests, pinned for the fake's tools (the WAM pins, the probes' and the simulated harness
+    action's own), not hiding the AWAITING_VM_PROOF tools. With the full chain bound both tools are offered; each is
+    hidden again while an enforcer of one of its fields is absent (D26)."""
     pins = load_pins(WAM, "wam") | pins_from_definitions(SIM_DEFS)
     return unproven_registry(load_manifests(MANIFEST_ROOT), pins)
 
@@ -387,7 +404,7 @@ async def taskproc_rig(tmp_path: Any, tasks: list[FakeTask], procs: list[FakePro
                       launch=(), call_timeout_s=5, inproc=server)
     registry = taskproc_registry()
     log = EventLog.create(tmp_path / "fake")
-    executor = InProcessChangeExecutor(registry, clock=ManualClock())
+    executor = InProcessChangeExecutor(registry, clock=ManualClock(), servers=[spec])  # harness_action_key (D12)
     port = _Port(list(decisions) if decisions is not None else [ApprovalDecision("approve", "human:t")] * 10)
     pipeline = Pipeline(
         required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), executor), log,

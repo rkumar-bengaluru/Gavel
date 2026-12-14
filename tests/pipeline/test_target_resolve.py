@@ -235,7 +235,8 @@ async def test_pid_reuse_refused_at_precheck(tmp_path):
 
 
 async def test_task_recreated_between_approval_and_snapshot(tmp_path):
-    """F1, at the executor (scheduler_delete stays hidden until Task 9): the same path and name, other Actions."""
+    """F1, at the executor (scheduler_delete stays hidden until VM proof, D14): the same path and name, other
+    Actions."""
     from fakes.taskproc import task_xml
 
     other = FakeTask("\\gavel\\", "t1", task_xml(command="C:\\evil.exe"))
@@ -280,7 +281,7 @@ def test_processes_kill_fields_all_enforced():
     assert m.unenforced(registry.enforced) == []
     assert registry.available(("windows-admin-mcp", KILL))
     sched = registry.manifest(("windows-admin-mcp", "scheduler_delete"))
-    assert sched.unenforced(registry.enforced) == ["inverse.harness_action"]  # Task 9
+    assert sched.unenforced(registry.enforced) == []  # Task 9: the executor enforces inverse.harness_action
     registry.bind_enforcers(i.id for i in items if i.id != "target_resolve")  # shadowed or absent: hidden (F6)
     assert sorted(m.unenforced(registry.enforced)) == ["args_rules.deny_resolved_names", "args_rules.max_targets",
                                                        "transform"]

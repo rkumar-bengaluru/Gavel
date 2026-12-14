@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -248,8 +249,14 @@ def test_import_contract_covers_every_subpackage():
     assert set(sdk["forbidden_modules"]) == {"mcp", "mcp_types"}  # mcp.types mirrors the standalone mcp_types
 
 
-RUNNER_MODULES = ("gavel.windows.ps", "gavel.windows.probes", "gavel.windows.server")
-SERVERS = "gavel/tools/servers.py"  # may import the name scripts_sha256 from gavel.windows.ps, and nothing else
+RUNNER_MODULES = ("gavel.windows.ps", "gavel.windows.probes", "gavel.windows.server", "gavel.windows.actions")
+SERVERS = "gavel/tools/servers.py"
+# The pure names of gavel.windows.ps a module outside gavel/windows may import, and nothing else: hashing the shipped
+# scripts (servers.py) and measuring a restore's command line (M4b-1 F9, gavel/change/actions.py). None runs PowerShell.
+PURE_PS_IMPORTS = {
+    SERVERS: {"scripts_sha256", "ACTION_SCRIPTS_ROOT"},
+    "gavel/change/actions.py": {"encoded_length", "MAX_COMMAND_LINE", "ACTION_SCRIPTS_ROOT"},
+}
 PS_LITERALS = ("powershell", "pwsh", ".ps1")
 ASYNC_SPAWN = {"create_subprocess_exec", "create_subprocess_shell"}
 
@@ -284,7 +291,7 @@ def _runner_violations(rel: str, tree: ast.Module) -> list[str]:
             if mod == "subprocess" or mod == "asyncio":
                 sub_funcs |= {a.asname or a.name for a in node.names if mod == "subprocess" or a.name in ASYNC_SPAWN}
             for a in node.names:
-                allowed = rel == SERVERS and mod == "gavel.windows.ps" and a.name == "scripts_sha256"
+                allowed = mod == "gavel.windows.ps" and a.name in PURE_PS_IMPORTS.get(rel, set())
                 if (_is_runner(mod) or _is_runner(f"{mod}.{a.name}")) and not allowed:
                     bad.append(f"{rel}:{node.lineno}: imports {mod}.{a.name}")
     for node in ast.walk(tree):
@@ -321,6 +328,11 @@ def test_powershell_runner_imported_only_by_gavel_windows():
         ("gavel/tools/servers.py", "from gavel.windows.ps import run", True),
         ("gavel/tools/servers.py", "from gavel.windows import ps", True),
         ("gavel/tools/other.py", "from gavel.windows.ps import scripts_sha256", True),
+        ("gavel/change/actions.py", "from gavel.windows.ps import encoded_length, MAX_COMMAND_LINE", False),
+        ("gavel/change/actions.py", "from gavel.windows.ps import run", True),
+        ("gavel/change/executor.py", "from gavel.windows.ps import encoded_length", True),
+        ("gavel/cli/x.py", "from gavel.windows.actions import build_server", True),
+        ("gavel/cli/x.py", "from gavel.windows import actions", True),
         ("gavel/windows_x.py", "from .windows.ps import run", True),
         ("gavel/cli/x.py", "from gavel.windows.host import is_elevated", False),
         ("gavel/cli/x.py", "import subprocess\nsubprocess.run(['powershell.exe', '-c', 'x'])", True),
@@ -459,3 +471,72 @@ def test_no_allow_unproven_switch_outside_code():
     for path in sorted(PKG.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
         assert "allow-unproven" not in text and "ALLOW_UNPROVEN" not in text, path
+
+
+# --- M4b-1 Task 9: the gavel-actions server never runs on the laptop (D12, F11) ---------------------------------
+
+ACTIONS_MODULE = "gavel.windows.actions"
+
+
+def _actions_names(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Local names bound to gavel.windows.actions' build_server / main, and to the module itself."""
+    funcs, mods = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == ACTIONS_MODULE:
+            funcs |= {a.asname or a.name for a in node.names if a.name in ("build_server", "main")}
+        elif isinstance(node, ast.ImportFrom) and node.module == "gavel.windows":
+            mods |= {a.asname or a.name for a in node.names if a.name == "actions"}
+        elif isinstance(node, ast.Import):
+            mods |= {a.asname or a.name for a in node.names if a.name == ACTIONS_MODULE}
+    return funcs, mods
+
+
+def test_action_scripts_never_run():
+    """F11: every test that builds the gavel-actions server passes runner= (a fake); no test calls its main(), runs
+    it as a module, or hands the action scripts' root to the PowerShell runner."""
+    bad, built = [], 0
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel == "tests/nobypass/test_static.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=rel)
+        funcs, mods = _actions_names(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) and f.id in funcs else (
+                f.attr if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in mods
+                and f.attr in ("build_server", "main") else None)
+            if name == "main" or (name is not None and not any(k.arg == "runner" for k in node.keywords)):
+                bad.append(f"{rel}:{node.lineno}: {name} without runner=")
+            built += name == "build_server"
+        if "-m gavel.windows.actions" in text or ("gavel.windows.actions" in text and re.search(
+                r"\b(subprocess|runpy|create_subprocess_exec|os\.system)\b", text)):
+            bad.append(f"{rel}: launches gavel.windows.actions")
+        if "ACTION_SCRIPTS_ROOT" in text and re.search(r"from gavel\.windows\.ps import[^\n]*\brun\b", text):
+            bad.append(f"{rel}: imports the runner beside the action scripts' root")
+    assert bad == []
+    assert built >= 5  # the server tests exist (tests/unit/test_actions_server.py)
+
+
+def test_action_script_static_scan():
+    """F24: every action script avoids text evaluation, process starts and forcing (the full scan of
+    task_restore_xml.ps1 is tests/unit/test_actions_server.py::test_action_script_static_scan)."""
+    from gavel.windows.ps import ACTION_SCRIPTS_ROOT
+
+    scripts = sorted(ACTION_SCRIPTS_ROOT.glob("*.ps1"))
+    assert [p.name for p in scripts] == ["task_restore_xml.ps1"]
+    for p in scripts:
+        body = p.read_text(encoding="utf-8-sig")
+        for banned in (r"Invoke-Expression", r"\biex\b", r"\[scriptblock\]::Create", r"Start-Process", r"-Force\b"):
+            assert re.search(banned, body, re.IGNORECASE) is None, (p.name, banned)
+        assert "Register-ScheduledTask" in body and "$GavelParams." in body
+
+
+def test_no_gavel_module_builds_inproc_specs():
+    """F11: no module under gavel/ passes `inproc=` (only tests build in-process specs); ServerSpec declares it."""
+    bad = [f"{rel}:{node.lineno}" for rel, tree in _sources() for node in ast.walk(tree)
+           if isinstance(node, ast.keyword) and node.arg == "inproc"]
+    assert bad == []

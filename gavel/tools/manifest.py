@@ -33,18 +33,20 @@ _RULE_KEYS = ("one_of", "deny_resolved_names", "max_targets")
 
 
 # D26: the interceptor id that enforces each C11 field. A field counts as enforced only while that id is in the chain
-# in a mode that enforces (ToolRegistry.bind_enforcers). UNIMPLEMENTED marks a field whose enforcing code has not
-# landed yet: nothing ever binds it, so a tool that declares one stays hidden (M4b-1 Task 9 remaps the last one).
-# EXECUTOR is the change executor's precheck and post-execution card: always in the chain (bind_enforcers adds it).
-UNIMPLEMENTED = "unimplemented"
+# in a mode that enforces (ToolRegistry.bind_enforcers). EXECUTOR is the change executor: its dispatch precheck, its
+# post-execution card and its harness-action rollback (M4b-1 D12): always in the chain (bind_enforcers adds it).
+# Every C11 field has an enforcer from M4b-1 Task 9 on: the "unimplemented" staging id is gone.
 EXECUTOR = "executor"
+# The tools a manifest's `implements` may never name (F4): every tool of the pinned WAM fork (host_mode's
+# WAM_READ_TOOLS | WAM_MUTATING, checked lazily there since host_mode imports this module).
+_IMPLEMENTS_PREFIXES = ("action_", "sim_action_")
 ENFORCERS: Mapping[str, str] = MappingProxyType({
     "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
     "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
     "args_rules.one_of": "policy_gate",
     "args_rules.deny_resolved_names": "target_resolve", "args_rules.max_targets": "target_resolve",
     "transform": "target_resolve", "dispatch_precheck": EXECUTOR, "compensate": EXECUTOR,
-    "inverse.harness_action": UNIMPLEMENTED,
+    "inverse.harness_action": EXECUTOR,
 })
 
 
@@ -229,7 +231,7 @@ class Settle(BaseModel):
 
 
 class InverseStep(BaseModel):
-    """One inverse action: a tool call or a harness action (5.5; harness actions are M4b, so unenforced, C11)."""
+    """One inverse action: a tool call or a harness action (5.5; a harness action runs on gavel-actions, M4b-1 D12)."""
 
     model_config = _STRICT
 
@@ -330,6 +332,7 @@ class ToolManifest(BaseModel):
     on_outcome: OnOutcome | None = None
     harness_read: HarnessRead | None = None
     display: Display | None = None
+    implements: str | None = None  # M4b-1 D12: the harness action this hidden write tool serves (F4: validated)
 
     @model_validator(mode="before")
     @classmethod
@@ -349,6 +352,27 @@ class ToolManifest(BaseModel):
     def _harness_read_is_hidden_read(self) -> ToolManifest:
         if self.harness_read is not None and (self.risk != "read" or self.model_visible is not False):
             raise ValueError("harness_read is only for a hidden read (risk: read, model_visible: false)")
+        return self
+
+    @model_validator(mode="after")
+    def _implements_only_on_an_action_tool(self) -> ToolManifest:
+        """F4: `implements` ties a hidden write tool named action_<a> or sim_action_<a> to the harness action <a>, and
+        nothing else: never a WAM tool, never a visible or non-write manifest. So a --policies overlay cannot aim a
+        rollback ticket at a WAM tool by declaring `implements` on it."""
+        a = self.implements
+        if a is None:
+            return self
+        from gavel.tools.host_mode import (  # lazily: host_mode imports this module
+            WAM_MUTATING,
+            WAM_READ_TOOLS,
+        )
+
+        if self.tool in WAM_READ_TOOLS | WAM_MUTATING:
+            raise ValueError(f"{self.tool}: implements is never allowed on a windows-admin-mcp tool")
+        if self.tool not in {f"{p}{a}" for p in _IMPLEMENTS_PREFIXES}:
+            raise ValueError(f"{self.tool}: implements {a!r} needs the tool to be named action_{a} or sim_action_{a}")
+        if self.risk != "write" or self.model_visible is not False:
+            raise ValueError(f"{self.tool}: implements is only for a hidden write (risk: write, model_visible: false)")
         return self
 
     @model_validator(mode="after")
@@ -417,9 +441,6 @@ class ToolManifest(BaseModel):
         a fail-open (the M3 on_outcome precedent). There is no default: a caller must say what enforces."""
         return [f for f, by in self.declared() if by not in enforced]
 
-    def unimplemented(self) -> list[str]:
-        """The declared fields whose enforcing code has not landed (enforcer UNIMPLEMENTED, which nothing binds)."""
-        return [f for f, by in self.declared() if by == UNIMPLEMENTED]
 
 
 def _generic(field: str) -> str:

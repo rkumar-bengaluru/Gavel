@@ -7,6 +7,8 @@ cannot make the harness look up attributes or run code, and a bad template fails
   `task:{taskPath}{taskName}` (from the args) and `process:{pid}@{start_time}` (from the target's facts; M4b-1 D9);
 - effects: a resource template plus `when: force` / `when: not force`;
 - inverse args: `{name}`, and `{d.name}` under `for_each: d in snapshot.<dependents|depends_on>( if d.status == <Status>)?`;
+- harness-action inverse args (M4b-1 D12): `{taskPath}`, `{taskName}` and `@snapshot.task_export_xml` (the target
+  task row's exported XML), for a known action only (gavel/change/actions.py::HARNESS_ACTIONS);
 - preview text: `string.Formatter` with plain `{key}` fields only.
 """
 
@@ -16,6 +18,7 @@ import re
 import string
 from typing import TYPE_CHECKING, Any
 
+from gavel.change.actions import HARNESS_ACTIONS
 from gavel.change.types import InverseAction, TemplateError
 from gavel.verify.normalise import STATUS_NAMES
 
@@ -145,10 +148,37 @@ def _items(scope: dict, target: str, key: str) -> list[dict[str, Any]]:
     return items
 
 
+_SNAPSHOT_XML = "@snapshot.task_export_xml"
+
+
+def _harness_inverse(step: InverseStep, args: dict, scope: dict) -> InverseAction:
+    """A harness-action inverse (M4b-1 D12): `{taskPath}`/`{taskName}` from the call, `@snapshot.task_export_xml`
+    from the snapshot's task row. An unknown action, or a value that cannot be filled, is a TemplateError."""
+    action = step.harness_action
+    if action not in HARNESS_ACTIONS or step.for_each is not None:
+        raise TemplateError(f"harness action {action!r} is outside the grammar")
+    values = {"taskPath": _text_arg(args, "taskPath"), "taskName": _text_arg(args, "taskName")}
+    row = scope.get(f"task:{values['taskPath']}{values['taskName']}")
+    out = {}
+    for k, v in step.args.items():
+        if v == _SNAPSHOT_XML:
+            xml = row.get("xml") if isinstance(row, dict) else None
+            if not isinstance(xml, str) or not xml:
+                raise TemplateError("the snapshot has no exported task XML to restore from")
+            out[k] = xml
+        else:
+            out[k] = _fill(v, values, set(values))
+    return InverseAction(action, out, harness_action=action)
+
+
 def derive_inverse(inverse: list[InverseStep], args: dict, scope: dict) -> tuple[InverseAction, ...]:
-    """The inverse actions, derived before execution from the snapshot scope (design 6.3)."""
-    if any(step.harness_action is not None for step in inverse):  # fail closed: the executor re-gates as irreversible
-        raise TemplateError("harness_action inverses are M4b")
+    """The inverse actions, derived before execution from the snapshot scope (design 6.3). Harness actions are never
+    mixed with tool steps (fail closed)."""
+    harness = [step.harness_action is not None for step in inverse]
+    if any(harness):
+        if not all(harness):
+            raise TemplateError("an inverse mixes harness actions and tool steps")
+        return tuple(_harness_inverse(step, args, scope) for step in inverse)
     name = _target_name(args, {})
     out: list[InverseAction] = []
     for step in inverse:

@@ -25,6 +25,9 @@ Shell = Literal["powershell", "pwsh"]
 PsFault = Literal["timeout", "blocked_on_input", "not_found", "script_error", "bad_output", "unavailable"]
 
 SCRIPTS_ROOT = Path(__file__).resolve().parent / "scripts"
+# The harness actions' scripts (M4b-1 D12): a separate root, so scripts_sha256() and the probes' read-only scan are
+# unchanged. Only gavel/windows/actions.py runs them, and only on the guest.
+ACTION_SCRIPTS_ROOT = Path(__file__).resolve().parent / "action_scripts"
 SCRIPT_ID = re.compile(r"[a-z_]{1,40}")
 PRELUDE = (
     "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
@@ -90,6 +93,12 @@ def _script(script_id: str, params: Mapping[str, object], scripts_root: Path | N
 def encoded_command(script_id: str, params: Mapping[str, object], scripts_root: Path | None = None) -> str:
     """The -EncodedCommand argument: base64 of the UTF-16LE script (prelude, decoded params, wrapped body)."""
     return base64.b64encode(_script(script_id, params, scripts_root).encode("utf-16-le")).decode("ascii")
+
+
+def encoded_length(script_id: str, params: Mapping[str, object], *, scripts_root: Path | None) -> int:
+    """The length of the -EncodedCommand argument run() would pass for these params (F9): the same encoding, pure
+    (it reads the script file and runs nothing). The full command line adds the shell's path and SHELL_ARGS."""
+    return len(encoded_command(script_id, params, scripts_root))
 
 
 def scripts_sha256(scripts_root: Path | None = None) -> str:

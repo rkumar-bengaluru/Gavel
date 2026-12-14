@@ -12,6 +12,7 @@ import contextlib
 import traceback
 from typing import TYPE_CHECKING, Any, Literal
 
+from gavel.change import actions as harness  # not `actions`: that names a rollback's own list below
 from gavel.change import rows
 from gavel.change.probes import McpProbes, Probes
 from gavel.change.rows import ROW_PROBES as _ROW_PROBES
@@ -38,7 +39,6 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN, Ledger, intent_key
 from gavel.intercept.contract import DispatchRefused, Hook, ToolCall
-from gavel.tools.manifest import Effect
 from gavel.tools.servers import PROBES_SERVER_NAME
 
 if TYPE_CHECKING:
@@ -212,9 +212,8 @@ class InProcessChangeExecutor:
         if m.settle is not None and m.settle.stability == "derived":
             recovery = await probes.svc_recovery(target["name"])
             triggers = await probes.svc_triggers(target["name"])
-        service = rows.kind_of(m) == "service"  # a task's harness-action inverse lands in Task 9; a process has none
-        inverse = derive_inverse(m.inverse or [], {**call.args, "name": target["name"]}, scope) if service else ()
-        reversible = m.reversibility == "inverse_op" and bool(inverse)
+        inverse = derive_inverse(m.inverse, {**call.args, "name": target["name"]}, scope) if m.inverse else ()
+        reversible = harness.reversible(m, inverse, self._servers)  # D13: needs a key and to fit (F9, F30)
         inv_json = [a.to_json() for a in inverse]
         ref = ports.put_blob(
             {"scope": scope, "inverse": inv_json, "reversible": reversible, "recovery": recovery, "triggers": triggers}
@@ -225,6 +224,8 @@ class InProcessChangeExecutor:
             step_id=step_id,
             blobs={"snapshot": ref},
         )
+        if m.reversibility == "snapshot_restore" and not reversible:  # D13: no restore, so no change (refused)
+            await self._refuse(call, step_id, "snapshot@1", "not_reversible", harness.NOT_REVERSIBLE)
         snap = SnapshotRef(ref=ref, scope=scope, inverse=inverse, reversible=reversible, recovery=recovery,
                            triggers=triggers)
         self._snaps[(step_id, call.id)] = snap
@@ -396,6 +397,10 @@ class InProcessChangeExecutor:
         plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
         out = []
         for a in snap.inverse:
+            if a.harness_action is not None:  # a task restore: only when the task is gone (D13)
+                if (await self._read(probes, plan, harness.restore_target(a))).get("exists") is not True:
+                    out.append(a)
+                continue
             name = a.args.get("name")
             before = _scope_row(snap, name)
             if not isinstance(name, str) or before is None:
@@ -445,17 +450,18 @@ class InProcessChangeExecutor:
                        probes: Probes, step_id: str | None) -> Finding:
         for n, a in enumerate(actions):
             args = dict(a.args)
-            manifest = self.registry.manifest((call.server, a.tool))
-            if manifest is None:
-                raise TemplateError(f"the inverse tool {a.tool} has no manifest")
-            action = ToolCall(id=f"{call.id}:rollback:{n}", server=call.server, name=a.tool, args=args,
+            h = a.harness_action  # D12: a harness action goes to its key here (gavel-actions, or sim_action_*)
+            key = harness.harness_action_key(h, self._servers) if h is not None else (call.server, a.tool)
+            manifest = self.registry.manifest(key) if key is not None else None
+            if key is None or manifest is None:
+                raise TemplateError(f"the inverse {a.tool} has no manifest here")
+            action = ToolCall(id=f"{call.id}:rollback:{n}", server=key[0], name=key[1], args=args,
                               args_hash=sha256_hex(args), manifest=manifest)
             # Refused or failed: its entry is already honest (cancelled or unknown); the restore's read-back decides.
             with contextlib.suppress(Exception):
                 await ports.act(action, step_id=step_id, rollback_of=call)
         settle, tool = restore_settle(self.registry, call, actions, snap)
-        effects = [(res, Effect(resource=res, field="status", equals=row.get("status")))
-                   for res, row in snap.scope.items()]
+        effects = harness.restore_effects(snap.scope)  # a task: exists again with the snapshot's xml_core_hash (D12)
         plan = list(call.manifest.snapshot.probes) if call.manifest.snapshot is not None else list(_ROW_PROBES)
 
         async def read_scope() -> dict[str, dict]:
