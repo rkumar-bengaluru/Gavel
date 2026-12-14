@@ -478,47 +478,136 @@ def test_no_allow_unproven_switch_outside_code():
 ACTIONS_MODULE = "gavel.windows.actions"
 
 
-def _actions_names(tree: ast.Module) -> tuple[set[str], set[str]]:
-    """Local names bound to gavel.windows.actions' build_server / main, and to the module itself."""
-    funcs, mods = set(), set()
+PS_MODULE = "gavel.windows.ps"
+_ACTION_FUNCS = ("build_server", "main")
+
+
+def _dotted(node: ast.expr) -> str | None:
+    """`a.b.c` for a Name/Attribute chain, else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id, *reversed(parts)])
+
+
+def _module_aliases(tree: ast.Module, module: str) -> set[str]:
+    """Local dotted names bound to `module` (import m [as x], from parent import leaf [as x]); the full dotted name
+    always counts, since `import gavel.windows.actions` binds it."""
+    parent, _, leaf = module.rpartition(".")
+    out = {module}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out |= {a.asname for a in node.names if a.name == module and a.asname}
+        elif isinstance(node, ast.ImportFrom) and node.module == parent:
+            out |= {a.asname or a.name for a in node.names if a.name == leaf}
+    return out
+
+
+def _action_violations(rel: str, text: str) -> tuple[list[str], int]:
+    """F11 guard over one test file: (violations, number of build_server calls with a fake runner)."""
+    tree = ast.parse(text, filename=rel)
+    acts, ps = _module_aliases(tree, ACTIONS_MODULE), _module_aliases(tree, PS_MODULE)
+    funcs: dict[str, str] = {}  # local name -> the gavel.windows.actions function it is
+    runs: set[str] = set()  # local names bound to gavel.windows.ps.run
+    bad: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == ACTIONS_MODULE:
-            funcs |= {a.asname or a.name for a in node.names if a.name in ("build_server", "main")}
-        elif isinstance(node, ast.ImportFrom) and node.module == "gavel.windows":
-            mods |= {a.asname or a.name for a in node.names if a.name == "actions"}
-        elif isinstance(node, ast.Import):
-            mods |= {a.asname or a.name for a in node.names if a.name == ACTIONS_MODULE}
-    return funcs, mods
+            for a in node.names:
+                if a.name == "*":
+                    bad.append(f"{rel}:{node.lineno}: star import of {ACTIONS_MODULE}")
+                if a.name == "run":
+                    runs.add(a.asname or a.name)  # the runner, re-exported by the server module
+                elif a.name in _ACTION_FUNCS:
+                    funcs[a.asname or a.name] = a.name
+        elif isinstance(node, ast.ImportFrom) and node.module == PS_MODULE:
+            runs |= {a.asname or a.name for a in node.names if a.name in ("run", "*")}
+
+    def is_run(v: ast.expr) -> bool:
+        """The real runner: a name bound to ps.run, any `<x>.run` attribute, or a bare `run`."""
+        return (isinstance(v, ast.Name) and (v.id in runs or v.id == "run")) or (
+            isinstance(v, ast.Attribute) and v.attr == "run")
+
+    built = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "run" and _dotted(node.value) in acts | ps:
+            bad.append(f"{rel}:{node.lineno}: references {_dotted(node)}")
+        if not isinstance(node, ast.Call):
+            continue
+        dotted = _dotted(node.func)
+        name = funcs.get(dotted or "")
+        if name is None and dotted is not None and "." in dotted:
+            prefix, _, attr = dotted.rpartition(".")
+            name = attr if prefix in acts and attr in _ACTION_FUNCS else None
+        if name is None:
+            continue
+        runner = [k.value for k in node.keywords if k.arg == "runner"]
+        if name == "main":
+            bad.append(f"{rel}:{node.lineno}: calls {ACTIONS_MODULE}.main")
+        elif any(k.arg is None for k in node.keywords) or len(node.args) > 2:
+            bad.append(f"{rel}:{node.lineno}: build_server with ** or positional keywords")
+        elif not runner:
+            bad.append(f"{rel}:{node.lineno}: build_server without runner=")
+        elif is_run(runner[0]):
+            bad.append(f"{rel}:{node.lineno}: build_server with the real runner")
+        else:
+            built += 1
+    if runs and (acts - {ACTIONS_MODULE} or funcs or ACTIONS_MODULE in text):
+        bad.append(f"{rel}: references both {ACTIONS_MODULE} and {PS_MODULE}.run")
+    if "-m gavel.windows.actions" in text or (ACTIONS_MODULE in text and re.search(
+            r"\b(subprocess|runpy|create_subprocess_exec|os\.system)\b", text)):
+        bad.append(f"{rel}: launches {ACTIONS_MODULE}")
+    return bad, built
+
+
+@pytest.mark.parametrize(("src", "flagged"), [
+    ("from gavel.windows.actions import build_server\nbuild_server(runner=fake, marker=m)", False),
+    ("from gavel.windows import actions as am\nam.build_server(runner=FakeRunner(), list_only=True)", False),
+    ("from gavel.windows.actions import build_server\nbuild_server(marker=m)", True),
+    ("from gavel.windows.actions import build_server\nbuild_server(runner=run)", True),
+    ("from gavel.windows import actions as am\nam.build_server(runner=am.run, marker=m)", True),
+    ("from gavel.windows import ps\nfrom gavel.windows.actions import build_server\nbuild_server(runner=ps.run)", True),
+    ("from gavel.windows.ps import run as r\nfrom gavel.windows.actions import build_server\nbuild_server(runner=r)",
+     True),
+    ("import gavel.windows.actions\ngavel.windows.actions.build_server(marker=m)", True),
+    ("import gavel.windows.actions\ngavel.windows.actions.build_server(runner=gavel.windows.ps.run)", True),
+    ("import gavel.windows.actions as a\na.build_server(runner=fake)", False),
+    ("import gavel.windows.actions as a\na.build_server(**kw)", True),
+    ("from gavel.windows.actions import build_server as b\nb(runner=fake, **kw)", True),
+    ("from gavel.windows.actions import main\nmain(['--shell', 'powershell'])", True),
+    ("from gavel.windows import actions\nactions.main([])", True),
+    ("from gavel.windows.actions import *", True),
+    ("from gavel.windows import actions\nx = actions.run", True),
+    ("import subprocess\nsubprocess.run(['python', '-m', 'gavel.windows.actions'])", True),
+    ("from gavel.windows.ps import run\nimport gavel.windows.actions", True),
+    (("from gavel.windows.ps import PsResult\nfrom gavel.windows.actions import build_server\n"
+      "build_server(runner=lambda *a, **k: PsResult([], None, None, '', 0), marker=m)"), False),
+])
+def test_action_guard_catches_what_it_should(src, flagged):
+    bad, _ = _action_violations("tests/x.py", src)
+    assert bool(bad) is flagged, bad
 
 
 def test_action_scripts_never_run():
-    """F11: every test that builds the gavel-actions server passes runner= (a fake); no test calls its main(), runs
-    it as a module, or hands the action scripts' root to the PowerShell runner."""
+    """F11: every test that builds the gavel-actions server passes a fake runner= (never ps.run, a bare `run` or any
+    `<x>.run`, never through ** or positionals); no test calls its main(), runs it as a module, or references both
+    gavel.windows.actions and the PowerShell runner."""
     bad, built = [], 0
     for path in sorted((ROOT / "tests").rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
         if rel == "tests/nobypass/test_static.py":
             continue
-        text = path.read_text(encoding="utf-8")
-        tree = ast.parse(text, filename=rel)
-        funcs, mods = _actions_names(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            f = node.func
-            name = f.id if isinstance(f, ast.Name) and f.id in funcs else (
-                f.attr if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in mods
-                and f.attr in ("build_server", "main") else None)
-            if name == "main" or (name is not None and not any(k.arg == "runner" for k in node.keywords)):
-                bad.append(f"{rel}:{node.lineno}: {name} without runner=")
-            built += name == "build_server"
-        if "-m gavel.windows.actions" in text or ("gavel.windows.actions" in text and re.search(
-                r"\b(subprocess|runpy|create_subprocess_exec|os\.system)\b", text)):
-            bad.append(f"{rel}: launches gavel.windows.actions")
-        if "ACTION_SCRIPTS_ROOT" in text and re.search(r"from gavel\.windows\.ps import[^\n]*\brun\b", text):
-            bad.append(f"{rel}: imports the runner beside the action scripts' root")
+        b, n = _action_violations(rel, path.read_text(encoding="utf-8"))
+        bad += b
+        built += n
     assert bad == []
     assert built >= 5  # the server tests exist (tests/unit/test_actions_server.py)
+
+
+# The one Register line an action script may hold, exactly: an appended switch (-F, -Force) or a splat fails.
+REGISTER_LINE = "$null = Register-ScheduledTask -Xml $GavelXml -TaskPath $GavelPath -TaskName $GavelName"
 
 
 def test_action_script_static_scan():
@@ -532,7 +621,9 @@ def test_action_script_static_scan():
         body = p.read_text(encoding="utf-8-sig")
         for banned in (r"Invoke-Expression", r"\biex\b", r"\[scriptblock\]::Create", r"Start-Process", r"-Force\b"):
             assert re.search(banned, body, re.IGNORECASE) is None, (p.name, banned)
-        assert "Register-ScheduledTask" in body and "$GavelParams." in body
+        code = [line.strip() for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        assert [line for line in code if "Register-ScheduledTask" in line] == [REGISTER_LINE], p.name  # no -F, no splat
+        assert "$GavelParams." in body and "@" not in "".join(line for line in code if "Register" in line)
 
 
 def test_no_gavel_module_builds_inproc_specs():

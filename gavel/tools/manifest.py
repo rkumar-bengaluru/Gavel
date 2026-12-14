@@ -32,22 +32,31 @@ ProbeName = Literal["svc_state", "svc_config", "svc_dependents", "svc_recovery",
 _RULE_KEYS = ("one_of", "deny_resolved_names", "max_targets")
 
 
-# D26: the interceptor id that enforces each C11 field. A field counts as enforced only while that id is in the chain
-# in a mode that enforces (ToolRegistry.bind_enforcers). EXECUTOR is the change executor: its dispatch precheck, its
-# post-execution card and its harness-action rollback (M4b-1 D12): always in the chain (bind_enforcers adds it).
-# Every C11 field has an enforcer from M4b-1 Task 9 on: the "unimplemented" staging id is gone.
+# D26: the interceptor id(s) that enforce each C11 field. A field counts as enforced only while every one of its ids
+# is in the chain in a mode that enforces (ToolRegistry.bind_enforcers). EXECUTOR is the change executor's dispatch,
+# which runs the precheck on every non-read call (failing closed without a snapshot): always in the chain
+# (bind_enforcers adds it). The post-execution card that carries `compensate` and the rollback that sends a harness
+# action happen only on RollbackWrap's planned response, over SettleVerifyWrap's finding and SnapshotWrap's snapshot:
+# a shadowed (or absent) one of the three never offers the compensation nor runs the restore, so each field needs
+# all three. Every C11 field has an enforcer from M4b-1 Task 9 on: the "unimplemented" staging id is gone.
 EXECUTOR = "executor"
 # The tools a manifest's `implements` may never name (F4): every tool of the pinned WAM fork (host_mode's
 # WAM_READ_TOOLS | WAM_MUTATING, checked lazily there since host_mode imports this module).
 _IMPLEMENTS_PREFIXES = ("action_", "sim_action_")
-ENFORCERS: Mapping[str, str] = MappingProxyType({
+ENFORCERS: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
     "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
     "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
     "args_rules.one_of": "policy_gate",
     "args_rules.deny_resolved_names": "target_resolve", "args_rules.max_targets": "target_resolve",
-    "transform": "target_resolve", "dispatch_precheck": EXECUTOR, "compensate": EXECUTOR,
-    "inverse.harness_action": EXECUTOR,
+    "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
+    "compensate": ("rollback", "settle_verify", "snapshot"),
+    "inverse.harness_action": ("rollback", "settle_verify", "snapshot"),
 })
+
+
+def enforcer_ids(by: str | tuple[str, ...]) -> frozenset[str]:
+    """The interceptor ids an ENFORCERS value names: all must enforce for its field to count as enforced."""
+    return frozenset((by,) if isinstance(by, str) else by)
 
 
 class ServerPin(BaseModel):
@@ -423,8 +432,8 @@ class ToolManifest(BaseModel):
     def hash(self) -> str:
         return sha256_hex(self.model_dump(mode="json"))
 
-    def declared(self) -> list[tuple[str, str]]:
-        """(field, enforcer id) for each C11 field this manifest declares, sorted by field (D26)."""
+    def declared(self) -> list[tuple[str, str | tuple[str, ...]]]:
+        """(field, enforcer id or ids) for each C11 field this manifest declares, sorted by field (D26)."""
         out = [f"args_policy.{arg}.{f}" for arg, pol in self.args_policy.items()
                for f in ("min", "max", "enum", "allow", "escalate_if_matches") if getattr(pol, f) is not None]
         if (rules := self.args_rules) is not None:
@@ -439,7 +448,7 @@ class ToolManifest(BaseModel):
         """The declared C11 fields whose enforcer is not in `enforced` (the interceptor ids that enforce in this
         chain, D26), sorted. A tool with any is never model-visible (C11): a declared but unenforced field would be
         a fail-open (the M3 on_outcome precedent). There is no default: a caller must say what enforces."""
-        return [f for f, by in self.declared() if by not in enforced]
+        return [f for f, by in self.declared() if not enforcer_ids(by) <= enforced]
 
 
 

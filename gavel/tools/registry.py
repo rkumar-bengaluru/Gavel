@@ -106,8 +106,10 @@ class ToolRegistry:
 
     def bind_enforcers(self, ids: Iterable[str]) -> None:
         """Set the enforcing interceptor ids (the Pipeline, at construction, before anything calls visible()).
-        EXECUTOR is always bound: every Pipeline has a change executor, whose dispatch runs the precheck (D8). A
-        rollback to a tool with an unenforced field is refused by the floor's available() check (C11, D26)."""
+        EXECUTOR is always bound: every Pipeline has a change executor, whose dispatch runs the precheck (D8) on
+        every non-read call. Nothing else is: the rollback a harness-action inverse needs counts only while the
+        rollback, settle_verify and snapshot wraps enforce. A rollback to a tool with an unenforced field is refused
+        by the floor's available() check (C11, D26)."""
         self._enforced = frozenset(ids) | {EXECUTOR}
 
     def awaiting_proof(self, key: ToolKey) -> bool:

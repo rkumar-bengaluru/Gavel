@@ -379,7 +379,7 @@ def test_unenforced_names_each_field_present():
 
 def test_unenforced_follows_the_enforcer_table():
     """D26: a field is unenforced unless its enforcer id is bound. Task 8 landed target_resolve and the executor's
-    fields; Task 9 the harness-action inverse (the executor), and the "unimplemented" staging id is gone."""
+    fields; Task 9 the harness-action inverse (the rollback chain, fix round 1), and the "unimplemented" staging id is gone."""
     from gavel.tools import manifest
     from gavel.tools.manifest import ENFORCERS, EXECUTOR
 
@@ -388,7 +388,7 @@ def test_unenforced_follows_the_enforcer_table():
         "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
         "args_rules.one_of": "policy_gate", "args_rules.deny_resolved_names": "target_resolve",
         "args_rules.max_targets": "target_resolve", "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
-        "compensate": EXECUTOR, "inverse.harness_action": EXECUTOR,
+        "compensate": ("rollback", "settle_verify", "snapshot"), "inverse.harness_action": ("rollback", "settle_verify", "snapshot"),
     }
     assert not hasattr(manifest, "UNIMPLEMENTED") and not hasattr(ToolManifest, "unimplemented")
     m = ToolManifest(**BASE, args_policy={"n": {"type": "integer", "min": 0, "max": 9, "enum": [1]},
@@ -398,7 +398,10 @@ def test_unenforced_follows_the_enforcer_table():
     assert m.unenforced(frozenset({"policy_gate"})) == []
     sched = _shipped("scheduler_delete")
     assert sched.unenforced(frozenset({"policy_gate"})) == ["dispatch_precheck", "inverse.harness_action"]
-    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR})) == []
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR})) == ["inverse.harness_action"]  # not the executor
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR, "rollback", "settle_verify"})) == [
+        "inverse.harness_action"]  # every id of a tuple must enforce
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR, "rollback", "settle_verify", "snapshot"})) == []
     with pytest.raises(TypeError):
         sched.unenforced()  # no default: a caller must say what enforces
 

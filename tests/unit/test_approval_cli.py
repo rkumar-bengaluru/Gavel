@@ -7,7 +7,6 @@ import asyncio
 import threading
 import time
 
-import pytest
 from rich.console import Console
 
 from gavel.approval.cli import CLIApprovalPort
@@ -189,8 +188,13 @@ def test_post_execution_card_diff_none_without_items():
     assert "Diff       none" in _render(card)
 
 
-@pytest.mark.parametrize("rev", ["snapshot_restore", "compensate"])
-def test_card_renders_non_inverse_reversibility_as_irreversible(rev):
-    args = {"name": "x"}
-    lines = _render(_card(args, reversibility=rev))
+def test_card_renders_compensate_as_irreversible():
+    lines = _render(_card({"name": "x"}, reversibility="compensate"))
     assert "[destructive, irreversible]" in lines[1]
+
+
+def test_card_renders_snapshot_restore_as_restorable_without_credentials():
+    """M4b-1 D13: snapshot_restore counts as reversible, and the card says what the restore does not bring back."""
+    lines = _render(_card({"name": "x"}, reversibility="snapshot_restore"))
+    assert "[destructive, restorable from snapshot (stored credentials are not restored)]" in lines[1]
+    assert "irreversible" not in lines[1]

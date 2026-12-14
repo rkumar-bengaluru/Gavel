@@ -504,15 +504,18 @@ def test_unenforced_follows_bound_enforcers(monkeypatch):
     every = ["args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
              "compensate", "dispatch_precheck", "transform"]
     assert m.unenforced(frozenset()) == every
-    assert m.unenforced(frozenset({"policy_gate"})) == [  # target_resolve's and the executor's
+    assert m.unenforced(frozenset({"policy_gate"})) == [  # target_resolve's, the rollback chain's, the executor's
         "args_rules.deny_resolved_names", "args_rules.max_targets", "compensate", "dispatch_precheck", "transform"]
     reg = _registry_with_wam_definitions(unproven_registry)
-    assert "processes_kill" not in reg.visible()  # target_resolve is not bound here; the executor always is
+    assert "processes_kill" not in reg.visible()  # target_resolve and the wraps are not bound; the executor always is
     assert _listed(reg, "processes_kill")["unenforced"] == [
-        "args_rules.deny_resolved_names", "args_rules.max_targets", "transform"]
-    full = _registry_with_wam_definitions(unproven_registry, enforcers=("policy_gate", "target_resolve"))
-    assert "processes_kill" in full.visible() and "scheduler_delete" in full.visible()  # Task 9: all enforced
-    assert "processes_kill" not in _registry_with_wam_definitions(enforcers=("policy_gate", "target_resolve")).visible()
+        "args_rules.deny_resolved_names", "args_rules.max_targets", "compensate", "transform"]
+    every_id = ("policy_gate", "target_resolve", "rollback", "settle_verify", "snapshot")
+    full = _registry_with_wam_definitions(unproven_registry, enforcers=every_id)
+    assert "processes_kill" in full.visible() and "scheduler_delete" in full.visible()  # all enforced
+    no_rollback = _registry_with_wam_definitions(unproven_registry, enforcers=every_id[:2] + every_id[3:])
+    assert "processes_kill" not in no_rollback.visible() and "scheduler_delete" not in no_rollback.visible()
+    assert "processes_kill" not in _registry_with_wam_definitions(enforcers=every_id).visible()
     # Every field mapped to policy_gate: visible only while policy_gate is bound, and only without the proof gate.
     monkeypatch.setattr(manifest_module, "ENFORCERS", dict.fromkeys(manifest_module.ENFORCERS, "policy_gate"))
     assert "processes_kill" in _registry_with_wam_definitions(unproven_registry).visible()
@@ -523,10 +526,13 @@ def test_unenforced_follows_bound_enforcers(monkeypatch):
     assert "processes_kill" not in _registry_with_wam_definitions().visible()  # the proof gate still holds
 
 
-def test_executor_is_always_bound_and_enforces_the_harness_action():
+def test_executor_is_always_bound_but_does_not_enforce_the_harness_action():
     reg = _registry_with_wam_definitions(enforcers=("policy_gate", "unimplemented"))
     assert reg.enforced == frozenset({"policy_gate", "unimplemented", "executor"})  # the executor always (D8)
-    assert reg.manifest(SCHED).unenforced(reg.enforced) == []  # Task 9: the executor enforces the inverse
+    # Fix round 1: the restore runs only on RollbackWrap's response, so the executor alone does not enforce it.
+    assert reg.manifest(SCHED).unenforced(reg.enforced) == ["inverse.harness_action"]
+    reg.bind_enforcers(("policy_gate", "rollback", "settle_verify", "snapshot"))
+    assert reg.manifest(SCHED).unenforced(reg.enforced) == []
 
 
 def test_pipeline_binds_the_enforcing_interceptor_ids(tmp_path):

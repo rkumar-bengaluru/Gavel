@@ -6,6 +6,7 @@ calls), and a marker file exists only in pytest's tmp_path (tests/nobypass/test_
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sys
 from contextlib import asynccontextmanager
@@ -145,8 +146,8 @@ def test_action_script_static_scan():
     for banned in (r"Invoke-Expression", r"\biex\b", r"\[scriptblock\]::Create", r"Start-Process", r"-Force\b",
                    r"Invoke-Command", r"&\s*\$", r"\$\("):
         assert re.search(banned, body, re.IGNORECASE) is None, banned
-    assert "Register-ScheduledTask" in code
-    assert re.search(r"Register-ScheduledTask -Xml \$GavelXml -TaskPath \$GavelPath -TaskName \$GavelName", code)
+    register = [line.strip() for line in code.splitlines() if "Register-ScheduledTask" in line]
+    assert register == ["$null = Register-ScheduledTask -Xml $GavelXml -TaskPath $GavelPath -TaskName $GavelName"]
     variables = set(re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)", code))
     assert variables <= {"GavelParams", "GavelXml", "GavelPath", "GavelName", "null", "true"}, variables
     for field in ("xml", "path", "name"):
@@ -169,16 +170,63 @@ def test_actions_spec_is_read_only_and_list_only_for_pin(monkeypatch):
     assert scripts_sha256(ACTION_SCRIPTS_ROOT) != scripts_sha256()  # a separate root: the probes' hash is unchanged
 
 
-async def test_dispatch_launches_impl_actions_only_list_only():
-    """F11, at the one place servers are launched: an impl actions spec without --list-only is refused before any
-    process starts."""
+@pytest.mark.parametrize("spec", [
+    actions_spec(),  # no --list-only
+    dataclasses.replace(actions_spec(list_only=True), executable="C:\\other\\python.exe"),
+    dataclasses.replace(actions_spec(list_only=True), argv=("-m", "gavel.windows", "--shell", "powershell",
+                                                            "--list-only")),
+    dataclasses.replace(actions_spec(list_only=True), argv=("C:\\x\\evil.py", "--list-only")),
+    dataclasses.replace(actions_spec(), argv=("-m", "gavel.windows.actions", "--list-only", "--shell", "powershell")),
+])
+async def test_dispatch_launches_impl_actions_only_list_only(spec, monkeypatch):
+    """F11, at the one place servers are launched: an impl actions spec is launched only as `sys.executable -m
+    gavel.windows.actions ... --list-only`; anything else is refused before any process starts (stdio_client is
+    replaced so that a lock regression fails here instead of spawning a child)."""
+    from gavel.mcp import dispatch
     from gavel.mcp.dispatch import McpTransport
     from gavel.mcp.limits import ServerError
 
+    def never(*a, **k):
+        pytest.fail("stdio_client reached: a child process would have been spawned")
+
+    monkeypatch.setattr(dispatch, "stdio_client", never)
     transport = McpTransport()
     try:
         with pytest.raises((ServerError, ExceptionGroup)) as exc:
-            await transport.open([actions_spec()])
+            await transport.open([spec])
     finally:
         await transport.close()
-    assert "launches only with --list-only" in repr(exc.value)
+    assert "impl 'actions' launches only" in repr(exc.value)
+
+
+def _xml(uri: str | None) -> str:
+    reg = f"<RegistrationInfo><URI>{uri}</URI></RegistrationInfo>" if uri is not None else ""
+    return f'<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">{reg}<Actions/></Task>'
+
+
+@pytest.mark.parametrize(("args", "ok"), [
+    ({"path": "\\gavel\\", "name": "t1", "xml": _xml("\\gavel\\t1")}, True),
+    ({"path": "\\", "name": "t1", "xml": _xml("\\t1")}, True),
+    ({"path": "\\gavel\\", "name": "t1", "xml": _xml(None)}, True),  # no URI: nothing to compare
+    ({"path": "\\gavel\\", "name": "t1", "xml": _xml("\\other\\t1")}, False),
+    ({"path": "\\gavel\\", "name": "t1", "xml": _xml("\\gavel\\t2")}, False),
+    ({"path": "\\gavel\\", "name": "t\x00", "xml": _xml(None)}, False),  # NUL
+    ({"path": "\\gavel\\", "name": "t\n1", "xml": _xml(None)}, False),  # newline
+    ({"path": "\\ga\tvel\\", "name": "t1", "xml": _xml(None)}, False),  # tab
+    ({"path": "\\ga\x7fvel\\", "name": "t1", "xml": _xml(None)}, False),  # DEL
+    ({"path": "\\..\\", "name": "t1", "xml": _xml(None)}, False),
+    ({"path": "\\gavel\\.\\", "name": "t1", "xml": _xml(None)}, False),
+    ({"path": "\\gavel\\", "name": "..", "xml": _xml(None)}, False),
+    ({"path": "\\gavel\\", "name": "t1", "xml": "<Task"}, False),  # unparsable
+    ({"path": "\\gavel\\", "name": "t1", "xml": "<!DOCTYPE x><Task/>"}, False),  # no DTDs
+])
+async def test_actions_server_path_name_and_uri_checks(marker, args, ok):
+    """Fix round 1: control characters, `.`/`..` segments and an XML URI that names another task are refused before
+    the runner."""
+    runner = FakeRunner()
+    async with _connect(build_server(runner=runner, marker=marker)) as s:
+        text, err = await _call(s, TOOL, args)
+    assert err is (not ok), text
+    assert (runner.calls != []) is ok
+    if not ok:
+        assert text.startswith("bad_arg: ")

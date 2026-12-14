@@ -34,7 +34,7 @@ settle: {consistency: strong, poll: {initial_ms: 200}, deadline_s: 5, pending: [
 inverse:
   - {harness_action: task_restore_xml,
      args: {xml: "@snapshot.task_export_xml", path: "{taskPath}", name: "{taskName}"},
-     caveat: "stored credentials are lost; restore registers under the current principal"}
+     caveat: "stored credentials are lost; the XML Principal and RunLevel are re-registered as exported"}
 recovery_tools: [scheduler_list, gavel.rollback, escalate]
 on_outcome:
   verified: allow

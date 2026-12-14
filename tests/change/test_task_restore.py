@@ -223,7 +223,8 @@ def test_unenforced_is_empty_with_full_chain():
         assert registry.manifest(key).unenforced(registry.enforced) == [], key
         assert registry.available(key), key
     assert "unimplemented" not in set(ENFORCERS.values())
-    assert ENFORCERS["inverse.harness_action"] == EXECUTOR
+    assert ENFORCERS["inverse.harness_action"] == ENFORCERS["compensate"] == ("rollback", "settle_verify", "snapshot")
+    assert ENFORCERS["dispatch_precheck"] == EXECUTOR  # the one field the always-bound executor applies itself
     from gavel.tools import manifest
 
     assert not hasattr(manifest, "UNIMPLEMENTED") and not hasattr(manifest.ToolManifest, "unimplemented")
@@ -243,7 +244,7 @@ def test_both_tools_still_hidden(impl):
     """D14: AWAITING_VM_PROOF still hides both tools on every registry, whatever unenforced() now says."""
     assert AWAITING_VM_PROOF == {SCHED, KILL}
     reg = _registry_with(impl)
-    reg.bind_enforcers(["policy_gate", "target_resolve"])
+    reg.bind_enforcers(["policy_gate", "target_resolve", "rollback", "settle_verify", "snapshot"])
     for key in (SCHED, KILL):
         assert reg.manifest(key).unenforced(reg.enforced) == []
         assert reg.awaiting_proof(key) and not reg.available(key)
@@ -299,6 +300,23 @@ async def test_shadowed_target_resolve_hides_processes_kill(tmp_path):
         await p.aclose()
     assert "not available" in result.text, result.text
     assert [n for n, _ in fake.calls if n in ("processes_kill", "confirm_action")] == []
+
+
+@pytest.mark.parametrize("wrap", ["rollback", "settle_verify", "snapshot"])
+async def test_shadowed_rollback_chain_leaves_rollback_fields_unenforced(tmp_path, wrap):
+    """Fix round 1 (D26): the harness-action restore and the compensate offer happen only on RollbackWrap's planned
+    response over SettleVerifyWrap's finding and SnapshotWrap's snapshot. Any of the three in shadow leaves
+    scheduler_delete's inverse.harness_action and processes_kill's compensate unenforced: both are hidden, although
+    the executor (always bound) is in the chain."""
+    p, registry, _ = await _bench_with(tmp_path, wrap)
+    try:
+        assert EXECUTOR in registry.enforced and wrap not in registry.enforced
+        assert registry.manifest(SCHED).unenforced(registry.enforced) == ["inverse.harness_action"]
+        assert registry.manifest(KILL).unenforced(registry.enforced) == ["compensate"]
+        visible = registry.visible()
+        assert "scheduler_delete" not in visible and "processes_kill" not in visible
+    finally:
+        await p.aclose()
 
 
 async def test_shadowed_policy_gate_hides_both_tools(tmp_path):

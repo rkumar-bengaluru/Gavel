@@ -273,8 +273,9 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
         raise ServerError(f"server '{spec.name}' has no executable")
     if spec.impl == "winsim" and not (spec.executable == sys.executable and spec.argv[:2] == ("-m", WINSIM_MODULE)):
         raise ServerError(f"impl 'winsim' must launch {WINSIM_MODULE}")
-    if spec.impl == "actions" and spec.argv[-1:] != ("--list-only",):  # F11: on this machine it only ever lists
-        raise ServerError("impl 'actions' launches only with --list-only")
+    if spec.impl == "actions" and not (spec.executable == sys.executable and spec.argv[:2] == (
+            "-m", "gavel.windows.actions") and spec.argv[-1:] == ("--list-only",)):  # F11: here it only ever lists
+        raise ServerError("impl 'actions' launches only as -m gavel.windows.actions ... --list-only")
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
     async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams

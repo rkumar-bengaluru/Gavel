@@ -13,7 +13,8 @@ Defence in depth, because this server must never change the laptop (F11):
 - without `--list-only`, build_server refuses to start unless the guest marker exists (GUEST_MARKER, written by
   M4b-2's golden image; it never exists on the laptop), whatever the runner;
 - arguments are checked against the input schema's patterns (the probes' PATH and TASK) before the runner, so a
-  malformed path never reaches PowerShell (F24).
+  malformed path never reaches PowerShell (F24); path and name also refuse control characters and '.'/'..'
+  segments, and the XML must parse without a DTD and any RegistrationInfo/URI must be exactly path+name.
 Tests always pass `runner=` (a fake) and a tmp_path marker; a static test holds this. Only gavel/mcp/dispatch.py
 launches this server, and only a rollback ticket for the exact harness action key reaches it (gavel/mcp/checks.py).
 """
@@ -25,6 +26,7 @@ import functools
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET  # DTDs are refused before parsing
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -95,7 +97,28 @@ def check_args(action: str, args: Any) -> dict[str, str] | str:
             return f"argument {key!r} is empty or too long"
         if "pattern" in schema and re.fullmatch(schema["pattern"], value, re.ASCII) is None:
             return f"argument {key!r} does not match {schema['pattern']}"
-    return dict(args)
+        if key != "xml" and (re.search(r"[\x00-\x1f\x7f]", value) or any(
+                seg in (".", "..") for seg in value.split("\\"))):
+            return f"argument {key!r} holds a control character or a '.'/'..' segment"
+    return _uri_ok(args) or dict(args)
+
+
+_TASK_NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+
+
+def _uri_ok(args: dict[str, str]) -> str | None:
+    """None when the XML parses (no DTD) and its RegistrationInfo/URI, if any, names exactly path+name; else why not."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", args["xml"], re.IGNORECASE):
+        return "argument 'xml' holds a DTD"
+    try:
+        root = ET.fromstring(args["xml"])
+    except ET.ParseError as e:
+        return f"argument 'xml' does not parse: {e}"
+    uri = root.find(f"{_TASK_NS}RegistrationInfo/{_TASK_NS}URI")
+    uri = uri if uri is not None else root.find("RegistrationInfo/URI")
+    if uri is not None and (uri.text or "") != args["path"] + args["name"]:
+        return "argument 'xml' RegistrationInfo/URI does not name path+name"
+    return None
 
 
 def _text(text: str, *, error: bool = False) -> CallToolResult:

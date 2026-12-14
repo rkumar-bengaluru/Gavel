@@ -281,7 +281,7 @@ def test_processes_kill_fields_all_enforced():
     assert m.unenforced(registry.enforced) == []
     assert registry.available(("windows-admin-mcp", KILL))
     sched = registry.manifest(("windows-admin-mcp", "scheduler_delete"))
-    assert sched.unenforced(registry.enforced) == []  # Task 9: the executor enforces inverse.harness_action
+    assert sched.unenforced(registry.enforced) == []  # the rollback, settle_verify and snapshot wraps enforce the inverse
     registry.bind_enforcers(i.id for i in items if i.id != "target_resolve")  # shadowed or absent: hidden (F6)
     assert sorted(m.unenforced(registry.enforced)) == ["args_rules.deny_resolved_names", "args_rules.max_targets",
                                                        "transform"]

@@ -121,6 +121,13 @@ M3c marks: **[M3c Tn]** means task n of `docs/superpowers/plans/2026-12-12-gavel
 ## Added by M4b-1 (2026-12-14)
 
 - **The fork does not check start time at confirm (M4b-1 Task 8, known gap).** `processes_kill` resolves its pids when the request is made and stores them as `resolvedPids`. At `confirm_action` it runs `Stop-Process -Id <pids>` with no start-time check (src/modules/processes/index.ts:121-133). Gavel's dispatch precheck re-checks pid and start_time (`proc_alive`) just before the confirm flow, but a pid reused between that precheck and the fork's `Stop-Process` is not caught. Measure the window in the VM and decide whether the fork needs a start-time argument. **[M4b-2]**
+- **Restore honours the XML principal (M4b-1 Task 9 review).** `Register-ScheduledTask -Xml` registers the `Principal` and `RunLevel` the exported XML names, so a SYSTEM (or `HighestAvailable`) task comes back as SYSTEM under the elevated guest server. Confirm in the VM and decide whether the card must name the principal the restore re-creates. **[M4b-2]**
+- **A RegistrationTrigger fires on restore.** A task whose XML carries a `RegistrationTrigger` runs its action the moment the rollback re-registers it, with no human in the loop. **[M4b-2]**
+- **`xml_core_hash` does not cover `Principal`.** It hashes `Actions`, `Triggers` and `Settings` only, so a restore under a different principal still verifies. **[M4b-2]**
+- **Password-logon tasks fail to register.** A `LogonType` of `Password` needs the stored credential, which the export does not carry: the restore fails (an unverified rollback, so it escalates). Measure it in the VM. **[M4b-2]**
+- **Refuse or name the risky restores.** Consider making `reversible()` false for a task with a `RegistrationTrigger` or `Password` logon (refused at snapshot, `not_reversible`), or naming them on the approval card. **[M4b-2]**
+- **`reversible()` does not check the tool is listed.** `gavel/change/actions.py` keys the action by server impl only; it does not check that the server's tool list holds `action_<a>` / `sim_action_<a>`, so a server missing the tool is found only at rollback (refused, escalates). **[M4b-2]**
+- **The sim_action path has no script fingerprint.** On the `sim_action_*` path reversibility depends on the serving fake's (WinSim's) action-script bytes, which no fingerprint records, unlike `gavel-actions`' `scripts_sha256`. **[M4b-2]**
 
 ## M3b deferred (from the ledger)
 

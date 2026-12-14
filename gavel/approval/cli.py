@@ -32,6 +32,8 @@ def _json(value: Any) -> str:
 def _reversibility(value: str | None) -> str:
     if value == "inverse_op":
         return "reversible by inverse"
+    if value == "snapshot_restore":  # M4b-1 D13: the task comes back from its exported XML, credentials do not
+        return "restorable from snapshot (stored credentials are not restored)"
     if value is None:  # the manifest does not say (the validator allows None): never claim either way
         return "reversibility unknown"
     return "irreversible"
