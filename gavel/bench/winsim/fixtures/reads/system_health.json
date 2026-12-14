@@ -1,0 +1,18 @@
+{
+  "result": {
+    "cpu": {"averagePercent": 12},
+    "memory": {"totalMB": 16384, "freeMB": 9216, "usedPercent": 43.8},
+    "disks": [
+      {"DeviceID": "C:", "SizeGB": 256, "FreeGB": 118.4, "UsedPercent": 53.8}
+    ],
+    "topProcesses": [
+      {"Name": "simagent", "Id": 5150, "CpuSeconds": 812.5, "MemoryMB": 240.6},
+      {"Name": "explorer", "Id": 1312, "CpuSeconds": 95.1, "MemoryMB": 152.3},
+      {"Name": "spoolsv", "Id": 2048, "CpuSeconds": 3.8, "MemoryMB": 18.9},
+      {"Name": "notepad", "Id": 4242, "CpuSeconds": 0.4, "MemoryMB": 14.2},
+      {"Name": "notepad", "Id": 4243, "CpuSeconds": 0.2, "MemoryMB": 13.8}
+    ],
+    "recentErrors": [],
+    "stoppedAutoServices": []
+  }
+}

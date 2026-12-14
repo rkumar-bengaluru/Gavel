@@ -1,0 +1,16 @@
+{
+  "result": {
+    "service": {
+      "name": "W32Time",
+      "displayName": "Windows Time",
+      "status": "Running",
+      "startType": "Manual",
+      "account": "NT AUTHORITY\\LocalService",
+      "binaryPath": "C:\\Windows\\system32\\svchost.exe -k LocalService"
+    },
+    "portCheck": null,
+    "recentErrors": [],
+    "dependencies": [],
+    "hypothesis": "Service appears healthy, no recent errors found"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "result": {
+    "periodHours": 24,
+    "totalRestartEvents": 11,
+    "servicesWithFrequentRestarts": [
+      {"Service": "SimAgent Service", "Count": 4, "LastEvent": "2026-01-15T08:20:30.0000000+00:00", "CrashCount": 2},
+      {"Service": "Windows Update", "Count": 2, "LastEvent": "2026-01-15T08:57:00.0000000+00:00", "CrashCount": 0}
+    ]
+  }
+}

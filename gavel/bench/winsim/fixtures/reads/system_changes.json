@@ -1,0 +1,13 @@
+{
+  "result": {
+    "totalChanges": 2,
+    "periodHours": 1,
+    "since": "2026-01-15T08:00:00.0000000+00:00",
+    "newServicesInstalled": [],
+    "serviceStateChanges": [
+      {"Time": "2026-01-15T08:57:00.0000000+00:00", "Message": "The Windows Update service entered the stopped state."},
+      {"Time": "2026-01-15T08:20:30.0000000+00:00", "Message": "The SimAgent Service service entered the running state."}
+    ],
+    "newScheduledTasks": []
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "result": [
+    {"TaskName": "SimBackup", "TaskPath": "\\", "State": 3, "Description": "Nightly backup of the simulated data folder."},
+    {"TaskName": "SimCleanup", "TaskPath": "\\", "State": 1, "Description": "Removes old files from the simulated temp folder."},
+    {"TaskName": "SimReport", "TaskPath": "\\SimTools\\", "State": 4, "Description": "Builds the weekly usage report."}
+  ]
+}

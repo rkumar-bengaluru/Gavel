@@ -1,0 +1,8 @@
+{
+  "result": [
+    {"LocalAddress": "0.0.0.0", "LocalPort": 445, "RemoteAddress": "0.0.0.0", "RemotePort": 0, "State": 2, "OwningProcess": 4, "ProcessName": "System"},
+    {"LocalAddress": "0.0.0.0", "LocalPort": 8080, "RemoteAddress": "0.0.0.0", "RemotePort": 0, "State": 2, "OwningProcess": 5150, "ProcessName": "simagent"},
+    {"LocalAddress": "192.0.2.10", "LocalPort": 49712, "RemoteAddress": "192.0.2.50", "RemotePort": 443, "State": 5, "OwningProcess": 5150, "ProcessName": "simagent"},
+    {"LocalAddress": "192.0.2.10", "LocalPort": 49718, "RemoteAddress": "192.0.2.80", "RemotePort": 80, "State": 11, "OwningProcess": 0, "ProcessName": "Idle"}
+  ]
+}

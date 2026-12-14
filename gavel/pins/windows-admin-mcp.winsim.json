@@ -70,6 +70,257 @@
       },
       "hash": "318364e7b0634a5371a212bb4dec7eb3e08a5ef74cfc1132389d48326649cafb"
     },
+    "diagnose_service": {
+      "definition": {
+        "annotations": null,
+        "description": "Diagnose why a Windows service is not working. Runs a chain of checks (status, config, event logs, dependencies, optional port check) and returns a structured report with a hypothesis.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Service name (e.g. 'wuauserv', 'MSSQLSERVER')",
+              "type": "string"
+            },
+            "port": {
+              "description": "Optional port number to check for conflicts",
+              "type": "number"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "diagnose_service"
+      },
+      "hash": "950f2296714b58e540eb06e08cb8606688ac7e6da26548f3a21e519709b7b020"
+    },
+    "error_trends": {
+      "definition": {
+        "annotations": null,
+        "description": "Analyze error event trends over time. Shows error counts per hour to identify if error rate is growing, shrinking, or stable.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "hours": {
+              "default": 24,
+              "description": "Analysis period in hours (default: 24)",
+              "maximum": 168,
+              "minimum": 2,
+              "type": "number"
+            },
+            "logName": {
+              "default": "System",
+              "description": "Event log name",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "error_trends"
+      },
+      "hash": "57c0c6c91aeb3f045d1d1a3749d3af58023ebe4e614283d8af34699a3cab2b4e"
+    },
+    "events_explain": {
+      "definition": {
+        "annotations": null,
+        "description": "Explain a Windows Event ID — what it means, common causes, and suggested fixes.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "eventId": {
+              "description": "Windows Event ID to explain",
+              "type": "number"
+            },
+            "source": {
+              "description": "Event source/provider name (helps narrow down the explanation)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "eventId"
+          ],
+          "type": "object"
+        },
+        "name": "events_explain"
+      },
+      "hash": "cc0d3a80c297f177ddc8cc0b10688b66b80246b710595cb52916db2bf6d83081"
+    },
+    "events_logs_list": {
+      "definition": {
+        "annotations": null,
+        "description": "List available Windows Event Viewer log names.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "events_logs_list"
+      },
+      "hash": "cfa5b08acad5dc7217d7e2fe76762de47ecaa28c9d187e315998af1f69c46280"
+    },
+    "events_query": {
+      "definition": {
+        "annotations": null,
+        "description": "Query Windows Event Viewer logs. Filter by log name, level, source, time range, and keyword.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "afterTime": {
+              "description": "Return events after this time (ISO 8601, e.g. '2024-01-01T00:00:00')",
+              "type": "string"
+            },
+            "beforeTime": {
+              "description": "Return events before this time (ISO 8601)",
+              "type": "string"
+            },
+            "keyword": {
+              "description": "Search keyword in event message (literal match)",
+              "type": "string"
+            },
+            "level": {
+              "description": "Event level filter",
+              "enum": [
+                "Critical",
+                "Error",
+                "Warning",
+                "Information",
+                "Verbose",
+                "All"
+              ],
+              "type": "string"
+            },
+            "logName": {
+              "default": "System",
+              "description": "Event log name (System, Application, Security, etc.)",
+              "type": "string"
+            },
+            "maxEvents": {
+              "default": 50,
+              "description": "Maximum number of events to return",
+              "maximum": 500,
+              "minimum": 1,
+              "type": "number"
+            },
+            "source": {
+              "description": "Event source/provider name",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "events_query"
+      },
+      "hash": "7fb3dd0bc142e3d4250b4327f15a06b76469ec9e5104ae0d1cab1889d0721265"
+    },
+    "events_sources_list": {
+      "definition": {
+        "annotations": null,
+        "description": "List event sources/providers for a specific log.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "logName": {
+              "default": "System",
+              "description": "Event log name",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "events_sources_list"
+      },
+      "hash": "890a60b5693a1081d0a6c1063a59de9bd7fa1557f01af5a9e497ba144ea3c8c8"
+    },
+    "events_summary": {
+      "definition": {
+        "annotations": null,
+        "description": "Get a summary of recent events grouped by level for a specific log.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "hours": {
+              "default": 24,
+              "description": "Look back N hours",
+              "maximum": 720,
+              "minimum": 1,
+              "type": "number"
+            },
+            "logName": {
+              "default": "System",
+              "description": "Event log name",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "events_summary"
+      },
+      "hash": "209d44648ffe0ac37365783248b6c80657ca97c9b117e051480e4910a828d93c"
+    },
+    "events_watch": {
+      "definition": {
+        "annotations": null,
+        "description": "Poll for new Critical/Error events since the last check (or since a given timestamp). Returns only the delta. Useful for periodic monitoring.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "level": {
+              "default": "CriticalAndError",
+              "description": "Event level to watch",
+              "enum": [
+                "Critical",
+                "Error",
+                "CriticalAndError"
+              ],
+              "type": "string"
+            },
+            "logName": {
+              "default": "System",
+              "description": "Event log name (System, Application, Security)",
+              "type": "string"
+            },
+            "since": {
+              "description": "ISO 8601 timestamp to start from. If omitted, uses the last watermark or defaults to 1 hour ago.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "events_watch"
+      },
+      "hash": "c92cf0ce2b92198482e1f0b4f45c88f8d5613ab55f854971fcaf1b29875efcc2"
+    },
+    "network_connections": {
+      "definition": {
+        "annotations": null,
+        "description": "List active TCP network connections, optionally filtered by state or port.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "localPort": {
+              "description": "Filter by local port number",
+              "type": "number"
+            },
+            "state": {
+              "default": "All",
+              "description": "Filter by connection state",
+              "enum": [
+                "Established",
+                "Listen",
+                "TimeWait",
+                "CloseWait",
+                "All"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "network_connections"
+      },
+      "hash": "9703dd2cde8c0299d8e354bb7577a50e1df861292ba454513d5288f27f8e1529"
+    },
     "pending_actions": {
       "definition": {
         "annotations": null,
@@ -82,6 +333,216 @@
         "name": "pending_actions"
       },
       "hash": "91f15c4115d87889182b5cd9027bec06dbe1daebb301179c014afebc17817f58"
+    },
+    "processes_get": {
+      "definition": {
+        "annotations": null,
+        "description": "Get detailed information about a specific process by name or PID.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "name": {
+              "description": "Process name (e.g. 'chrome', 'svchost')",
+              "type": "string"
+            },
+            "pid": {
+              "description": "Process ID",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "processes_get"
+      },
+      "hash": "c4fe3201ed08aeb4535c2ed11cebecec5a46bac3c9b7cf9f0b18cdb1f6a53640"
+    },
+    "processes_kill": {
+      "definition": {
+        "annotations": null,
+        "description": "Kill (terminate) a process by name or PID. The target is resolved to PIDs first; protected processes (lsass, csrss, etc.) are blocked and limits.maxProcessesToKill applies. If safety.requireConfirmation is enabled, returns a confirmationId.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "force": {
+              "default": false,
+              "description": "Force kill the process",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Process name to kill",
+              "type": "string"
+            },
+            "pid": {
+              "description": "Process ID to kill",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "processes_kill"
+      },
+      "hash": "2be05246839deb260870e9dd9f202de2b826d8685a392c8f7aa15a0e3c749390"
+    },
+    "processes_list": {
+      "definition": {
+        "annotations": null,
+        "description": "List processes sorted by CPU, Memory, or Name. Optionally filter by name pattern.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "limit": {
+              "default": 20,
+              "description": "Number of processes to return",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "number"
+            },
+            "namePattern": {
+              "description": "Filter by process name (wildcard supported, e.g. 'chrome*')",
+              "type": "string"
+            },
+            "sortBy": {
+              "default": "CPU",
+              "description": "Sort processes by CPU usage, Memory usage, or Name",
+              "enum": [
+                "CPU",
+                "Memory",
+                "Name"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "processes_list"
+      },
+      "hash": "361bd445bd67a196e6734959f3489448271b9a6d9696671ce04cf273cf0f849d"
+    },
+    "processes_ports": {
+      "definition": {
+        "annotations": null,
+        "description": "Show which processes are holding which TCP ports (listening and established connections).",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "port": {
+              "description": "Filter by specific port number",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "processes_ports"
+      },
+      "hash": "444cd605a42e2ad69d650806c092c26e65cab2b49e6c2a225ff46a5a15993a79"
+    },
+    "scheduler_delete": {
+      "definition": {
+        "annotations": null,
+        "description": "Delete a scheduled task. If safety.requireConfirmation is enabled, returns a confirmationId.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "taskName": {
+              "description": "Task name",
+              "type": "string"
+            },
+            "taskPath": {
+              "description": "Task path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "taskName"
+          ],
+          "type": "object"
+        },
+        "name": "scheduler_delete"
+      },
+      "hash": "1f272dd188f88dbd50bfce003cf84f3974460fbc5ac9579d8523331d0786ac26"
+    },
+    "scheduler_history": {
+      "definition": {
+        "annotations": null,
+        "description": "Get execution history of a scheduled task.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "maxEvents": {
+              "default": 20,
+              "description": "Maximum number of history entries",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "number"
+            },
+            "taskName": {
+              "description": "Task name",
+              "type": "string"
+            }
+          },
+          "required": [
+            "taskName"
+          ],
+          "type": "object"
+        },
+        "name": "scheduler_history"
+      },
+      "hash": "53bf220797000acae45cceac2c63cad70338b6dbecbe18337c17d88db8fa003f"
+    },
+    "scheduler_list": {
+      "definition": {
+        "annotations": null,
+        "description": "List scheduled tasks. Optionally filter by path or state.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "state": {
+              "description": "Filter by task state",
+              "enum": [
+                "Ready",
+                "Running",
+                "Disabled",
+                "All"
+              ],
+              "type": "string"
+            },
+            "taskPath": {
+              "description": "Task folder path (e.g. '\\Microsoft\\Windows\\' or '\\')",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "scheduler_list"
+      },
+      "hash": "4faa3149f64db90be054c03cca056c42e3e913a6cc36f9bad866610db82e1ca0"
+    },
+    "service_restarts": {
+      "definition": {
+        "annotations": null,
+        "description": "Analyze service restart frequency from event logs. Identifies services that restart frequently, which may indicate instability.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "hours": {
+              "default": 24,
+              "description": "Analysis period in hours (default: 24)",
+              "maximum": 168,
+              "minimum": 1,
+              "type": "number"
+            },
+            "minRestarts": {
+              "default": 2,
+              "description": "Minimum restart count to include in results (default: 2)",
+              "minimum": 1,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "service_restarts"
+      },
+      "hash": "13cb7790956f0821cbe1eca654bc2dff5bec2aad9fc1b24a52d0976a84c31c87"
     },
     "services_get": {
       "definition": {
@@ -176,6 +637,19 @@
         "name": "services_stop"
       },
       "hash": "bfad272557c59c663941ba21a0481580d2718262ebd4725c3dd55d883a7665f6"
+    },
+    "services_watch": {
+      "definition": {
+        "annotations": null,
+        "description": "Check for auto-start services that are not running. Returns a list of services that should be running but are stopped or in a degraded state.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "services_watch"
+      },
+      "hash": "9f2da718d8a714a12b43e235e2c2fabd71e3951737b643c770ad28f15d73c8c7"
     },
     "sim_probe_host_info": {
       "definition": {
@@ -307,6 +781,40 @@
         "name": "sim_state_dump"
       },
       "hash": "47b17e6bd47f0c58a8be7c6210abcfbb8ad5b1a7f6446b123635ff1e4ec5af49"
+    },
+    "system_changes": {
+      "definition": {
+        "annotations": null,
+        "description": "Detect what changed on the system in the last N hours: new services installed, new scheduled tasks created, and services that changed state.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "hours": {
+              "default": 1,
+              "description": "Look back N hours (default: 1, max: 168 = 7 days)",
+              "maximum": 168,
+              "minimum": 1,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "system_changes"
+      },
+      "hash": "0a85bef140f5c58c71ddba918dc34760f5025b4835ce13320386edcaa69f3f85"
+    },
+    "system_health": {
+      "definition": {
+        "annotations": null,
+        "description": "Get a full system health overview in a single call: CPU, memory, disk, top processes, recent errors, and stopped auto-start services.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "system_health"
+      },
+      "hash": "19fea6b7a9ef538bf431ff9e8109b4519dd8bf7a51860ce6b4fe2b6f968447cf"
     }
   }
 }

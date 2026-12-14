@@ -1,0 +1,18 @@
+{
+  "result": {
+    "logName": "System",
+    "level": "CriticalAndError",
+    "since": "2026-01-15T08:00:00.000Z",
+    "newEvents": 1,
+    "nextWatermark": "2026-01-15T09:00:00.000Z",
+    "events": [
+      {
+        "Time": "2026-01-15T08:20:00.0000000+00:00",
+        "Id": 7031,
+        "LevelDisplayName": "Error",
+        "Source": "Service Control Manager",
+        "Message": "The SimAgent Service service terminated unexpectedly.  It has done this 1 time(s).  The following corrective action will be taken in 30000 milliseconds: Restart the service."
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "result": [
+    {"Name": "Information", "Count": 214},
+    {"Name": "Warning", "Count": 9},
+    {"Name": "Error", "Count": 6}
+  ]
+}

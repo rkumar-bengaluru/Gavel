@@ -102,10 +102,13 @@ def test_services_read_manifests_shipped():
 
 
 async def test_committed_pins_match_winsim():
-    """The guard that keeps gavel/pins/ in sync with WinSim's tools/list and the toy tools."""
-    live = await Pipeline.list_definitions(_spec())
+    """The guard that keeps gavel/pins/ in sync with WinSim's tools/list and the toy tools. `gavel tools pin --impl
+    winsim` lists the full catalogue (M6 D18, P10), a superset of the services-mode listing."""
+    live = await Pipeline.list_definitions(winsim_spec(BASIC, 7, time_scale=0, catalogue="full"))
     assert load_pins(SERVER, "winsim") == pins_from_definitions(live)
-    assert len(live) == 16  # sim_probe_host_info joined in M4b-1 Task 8 (D25)
+    assert len(live) == 36  # the 16 of services mode (sim_probe_host_info: M4b-1 D25) and 20 catalogue tools
+    services = await Pipeline.list_definitions(_spec())
+    assert len(services) == 16 and all(d in live for d in services)
     toy = [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()]
     assert load_pins("toy", "local") == pins_from_definitions(toy)
     assert load_pinned_definitions(SERVER, "winsim") == {(d.server, d.name): d for d in live}  # the stored definitions too

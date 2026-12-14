@@ -1,0 +1,22 @@
+{
+  "result": {
+    "totalErrors": 6,
+    "periodHours": 24,
+    "trend": "stable",
+    "hourlyBreakdown": [
+      {"Hour": "2026-01-14 18:00", "Count": 2},
+      {"Hour": "2026-01-15 02:00", "Count": 1},
+      {"Hour": "2026-01-15 07:00", "Count": 2},
+      {"Hour": "2026-01-15 08:00", "Count": 1}
+    ],
+    "topSources": [
+      {"Name": "Service Control Manager", "Count": 4},
+      {"Name": "Microsoft-Windows-Kernel-Power", "Count": 2}
+    ],
+    "topEventIds": [
+      {"Name": "7031", "Count": 3},
+      {"Name": "41", "Count": 2},
+      {"Name": "7034", "Count": 1}
+    ]
+  }
+}

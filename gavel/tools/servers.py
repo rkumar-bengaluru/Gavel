@@ -119,11 +119,16 @@ def winsim_spec(
     fault_slot: int = 1,
     call_timeout_s: float = 60.0,
     state_file: Path | None = None,
+    catalogue: Literal["services", "full"] = "services",
 ) -> ServerSpec:
     """WinSim standing in for windows-admin-mcp, launched as `python -m gavel.bench.winsim`. The fault and its
     slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters. A state
     file (D17) adds the launch fact `state_file`, the first 16 hex of the sha256 of its resolved path (an identity,
-    never the path); without one there is no such fact, so every other WinSim fingerprint is unchanged (F22)."""
+    never the path); without one there is no such fact, so every other WinSim fingerprint is unchanged (F22).
+    catalogue="full" (M6 D18) serves the full model-visible WAM catalogue: `--catalogue full` in argv and the launch
+    fact `catalogue: full`, since the fingerprint records launch facts and never argv; services mode adds neither (P10)."""
+    if catalogue not in ("services", "full"):
+        raise ValueError(f"unknown WinSim catalogue {catalogue!r}; expected services or full")
     if fault not in WINSIM_FAULTS:
         raise ValueError(f"unknown WinSim fault {fault!r}; expected one of {list(WINSIM_FAULTS)}")
     if isinstance(fault_slot, bool) or not isinstance(fault_slot, int) or fault_slot < 1:
@@ -138,6 +143,7 @@ def winsim_spec(
             "-m", module, "--scenario", str(scenario), "--seed", str(seed), "--time-scale", str(time_scale),
             "--require-confirmation", confirm, "--fault", fault, "--fault-slot", str(fault_slot),
             *(("--state-file", str(state_file)) if state_file is not None else ()),
+            *(("--catalogue", "full") if catalogue == "full" else ()),
         ),
         package=module,
         commit=None,
@@ -150,6 +156,7 @@ def winsim_spec(
             ("fault", fault),
             ("fault_slot", fault_slot),
             *((("state_file", state_file_id(state_file)),) if state_file is not None else ()),
+            *((("catalogue", "full"),) if catalogue == "full" else ()),
         ),
         call_timeout_s=call_timeout_s,
     )
