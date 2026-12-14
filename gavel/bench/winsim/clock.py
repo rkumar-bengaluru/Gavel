@@ -7,6 +7,8 @@ import time
 
 
 class SimClock:
+    rate = 1.0  # sim seconds per wall second between sleeps (D17, P13): what a state file's reader converts by
+
     def now(self) -> float:
         raise NotImplementedError
 
@@ -19,7 +21,9 @@ class SimClock:
 
 
 class ManualClock(SimClock):
-    """Virtual time: sleep advances it instantly."""
+    """Virtual time: sleep advances it instantly; it never moves with wall time (rate 0)."""
+
+    rate = 0.0
 
     def __init__(self, start: float = 0.0) -> None:
         self._t = float(start)
@@ -38,7 +42,10 @@ class ManualClock(SimClock):
 
 
 class RealClock(SimClock):
-    """Wall time; sleeps are multiplied by time_scale (0 means instant)."""
+    """Wall time; sleeps are multiplied by time_scale (0 means instant). Between sleeps now() moves with wall time
+    (rate 1, whatever time_scale is): time_scale only shortens sleeps."""
+
+    rate = 1.0
 
     def __init__(self, time_scale: float = 1.0) -> None:
         self.time_scale = time_scale

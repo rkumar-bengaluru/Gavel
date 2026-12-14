@@ -1,6 +1,6 @@
 """tools/list_changed, applied at one fixed point: the start of the next tool batch (design 10.3, Task 13).
 
-McpTransport's on_list_changed only marks the server dirty (`mark`). At the start of `tool_batch`, before any
+The MCP transport's on_list_changed only marks the server dirty (`mark`). At the start of `tool_batch`, before any
 gate runs, the Pipeline calls `apply`: it lists what is `due(step_id)` and logs one tools.listed per server.
 The notification may reach the client after the call's response (the SDK runs the handler in its own task),
 so a change is applied at the next batch after it arrives, never in the middle of one.
@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from gavel.core import kinds
 from gavel.tools.registry import ToolDefinition
@@ -57,8 +57,13 @@ class ToolLists:
         lister: Callable[[str], Awaitable[list[ToolDefinition]]],
         recorded: Sequence[Event] | None = None,
         recorded_blobs: BlobStore | None = None,
+        *,
+        needs_restart: Callable[[str | None], list[str]] = lambda step_id: [],
+        restarter: Callable[[str], Awaitable[list[ToolDefinition]]] | None = None,
     ) -> None:
-        self._lister = lister  # McpTransport.list: it lists, it never calls a tool
+        self._lister = lister  # the MCP transport's list: it lists, it never calls a tool
+        # D16: the MCP transport's needs_restart and restart (replay's in replay), bound: never the transport
+        self._needs_restart, self._restarter = needs_restart, restarter
         self.recorded = tuple(recorded or ())
         self.recorded_blobs = recorded_blobs
         self.dirty: set[str] = set()
@@ -102,25 +107,27 @@ class ToolLists:
         return out
 
     async def restart(
-        self, transport: Any, registry: ToolRegistry, append: Callable[..., Awaitable[object]], blobs: BlobStore,
+        self, registry: ToolRegistry, append: Callable[..., Awaitable[object]], blobs: BlobStore,
         step_id: str | None, *, replay: bool,
-    ) -> list[str]:
-        """D16: restart each server the transport marked unresponsive and log its tools.listed with RESTARTED (a
-        restart that fails drops the server's definitions and logs the error: fail closed). Replay asks the
-        RecordedTransport which servers the recording restarted at this step and applies those tools.listed. Returns
-        the servers that came back, for the Pipeline's after_restart."""
-        servers = transport.needs_restart(step_id)  # replay: the recording's restarts of this step
+    ) -> list[tuple[str, bool]]:
+        """D16: restart each server marked unresponsive and log its tools.listed with RESTARTED (a restart that fails
+        drops the server's definitions and logs the error: fail closed; its old process was stopped all the same).
+        Replay asks the RecordedTransport which servers the recording restarted at this step and applies those
+        tools.listed. Returns (server, came_back) for each restarted server, for the Pipeline's after_restart."""
+        servers = self._needs_restart(step_id)  # replay: the recording's restarts of this step
         if replay:
             changes = self._restart_group(step_id) if servers else []
         else:
             changes = []
             for server in servers:
                 try:
-                    changes.append(ListChange(server, None, await transport.restart(server), dict(RESTARTED)))
+                    if self._restarter is None:
+                        raise RuntimeError("no restarter")
+                    changes.append(ListChange(server, None, await self._restarter(server), dict(RESTARTED)))
                 except Exception as exc:  # noqa: BLE001 - it did not come back: nothing of it is offered
                     changes.append(ListChange(server, None, [], {**RESTARTED, "error": f"{type(exc).__name__}: {exc}"}))
         await self.apply(registry, append, blobs, step_id, replay=replay, changes=changes)
-        return [c.server for c in changes if c.extra.get("restarted") and "error" not in c.extra]
+        return [(c.server, "error" not in c.extra) for c in changes if c.extra.get("restarted")]
 
     async def apply(
         self, registry: ToolRegistry, append: Callable[..., Awaitable[object]], blobs: BlobStore,

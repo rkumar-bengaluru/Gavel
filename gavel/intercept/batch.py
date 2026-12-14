@@ -72,7 +72,7 @@ class BatchMixin:
     evaluate_tool_call: Callable[[ToolCall, InterceptContext], Awaitable[CallDecision]]
     resolve_escalation: Callable[..., Awaitable[tuple[Verdict, ApprovalToken | None, ToolCall]]]
     escalate_after: Callable[[ToolCall, ToolOutcome, InterceptContext], Awaitable[None]]
-    _restart_servers: Callable[[str | None], Awaitable[list[str]]]
+    _restart_servers: Callable[[str | None], Awaitable[list[tuple[str, bool]]]]
     after_restart: Callable[[str], Awaitable[None]]
     run_wrap_tool: Callable[
         [InterceptContext, ToolCall, DispatchTicket, ApprovalToken | None], Awaitable[ToolOutcome]
@@ -85,8 +85,8 @@ class BatchMixin:
         announced list_changed (replay: apply the recorded restarts and re-lists of this step) and log one
         tools.listed each. A changed tool's pin is no longer ok: it leaves visible(), and ToolPin denies its calls
         tool_definition_changed. A change that moves another server's clashes re-logs it (C18)."""
-        for server in await self._restart_servers(step_id):
-            await self.after_restart(server)
+        for server, came_back in await self._restart_servers(step_id):  # a failed one's old process is gone too
+            await (self.after_restart(server) if came_back else self.executor.on_server_restarted(server))
         await self.tool_lists.apply(self.registry, self.append, self.log.blobs, step_id, replay=self.run_mode == "replay")
 
     def _manifest(self, name: str) -> ToolManifest:

@@ -110,7 +110,9 @@ class Pipeline(
         if len(set(names)) != len(names) or {"toy", "gavel"} & set(names) or any(s.impl == "local" for s in servers):
             raise ValueError(f"server names must be unique and not 'toy' or 'gavel', and impl 'local' is reserved for "
                              f"Gavel's in-process servers (no elevation check, D25): {names}")
-        self.tool_lists = ToolLists(lambda server: self._mcp.list(server), recorded, recorded_blobs)  # list_changed
+        self.tool_lists = ToolLists(  # list_changed, and the restarts (D16): bound callables, never the transport
+            lambda server: self._mcp.list(server), recorded, recorded_blobs,
+            needs_restart=lambda step_id: self._mcp.needs_restart(step_id), restarter=lambda s: self._mcp.restart(s))
         # Replay: one RecordedTransport is innermost for every route (decision 1); no server, no local tool runs.
         self._mcp = McpTransport.for_run(run_mode, self.tool_lists.mark, recorded, recorded_blobs, log.events)
         tools = self._with_artifacts(tools, artifacts, transport)  # C10: read_artifact and grep_artifact, over this log
@@ -158,9 +160,9 @@ class Pipeline(
         for server, defs in (await self._mcp.open(self.servers)).items():
             self.registry.set_definitions(server, defs, impl=impl[server])
 
-    async def _restart_servers(self, step_id: str | None) -> list[str]:
+    async def _restart_servers(self, step_id: str | None) -> list[tuple[str, bool]]:
         """D16: restart the unresponsive servers (replay: apply the recorded restarts); the batch's after_restart."""
-        return await self.tool_lists.restart(self._mcp, self.registry, self.append, self.log.blobs, step_id,
+        return await self.tool_lists.restart(self.registry, self.append, self.log.blobs, step_id,
                                              replay=self.run_mode == "replay")
 
     async def _run_harness_reads(self, at: str, only: str | None = None) -> dict[str, dict]:

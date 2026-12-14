@@ -76,16 +76,23 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(f"state file {state_file} is in use: {e}")
         try:
             scenario = load_scenario(a.scenario, clock=RealClock(a.time_scale), seed=a.seed)
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            parser.error(f"scenario {a.scenario}: {e}")
+        try:
             if state_file is not None and state_file.exists():
                 scenario.state.load_state(state_file)
             if state_file is not None:
                 scenario.state.save_state(state_file)
-        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as e:
-            parser.error(f"scenario {a.scenario}: {e}")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            parser.error(f"state file {state_file}: {type(e).__name__}: {e}")
 
         def save(name: str) -> None:
-            if state_file is not None and not name.startswith("sim_"):  # the harness's reads change nothing
+            if state_file is None or name.startswith("sim_"):  # the harness's reads change nothing
+                return
+            try:
                 scenario.state.save_state(state_file)
+            except OSError as e:  # the tool's result stands; the failed save is reported, never the answer
+                print(f"winsim: could not save state file {state_file}: {e}", file=sys.stderr)
 
         try:
             server = build_server(

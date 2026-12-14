@@ -187,13 +187,17 @@ class McpTransport:
     async def restart(self, server: str) -> list[ToolDefinition]:
         """D16: stop the server (its own supervisor task exits its stack; the SDK kills its process tree), launch it
         again through the same checked path (_streams), initialise it and list its tools. ServerError when its one
-        restart is used up or it does not come back: it is then exited."""
-        spec = self._book.specs[server]
+        restart is used up (it is stopped all the same) or it does not come back: it is then stopped and exited."""
+        allowed = self._book.take_restart(server)
         await self._stop_server(server)
-        if not self._book.take_restart(server):
+        if not allowed:
             raise ServerError(f"server '{server}': restart limit reached")
-        await self._start(spec)
-        return await self.list(server)
+        try:
+            await self._start(self._book.specs[server])
+            return await self.list(server)
+        except BaseException:
+            await self._stop_server(server)  # relaunched but unlistable: never left running half-open
+            raise
 
     async def _stop_server(self, server: str) -> None:
         self._book.exited.add(server)

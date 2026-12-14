@@ -431,3 +431,25 @@ async def test_restart_rechecks_host_allows(tmp_path, monkeypatch):
         assert len(r.startup_reads()) == 1  # halted before the restarted server's reads
     finally:
         await r.close()
+
+
+async def test_failed_restart_still_expires_pending(tmp_path):
+    """The relaunch fails (its state file no longer matches the scenario): the old process is gone all the same, so
+    the server's wam_pending entry expires and its host facts are dropped; tools.listed carries the error, none of
+    its tools is offered, and the server is exited."""
+    r = await Rig(tmp_path, "after").start()
+    try:
+        old = r.ours()
+        await _hung(r)
+        held = await r.seed("held", "Dhcp", "wam_pending")
+        assert r.executor.host_elevated(WAM) is True
+        (tmp_path / "state.json").write_text("{}", encoding="utf-8")  # the next WinSim refuses to start
+        (got,) = await r.batch(GET_SPOOLER, step="step-2")
+        (listed,) = r.restarts()
+        assert listed.payload["error"].startswith("ServerError") and listed.payload["tools"] == []
+        assert r.executor.ledger.entry(held).state == "expired" and r.entry().state == "unknown"
+        assert r.executor.host_elevated(WAM) is None
+        assert len(r.startup_reads()) == 1  # no reads on a server that did not come back
+        assert got.is_error and r.pipeline._mcp.exited(WAM) and not _alive(old)
+    finally:
+        await r.close()

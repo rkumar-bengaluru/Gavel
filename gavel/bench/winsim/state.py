@@ -302,8 +302,9 @@ class WinSimState:
     def dump_state(self, *, wall: Callable[[], float] = time.time) -> dict[str, Any]:
         """What --state-file holds: each service's status and start mode, and the pending deadlines (crashes,
         recovery restarts, late commits) in this WinSim's clock, with `clock_now` (that clock now), `saved_wall`
-        (wall time now) and `time_scale` (P13): the clock is per process, so a restarted WinSim primes its own to
-        clock_now, and a reader outside it converts with clock_now + (now_wall - saved_wall) * time_scale.
+        (wall time now) and `rate` (the clock's sim seconds per wall second: 1 for RealClock, 0 for ManualClock; P13).
+        The clock is per process, so its time at wall time w is clock_now + (w - saved_wall) * rate (sim_now): a
+        restarted WinSim primes its own clock to that, downtime included, and so does a reader outside it.
         Pending confirmations are never saved: they die with the process, as WAM's do."""
         return {
             "format": STATE_FORMAT,
@@ -315,7 +316,7 @@ class WinSimState:
             "seq": self._seq,
             "clock_now": self._clock.now(),
             "saved_wall": wall(),
-            "time_scale": float(getattr(self._clock, "time_scale", 1.0)),
+            "rate": float(self._clock.rate),
         }
 
     def save_state(self, path: Path, *, wall: Callable[[], float] = time.time) -> None:
@@ -325,9 +326,9 @@ class WinSimState:
         tmp.write_text(json.dumps(self.dump_state(wall=wall), ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
-    def load_state(self, path: Path) -> None:
+    def load_state(self, path: Path, *, wall: Callable[[], float] = time.time) -> None:
         """Take the services' status and start mode and the pending deadlines from a state file, and prime the clock
-        to its clock_now. The file's service set must equal the scenario's (ValueError otherwise)."""
+        to the file's sim time now (sim_now at wall()). The file's service set must equal the scenario's (ValueError otherwise)."""
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(doc, dict) or doc.get("format") != STATE_FORMAT:
             raise ValueError(f"state file {path}: not a WinSim state file (format {STATE_FORMAT})")
@@ -343,12 +344,12 @@ class WinSimState:
                                int(e["generation"]), e.get("to", "")) for e in doc["pending"]]
         self._generation = {k: int(doc["generation"].get(self._services[k].name, 0)) for k in self._services}
         self._seq = int(doc["seq"])
-        self._clock.prime(float(doc["clock_now"]))
+        self._clock.prime(sim_now(doc, wall()))
 
 
 def sim_now(doc: dict[str, Any], now_wall: float) -> float:
     """P13: a state file's WinSim time at wall time now_wall, read from outside the process that saved it."""
-    return float(doc["clock_now"]) + (now_wall - float(doc["saved_wall"])) * float(doc["time_scale"])
+    return float(doc["clock_now"]) + (now_wall - float(doc["saved_wall"])) * float(doc["rate"])
 
 
 @dataclass

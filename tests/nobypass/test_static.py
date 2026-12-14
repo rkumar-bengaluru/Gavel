@@ -417,6 +417,17 @@ def test_module_line_caps():
         assert n <= cap, f"{rel} has {n} lines (cap {cap})"
 
 
+def test_tool_lists_holds_no_transport():
+    """Task 10 fix round 1: ToolLists gets bound callables (list, needs_restart, restart), never the transport: it
+    names no McpTransport and calls no .call( (only gavel/mcp and the Pipeline's Dispatcher execute tools)."""
+    rel = "gavel/intercept/tool_lists.py"
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    assert "McpTransport" not in text and ".call(" not in text
+    calls = [n for n in ast.walk(dict(_sources())[rel]) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr in ("call", "call_tool")]
+    assert calls == []
+
+
 def test_dispatch_refused_lives_in_contract():
     from gavel.intercept import contract
     from gavel.mcp import dispatch

@@ -305,7 +305,7 @@ def test_state_file_round_trip(tmp_path):
     assert [again.state.get(n).status for n in ("Spooler", "Fax", "PrintNotify", "W32Time")] == [
         "Stopped", "Stopped", "Stopped", "Running"]
     doc = json.loads(path.read_text(encoding="utf-8"))
-    assert set(doc) == {"format", "services", "pending", "generation", "seq", "clock_now", "saved_wall", "time_scale"}
+    assert set(doc) == {"format", "services", "pending", "generation", "seq", "clock_now", "saved_wall", "rate"}
     other = load_scenario(_write(tmp_path, "services:\n  - {name: Spooler, display_name: S}\n"), clock=ManualClock(),
                           seed=1)
     with pytest.raises(ValueError, match="services differ"):
@@ -318,29 +318,53 @@ def _write(tmp_path: Path, body: str) -> Path:
     return p
 
 
-def test_pending_deadline_survives_a_restart(tmp_path):
-    """P13: a late commit due 30 s on is saved with clock_now, saved_wall and time_scale; a new WinSim (its own
-    ManualClock at 0) is primed to clock_now and reports StopPending, then Stopped once the converted time passes."""
-    path = tmp_path / "state.json"
-    clock, sc = _load()
+class _RateOne(ManualClock):
+    """A ManualClock that a state file records as moving with wall time (RealClock's rate), for the rate-1 case."""
+
+    rate = 1.0
+
+
+def _late_commit(path: Path, clock: ManualClock) -> dict:
+    """At sim 100 (wall 5000) Spooler goes StopPending, its commit due at sim 130; saved."""
+    sc = load_scenario(BASIC, clock=clock, seed=1)
     clock.advance(100.0)
     sc.state.begin_late(["Spooler"], "StopPending", "Stopped", due=130.0)
     sc.state.save_state(path, wall=lambda: 5000.0)
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    assert (doc["clock_now"], doc["saved_wall"], doc["time_scale"]) == (100.0, 5000.0, 1.0)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _restarted(path: Path, wall: float):
+    clock = ManualClock()
+    sc = load_scenario(BASIC, clock=clock, seed=1)
+    sc.state.load_state(path, wall=lambda: wall)
+    sc.state.advance()
+    return clock, sc
+
+
+def test_pending_deadline_survives_a_restart(tmp_path):
+    """P13: the deadline is saved with clock_now, saved_wall and the clock's rate (sim s per wall s). A restarted
+    WinSim primes its clock to clock_now + (now_wall - saved_wall) * rate, so the downtime counts at rate 1 and does
+    not at rate 0 (a ManualClock never moves with wall time)."""
+    path = tmp_path / "state.json"
+    doc = _late_commit(path, _RateOne())
+    assert (doc["clock_now"], doc["saved_wall"], doc["rate"]) == (100.0, 5000.0, 1.0)
     assert [(p["kind"], p["service"], p["due"], p["to"]) for p in doc["pending"]] == [
         ("commit", "Spooler", 130.0, "Stopped")]
-    clock2 = ManualClock()
-    sc2 = load_scenario(BASIC, clock=clock2, seed=1)
-    sc2.state.load_state(path)
-    assert clock2.now() == 100.0  # primed
-    sc2.state.advance()
-    assert sc2.state.read_status("Spooler") == "StopPending"
-    assert sim_now(doc, 5020.0) == 120.0  # an out-of-band reader: still pending at wall + 20 s
-    clock2.advance(sim_now(doc, 5030.0) - clock2.now())
-    sc2.state.advance()
-    assert sc2.state.read_status("Spooler") == "Stopped"
-    assert sim_now({**doc, "time_scale": 0.5}, 5030.0) == 115.0
+    clock, sc = _restarted(path, 5020.0)  # 20 s of downtime: sim 120, still pending
+    assert clock.now() == 120.0 == sim_now(doc, 5020.0) and sc.state.read_status("Spooler") == "StopPending"
+    clock.advance(sim_now(doc, 5030.0) - clock.now())
+    sc.state.advance()
+    assert sc.state.read_status("Spooler") == "Stopped"
+    clock, sc = _restarted(path, 5031.0)  # restarted after the deadline: committed at once
+    assert clock.now() == 131.0 and sc.state.read_status("Spooler") == "Stopped"
+    frozen = _late_commit(path, ManualClock())  # rate 0: wall time does not move the sim
+    assert frozen["rate"] == 0.0
+    clock, sc = _restarted(path, 9000.0)
+    assert clock.now() == 100.0 == sim_now(frozen, 9000.0) and sc.state.read_status("Spooler") == "StopPending"
+    clock.advance(30.0)
+    sc.state.advance()
+    assert sc.state.read_status("Spooler") == "Stopped"
+    assert (RealClock(0).rate, RealClock(5).rate, ManualClock().rate) == (1.0, 1.0, 0.0)
 
 
 def test_real_clock_prime():
@@ -422,3 +446,12 @@ def test_winsim_fingerprint_unchanged_without_state_file(tmp_path):
     assert re.fullmatch(r"[0-9a-f]{16}", fp["launch"]["state_file"])
     assert str(tmp_path) not in json.dumps(fp)
     assert with_file.argv[-2:] == ("--state-file", str(tmp_path / "s.json"))
+
+
+def test_bad_state_file_names_the_state_file(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text("{}", encoding="utf-8")
+    argv = [sys.executable, "-m", "gavel.bench.winsim", "--scenario", str(BASIC), "--seed", "1", "--state-file", str(state)]
+    done = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    assert done.returncode != 0
+    assert f"state file {state}".encode() in done.stderr and b"scenario" not in done.stderr.split(b"error:")[-1]
