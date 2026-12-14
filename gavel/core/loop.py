@@ -13,8 +13,9 @@ from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.fingerprint import collect_fingerprint
 from gavel.core.ports import GovernedPort, PipelineHalted
-from gavel.core.render import RENDER_POLICY, load_system_prompt, render
-from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, request_hash
+from gavel.core.render import RENDER_POLICY, load_system_prompt
+from gavel.core.step import native_call
+from gavel.models.base import ModelRefused
 from gavel.models.profiles import ModelProfile, profile_hash
 
 Status = Literal["completed", "budget_exhausted", "halted", "errored", "refused", "interrupted"]
@@ -137,37 +138,10 @@ async def _run(
                 {"step": state.steps, "tokens_used": state.tokens_used, "elapsed_ms": state.elapsed_ms()},
                 step_id=step_id,
             )
-            rendered = render(log.events, profile, port.specs, log.blobs, views=port.views)
-            req_hash = request_hash(rendered.request)
-            emit(
-                kinds.CONTEXT_RENDERED,
-                {
-                    "render_policy": rendered.render_policy,
-                    "message_hashes": list(rendered.message_hashes),
-                    "request_hash": req_hash,
-                },
-                step_id=step_id,
-            )
-            emit(
-                kinds.MODEL_REQUEST,
-                {"request_hash": req_hash, "provider": profile.provider, "model": profile.model},
-                actor=model_actor,
-                step_id=step_id,
-                blobs={"request": _put(log, rendered.request)},
-            )
             try:
-                resp = await port(rendered.request, step_id=step_id)
+                resp = await native_call(port, log, emit, profile, step_id, model_actor, state)
             except ModelRefused:
                 return await done("refused")
-            except PipelineHalted as exc:
-                if exc.response is None:
-                    raise
-                # post_model_call halted: the response was produced, so it is recorded before finishing.
-                _record_response(emit, log, profile, exc.response, model_actor, step_id)
-                state.tokens_used += exc.response.usage.input + exc.response.usage.output
-                return await done("halted", reason=exc.reason)
-            _record_response(emit, log, profile, resp, model_actor, step_id)
-            state.tokens_used += resp.usage.input + resp.usage.output
             if resp.stop_reason == "refusal":
                 return await done("refused", resp.text or None)
             if not resp.tool_calls:
@@ -229,25 +203,3 @@ async def _run(
         return _interrupted()
     except Exception as exc:  # noqa: BLE001 - any failure ends the run without an answer (§4.5)
         return await done("errored", error=f"{type(exc).__name__}: {exc}")
-
-
-def _put(log: EventLog, obj: ModelRequest | ModelResponse) -> str:
-    return log.blobs.put_json(obj.model_dump(mode="json"))
-
-
-def _record_response(emit, log: EventLog, profile: ModelProfile, resp: ModelResponse, actor: str, step_id: str):
-    emit(
-        kinds.MODEL_RESPONSE,
-        {
-            "provider": profile.provider,
-            "model": resp.model,
-            "stop_reason": resp.stop_reason,
-            "usage": resp.usage.model_dump(mode="json"),
-            "latency_ms": resp.latency_ms,
-            "text": resp.text,
-            "tool_calls": [c.model_dump(mode="json") for c in resp.tool_calls],
-        },
-        actor=actor,
-        step_id=step_id,
-        blobs={"response": _put(log, resp)},
-    )

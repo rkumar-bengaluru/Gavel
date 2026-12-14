@@ -75,16 +75,16 @@ def test_replay_zero_calls(tmp_path, monkeypatch):
 
 def test_replay_detects_render_change(tmp_path, monkeypatch):
     run_dir = record(tmp_path / "RUN1")
-    from gavel.core import loop
+    from gavel.core import step
 
-    real = loop.render
+    real = step.render
 
     def changed(*a, **k):
         r = real(*a, **k)
         req = r.request.model_copy(update={"system": r.request.system + " "})
         return dataclasses.replace(r, request=req)
 
-    monkeypatch.setattr(loop, "render", changed)
+    monkeypatch.setattr(step, "render", changed)
     with pytest.raises(ReplayDivergence) as ei:
         replay_exact(run_dir, tmp_path / "out")
     assert ei.value.step == 1

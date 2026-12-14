@@ -401,7 +401,8 @@ def test_batch_has_no_dispatcher_or_key():
 @pytest.mark.parametrize(
     "rel",
     ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py",
-     "gavel/intercept/outcomes.py", "gavel/intercept/denials.py", "gavel/intercept/run_report.py"],
+     "gavel/intercept/outcomes.py", "gavel/intercept/denials.py", "gavel/intercept/run_report.py",
+     "gavel/intercept/evaluate.py"],
 )
 def test_mixins_have_no_dispatcher_or_key(rel):
     _assert_no_dispatcher_or_key(rel)

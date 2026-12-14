@@ -5,11 +5,8 @@ A mixin of Pipeline. It holds no ticket key and no Dispatcher; it only logs thro
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import dataclasses
-import time
-import traceback
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,7 +17,6 @@ from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
-    SEVERITY,
     Allow,
     ApprovalCard,
     Deny,
@@ -35,6 +31,7 @@ from gavel.intercept.contract import (
     Verdict,
     merge,
 )
+from gavel.intercept.evaluate import _outer_cancelled, run_one  # noqa: F401 - eventing.py imports _outer_cancelled from here
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,12 +59,6 @@ def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
     except Exception:  # noqa: BLE001 - any patch failure is a host error
         return None
     return out if isinstance(out, dict) else None
-
-
-def _outer_cancelled() -> bool:
-    """True if the current task is being cancelled from outside (not raised by the callee)."""
-    task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
 
 
 def _timeout(i: Any) -> float:
@@ -191,33 +182,5 @@ class GateChainMixin:
     async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
         if self._served_timeout(i, ctx):
             return Deny("host_error:timeout"), 0, None
-        timeout = _timeout(i)
-        start = time.perf_counter()
-        tb: str | None = None
-        host_error = False
-        try:
-            verdict = await asyncio.wait_for(i.evaluate(ctx), timeout)  # type: ignore[attr-defined]
-        except TimeoutError as exc:
-            if time.perf_counter() - start >= timeout - 0.01:
-                verdict = Deny("host_error:timeout")
-            else:  # the gate raised its own TimeoutError
-                verdict = Deny(f"host_error:{type(exc).__name__}")
-                tb = traceback.format_exc()
-            host_error = True
-        except asyncio.CancelledError:
-            if _outer_cancelled():
-                raise
-            verdict = Deny("host_error:CancelledError")
-            tb = traceback.format_exc()
-            host_error = True
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            verdict = Deny(f"host_error:{type(exc).__name__}")
-            tb = traceback.format_exc()
-            host_error = True
-        elapsed = time.perf_counter() - start
-        if not host_error:
-            if verdict is not None and type(verdict) not in SEVERITY:
-                verdict = Deny("host_error:invalid_verdict")
-            elif elapsed >= timeout:  # overran: a late verdict is never honoured
-                verdict = Deny("host_error:timeout")
-        return verdict, int(elapsed * 1000), tb
+        ev = await run_one(i, ctx, _timeout(i))
+        return ev.verdict, ev.latency_ms, ev.traceback
