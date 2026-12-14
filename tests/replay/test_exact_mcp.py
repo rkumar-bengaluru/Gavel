@@ -128,15 +128,15 @@ def test_replay_equal_over_mcp(recorded, tmp_path):
     assert events[-1].payload["status"] == "completed"
 
 
-def test_v3_winsim_run_replays_equal(recorded, tmp_path):
-    """C9: a WinSim run records render policy v3, its model saw the viewed text (services_list as a list, enum
+def test_v4_winsim_run_replays_equal(recorded, tmp_path):
+    """C9: a WinSim run records the render policy (v4 since M6), its model saw the viewed text (services_list as a list, enum
     names for WinSim's PowerShell 5.1 ints) while the log kept the raw text, and it replays equal."""
     events, _ = read_events(recorded / "events.jsonl")
-    assert events[0].payload["fingerprint"]["config"]["render_policy"] == "v3"
+    assert events[0].payload["fingerprint"]["config"]["render_policy"] == "v4"
     [raw] = [e.payload["text"] for e in events
              if e.kind == kinds.TOOL_RESULT and e.payload.get("name") == "services_list"]
     rendered = [e for e in events if e.kind == kinds.CONTEXT_RENDERED]
-    assert len(rendered) == 3 and all(e.payload["render_policy"] == "v3" for e in rendered)
+    assert len(rendered) == 3 and all(e.payload["render_policy"] == "v4" for e in rendered)
     requested = [e for e in events if e.kind == kinds.MODEL_REQUEST]
     request = BlobStore(recorded / "blobs").get_json(requested[1].blobs["request"])
     [seen] = [m["text"] for m in request["messages"] if m["role"] == "tool"]

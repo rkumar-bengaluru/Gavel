@@ -49,7 +49,7 @@ def test_pure_and_deterministic(tmp_path):
 
     assert request_hash(r1.request) == request_hash(r2.request) == request_hash(r3.request)
     assert r1.message_hashes == r3.message_hashes
-    assert r1.render_policy == "v3" == RENDER_POLICY
+    assert r1.render_policy == "v4" == RENDER_POLICY
 
 
 def test_order(tmp_path):
@@ -128,7 +128,7 @@ def test_receipt_rendered_as_new_user_turn_after_tool_result(tmp_path):
     assert [m.role for m in msgs] == ["user", "assistant", "tool", "tool", "user"]
     assert [m.text for m in msgs[2:4]] == ["r-c1", "r-c2"]  # the raw tool results are kept, in order
     assert msgs[4].text == json.dumps(receipt, ensure_ascii=False) and "café" in msgs[4].text
-    assert r.render_policy == "v3"
+    assert r.render_policy == "v4"
 
 
 def test_render_v2_places_notes_after_receipts(tmp_path):
@@ -143,7 +143,7 @@ def test_render_v2_places_notes_after_receipts(tmp_path):
             "the change took effect: service:Spooler status = Stopped. It does not need to be repeated.")
     also = "Gavel note: your word_count call (c2) also changed: service:Fax status Running -> Stopped."
     assert msgs[5].text == late + "\n" + also
-    assert len(r.message_hashes) == 6 and r.render_policy == "v3"
+    assert len(r.message_hashes) == 6 and r.render_policy == "v4"
 
 
 def test_render_without_facts_matches_v1_messages(tmp_path):

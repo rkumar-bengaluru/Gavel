@@ -13,9 +13,10 @@ from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.exposure import terminal
 from gavel.core.fingerprint import collect_fingerprint
+from gavel.core.phases import prompts_hash
 from gavel.core.ports import GovernedPort, PipelineHalted
 from gavel.core.render import RENDER_POLICY, load_system_prompt
-from gavel.core.step import native_call
+from gavel.core.step import StepContext, model_step
 from gavel.models.base import ModelRefused
 from gavel.models.profiles import ModelProfile, profile_hash
 
@@ -110,6 +111,8 @@ async def _run(
         "profile_hash": profile_hash(profile),
         "port": port.fingerprint(),
     } | budgets_record(budgets, profile.token_budget) | (extra_fingerprint or {})
+    if profile.size_class == "small":  # P2: frontier fingerprints keep their keys
+        config["phase_prompts_hash"] = prompts_hash()
     fingerprint = collect_fingerprint(config)
     state.start()  # the wall budget measures the run, not harness setup (adapter import, pipeline build)
     emit(kinds.RUN_STARTED, {"fingerprint": fingerprint})
@@ -140,19 +143,21 @@ async def _run(
                 step_id=step_id,
             )
             try:
-                resp = await native_call(port, log, emit, profile, step_id, model_actor, state)
+                out = await model_step(StepContext(profile, port, log, emit, step_id, state, budgets, model_actor))
             except ModelRefused:
                 return await done("refused")
-            if resp.stop_reason == "refusal":
-                return await done("refused", resp.text or None)
-            if not resp.tool_calls:
-                final = await port.output(resp.text)
+            if out.refused:
+                return await done("refused", out.text or None)
+            if out.halted is not None:  # F12: a budget ran out between two calls of the step
+                return await done("halted", reason=out.halted)
+            if not out.calls:
+                final = await port.output(out.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
                 log.sync()
                 return await done("completed", final)
 
             proposals: dict[str, int] = {}
-            for c in resp.tool_calls:
+            for c in out.calls:
                 args_hash = sha256_hex(c.args) if c.args is not None else None
                 ev = emit(
                     kinds.TOOL_PROPOSED,
@@ -166,7 +171,7 @@ async def _run(
                     step_id=step_id,
                 )
                 proposals[c.id] = ev.seq
-            results = await port.run_batch(resp.tool_calls, step_id=step_id)
+            results = await port.run_batch(out.calls, step_id=step_id)
             for r in results:
                 emit(
                     kinds.TOOL_RESULT,
@@ -190,15 +195,12 @@ async def _run(
                 )
             emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
             log.sync()
-            if all(c.parse_error is not None for c in resp.tool_calls):
-                state.parse_streak += 1
-            else:
-                state.parse_streak = 0
+            state.parse_streak = state.parse_streak + 1 if out.parse_failed else 0
             if port.halted:
                 return await done("halted", reason=port.halted)
             if state.parse_streak >= budgets.parse_failures:
                 return await done("halted", reason="parse_failures")
-            if (end := terminal(resp.tool_calls, results)) is not None:  # D5: after the halt checks (F30)
+            if (end := terminal(out.calls, results)) is not None:  # D5: after the halt checks (F30)
                 r, text = end
                 if r.name == "finish":  # through the output hook, which compares the claim with the ledger
                     return await done("completed", await port.output(text))

@@ -14,11 +14,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from gavel.models.profiles import ARMS
 from gavel.tools.registry import ToolDefinition, ToolRegistry
 
 # The M6a test profile (Owner answer C): `qwen3-8b` loaded with these overrides. The shipped qwen3 profiles stay
 # frontier, so no test file or recording is touched; replay rebuilds it from the recorded `profile_overrides`.
 SMALL_TEST: dict[str, str] = {"size_class": "small", "thinking": "off"}
+
+
+def arm_overrides(arm: str) -> dict:
+    """The overrides of a 2x2 arm's test profile (P5): SMALL_TEST | ARMS[arm], plus exposure_k 12 for a category arm
+    (category_then_tools refuses to load without it). Arms A and B (Task 8); C and D arrive with NLT (Task 9)."""
+    if arm not in ("A", "B"):
+        raise ValueError(f"no test profile for arm {arm!r} yet")
+    return SMALL_TEST | ARMS[arm] | ({"exposure_k": 12} if arm == "B" else {})
 
 HOST_INFO = "sim_probe_host_info"
 HOST_INFO_DEF = ToolDefinition("windows-admin-mcp", HOST_INFO, "Test fake: host facts read at startup (elevated).",

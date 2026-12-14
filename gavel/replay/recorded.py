@@ -68,10 +68,12 @@ class RecordedAdapter:
             raise self._diverge(k + 1, "a well-formed recorded response", f"{type(exc).__name__}: {exc}") from exc
 
     def _reproduce_outcome(self, k: int, got: str) -> None:
-        """The recorded run ended inside this model call: raise what the live call raised (R17)."""
+        """The recorded run ended inside this model call: raise what the live call raised (R17). That is the call of
+        the last recorded context.rendered, which has no recorded model.response: a step may make several calls, so
+        the step count does not say which call it was (M6 F6)."""
         fin = self._finished or {}
         status = fin.get("status")
-        if fin.get("steps") == k + 1:
+        if k == len(self._hashes) - 1:
             if status == "interrupted":
                 raise KeyboardInterrupt
             if status == "refused":

@@ -234,10 +234,10 @@ def prepare(run_dir: Path) -> Source:
     rows = port.get("interceptors") if isinstance(port, dict) and "executor" in port else None
     if isinstance(rows, list) and not any(isinstance(r, dict) and r.get("id") == "target_resolve" for r in rows):
         raise ReplayRefused("recorded before M4b-1 T8 (no TargetResolve); re-record the run")  # P9
-    # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
+    # M6 D11, D17: v4 marks the small-model tool interface; every older recording is pre-M6 (F30: the recorded value)
     if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(
-            f"recorded with render policy {config.get('render_policy')} (before M4a); re-record the run")
+            f"recorded with render policy {config.get('render_policy')} (before M6); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise PreRunDivergence(0, "replayable run", "budget:wall run is not exactly replayable")

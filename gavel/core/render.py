@@ -1,9 +1,12 @@
-"""Render policy v3: the model request as a pure function of the event log (§8.1).
+"""Render policy v4: the model request as a pure function of the event log (§8.1).
 
 v2 added the Gavel notes (gavel/core/notes.py): one user message after a step's receipts. v3 (M4a C9) shows each
 model-call result through its tool's view (gavel/core/views.py: enum names, list shape) and appends the mojibake
 line to a result that looks mis-decoded; the log keeps the raw text. A viewed result above the profile's spill_tokens
-is shown as a line- and character-bounded preview plus a handle the artifact tools read (C10, §8.4)."""
+is shown as a line- and character-bounded preview plus a handle the artifact tools read (C10, §8.4).
+
+v4 (M6 D11) marks the small-model tool interface: replay refuses every earlier recording. Its rules for phased steps
+and failed parses arrive with their triggers (Tasks 9 and 15); a log with none of them renders exactly as v3 did."""
 
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from gavel.core.views import MOJIBAKE_LINE, ResultView, bounded_lines, looks_moj
 from gavel.models.base import Message, ModelRequest, ToolCallReq, ToolSpec
 from gavel.models.profiles import ModelProfile
 
-RENDER_POLICY = "v3"
+RENDER_POLICY = "v4"
 SYSTEM_PROMPT_PATH = resources.files("gavel.prompts.system").joinpath("v1.md")
 SPILL_TOKENS, PREVIEW_LINES = 2000, 20  # C10 defaults, for a profile that leaves them None
 # Tokens are estimated as ceil(len(text) / 4); the preview is cut to spill_tokens * 4 characters in all.
