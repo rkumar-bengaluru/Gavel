@@ -506,6 +506,12 @@ def _module_aliases(tree: ast.Module, module: str) -> set[str]:
     return out
 
 
+def _is_getattr_run(node: ast.AST) -> bool:
+    """getattr(<anything>, "run"[, default]): the runner reached by name, which no attribute rule sees."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+            and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "run")
+
+
 def _action_violations(rel: str, text: str) -> tuple[list[str], int]:
     """F11 guard over one test file: (violations, number of build_server calls with a fake runner)."""
     tree = ast.parse(text, filename=rel)
@@ -526,12 +532,14 @@ def _action_violations(rel: str, text: str) -> tuple[list[str], int]:
             runs |= {a.asname or a.name for a in node.names if a.name in ("run", "*")}
 
     def is_run(v: ast.expr) -> bool:
-        """The real runner: a name bound to ps.run, any `<x>.run` attribute, or a bare `run`."""
+        """The real runner: a name bound to ps.run, any `<x>.run` attribute, a bare `run`, or getattr(x, "run")."""
         return (isinstance(v, ast.Name) and (v.id in runs or v.id == "run")) or (
-            isinstance(v, ast.Attribute) and v.attr == "run")
+            isinstance(v, ast.Attribute) and v.attr == "run") or _is_getattr_run(v)
 
     built = 0
     for node in ast.walk(tree):
+        if _is_getattr_run(node):
+            bad.append(f"{rel}:{node.lineno}: getattr(..., 'run')")
         if isinstance(node, ast.Attribute) and node.attr == "run" and _dotted(node.value) in acts | ps:
             bad.append(f"{rel}:{node.lineno}: references {_dotted(node)}")
         if not isinstance(node, ast.Call):
@@ -582,6 +590,9 @@ def _action_violations(rel: str, text: str) -> tuple[list[str], int]:
     ("from gavel.windows import actions\nx = actions.run", True),
     ("import subprocess\nsubprocess.run(['python', '-m', 'gavel.windows.actions'])", True),
     ("from gavel.windows.ps import run\nimport gavel.windows.actions", True),
+    ("from gavel.windows import ps\nx = getattr(ps, 'run')", True),
+    ("import importlib\nr = getattr(importlib.import_module(name), 'run', None)", True),
+    ("from gavel.windows.actions import build_server\nbuild_server(runner=getattr(m, 'run'), marker=m)", True),
     (("from gavel.windows.ps import PsResult\nfrom gavel.windows.actions import build_server\n"
       "build_server(runner=lambda *a, **k: PsResult([], None, None, '', 0), marker=m)"), False),
 ])
@@ -604,6 +615,44 @@ def test_action_scripts_never_run():
         built += n
     assert bad == []
     assert built >= 5  # the server tests exist (tests/unit/test_actions_server.py)
+
+
+def _real_runner_passes(rel: str, text: str) -> list[tuple[str, str | None]]:
+    """(rel, enclosing function) for every `runner=` keyword whose value is the real PowerShell runner: `run`, any
+    `<x>.run`, getattr(x, "run"), or a name imported as gavel.windows.ps.run."""
+    tree = ast.parse(text, filename=rel)
+    runs = {"run"} | {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                      and n.module in (PS_MODULE, ACTIONS_MODULE) for a in n.names if a.name == "run"}
+    out = []
+
+    def visit(node: ast.AST, fn: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) else fn
+            if isinstance(child, ast.keyword) and child.arg == "runner":
+                v = child.value
+                if (isinstance(v, ast.Name) and v.id in runs) or (isinstance(v, ast.Attribute) and v.attr == "run") \
+                        or _is_getattr_run(v):
+                    out.append((rel, fn))
+            visit(child, inner)
+
+    visit(tree, None)
+    return out
+
+
+def test_only_actions_main_passes_the_real_runner():
+    """Fix round 2: build_server's `runner` has no default, and the only `runner=<the real ps.run>` under gavel/ or
+    tests/ is in main() of gavel/windows/actions.py."""
+    found = []
+    for base in ("gavel", "tests"):
+        for path in sorted((ROOT / base).rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel != "tests/nobypass/test_static.py":
+                found += _real_runner_passes(rel, path.read_text(encoding="utf-8"))
+    assert found == [("gavel/windows/actions.py", "main")]
+    assert _real_runner_passes("x.py", "def f():\n    g(runner=ps.run)") == [("x.py", "f")]
+    assert _real_runner_passes("x.py", "g(runner=getattr(m, 'run'))") == [("x.py", None)]
+    assert _real_runner_passes("x.py", "from gavel.windows.ps import run as r\ng(runner=r)") == [("x.py", None)]
+    assert _real_runner_passes("x.py", "g(runner=FakeRunner())") == []
 
 
 # The one Register line an action script may hold, exactly: an appended switch (-F, -Force) or a splat fails.

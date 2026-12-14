@@ -55,8 +55,21 @@ ENFORCERS: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
 
 
 def enforcer_ids(by: str | tuple[str, ...]) -> frozenset[str]:
-    """The interceptor ids an ENFORCERS value names: all must enforce for its field to count as enforced."""
-    return frozenset((by,) if isinstance(by, str) else by)
+    """The interceptor ids an ENFORCERS value names: all must enforce for its field to count as enforced. An empty
+    tuple (or an empty id) is refused: `frozenset() <= enforced` would count the field enforced by nothing."""
+    ids = (by,) if isinstance(by, str) else tuple(by)
+    if not ids or not all(isinstance(i, str) and i for i in ids):
+        raise ValueError(f"an ENFORCERS value must name at least one interceptor id, got {by!r}")
+    return frozenset(ids)
+
+
+def check_enforcers(table: Mapping[str, str | tuple[str, ...]]) -> None:
+    """Every value of an enforcer table names at least one id (ValueError otherwise); run on ENFORCERS at import."""
+    for by in table.values():
+        enforcer_ids(by)
+
+
+check_enforcers(ENFORCERS)
 
 
 class ServerPin(BaseModel):

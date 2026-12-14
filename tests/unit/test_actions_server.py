@@ -138,6 +138,17 @@ def test_actions_real_runner_needs_guest_marker(tmp_path):
         build_server(runner=FakeRunner())
 
 
+def test_build_server_runner_is_required_with_no_default():
+    """Fix round 2: no default runner, so a builder reached by any alias without one cannot pick up ps.run."""
+    import inspect
+
+    p = inspect.signature(build_server).parameters["runner"]
+    assert p.default is inspect.Parameter.empty and p.kind is inspect.Parameter.KEYWORD_ONLY
+    alias = build_server
+    with pytest.raises(TypeError):
+        alias(list_only=True)  # list_only: even the marker check is not reached
+
+
 def test_action_script_static_scan():
     """F24: the action script never evaluates text, never starts a process and never forces; it registers the task
     from the decoded JSON parameters only."""

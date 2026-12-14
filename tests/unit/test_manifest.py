@@ -377,6 +377,23 @@ def test_unenforced_names_each_field_present():
     assert sorted(m.tool for m in shipped) == ["processes_kill", "scheduler_delete"]
 
 
+def test_empty_enforcer_tuple_is_refused(monkeypatch):
+    """Fix round 2: an empty tuple would make `frozenset() <= enforced` true, a field enforced by nothing."""
+    from gavel.tools import manifest
+    from gavel.tools.manifest import ENFORCERS, check_enforcers, enforcer_ids
+
+    check_enforcers(ENFORCERS)  # the shipped table passes (it also ran at import)
+    assert enforcer_ids("policy_gate") == {"policy_gate"} and enforcer_ids(("a", "b")) == {"a", "b"}
+    for bad in ((), ("",), ""):
+        with pytest.raises(ValueError, match="at least one interceptor id"):
+            enforcer_ids(bad)
+    with pytest.raises(ValueError):
+        check_enforcers({**ENFORCERS, "compensate": ()})
+    monkeypatch.setattr(manifest, "ENFORCERS", {**ENFORCERS, "inverse.harness_action": ()})
+    with pytest.raises(ValueError):  # and at use: an empty value never reads as enforced
+        _shipped("scheduler_delete").unenforced(frozenset())
+
+
 def test_unenforced_follows_the_enforcer_table():
     """D26: a field is unenforced unless its enforcer id is bound. Task 8 landed target_resolve and the executor's
     fields; Task 9 the harness-action inverse (the rollback chain, fix round 1), and the "unimplemented" staging id is gone."""

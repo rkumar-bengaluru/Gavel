@@ -15,7 +15,8 @@ Defence in depth, because this server must never change the laptop (F11):
 - arguments are checked against the input schema's patterns (the probes' PATH and TASK) before the runner, so a
   malformed path never reaches PowerShell (F24); path and name also refuse control characters and '.'/'..'
   segments, and the XML must parse without a DTD and any RegistrationInfo/URI must be exactly path+name.
-Tests always pass `runner=` (a fake) and a tmp_path marker; a static test holds this. Only gavel/mcp/dispatch.py
+`runner` has no default: main() alone passes ps.run, tests always pass a fake and a tmp_path marker; static
+tests hold both. Only gavel/mcp/dispatch.py
 launches this server, and only a rollback ticket for the exact harness action key reaches it (gavel/mcp/checks.py).
 """
 
@@ -139,12 +140,14 @@ def build_server(
     shell: Shell = "powershell",
     pwsh_path: str | None = None,
     *,
-    runner: Callable[..., PsResult] = run,
+    runner: Callable[..., PsResult],
     list_only: bool = False,
     marker: Path = GUEST_MARKER,
 ) -> Server:
-    """The server for one shell. `runner` stands in for ps.run in tests (always passed there). With list_only every
-    call is refused and nothing runs; otherwise `marker` must exist (the guest's), or ActionsRefused is raised."""
+    """The server for one shell. `runner` is required, with no default: only main() passes the real ps.run, so a
+    builder reached any other way (an alias, getattr, importlib) without a runner is a TypeError, never the real
+    runner; tests pass a fake. With list_only every call is refused and nothing runs; otherwise `marker` must exist
+    (the guest's), or ActionsRefused is raised."""
     if not list_only and not Path(marker).is_file():
         raise ActionsRefused(f"no guest marker at {marker}: gavel-actions runs actions only on the guest")
     listed = ListToolsResult(tools=tools())
@@ -194,7 +197,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--pwsh-path is only for --shell pwsh")
     from mcp.server.stdio import stdio_server
 
-    server = build_server(a.shell, a.pwsh_path, list_only=a.list_only)  # ActionsRefused without the guest marker
+    # The one place the real runner is passed (a static test holds this); ActionsRefused without the guest marker.
+    server = build_server(a.shell, a.pwsh_path, runner=run, list_only=a.list_only)
 
     async def serve() -> None:
         async with stdio_server() as (read, write):
