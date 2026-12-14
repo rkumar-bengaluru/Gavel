@@ -15,19 +15,25 @@ refusals are reproduced, each at the call it refused (never a new one).
 
 A re-list that changes another server's clashes logs that server's tools.listed again right after (M4a C18), so
 every server's last tools.listed names the clash. Replay re-logs these from the recording and adds none.
+
+Restarts come first (`restart`, M4b-1 D16): a server whose call timed out is restarted by the transport at the batch
+boundary, and its tools.listed carries `"restarted": true, "restart_reason": "unresponsive"`. Replay restarts
+nothing: it applies the recorded restarted tools.listed of the step (with the re-logs right after them).
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
 from gavel.tools.registry import ToolDefinition
 
 REFUSAL_ID = "tool_list@1"
 REFUSAL_REASON = "tool_list_changed"
+RESTARTED = {"restarted": True, "restart_reason": "unresponsive"}  # D16: what a restart's tools.listed adds
+_EXTRA = ("error", "restarted", "restart_reason")  # the tools.listed keys a ListChange carries in `extra`
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
@@ -42,7 +48,7 @@ class ListChange:
     server: str
     impl: str | None  # None: keep the impl the registry already records for the server
     definitions: list[ToolDefinition]
-    extra: dict = field(default_factory=dict)  # {"error": ...} when a re-list failed
+    extra: dict = field(default_factory=dict)  # {"error": ...} when a re-list failed; RESTARTED for a restart
 
 
 class ToolLists:
@@ -95,16 +101,39 @@ class ToolLists:
                 out.append(ListChange(server, None, [], {"error": f"{type(exc).__name__}: {exc}"}))
         return out
 
+    async def restart(
+        self, transport: Any, registry: ToolRegistry, append: Callable[..., Awaitable[object]], blobs: BlobStore,
+        step_id: str | None, *, replay: bool,
+    ) -> list[str]:
+        """D16: restart each server the transport marked unresponsive and log its tools.listed with RESTARTED (a
+        restart that fails drops the server's definitions and logs the error: fail closed). Replay asks the
+        RecordedTransport which servers the recording restarted at this step and applies those tools.listed. Returns
+        the servers that came back, for the Pipeline's after_restart."""
+        servers = transport.needs_restart(step_id)  # replay: the recording's restarts of this step
+        if replay:
+            changes = self._restart_group(step_id) if servers else []
+        else:
+            changes = []
+            for server in servers:
+                try:
+                    changes.append(ListChange(server, None, await transport.restart(server), dict(RESTARTED)))
+                except Exception as exc:  # noqa: BLE001 - it did not come back: nothing of it is offered
+                    changes.append(ListChange(server, None, [], {**RESTARTED, "error": f"{type(exc).__name__}: {exc}"}))
+        await self.apply(registry, append, blobs, step_id, replay=replay, changes=changes)
+        return [c.server for c in changes if c.extra.get("restarted") and "error" not in c.extra]
+
     async def apply(
         self, registry: ToolRegistry, append: Callable[..., Awaitable[object]], blobs: BlobStore,
-        step_id: str | None, *, replay: bool,
+        step_id: str | None, *, replay: bool, changes: list[ListChange] | None = None,
     ) -> None:
-        """Apply the due changes and log one tools.listed each through `append`. Live, a change that moves another
-        server's clashes re-logs that server right after it, unless that server is itself due later (C18)."""
+        """Apply the due changes (or `changes`) and log one tools.listed each through `append`. Live, a change that
+        moves another server's clashes re-logs that server right after it, unless that server is itself due later
+        (C18)."""
         def clashes() -> dict[str, list[str]]:
             return {server: registry.listed_server(server)[0]["clashes"] for server in sorted(registry.impls)}
 
-        changes = await self.due(step_id, replay=replay)
+        if changes is None:
+            changes = await self.due(step_id, replay=replay)
         for i, change in enumerate(changes):
             before, skip = clashes(), {c.server for c in changes[i:]}  # itself, and the servers due later
             impl = change.impl if change.impl is not None else registry.impls[change.server]
@@ -120,19 +149,33 @@ class ToolLists:
         return self._listed(None, servers)
 
     def _recorded(self, step_id: str | None) -> list[ListChange]:
-        """The recording's mid-run tools.listed of this step (startup ones have no step_id)."""
-        return [] if step_id is None else self._listed(step_id)
+        """The recording's mid-run tools.listed of this step (startup ones have no step_id), but its restarts."""
+        if step_id is None:
+            return []
+        group = {e.seq for e in self._restart_events(step_id)}
+        return [self._change(e) for e in self._events(step_id) if e.seq not in group]
+
+    def _restart_group(self, step_id: str | None) -> list[ListChange]:
+        return [self._change(e) for e in self._restart_events(step_id)]
+
+    def _restart_events(self, step_id: str | None) -> list[Event]:
+        """The recording's restarted tools.listed of this step, each with the re-logs (C18) written right after it."""
+        out: list[Event] = []
+        for e in self._events(step_id):
+            if e.payload.get("restarted") is True or (out and e.seq == out[-1].seq + 1):
+                out.append(e)
+        return out
+
+    def _events(self, step_id: str | None, servers: set[str] | None = None) -> list[Event]:
+        return [e for e in self.recorded if e.kind == kinds.TOOLS_LISTED and e.step_id == step_id
+                and (servers is None or e.payload.get("server") in servers)]
 
     def _listed(self, step_id: str | None, servers: set[str] | None = None) -> list[ListChange]:
-        out = []
-        for e in self.recorded:
-            if e.kind != kinds.TOOLS_LISTED or e.step_id != step_id:
-                continue
-            if servers is not None and e.payload.get("server") not in servers:
-                continue
-            if self.recorded_blobs is None:
-                raise RuntimeError("replay of a recorded tools.listed needs the recording's blob store")
-            defs = [ToolDefinition(**d) for d in self.recorded_blobs.get_json(e.blobs["definitions"])]
-            extra = {"error": e.payload["error"]} if "error" in e.payload else {}
-            out.append(ListChange(e.payload["server"], e.payload["impl"], defs, extra))
-        return out
+        return [self._change(e) for e in self._events(step_id, servers)]
+
+    def _change(self, e: Event) -> ListChange:
+        if self.recorded_blobs is None:
+            raise RuntimeError("replay of a recorded tools.listed needs the recording's blob store")
+        defs = [ToolDefinition(**d) for d in self.recorded_blobs.get_json(e.blobs["definitions"])]
+        extra = {k: e.payload[k] for k in _EXTRA if k in e.payload}
+        return ListChange(e.payload["server"], e.payload["impl"], defs, extra)

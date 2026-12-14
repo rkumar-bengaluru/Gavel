@@ -114,6 +114,15 @@ class InProcessChangeExecutor:
         value = self._host.get(server, self._host.get(PROBES_SERVER_NAME, {})).get("elevated")
         return value if isinstance(value, bool) else None
 
+    async def on_server_restarted(self, server: str) -> None:
+        """D16: the server was restarted, so its confirmation ids died with it and nothing they held ran: its
+        requested and wam_pending entries expire. dispatched and unknown ones never do (C8). Its host facts went too
+        (the Pipeline reads them again)."""
+        self._host.pop(server, None)
+        for e in self.ledger.report()["unknown"]:  # every open entry, oldest first
+            if e["server"] == server and e["state"] in ("requested", "wam_pending"):
+                await self.ledger.advance(e["intent_key"], "expired")
+
     async def resolve_processes(self, target: str, *, step_id: str | None) -> list[dict]:
         """One proc_snapshot harness read, `name:<n>` or `pid:<p>` (TargetResolve, D7); a failure raises. step_id
         is unused: the Dispatcher logs a harness read under the call being gated."""

@@ -91,9 +91,12 @@ def winsim_spec(
     fault: str = "clean",
     fault_slot: int = 1,
     call_timeout_s: float = 60.0,
+    state_file: Path | None = None,
 ) -> ServerSpec:
     """WinSim standing in for windows-admin-mcp, launched as `python -m gavel.bench.winsim`. The fault and its
-    slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters."""
+    slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters. A state
+    file (D17) adds the launch fact `state_file`, the first 16 hex of the sha256 of its resolved path (an identity,
+    never the path); without one there is no such fact, so every other WinSim fingerprint is unchanged (F22)."""
     if fault not in WINSIM_FAULTS:
         raise ValueError(f"unknown WinSim fault {fault!r}; expected one of {list(WINSIM_FAULTS)}")
     if isinstance(fault_slot, bool) or not isinstance(fault_slot, int) or fault_slot < 1:
@@ -107,6 +110,7 @@ def winsim_spec(
         argv=(
             "-m", module, "--scenario", str(scenario), "--seed", str(seed), "--time-scale", str(time_scale),
             "--require-confirmation", confirm, "--fault", fault, "--fault-slot", str(fault_slot),
+            *(("--state-file", str(state_file)) if state_file is not None else ()),
         ),
         package=module,
         commit=None,
@@ -118,9 +122,15 @@ def winsim_spec(
             ("scenario_sha256", hashlib.sha256(Path(scenario).read_bytes()).hexdigest()),  # as WinSim hashes it
             ("fault", fault),
             ("fault_slot", fault_slot),
+            *((("state_file", state_file_id(state_file)),) if state_file is not None else ()),
         ),
         call_timeout_s=call_timeout_s,
     )
+
+
+def state_file_id(state_file: Path) -> str:
+    """F22: a WinSim state file's identity in the fingerprint: sha256 of its resolved path, first 16 hex."""
+    return hashlib.sha256(str(Path(state_file).resolve()).encode("utf-8")).hexdigest()[:16]
 
 
 def probes_spec(shell: Shell = "powershell", pwsh_path: str | None = None) -> ServerSpec:

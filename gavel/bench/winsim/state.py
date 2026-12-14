@@ -6,10 +6,14 @@ Standalone: imports nothing from the rest of gavel.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
 import random
 import re
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -74,6 +78,7 @@ class UnknownService(SimError):
 # A scenario starts every service settled; pending states only arise from start and stop.
 STATUSES = ("Running", "Stopped")
 START_MODES = ("Boot", "System", "Automatic", "Manual", "Disabled")
+STATE_FORMAT = "winsim-state/1"  # the --state-file document (D17)
 
 
 @dataclass
@@ -291,6 +296,59 @@ class WinSimState:
                 self._move(svc, ev.to, "late_commit", ev.due)
             elif ev.kind == "recovery" and svc.status == "Stopped":
                 self._move(svc, "Running", "recovery", ev.due)  # fidelity: unconfirmed (M4 traces): a recovered service never re-crashes
+
+    # ---- the state file (D17) ------------------------------------------------------------------------------------
+
+    def dump_state(self, *, wall: Callable[[], float] = time.time) -> dict[str, Any]:
+        """What --state-file holds: each service's status and start mode, and the pending deadlines (crashes,
+        recovery restarts, late commits) in this WinSim's clock, with `clock_now` (that clock now), `saved_wall`
+        (wall time now) and `time_scale` (P13): the clock is per process, so a restarted WinSim primes its own to
+        clock_now, and a reader outside it converts with clock_now + (now_wall - saved_wall) * time_scale.
+        Pending confirmations are never saved: they die with the process, as WAM's do."""
+        return {
+            "format": STATE_FORMAT,
+            "services": [{"name": s.name, "status": s.status, "start_mode": s.start_mode}
+                         for s in sorted(self._services.values(), key=lambda s: s.name.lower())],
+            "pending": [{"due": e.due, "seq": e.seq, "kind": e.kind, "service": e.service, "generation": e.generation,
+                         "to": e.to} for e in self._events],
+            "generation": {self._services[k].name: g for k, g in self._generation.items()},
+            "seq": self._seq,
+            "clock_now": self._clock.now(),
+            "saved_wall": wall(),
+            "time_scale": float(getattr(self._clock, "time_scale", 1.0)),
+        }
+
+    def save_state(self, path: Path, *, wall: Callable[[], float] = time.time) -> None:
+        """Write dump_state() atomically: a temporary file beside it, then os.replace."""
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.dump_state(wall=wall), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def load_state(self, path: Path) -> None:
+        """Take the services' status and start mode and the pending deadlines from a state file, and prime the clock
+        to its clock_now. The file's service set must equal the scenario's (ValueError otherwise)."""
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("format") != STATE_FORMAT:
+            raise ValueError(f"state file {path}: not a WinSim state file (format {STATE_FORMAT})")
+        rows = {r["name"].lower(): r for r in doc["services"]}
+        if set(rows) != set(self._services):
+            raise ValueError(f"state file {path}: its services differ from the scenario's: "
+                             f"{sorted(set(rows) ^ set(self._services))}")
+        for key, row in rows.items():
+            if row["status"] not in (*STATUSES, "StartPending", "StopPending") or row["start_mode"] not in START_MODES:
+                raise ValueError(f"state file {path}: bad status or start mode for {row['name']!r}")
+            self._services[key].status, self._services[key].start_mode = row["status"], row["start_mode"]
+        self._events = [_Event(float(e["due"]), int(e["seq"]), e["kind"], self._services[e["service"].lower()].name,
+                               int(e["generation"]), e.get("to", "")) for e in doc["pending"]]
+        self._generation = {k: int(doc["generation"].get(self._services[k].name, 0)) for k in self._services}
+        self._seq = int(doc["seq"])
+        self._clock.prime(float(doc["clock_now"]))
+
+
+def sim_now(doc: dict[str, Any], now_wall: float) -> float:
+    """P13: a state file's WinSim time at wall time now_wall, read from outside the process that saved it."""
+    return float(doc["clock_now"]) + (now_wall - float(doc["saved_wall"])) * float(doc["time_scale"])
 
 
 @dataclass

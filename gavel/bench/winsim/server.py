@@ -570,7 +570,9 @@ def build_server(
     blocklist: list[str] | None = None,
     on_call: Callable[[str, dict], None] | None = None,
     fault: FaultSpec | None = None,
+    after_call: Callable[[str], None] | None = None,
 ) -> Server:
+    """after_call(name) runs once each tools/call is answered (python -m gavel.bench.winsim saves its state file)."""
     sim = _WinSim(
         scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist,
         FaultSpec() if fault is None else fault,
@@ -588,6 +590,8 @@ def build_server(
         finally:  # every tools/call counts, even one that raised
             if sim.after_call(params.name):
                 await ctx.session.send_tool_list_changed()  # before the result, so the client hears it first
+            if after_call is not None:
+                after_call(params.name)
 
     return Server(SERVER_NAME, version=SERVER_VERSION, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 

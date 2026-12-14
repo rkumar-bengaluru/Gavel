@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import IO
 
 import anyio
 import yaml
@@ -31,7 +34,30 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--require-confirmation", type=_bool, default=True, metavar="true|false")
     p.add_argument("--fault", choices=FAULTS, default="clean", help="the fault to inject (design 11.5)")
     p.add_argument("--fault-slot", type=int, default=1, help="inject at this eligible action (1 = the first)")
+    p.add_argument("--state-file", type=Path, default=None,
+                   help="load the service state from this file when it exists, and save it after every call (D17)")
     return p
+
+
+@contextlib.contextmanager
+def owner_lock(state_file: Path) -> Iterator[IO[bytes]]:
+    """D17: an exclusive OS lock on <state-file>.lock while this WinSim runs (msvcrt.locking on Windows, fcntl.flock
+    elsewhere). The OS drops it when the process dies, so a reader knows the process is gone without a PID.
+    OSError when another process holds it."""
+    f = open(state_file.with_name(state_file.name + ".lock"), "a+b")  # noqa: SIM115 - held for the whole run
+    try:
+        f.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield f
+    finally:
+        f.close()  # closing the handle releases the lock
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -41,20 +67,39 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--time-scale must be >= 0 and --ttl-s > 0")
     if a.fault_slot < 1:
         parser.error("--fault-slot must be >= 1")
-    try:
-        scenario = load_scenario(a.scenario, clock=RealClock(a.time_scale), seed=a.seed)
-        server = build_server(
-            scenario, confirmation_ttl_s=a.ttl_s, require_confirmation=a.require_confirmation,
-            fault=FaultSpec(a.fault, a.fault_slot, a.seed),
-        )
-    except (OSError, ValueError, yaml.YAMLError) as e:
-        parser.error(f"scenario {a.scenario}: {e}")
+    with contextlib.ExitStack() as stack:
+        state_file: Path | None = a.state_file
+        try:
+            if state_file is not None:
+                stack.enter_context(owner_lock(state_file))
+        except OSError as e:
+            parser.error(f"state file {state_file} is in use: {e}")
+        try:
+            scenario = load_scenario(a.scenario, clock=RealClock(a.time_scale), seed=a.seed)
+            if state_file is not None and state_file.exists():
+                scenario.state.load_state(state_file)
+            if state_file is not None:
+                scenario.state.save_state(state_file)
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as e:
+            parser.error(f"scenario {a.scenario}: {e}")
 
-    async def serve() -> None:
-        async with stdio_server() as (read, write):
-            await server.run(read, write, init_options(server))
+        def save(name: str) -> None:
+            if state_file is not None and not name.startswith("sim_"):  # the harness's reads change nothing
+                scenario.state.save_state(state_file)
 
-    anyio.run(serve)
+        try:
+            server = build_server(
+                scenario, confirmation_ttl_s=a.ttl_s, require_confirmation=a.require_confirmation,
+                fault=FaultSpec(a.fault, a.fault_slot, a.seed), after_call=save,
+            )
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            parser.error(f"scenario {a.scenario}: {e}")
+
+        async def serve() -> None:
+            async with stdio_server() as (read, write):
+                await server.run(read, write, init_options(server))
+
+        anyio.run(serve)  # returns on stdin EOF, as before
 
 
 if __name__ == "__main__":

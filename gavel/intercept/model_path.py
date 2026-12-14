@@ -67,7 +67,7 @@ class ModelPathMixin:
     _event_mode: str
     _open_servers: Callable[[], Awaitable[None]]
     tool_lists: ToolLists
-    _run_harness_reads: Callable[[str], Awaitable[dict[str, dict]]]
+    _run_harness_reads: Callable[..., Awaitable[dict[str, dict]]]
     aclose: Callable[[], Awaitable[None]]
     executor: Any
     views: Any
@@ -117,15 +117,27 @@ class ModelPathMixin:
             await self.append(kinds.RUN_FINISHED, {"status": "refused_to_start", "missing": exc.missing})
             self.log.sync()
             raise
+        await self._startup_checks(None)
+
+    async def after_restart(self, server: str) -> None:
+        """D16, F15: a restarted server's requested and wam_pending entries expire, then _startup_checks for it (with
+        attrs["restart"]). A Halt halts the run."""
+        await self.executor.on_server_restarted(server)
+        await self._startup_checks(server)
+
+    async def _startup_checks(self, only: str | None) -> None:
+        """Lock 4 over everything visible, the startup harness reads of every server (or `only`) with their host
+        facts (D25), then the agent_startup gates."""
         if self.registry.read_only_host:  # Lock 4 (M4a C2): nothing host_allows rejects may ever be offered
             visible = self.registry.visible().items()
             if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
                 raise PipelineHalted("read_only_host:" + ",".join(unsafe))
-        reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
+        reads = await self._run_harness_reads("startup", only)  # replay: a read the recording cannot serve raises
         for server, facts in host_facts(reads).items():  # D25: each target's recorded elevation, for gate and precheck
             self.executor.set_host_facts(server, facts)
-        servers = {s.name: s.impl for s in self.servers}  # wam_config (C13) keys on "WAM configured", not on the read
-        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads, "servers": servers})
+        servers = {s.name: s.impl for s in self.servers if only in (None, s.name)}  # wam_config keys on these (C13)
+        attrs = {"harness_reads": reads, "servers": servers, **({"restart": only} if only else {})}
+        await self._gate_or_halt(Hook.AGENT_STARTUP, attrs=attrs)
 
     def _load_recorded_servers(self) -> None:
         """Replay: each configured server's definitions as its recorded startup tools.listed lists them."""

@@ -151,7 +151,7 @@ class McpTransport:
                 ready.set_result(None)
                 await stop.wait()
         except Exception:
-            if ready.done():  # a crash once running: fail closed, every server is exited and stopped (M4a C18)
+            if ready.done() and not stop.is_set():  # a crash once running: fail closed, all exited and stopped (C18)
                 self._book.exited.update(self._book.specs)
                 for event in self._stops.values():
                     event.set()

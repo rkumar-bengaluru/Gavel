@@ -158,12 +158,17 @@ class Pipeline(
         for server, defs in (await self._mcp.open(self.servers)).items():
             self.registry.set_definitions(server, defs, impl=impl[server])
 
-    async def _run_harness_reads(self, at: str) -> dict[str, dict]:
-        """The configured servers' harness reads declared for `at` (manifest harness_read; owner decision 2), keyed
-        "server/tool". A refused read, or a tool its server does not define (never sent), is an error entry, so
-        a gate that needs it fails closed."""
+    async def _restart_servers(self, step_id: str | None) -> list[str]:
+        """D16: restart the unresponsive servers (replay: apply the recorded restarts); the batch's after_restart."""
+        return await self.tool_lists.restart(self._mcp, self.registry, self.append, self.log.blobs, step_id,
+                                             replay=self.run_mode == "replay")
+
+    async def _run_harness_reads(self, at: str, only: str | None = None) -> dict[str, dict]:
+        """The configured servers' (or only one's) harness reads declared for `at` (manifest harness_read; owner
+        decision 2), keyed "server/tool". A refused read, or a tool its server does not define (never sent), is an
+        error entry, so a gate that needs it fails closed."""
         out: dict[str, dict] = {}
-        configured = {s.name for s in self.servers}
+        configured = {s.name for s in self.servers if only in (None, s.name)}
         for key in (k for k in self.registry.harness_reads(at) if k[0] in configured):
             if key not in self.registry.definitions:
                 out["/".join(key)] = {"text": "", "is_error": True, "refused": "not_defined"}
