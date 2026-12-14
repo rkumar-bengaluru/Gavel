@@ -272,27 +272,32 @@ def test_array_element_shapes_are_canonical():
     assert text_shape('[1, "a"]') == text_shape('["a", 1]')
 
 
-RECORDING = Path(__file__).resolve().parents[2] / "runs" / "01M9K2FY6MMZTTP29YJVDVFSAB"
+FIXTURE = Path(__file__).parent / "fixtures" / "conformance_loop_run"  # hand-written, generic values
+RECORDING = Path(__file__).resolve().parents[2] / "runs" / "01M9K2FY6MMZTTP29YJVDVFSAB"  # local only (gitignored)
 
 
-@pytest.mark.skipif(not RECORDING.exists(), reason="runs/ is gitignored; the recording is local")
-def test_real_gavel_run_duration_is_the_confirm_action_span():
-    # seq 58 (confirm_action dispatched) to seq 59 (its raw result) is 3.03 s; the loop's own model_call result
-    # (seq 138) is written after settle and would give 8.09 s. The second call (services_start, no confirm flow
-    # in this recording) has no raw result, so its duration is None.
-    first, *rest = traces(RECORDING)
-    assert first.tool == "services_stop" and first.duration_s == pytest.approx(3.03, abs=0.05)
-    assert all(t.duration_s is None or 0 <= t.duration_s < 60 for t in rest)
+def test_loop_run_duration_is_the_confirm_action_span():
+    # The fixture mirrors a gavel run: confirm_action dispatch (seq 4) to its raw result (seq 5) is exactly 3.000 s;
+    # the loop's own model_call result (seq 8, after settle) would give 8.101 s by adjacency.
+    (t,) = traces(FIXTURE)
+    assert t.tool == "services_stop" and t.duration_s == pytest.approx(3.0, abs=1e-6)
+    assert t.shape == '{"Name": "string", "Status": "int"}' and t.transitions == ("Stopped", "outcome:verified")
 
 
-@pytest.mark.skipif(not RECORDING.exists(), reason="runs/ is gitignored; the recording is local")
 def test_duration_none_without_a_returned_confirm_result(monkeypatch):
-    events, _ = conformance.read_events(RECORDING / "events.jsonl")
+    events, _ = conformance.read_events(FIXTURE / "events.jsonl")
     for e in events:  # edited in memory (the file's hash chain is untouched)
         if e.kind == kinds.TOOL_RESULT and e.payload.get("step") == "confirm_action":
             e.payload["transport_outcome"] = "timeout"
     monkeypatch.setattr(conformance, "read_events", lambda path: (events, None))
-    assert traces(RECORDING)[0].duration_s is None
+    assert traces(FIXTURE)[0].duration_s is None
+
+
+@pytest.mark.skipif(not RECORDING.exists(), reason="runs/ is gitignored; the recording is local")
+def test_real_gavel_run_duration_is_the_confirm_action_span():
+    first, *rest = traces(RECORDING)
+    assert first.tool == "services_stop" and first.duration_s == pytest.approx(3.03, abs=0.05)  # not 8.09 s
+    assert all(t.duration_s is None or 0 <= t.duration_s < 60 for t in rest)
 
 
 def test_min_n_counts_timed_values():
