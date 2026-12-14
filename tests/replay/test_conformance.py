@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from fractions import Fraction
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort
 
 from gavel.approval.port import ApprovalDecision
-from gavel.bench.winsim.clock import ManualClock
+from gavel.bench.winsim.clock import RealClock
 from gavel.bench.winsim.server import build_server
 from gavel.bench.winsim.state import load_scenario
 from gavel.change.executor import InProcessChangeExecutor
@@ -48,12 +49,19 @@ SLOW = WINSIM_SCENARIO.with_name("basic_stop_x3.yaml")
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 
 
+# WinSim runs on RealClock so the envelope ts delta (wall time) sees the latency: stop_latency 1 s sleeps
+# 1 * SCALE s, the x3 scenario 3 * SCALE s. 0.3 gives 300 ms against 900 ms, a 600 ms gap that a loaded machine
+# does not close. The 5 s stability window sleeps 1.5 s, so a run costs about 2 s.
+SCALE = 0.3
+N = 8  # traces per side in the end-to-end tests (min_n lowered to match; the exact p of two disjoint 8s is 1.6e-4)
+
+
 async def record(runs: Path, name: str, *, seed: int, scenario: Path = WINSIM_SCENARIO) -> Path:
     """One run: services_stop Dhcp through the pipeline on a fresh WinSim; returns its run dir."""
-    clock = ManualClock()
+    clock = RealClock(SCALE)
     server = build_server(load_scenario(scenario, clock=clock, seed=seed))
     spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="gavel.bench.winsim", commit=None,
-                      launch=winsim_spec(scenario, seed).launch, call_timeout_s=0.5, inproc=server)
+                      launch=winsim_spec(scenario, seed).launch, call_timeout_s=10, inproc=server)
     registry = local_registry([spec])
     log = EventLog.create(runs / name)
     executor = InProcessChangeExecutor(registry, clock=clock, servers=[spec])
@@ -79,6 +87,10 @@ async def many(tmp_path: Path, n: int, *, seed: int, scenario: Path = WINSIM_SCE
     return out
 
 
+def synth(durations, *, shape='{"a": "int"}', transitions=("Stopped",), tool="t"):
+    return [Trace(tool, "clean", shape, False, d, transitions) for d in durations]
+
+
 # -- statistics ---------------------------------------------------------------------------------------------
 
 def test_kolmogorov_sf_known_value():
@@ -91,26 +103,48 @@ def test_ks_identical_and_disjoint():  # P19: approx, never float equality
     assert d == pytest.approx(1.0) and p < 1e-6
 
 
-def _brute(n: int, m: int) -> dict[Fraction, Fraction]:
-    """P(D >= d) for every attainable d, by enumerating all C(n+m, n) merge orders of distinct values."""
+def _brute(pooled: list[int], n: int) -> dict[Fraction, Fraction]:
+    """P(D >= d) for every attainable d by enumerating all C(len, n) label assignments over the pooled sorted
+    values (ties included: the ECDF difference is read only after each block of equal values)."""
+    m = len(pooled) - n
     ds = []
-    for xs in itertools.combinations(range(n + m), n):
+    for xs in itertools.combinations(range(len(pooled)), n):
         a = set(xs)
         i = j = 0
         best = Fraction(0)
-        for v in range(n + m):
-            i, j = (i + 1, j) if v in a else (i, j + 1)
-            best = max(best, abs(Fraction(i, n) - Fraction(j, m)))
+        for pos, v in enumerate(pooled):
+            i, j = (i + 1, j) if pos in a else (i, j + 1)
+            if pos + 1 == len(pooled) or pooled[pos + 1] != v:
+                best = max(best, abs(Fraction(i, n) - Fraction(j, m)))
         ds.append(best)
     return {d: Fraction(sum(x >= d for x in ds), len(ds)) for d in set(ds)}
 
 
-@pytest.mark.parametrize(("n", "m"), [(5, 5), (6, 4)])
-def test_exact_ks_matches_enumeration(n, m):  # F27, P19: exact Fractions, no published-table check
-    table = _brute(n, m)
-    assert len(table) > 3
+def _bounds(pooled: list[int]) -> set[int]:
+    return {pos + 1 for pos, v in enumerate(pooled) if pos + 1 == len(pooled) or pooled[pos + 1] != v}
+
+
+@pytest.mark.parametrize(("pooled", "n"), [
+    (list(range(10)), 5), (list(range(10)), 6),  # no ties: 5 x 5 and 6 x 4
+    ([1, 1, 1, 2, 2, 3, 3, 3, 3, 4], 5), ([1, 1, 1, 1, 1, 1, 2, 2, 3, 3], 4), ([1] * 7 + [2] * 3, 6),  # ties
+])
+def test_exact_ks_matches_enumeration(pooled, n):  # F27, P19: exact Fractions, no published-table check
+    table = _brute(pooled, n)
+    assert len(table) >= 2
     for d, p in table.items():
-        assert ks_exact_p(float(d), n, m) == p
+        assert ks_exact_p(float(d), n, len(pooled) - n, _bounds(pooled)) == p
+
+
+def test_ties_use_the_permutation_p_value():
+    # real = 15 x 1.0 + 5 x 1.1, sim = 20 x 1.0: D = 0.25. The tie block ends at 35, where i + j = 35 and i is
+    # hypergeometric; D >= 0.25 means i in {15, 20}: p = 2 * C(35, 15) / C(40, 20) = 0.0471 (the tie-blind DP gives
+    # a different, wrong value).
+    real, sim = [1.0] * 15 + [1.1] * 5, [1.0] * 20
+    d, p = ks_2samp(real, sim)
+    assert d == pytest.approx(0.25)
+    assert ks_exact_p(0.25, 20, 20, {35, 40}) == Fraction(2 * math.comb(35, 15), math.comb(40, 20))
+    assert p == pytest.approx(0.0471, abs=5e-5)
+    assert p != pytest.approx(float(ks_exact_p(0.25, 20, 20)), abs=1e-3)
 
 
 def test_exact_ks_small_value_written_out():
@@ -133,7 +167,7 @@ def test_exact_agrees_with_asymptotic_at_larger_n():
 def test_exact_used_below_threshold(monkeypatch):
     calls = []
     real = conformance.ks_exact_p
-    monkeypatch.setattr(conformance, "ks_exact_p", lambda d, n, m: calls.append((n, m)) or real(d, n, m))
+    monkeypatch.setattr(conformance, "ks_exact_p", lambda d, n, m, b=None: calls.append((n, m)) or real(d, n, m, b))
     ks_2samp([float(i) for i in range(20)], [i + 0.5 for i in range(20)])
     assert calls == [(20, 20)]
     ks_2samp([float(i) for i in range(200)], [i + 0.5 for i in range(200)])
@@ -155,34 +189,40 @@ def test_shape_distinguishes_enum_int_from_string():
 
 async def test_traces_read_a_real_run(tmp_path):
     (t,) = traces(await record(tmp_path, "r", seed=7))
-    assert t == Trace("services_stop", "clean", '{"Name": "string", "Status": "int"}', False, (1.0,),
-                      ("Stopped", "outcome:verified"))
-    ev = json.loads((tmp_path / "r" / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert ev["kind"] == kinds.RUN_STARTED
+    assert (t.tool, t.condition, t.shape, t.is_error, t.transitions) == (
+        "services_stop", "clean", '{"Name": "string", "Status": "int"}', False, ("Stopped", "outcome:verified"))
+    # the confirm_action dispatch's own latency: stop_latency 1 s * SCALE, plus wall overhead (no upper bound asserted)
+    assert t.duration_s is not None and t.duration_s >= 1.0 * SCALE * 0.9
+    events = [json.loads(line) for line in (tmp_path / "r" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert events[0]["kind"] == kinds.RUN_STARTED
 
 
 async def test_winsim_vs_winsim_conforms(tmp_path):
-    a = await many(tmp_path, 20, seed=7)
-    b = await many(tmp_path, 20, seed=8)
-    # P19: the latency series is seed-independent (stop_latency is a scenario constant), so this is no luck of the draw
-    assert [t.pending_s for t in a] == [t.pending_s for t in b]
-    (row,) = compare(a, b, alpha=0.05)
-    assert row == Row("services_stop", "clean", 20, 20, True, pytest.approx(1.0), True, "pass")
-    assert row.ks_p >= 0.05 and summary([row]) == 0
+    # The latency is a scenario constant, not drawn from the seed (so seeds 7 and 8 sample the same distribution)...
+    for seed in (7, 8):
+        sc = load_scenario(WINSIM_SCENARIO, clock=RealClock(SCALE), seed=seed)
+        assert sc.state.get("Dhcp").stop_latency == 1
+    a = await many(tmp_path, N, seed=7)
+    b = await many(tmp_path, N, seed=8)
+    # ...but wall-clock durations jitter, so the two samples are two draws from one distribution and a KS test at
+    # 0.05 would reject 5% of the time by construction. alpha = 0.001 makes a false failure a 1-in-1000 event.
+    (row,) = compare(a, b, alpha=0.001, min_n=N)
+    assert (row.shape_ok, row.transitions_ok, row.n_real, row.n_sim) == (True, True, N, N)
+    assert row.ks_p >= 0.001 and row.verdict == "pass" and summary([row]) == 0
 
 
 async def test_perturbed_latency_fails_ks(tmp_path):
-    a = await many(tmp_path, 20, seed=7)
-    slow = await many(tmp_path, 20, seed=7, scenario=SLOW)
-    assert {t.pending_s for t in slow} == {(3.0,)}
-    (row,) = compare(a, slow)
-    assert row.shape_ok and row.transitions_ok and row.ks_p < 1e-6 and row.verdict == "fail"
-    assert summary([row]) == 1
+    a = await many(tmp_path, N, seed=7)
+    slow = await many(tmp_path, N, seed=7, scenario=SLOW)
+    assert min(t.duration_s for t in slow) > max(t.duration_s for t in a)  # disjoint, so D = 1 and p = 2 / C(16, 8)
+    (row,) = compare(a, slow, min_n=N)
+    assert row.shape_ok and row.transitions_ok and row.ks_p == pytest.approx(2 / math.comb(2 * N, N))
+    assert row.verdict == "fail" and summary([row]) == 1
 
 
 async def test_insufficient_below_min_n(tmp_path):
-    a = await many(tmp_path, 5, seed=7)
-    rows = compare(a, await many(tmp_path, 5, seed=8))
+    a = await many(tmp_path, 3, seed=7)
+    rows = compare(a, await many(tmp_path, 3, seed=8))
     assert [r.verdict for r in rows] == ["insufficient"] and summary(rows) == 2
 
 
@@ -194,12 +234,31 @@ def test_summary_priorities():
     assert summary([row("insufficient"), row("fail")]) == 1
 
 
-def test_shape_or_transition_mismatch_fails():
-    base = Trace("t", "clean", '{"a": "int"}', False, (1.0,), ("Stopped",))
-    same = [base] * 20
-    assert compare(same, same)[0].verdict == "pass"
-    other_shape = [Trace("t", "clean", '{"a": "string"}', False, (1.0,), ("Stopped",))] * 20
-    assert compare(same, other_shape)[0].shape_ok is False
-    other_tr = [Trace("t", "clean", '{"a": "int"}', False, (1.0,), ("Stopped", "Running"))] * 20
-    row = compare(same, other_tr)[0]
-    assert row.transitions_ok is False and row.verdict == "fail"
+def test_synthetic_pass_and_overlapping_ks_fail():
+    base = synth([1.0 + 0.01 * i for i in range(20)])
+    assert compare(base, base)[0].verdict == "pass"
+    shifted = synth([1.1 + 0.01 * i for i in range(20)])  # overlapping ranges, D = 0.5
+    row = compare(base, shifted)[0]
+    assert row.shape_ok and row.transitions_ok and row.ks_p < 0.05 and row.verdict == "fail"
+
+
+def test_fail_closed_on_thin_or_untimed_samples():
+    full = synth([1.0 + 0.01 * i for i in range(20)])
+    assert compare(full, full[:5])[0].verdict == "insufficient"  # thin sim
+    assert compare(full[:5], full)[0].verdict == "insufficient"  # thin real
+    assert compare(full, [])[0].verdict == "insufficient"  # one side absent
+    untimed = synth([None] * 20)
+    for real, sim in ((full, untimed), (untimed, full), (untimed, untimed)):
+        row = compare(real, sim)[0]
+        assert row.verdict == "insufficient" and row.ks_p == 0.0
+    assert summary(compare(untimed, untimed)) == 2
+
+
+def test_definite_mismatch_beats_insufficient():
+    real = synth([1.0] * 5)
+    assert compare(real, synth([1.0] * 5, shape='{"a": "string"}'))[0].verdict == "fail"
+    assert compare(real, synth([1.0] * 5, transitions=("Running",)))[0].verdict == "fail"
+
+
+def test_array_element_shapes_are_canonical():
+    assert text_shape('[1, "a"]') == text_shape('["a", 1]')

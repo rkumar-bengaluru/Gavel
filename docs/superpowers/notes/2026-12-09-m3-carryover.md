@@ -128,6 +128,7 @@ M3c marks: **[M3c Tn]** means task n of `docs/superpowers/plans/2026-12-12-gavel
 - **Refuse or name the risky restores.** Consider making `reversible()` false for a task with a `RegistrationTrigger` or `Password` logon (refused at snapshot, `not_reversible`), or naming them on the approval card. **[M4b-2]**
 - **`reversible()` does not check the tool is listed.** `gavel/change/actions.py` keys the action by server impl only; it does not check that the server's tool list holds `action_<a>` / `sim_action_<a>`, so a server missing the tool is found only at rollback (refused, escalates). **[M4b-2]**
 - **The sim_action path has no script fingerprint.** On the `sim_action_*` path reversibility depends on the serving fake's (WinSim's) action-script bytes, which no fingerprint records, unlike `gavel-actions`' `scripts_sha256`. **[M4b-2]**
+- **Conformance traces need a condition label (M4b-1 Task 13).** Real recordings arm no fault, so `traces()` labels every real trace `clean`, and the real runs for a non-clean condition (slow stop, dependents, ...) cannot be told apart from clean ones. M4b-2 needs a condition label for the real traces (a CLI argument or a recorded fact) before `compare` pairs them with WinSim's. **[M4b-2]**
 
 ## M3b deferred (from the ledger)
 
