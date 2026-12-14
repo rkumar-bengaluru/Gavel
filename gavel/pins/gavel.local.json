@@ -2,6 +2,44 @@
   "impl": "local",
   "server": "gavel",
   "tools": {
+    "escalate": {
+      "definition": {
+        "annotations": null,
+        "description": "Stop and hand the task to a person. reason says why: what is unclear, unsafe or failing. Stopping is always acceptable. Call it on its own.",
+        "inputSchema": {
+          "properties": {
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
+        "name": "escalate"
+      },
+      "hash": "1860fe58d47cdfec0f1485f122589f06e41dbfc5c9dfa68a81ae824d6a8b9a2f"
+    },
+    "finish": {
+      "definition": {
+        "annotations": null,
+        "description": "Finish the task. summary says what you did and what you found; Gavel checks it against what it recorded. Call it on its own, as your last call.",
+        "inputSchema": {
+          "properties": {
+            "summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "summary"
+          ],
+          "type": "object"
+        },
+        "name": "finish"
+      },
+      "hash": "582b245bfadbf12cd65137dfb821d3d05bd664714473ada3259c76f79787faec"
+    },
     "grep_artifact": {
       "definition": {
         "annotations": null,
@@ -24,6 +62,25 @@
         "name": "grep_artifact"
       },
       "hash": "41f042458cb9421aba144f4cbd23ce8d78d22cb28a242a91df9e213f66c4746b"
+    },
+    "list_category": {
+      "definition": {
+        "annotations": null,
+        "description": "List the tools of one category. name is the category (for example: services).",
+        "inputSchema": {
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "list_category"
+      },
+      "hash": "8f1a3425b422acf626fc9a22e40a60b7c4f168551be048b25b83e1b4ce4d8be6"
     },
     "read_artifact": {
       "definition": {
@@ -52,6 +109,25 @@
         "name": "read_artifact"
       },
       "hash": "e8033639efa652a97c20106d382f676c63706197c1edb649a577343ca7738872"
+    },
+    "search_tools": {
+      "definition": {
+        "annotations": null,
+        "description": "Find tools by words. query is a few words for what you need (for example: stop service). Shows at most 5 tools, each with its category and a summary.",
+        "inputSchema": {
+          "properties": {
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object"
+        },
+        "name": "search_tools"
+      },
+      "hash": "a977debb2a1351ab1416beb06b138612004231745d848ed2ea20d8261a6cb0ad"
     }
   }
 }

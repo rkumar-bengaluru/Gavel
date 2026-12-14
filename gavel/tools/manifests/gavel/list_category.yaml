@@ -1,0 +1,8 @@
+tool: list_category
+server: gavel
+category: gavel
+model_visible: true
+risk: read
+idempotent: true
+retry_safe: idempotent
+args_policy: {}  # a core tool (M6 D5): local, reads nothing outside the harness; never reaches PowerShell

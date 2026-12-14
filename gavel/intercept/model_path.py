@@ -61,6 +61,7 @@ class ModelPathMixin:
     log: Any
     principal: Any
     specs: Any
+    core_offered: list[Any]  # RunReportMixin (M6 D5)
     registry: ToolRegistry
     servers: tuple[Any, ...]
     _event_mode: str
@@ -129,7 +130,7 @@ class ModelPathMixin:
         """Lock 4 over everything visible, the startup harness reads of every server (or `only`) with their host
         facts (D25), then the agent_startup gates."""
         if self.registry.read_only_host:  # Lock 4 (M4a C2): nothing host_allows rejects may ever be offered
-            visible = self.registry.visible().items()
+            visible = [*self.registry.visible().items(), *self.core_offered]  # P8: the core tools too
             if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
                 raise PipelineHalted("read_only_host:" + ",".join(unsafe))
         reads = await self._run_harness_reads("startup", only)  # replay: a read the recording cannot serve raises

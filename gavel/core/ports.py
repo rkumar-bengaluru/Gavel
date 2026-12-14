@@ -12,6 +12,7 @@ from gavel.models.base import ModelRequest, ModelResponse, ToolCallReq, ToolSpec
 
 if TYPE_CHECKING:
     from gavel.core.budgets import BudgetState
+    from gavel.core.exposure import CatalogueEntry
     from gavel.core.views import ResultView
 
 
@@ -89,6 +90,11 @@ class GovernedPort(Protocol):
     @property
     def views(self) -> Mapping[str, ResultView]:
         """Tool name -> how its results are shown to the model (render policy v3, C9); passed to every render."""
+        ...
+
+    @property
+    def catalogue(self) -> tuple[CatalogueEntry, ...]:
+        """The visible tools, by the name the model sees (M6 D6); re-read on every call. The core tools search it."""
         ...
 
     async def agent_startup(self) -> None:

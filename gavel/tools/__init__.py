@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from gavel.tools import toy
 from gavel.tools.artifacts import ARTIFACT_SPECS
+from gavel.tools.core_tools import CORE_SPECS
 from gavel.tools.host_mode import ARTIFACT_SERVER
 from gavel.tools.manifest import load_manifests
 from gavel.tools.pins import has_pins, load_pins
@@ -23,22 +24,30 @@ MANIFEST_ROOT = Path(__file__).parent / "manifests"
 
 
 def local_registry(
-    servers: Sequence[ServerSpec] = (), *, policy: PolicyBundle | None = None, artifacts: bool = False
+    servers: Sequence[ServerSpec] = (), *, policy: PolicyBundle | None = None, artifacts: bool = False,
+    core: bool = False,
 ) -> ToolRegistry:
     """A fresh registry over the shipped manifests, with the pins of the toy server and of every configured
     server read from their pin files (gavel/pins/<server>.<impl>.json). A policy bundle (replay only) replaces
     manifests with its overlays and the lists with its own. The toy definitions are set here; an
     MCP server's arrive when the Pipeline opens it. Any read-only spec marks the registry read-only (M4a C1). With
     artifacts (`gavel run`, and a replay of a run recorded with them), the two artifact tools of server `gavel`
-    are defined and pinned too (gavel.local.json; C10); the Pipeline must be built with the same artifacts."""
+    are defined and pinned too (gavel.local.json; C10); the Pipeline must be built with the same artifacts. With
+    core (a small profile, and its replay; M6 D5) the four core tools of server `gavel` are defined and pinned too.
+    Only the pins of the `gavel` tools defined are loaded, and the core manifests only with core, so a frontier
+    run's pins_hash, manifest.loaded and manifest_bundle_hash are unchanged."""
+    local = [*(ARTIFACT_SPECS if artifacts else ()), *(CORE_SPECS if core else ())]
     pins = load_pins("toy", "local")
-    if artifacts:
-        pins |= load_pins(ARTIFACT_SERVER, "local")
+    if local:
+        names = {s.name for s in local}
+        pins |= {k: h for k, h in load_pins(ARTIFACT_SERVER, "local").items() if k[1] in names}
     for spec in servers:
         pins |= load_pins(spec.name, spec.impl)
     manifests = load_manifests(MANIFEST_ROOT)
     if policy is not None:
         manifests = {**manifests, **policy.manifests}
+    if not core:  # a manifest that governs no tool in the run stays out of its trust hash (F9, P2)
+        manifests = {k: m for k, m in manifests.items() if k not in {(ARTIFACT_SERVER, s.name) for s in CORE_SPECS}}
     registry = ToolRegistry(
         manifests, pins, policy.lists if policy is not None else None, policy.rules if policy is not None else None
     )
@@ -46,7 +55,7 @@ def local_registry(
     if any(s.read_only for s in servers):
         registry.mark_read_only_host()  # M4a C1: before any definition arrives
     registry.set_definitions("toy", [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()], impl="local")
-    if artifacts:
-        registry.set_definitions(
-            ARTIFACT_SERVER, [ToolDefinition.from_spec(ARTIFACT_SERVER, s) for s in ARTIFACT_SPECS], impl="local")
+    if local:
+        registry.set_definitions(ARTIFACT_SERVER, [ToolDefinition.from_spec(ARTIFACT_SERVER, s) for s in local],
+                                 impl="local")
     return registry

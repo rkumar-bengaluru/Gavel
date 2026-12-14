@@ -250,7 +250,8 @@ def replay_cut_point(run_dir: Path, out_dir: Path, policy: PolicyBundle, *, run_
         src = prepare(Path(run_dir))
     except ReplayDivergence as exc:
         raise ReplayRefused(str(exc)) from exc
-    registry = local_registry(src.servers, policy=policy, artifacts=src.artifacts)
+    registry = local_registry(src.servers, policy=policy, artifacts=src.artifacts,
+                              **({"core": True} if src.core_tools else {}))
     if not src.toy_on:
         registry.set_definitions("toy", [], impl="local")
     replayed = run_replay(src, Path(out_dir), registry, run_id=run_id)

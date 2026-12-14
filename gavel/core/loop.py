@@ -11,6 +11,7 @@ from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState, budgets_record
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
+from gavel.core.exposure import terminal
 from gavel.core.fingerprint import collect_fingerprint
 from gavel.core.ports import GovernedPort, PipelineHalted
 from gavel.core.render import RENDER_POLICY, load_system_prompt
@@ -197,6 +198,12 @@ async def _run(
                 return await done("halted", reason=port.halted)
             if state.parse_streak >= budgets.parse_failures:
                 return await done("halted", reason="parse_failures")
+            if (end := terminal(resp.tool_calls, results)) is not None:  # D5: after the halt checks (F30)
+                r, text = end
+                if r.name == "finish":  # through the output hook, which compares the claim with the ledger
+                    return await done("completed", await port.output(text))
+                emit(kinds.ESCALATION_RAISED, {"source": "model", "reason": text, "call_id": r.call_id}, step_id=step_id)
+                return await done("halted", reason="escalated:model")
     except PipelineHalted as exc:
         return await done("halted", reason=exc.reason)
     except (KeyboardInterrupt, asyncio.CancelledError):

@@ -82,8 +82,8 @@ class ReplayApprovalPort:
 @dataclass(frozen=True)
 class Source:
     """A recorded run that passed every refusal. The caller builds
-    `local_registry(servers, policy=..., artifacts=artifacts)` and, when toy_on is False, removes the toy
-    definitions."""
+    `local_registry(servers, policy=..., artifacts=artifacts, core=core_tools)` and, when toy_on is False, removes
+    the toy definitions."""
 
     run_dir: Path
     recorded: list[Event]
@@ -98,6 +98,7 @@ class Source:
     artifacts: bool  # config.port.artifacts (C10): the artifact tools were on, so replay turns them on
     budgets: Budgets  # config.budgets over the defaults (D3); wall_s is infinite in replay
     profile_overrides: dict  # config.profile_overrides: the run's overrides, re-recorded by run_replay
+    core_tools: bool = False  # config.port.core_tools (M6 D5, F3b): written only when on, so absent means off
 
 
 @dataclass(frozen=True)
@@ -266,8 +267,10 @@ def prepare(run_dir: Path) -> Source:
         raise ReplayRefused("malformed run: config.port.artifacts is not a boolean")
     if not isinstance(port.get("approval_port"), bool):  # written by every M4a recording (Task 12)
         raise ReplayRefused("malformed run: config.port.approval_port is not a boolean")
+    if "core_tools" in port and port["core_tools"] is not True:  # written only as true (P2)
+        raise ReplayRefused("malformed run: config.port.core_tools is not true")
     return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts,
-                  _budgets(config, profile), overrides)
+                  _budgets(config, profile), overrides, "core_tools" in port)
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:

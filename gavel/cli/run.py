@@ -174,8 +174,9 @@ def cmd_run(
             raise
         print(escape_text(f"refused: {exc}"))  # no node.exe, no SystemRoot, no pwsh: nothing launched
         return 2
-    # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10).
-    registry = local_registry(servers, artifacts=True)
+    # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10), the core
+    # tools for a small profile (M6 D5), passed only when on, so a frontier call is unchanged.
+    registry = local_registry(servers, artifacts=True, **({"core": True} if profile.size_class == "small" else {}))
     try:
         check_pipeline(registry, servers, "live")  # the Pipeline checks again; here it refuses before a log exists
     except ReadOnlyHostViolation as exc:
@@ -273,8 +274,10 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
             log.append(
                 kinds.INPUT_RECEIVED, {"text": task}, actor="harness", on_behalf_of="user:prompt-show"
             )
-            # The tools `gavel run` offers with no server: the toy and the artifact tools (C10).
-            rendered = render(log.events, profile, local_registry(artifacts=True).specs(), log.blobs)
+            # The tools `gavel run` offers with no server: the toy and the artifact tools (C10), and the core tools
+            # for a small profile (M6 D5).
+            specs = local_registry(artifacts=True, core=profile.size_class == "small").specs()
+            rendered = render(log.events, profile, specs, log.blobs)
         finally:
             log.close()
     print(json.dumps(adapter.build_payload(rendered.request), ensure_ascii=False, indent=2))

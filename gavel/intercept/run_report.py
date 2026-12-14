@@ -1,22 +1,28 @@
 """What a run reports and offers (design 6.9, C9), a mixin of Pipeline moved verbatim out of pipeline.py
-(M4b-1 D1), with `fingerprint` and `_with_artifacts` moved in from model_path.py (M6 D2). Like the other mixins
-it holds no dispatcher and no ticket key."""
+(M4b-1 D1), with `fingerprint` and `_with_artifacts` moved in from model_path.py (M6 D2), and the catalogue the core
+tools read (M6 D5, D6). Like the other mixins it holds no dispatcher and no ticket key."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from gavel.core.exposure import CatalogueEntry
+from gavel.intercept.contract import TransportResult
 from gavel.intercept.wraps import POLICY_NEUTRAL
 from gavel.tools.artifacts import artifact_tools
+from gavel.tools.core_tools import CORE_SPECS, core_handlers, summary_of
 from gavel.tools.display import views_for
-from gavel.tools.host_mode import ARTIFACT_SERVER
+from gavel.tools.host_mode import ARTIFACT_SERVER, ARTIFACT_TOOLS
 
 if TYPE_CHECKING:
     from gavel.core.views import ResultView
     from gavel.intercept.contract import Interceptor
     from gavel.models.base import ToolSpec
+    from gavel.tools.manifest import ToolKey
     from gavel.tools.registry import ToolRegistry
+
+CORE_TOOLS = frozenset(s.name for s in CORE_SPECS)
 
 
 class RunReportMixin:
@@ -27,6 +33,7 @@ class RunReportMixin:
     log: Any
     servers: tuple[Any, ...]
     artifacts: bool
+    core_tools: bool
     approval_port: Any
 
     def final_report(self) -> dict:
@@ -48,6 +55,23 @@ class RunReportMixin:
         """How each tool's results are shown to the model (C9): from the run's manifests, so fixed for the run."""
         return views_for(self.registry)
 
+    @property
+    def catalogue(self) -> tuple[CatalogueEntry, ...]:
+        """The visible tools, by the name the model sees, re-read on every call (D6). The core tools search only
+        this, so they never name a hidden, unpinned, unavailable, unenforced or awaiting-proof tool (D26)."""
+        out = []
+        for name, key in sorted(self.registry.visible().items()):
+            m, text = self.registry.manifests[key], self.registry.definitions[key].description
+            out.append(CatalogueEntry(name, m.category, m.risk, (), summary_of(text), text))  # closure: Task 5
+        return tuple(out)
+
+    @property
+    def core_offered(self) -> list[tuple[str, ToolKey]]:
+        """The core tools this run serves, by name. Lock 4 checks them beside the visible tools: a small profile
+        needs them, and Lock 1 would hide them in read-only host mode without a word, so the run halts naming
+        them instead (P8; whether they join host_allows is the owner's call in M6b)."""
+        return [(n, (ARTIFACT_SERVER, n)) for n in sorted(CORE_TOOLS)] if self.core_tools else []
+
     def fingerprint(self) -> dict:
         """config.port for run.started (design 3.5): the active interceptors (policy-neutral wraps are left
         out so a replay's fingerprint equals the live one), the manifest bundle and pin hashes, and the
@@ -67,19 +91,31 @@ class RunReportMixin:
             "executor": self.executor.fingerprint(),
             "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value
             "approval_port": self.approval_port is not None,  # M4a T12: replay builds no port when false
+            **({"core_tools": True} if self.core_tools else {}),  # M6 D5: only when on, so frontier runs keep theirs
         }
 
     def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:
-        """The local tools: `tools`, plus the two artifact tools when `on` (`gavel run`; C10). They read this
-        Pipeline's log when called and run on its local route, so the Dispatcher logs them (replay serves them).
-        ValueError when `on` disagrees with the registry (`local_registry(..., artifacts=)` defines server `gavel`
-        as impl local), or when a custom transport would replace the local route that runs them."""
-        if on != (self.registry.impls.get(ARTIFACT_SERVER) == "local"):
-            raise ValueError(f"artifacts={on} but the registry {'lacks' if on else 'defines'} the artifact tools: "
-                             "build it with local_registry(..., artifacts=) set the same")
-        if on and transport is not None:
-            raise ValueError("artifacts=True needs the local route: pass tools=, not transport=")
-        self.artifacts = on
-        if not on:
-            return dict(tools or {})
-        return {**(tools or {}), **artifact_tools(lambda: self.log.events, self.views)}
+        """The local tools: `tools`, plus every local tool of server `gavel` the registry defines: the two artifact
+        tools when `on` (`gavel run`; C10) and the four core tools when the registry defines them (a small profile;
+        M6 D5). They read this Pipeline's log or catalogue when called and run on its local route, so the Dispatcher
+        logs them (replay serves them). ValueError when `on` but the registry has no local server `gavel`, when it
+        defines a `gavel` tool not served, or only some core tools (`local_registry(..., artifacts=, core=)` sets
+        them the same), or when a custom transport would replace the local route."""
+        local = self.registry.impls.get(ARTIFACT_SERVER) == "local"
+        defined = {n for s, n in self.registry.definitions if s == ARTIFACT_SERVER} if local else set()
+        core = bool(defined & CORE_TOOLS)
+        served = (ARTIFACT_TOOLS if on else frozenset()) | (CORE_TOOLS if core else frozenset())
+        if (on and not local) or defined - served or (core and CORE_TOOLS - defined):
+            raise ValueError(f"artifacts={on} but the registry defines gavel tools {sorted(defined)}, not the artifact "
+                             f"tools and core tools served {sorted(served)}: build it with local_registry(..., "
+                             "artifacts=, core=) set the same")
+        if served and transport is not None:
+            raise ValueError("the gavel tools need the local route: pass tools=, not transport=")
+        self.artifacts, self.core_tools = on, core
+        out = dict(tools or {})
+        if on:
+            out |= artifact_tools(lambda: self.log.events, self.views)
+        if core:  # a core handler returns its text: sent as written, never JSON-encoded again
+            out |= {n: (lambda args, f=f: TransportResult(f(args), False, {}))
+                    for n, f in core_handlers(lambda: self.catalogue).items()}
+        return out

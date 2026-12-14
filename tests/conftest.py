@@ -7,8 +7,10 @@ from collections.abc import Callable, Mapping, Sequence
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
+from gavel.core.exposure import CatalogueEntry
 from gavel.core.ports import Stop, ToolResult
 from gavel.models.base import ModelAdapter, ModelRequest, ModelResponse, ToolCallReq, ToolSpec
+from gavel.tools.core_tools import summary_of
 
 os.environ["PYTHONUTF8"] = "1"
 
@@ -169,6 +171,8 @@ class DirectPort:
         self.closed = 0
         self.specs = tuple(spec for spec, _ in self.tools.values())
         self.views = {}  # GovernedPort is runtime_checkable: the loop renders with port.views (C9)
+        self.catalogue = tuple(  # F9: GovernedPort.catalogue (M6 D6), category gavel, closure empty
+            CatalogueEntry(s.name, "gavel", "read", (), summary_of(s.description), s.description) for s in self.specs)
 
     async def agent_startup(self) -> None:
         hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}
