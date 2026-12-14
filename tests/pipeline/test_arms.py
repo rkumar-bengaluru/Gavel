@@ -259,9 +259,9 @@ async def test_unreadable_arguments_go_on_and_three_in_a_row_halt(tmp_path):
 
 
 async def test_selection_without_a_yes_ends_the_run_with_the_text(tmp_path):
-    """Not a parse failure: the model chose no tool (omission handling is Task 10)."""
-    result, _log, adapter = await record_arm(tmp_path / "r", "C", [make_response("word_count: NO")])
-    assert (result.status, result.final_text) == ("completed", "word_count: NO") and len(adapter.requests) == 1
+    """Not a parse failure: the model chose no tool. It is an omission (Task 10), re-asked once; the second NO ends."""
+    result, _log, adapter = await record_arm(tmp_path / "r", "C", [make_response("word_count: NO")] * 2)
+    assert (result.status, result.final_text) == ("completed", "word_count: NO") and len(adapter.requests) == 2
 
 
 @pytest.mark.parametrize("extra", [{"arg_mode": "schema_constrained"}, {"arg_mode": "think_then_constrain"},

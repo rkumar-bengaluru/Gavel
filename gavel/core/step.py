@@ -31,8 +31,10 @@ from gavel.core.exposure import (
     seeded_order,
 )
 from gavel.core.phases import (
+    REASK,
     arguments_prompt,
     category_prompt,
+    is_omission,
     parse_json_object,
     parse_selection,
     selection_prompt,
@@ -148,8 +150,15 @@ async def model_step(sc: StepContext) -> StepOutcome:
              "closure_added": list(exposure.closure_added), "search_added": list(exposure.search_added),
              "search_dropped": list(exposure.search_dropped), "tools": list(exposure.tools), "core_hash": core_hash(specs),
              "order_seed": None, "candidate_order": "fixed"}  # a native tools list is never shuffled (D7)
-    resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown)
-    return _native(resp)
+    def read_single(r: ModelResponse) -> dict[str, Any]:
+        return {"omission": is_omission("single", r, None, None)}
+
+    resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single)
+    if is_omission("single", resp, None, None):  # one re-ask: the same call plus the nudge (D9)
+        if (halt := _between_calls(sc)) is not None:
+            return StepOutcome((), "", False, False, halted=halt)
+        resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single, reask=True)
+    return dataclasses.replace(_native(resp), omitted=is_omission("single", resp, None, None))
 
 
 async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, ToolSpec], exposure: Exposure,
@@ -178,14 +187,20 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
 
     def read(r: ModelResponse) -> dict[str, Any]:
         picked.append(parse_selection(r.text, names))
-        return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1])}
+        return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1]),
+                "omission": is_omission("selection", r, picked[-1][2], picked[-1][0])}
 
     resp, _ = await _phase(sc, history, "selection", (), selection_prompt(entries), exposure=shown, read=read)
+    if resp.stop_reason != "refusal" and is_omission("selection", resp, picked[-1][2], picked[-1][0]):
+        if (halt := _between_calls(sc)) is not None:  # one re-ask: the arm's own selection call plus the nudge (D9)
+            return StepOutcome((), "", False, False, halted=halt)
+        resp, _ = await _phase(sc, history, "selection", (), selection_prompt(entries), exposure=shown, read=read,
+                               reask=True)
     chosen, _, status = picked[-1]
     if resp.stop_reason == "refusal":
         return StepOutcome((), resp.text, False, False, refused=True)
     if chosen is None:
-        return StepOutcome((), resp.text, status == "failed", False)
+        return StepOutcome((), resp.text, status == "failed", is_omission("selection", resp, status, chosen))
     if (halt := _between_calls(sc)) is not None:
         return StepOutcome((), "", False, False, halted=halt)
     args: list[tuple[dict | None, str]] = []
@@ -218,17 +233,23 @@ def _between_calls(sc: StepContext) -> str | None:
 async def _phase(sc: StepContext, history: Sequence[Event], phase: str, tools: Sequence[ToolSpec],
                  prompt: str | None, *, exposure: dict | None = None,
                  read: Callable[[ModelResponse], dict[str, Any]] = lambda r: {},
-                 request: dict[str, Any] | None = None) -> tuple[ModelResponse, Event]:
-    """One phase call (PHASE_LAYOUT): the history rendered with `tools`, plus `prompt` as a trailing user message."""
+                 request: dict[str, Any] | None = None, reask: bool = False) -> tuple[ModelResponse, Event]:
+    """One phase call (PHASE_LAYOUT): the history rendered with `tools`, plus `prompt` as a trailing user message.
+    `reask` (D9) repeats the call of an omission: the nudge follows as one more trailing user message, and the context
+    and the request record `reask: "omission"`."""
     rendered = render(history, sc.profile, tools, sc.log.blobs, views=sc.port.views)
     req, hashes = rendered.request, rendered.message_hashes
     if prompt is not None:
         msg = Message(role="user", text=prompt)
         req, hashes = req.model_copy(update={"messages": (*req.messages, msg)}), (*hashes, sha256_hex(msg.model_dump(mode="json")))
+    if reask:
+        msg = Message(role="user", text=REASK)
+        req, hashes = req.model_copy(update={"messages": (*req.messages, msg)}), (*hashes, sha256_hex(msg.model_dump(mode="json")))
     req = req.model_copy(update={"phase": phase})
+    mark = {"reask": "omission"} if reask else {}
     return await _exchange(sc, req, hashes, rendered.render_policy,
-                           {"phase": phase, **({"exposure": exposure} if exposure is not None else {})},
-                           {"phase": phase, **(request or {})}, lambda r: {"phase": phase, **read(r)})
+                           {"phase": phase, **({"exposure": exposure} if exposure is not None else {}), **mark},
+                           {"phase": phase, **(request or {}), **mark}, lambda r: {"phase": phase, **read(r)})
 
 
 async def _exchange(sc: StepContext, req: ModelRequest, hashes: Sequence[str], policy: str, rendered_extra: dict,

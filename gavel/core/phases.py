@@ -18,7 +18,7 @@ from gavel.core.canon import sha256_bytes, sha256_hex
 
 if TYPE_CHECKING:
     from gavel.core.exposure import CatalogueEntry
-    from gavel.models.base import ToolSpec
+    from gavel.models.base import ModelResponse, ToolSpec
 
 # How a phase answer was read (D7): only the expected tokens (`strict`), found in other text (`recovered`), or not
 # found at all (`failed`).
@@ -41,6 +41,21 @@ PHASE_LAYOUT: Mapping[str, Mapping[str, str]] = {
 def phase_prompt(name: str) -> str:
     """A prompt file of gavel/prompts/phases/v1/, as UTF-8 text."""
     return PROMPTS.joinpath(name).read_bytes().decode("utf-8")
+
+
+# The fixed nudge appended as one trailing user message to the re-ask of an omission (D9); hashed with the other prompts.
+REASK = phase_prompt("reask.md")
+
+
+def is_omission(phase: str, resp: ModelResponse, parse: ParseStatus | None, chosen: str | None) -> bool:
+    """Whether a small model's answer omitted the call it was asked for (D9), decided from the response alone: a
+    `single` response with no tool call, or a `selection` response whose parse is not `failed` but has no YES. A
+    failed parse is a parse failure, not an omission, and a refusal is neither."""
+    if resp.stop_reason == "refusal":
+        return False
+    if phase == "single":
+        return not resp.tool_calls
+    return phase == "selection" and parse is not None and parse != "failed" and chosen is None
 
 
 def category_prompt(categories: Sequence[str]) -> str:
