@@ -15,9 +15,11 @@ from gavel.cli.main import main
 from gavel.core import kinds, phases
 from gavel.core.budgets import Budgets
 from gavel.core.events import read_events
-from gavel.core.exposure import CatalogueEntry
+from gavel.core.exposure import CatalogueEntry, order_seed, seeded_order
 from gavel.intercept.pipeline import Pipeline
+from gavel.models.base import request_hash
 from gavel.models.profiles import load_profile
+from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 
 CORE = ["escalate", "finish", "read_artifact", "grep_artifact", "search_tools", "list_category"]
 M6_FIELDS = {"phase", "part", "exposure", "parse", "categories", "omission", "reask", "view"}
@@ -145,3 +147,134 @@ async def test_phase_layout_hashed(tmp_path, monkeypatch):
     monkeypatch.setattr(phases, "PROMPTS", copy)
     prompt = await recorded_hash("prompt")
     assert len({base, layout, prompt}) == 3
+
+
+# --- Task 9: the NLT arms C and D (selection, then arguments)
+
+SELECT_COUNT, SELECT_FINISH = "word_count: YES", "finish: YES"
+ARGS_COUNT, ARGS_FINISH = '{"text": "a b"}', '{"summary": "Two words."}'
+
+
+def _nlt_script(arm: str) -> list:
+    category = [make_response("text")] if arm == "D" else []
+    return [*category, make_response(SELECT_COUNT), make_response(ARGS_COUNT),
+            *category, make_response(SELECT_FINISH), make_response(ARGS_FINISH)]
+
+
+@pytest.mark.parametrize(("arm", "calls"), [("C", ["selection", "arguments"]),
+                                            ("D", ["category", "selection", "arguments"])])
+async def test_arm_nlt_phases_logged(tmp_path, arm, calls):
+    result, log, adapter = await record_arm(tmp_path / "r", arm, _nlt_script(arm))
+    assert (result.status, result.final_text, result.steps) == ("completed", "Two words.", 2)
+    for step in ("step-1", "step-2"):
+        for kind in (kinds.CONTEXT_RENDERED, kinds.MODEL_REQUEST, kinds.MODEL_RESPONSE):
+            assert [e.payload["phase"] for e in of_kind(log, kind, step)] == calls
+    assert [r.phase for r in adapter.requests] == calls * 2
+    assert all(r.tools == () for r in adapter.requests)  # PHASE_LAYOUT: no phase of an NLT arm carries tools
+    assert all(r.response_schema is None for r in adapter.requests)  # prompt_json_validated: no grammar
+    (sel,) = [e for e in of_kind(log, kinds.CONTEXT_RENDERED, "step-1") if e.payload["phase"] == "selection"]
+    shown = sel.payload["exposure"]
+    # the selection prompt lists the core block first, then the exposure in the logged order, with the logged seed
+    prompt = next(r for r in adapter.requests if r.phase == "selection").messages[-1].text
+    listed = [ln[2:].split(":")[0] for ln in prompt.splitlines() if ln.startswith("- ")]
+    assert listed == [*CORE, *shown["candidate_order"]]
+    assert sorted(shown["candidate_order"]) == shown["tools"] and "word_count" in shown["tools"]
+    assert shown["order_seed"] == order_seed(7, "step-1", "selection")
+    assert shown["candidate_order"] == list(seeded_order(shown["tools"], shown["order_seed"]))
+    assert shown["core_hash"] and shown["phase1_answer"] == (None if arm == "C" else
+        next(e for e in of_kind(log, kinds.MODEL_RESPONSE, "step-1") if e.payload["phase"] == "category").seq)
+    (proposed,) = of_kind(log, kinds.TOOL_PROPOSED, "step-1")
+    assert (proposed.payload["name"], proposed.payload["args"], proposed.payload["call_id"]) == \
+        ("word_count", {"text": "a b"}, "call_0")
+    arg_req = next(e for e in of_kind(log, kinds.MODEL_REQUEST, "step-1") if e.payload["phase"] == "arguments")
+    assert (arg_req.payload["arg_mode"], arg_req.payload["arg_context"]) == ("prompt_json_validated", "full")
+    assert "You chose the tool word_count." in next(r for r in adapter.requests if r.phase == "arguments").messages[-1].text
+
+
+async def test_arm_d_exposure_limits_the_candidates(tmp_path):
+    """On the full WinSim catalogue arm C lists every tool and arm D only the named category's (and its closure)."""
+    def shown(log):
+        return next(e for e in of_kind(log, kinds.CONTEXT_RENDERED, "step-1")
+                    if e.payload["phase"] == "selection").payload["exposure"]
+
+    spec = winsim_spec(WINSIM_SCENARIO, 7, time_scale=0, catalogue="full")
+    finish = [make_response(SELECT_FINISH), make_response(ARGS_FINISH)]
+    _, log_c, _ = await record_arm(tmp_path / "c", "C", finish, server=spec)
+    _, log_d, adapter = await record_arm(tmp_path / "d", "D", [make_response("services"), *finish], server=spec)
+    d = shown(log_d)
+    assert d["categories"] == ["services"] and "services_get" in d["tools"]
+    assert set(d["tools"]) < set(shown(log_c)["tools"])
+    left_out = min(set(shown(log_c)["tools"]) - set(d["tools"]))
+    prompt = next(r for r in adapter.requests if r.phase == "selection").messages[-1].text
+    assert f"- {left_out}:" not in prompt and "- services_get:" in prompt
+
+
+async def test_selection_tokens_and_seed_in_events(tmp_path):
+    result, log, _ = await record_arm(tmp_path / "r", "C", _nlt_script("C"))
+    (resp,) = [e for e in of_kind(log, kinds.MODEL_RESPONSE, "step-1") if e.payload["phase"] == "selection"]
+    assert (resp.payload["parse"], resp.payload["chosen"], resp.payload["yes"]) == ("recovered", "word_count", ["word_count"])
+    (args,) = [e for e in of_kind(log, kinds.MODEL_RESPONSE, "step-1") if e.payload["phase"] == "arguments"]
+    assert args.payload["parse"] == "strict"
+    ticks = of_kind(log, kinds.BUDGET_TICK)
+    assert [t.payload["tokens_used"] for t in ticks] == [0, 30]  # both calls of step 1 counted: (10 + 5) x 2
+    assert of_kind(log, kinds.RUN_FINISHED)[0].payload["status"] == "completed" and result.steps == 2
+
+
+async def test_seed_changes_the_order_per_step_and_fixed_is_sorted(tmp_path):
+    _, log, _ = await record_arm(tmp_path / "s", "C", _nlt_script("C"))
+    orders = [next(e for e in of_kind(log, kinds.CONTEXT_RENDERED, s) if e.payload["phase"] == "selection")
+              .payload["exposure"] for s in ("step-1", "step-2")]
+    assert orders[0]["order_seed"] != orders[1]["order_seed"]
+    _, log2, _ = await record_arm(tmp_path / "f", "C", _nlt_script("C"), extra={"candidate_order": "fixed"})
+    fixed = next(e for e in of_kind(log2, kinds.CONTEXT_RENDERED, "step-1") if e.payload["phase"] == "selection").payload["exposure"]
+    assert fixed["order_seed"] is None and fixed["candidate_order"] == fixed["tools"]
+
+
+async def test_failed_parse_changes_next_request_fixed_order(tmp_path):
+    """F13: step 1's selection cannot be read; with a fixed candidate order step 2's request would otherwise be
+    byte-identical. It holds the failed-parse line before the selection prompt, so its hash differs."""
+    script = [make_response("no idea"), make_response(SELECT_FINISH), make_response(ARGS_FINISH)]
+    result, log, adapter = await record_arm(tmp_path / "r", "C", script, extra={"candidate_order": "fixed"})
+    assert (result.status, result.steps) == ("completed", 2)
+    first, second = adapter.requests[0], adapter.requests[1]
+    line = "Gavel: your last answer could not be read as lines of the form name: YES or NO."
+    assert (second.messages[-2].role, second.messages[-2].text) == ("user", line)
+    assert second.messages[-1].text == first.messages[-1].text  # the same selection prompt after it
+    assert request_hash(first) != request_hash(second)
+    assert not any(m.role == "assistant" for m in second.messages)  # the failed answer itself is not echoed
+    assert [e.payload["parse"] for e in of_kind(log, kinds.MODEL_RESPONSE, "step-1")] == ["failed"]
+
+
+async def test_unreadable_arguments_go_on_and_three_in_a_row_halt(tmp_path):
+    script = [make_response(SELECT_COUNT), make_response("{not json")] * 3
+    result, log, adapter = await record_arm(tmp_path / "r", "C", script)
+    assert (result.status, result.steps) == ("halted", 3)
+    assert of_kind(log, kinds.RUN_FINISHED)[0].payload["reason"] == "parse_failures"
+    assert not of_kind(log, kinds.TOOL_PROPOSED)
+    assert adapter.requests[3].messages[-2].text == "Gavel: your last answer could not be read as one JSON object."
+
+
+async def test_selection_without_a_yes_ends_the_run_with_the_text(tmp_path):
+    """Not a parse failure: the model chose no tool (omission handling is Task 10)."""
+    result, _log, adapter = await record_arm(tmp_path / "r", "C", [make_response("word_count: NO")])
+    assert (result.status, result.final_text) == ("completed", "word_count: NO") and len(adapter.requests) == 1
+
+
+@pytest.mark.parametrize("extra", [{"arg_mode": "schema_constrained"}, {"arg_mode": "think_then_constrain"},
+                                   {"arg_context": "minimal"},
+                                   {"thinking": "selection_only", "think_budget": {"selection": 100}}])
+async def test_unsupported_nlt_settings_fail_closed(tmp_path, extra):
+    result, log, adapter = await record_arm(tmp_path / "r", "C", [], extra=extra)
+    assert result.status == "errored" and not adapter.requests
+    assert "have no step driver yet" in of_kind(log, kinds.RUN_FINISHED)[0].payload["error"]
+
+
+async def test_nlt_refusal_ends_the_run_refused(tmp_path):
+    result, _, _ = await record_arm(tmp_path / "r", "C", [make_response(SELECT_COUNT), make_response("no", stop_reason="refusal")])
+    assert result.status == "refused"
+
+
+async def test_budget_stop_between_selection_and_arguments(tmp_path):
+    result, log, adapter = await record_arm(tmp_path / "r", "C", [make_response(SELECT_COUNT)], budgets=Budgets(tokens=10))
+    assert result.status == "budget_exhausted" and len(adapter.requests) == 1
+    assert of_kind(log, kinds.RUN_FINISHED)[0].payload["reason"] == "budget:tokens"

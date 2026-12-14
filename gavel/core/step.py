@@ -3,7 +3,9 @@
 Every model call of a step is one context.rendered + model.request + model.response, made through the port. A
 frontier profile makes one call whose events carry no M6 field. A small profile's calls each carry their `phase`
 (PHASE_LAYOUT, gavel/core/phases.py): arm A one `single` call offering every tool, arm B a `category` call and then a
-`single` call offering the core block and the step's exposure (gavel/core/exposure.py). Between two calls of a step
+`single` call offering the core block and the step's exposure (gavel/core/exposure.py); arms C and D (NLT) make a
+`selection` call (name: YES or NO lines over the candidates) and an `arguments` call (one JSON object) in place of
+`single`, D after a `category` call, and propose the one call they produce. Between two calls of a step
 the budgets are checked again (F12). Tools are dispatched by the loop only after the step's calls, so no phase call
 dispatches one. It holds no gate and no dispatcher: the port does the work.
 """
@@ -19,14 +21,23 @@ from gavel.core.canon import sha256_hex
 from gavel.core.exposure import (
     CORE_BLOCK,
     CORE_CATEGORY,
+    CatalogueEntry,
     Exposure,
     core_hash,
     core_specs,
     expose,
+    order_seed,
     parse_categories,
     searched_names,
+    seeded_order,
 )
-from gavel.core.phases import category_prompt
+from gavel.core.phases import (
+    arguments_prompt,
+    category_prompt,
+    parse_json_object,
+    parse_selection,
+    selection_prompt,
+)
 from gavel.core.ports import PipelineHalted
 from gavel.core.render import render
 from gavel.models.base import Message, ModelRequest, ModelResponse, ToolCallReq, request_hash
@@ -99,8 +110,12 @@ async def model_step(sc: StepContext) -> StepOutcome:
         rendered = render(sc.log.events, p, sc.port.specs, sc.log.blobs, views=sc.port.views)
         resp, _ = await _exchange(sc, rendered.request, rendered.message_hashes, rendered.render_policy, {}, {})
         return _native(resp)
-    if p.tool_format != "native":
-        raise ValueError(f"tool_format {p.tool_format} has no step driver yet")  # fail closed until Task 9
+    nlt = p.tool_format == "nlt_two_phase"
+    if p.tool_format != "native" and not nlt:
+        raise ValueError(f"tool_format {p.tool_format} has no step driver yet")  # fail closed until Task 12
+    if nlt and (p.arg_mode, p.arg_context, p.thinking) != ("prompt_json_validated", "full", "off"):
+        raise ValueError(f"arg_mode {p.arg_mode}, arg_context {p.arg_context} and thinking {p.thinking} have no "
+                         "step driver yet (only prompt_json_validated, full, off)")  # fail closed until Task 11
     history = [e for e in sc.log.events if e.step_id != sc.step_id]  # the steps before this one (PHASE_LAYOUT)
     specs = sc.port.specs
     answer: int | None = None
@@ -127,6 +142,8 @@ async def model_step(sc: StepContext) -> StepOutcome:
     by_name = {s.name: s for s in specs}
     if missing := [n for n in exposure.tools if n not in by_name]:  # the logged exposure is what is offered
         raise ValueError(f"exposed tools not offered by the port: {', '.join(missing)}")
+    if nlt:
+        return await _nlt(sc, history, by_name, exposure, answer)
     tools = (*core_specs(specs), *(by_name[n] for n in exposure.tools))
     shown = {"phase1_answer": answer, "categories": list(exposure.categories),
              "closure_added": list(exposure.closure_added), "search_added": list(exposure.search_added),
@@ -134,6 +151,55 @@ async def model_step(sc: StepContext) -> StepOutcome:
              "order_seed": None, "candidate_order": "fixed"}  # a native tools list is never shuffled (D7)
     resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown)
     return _native(resp)
+
+
+async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, ToolSpec], exposure: Exposure,
+               answer: int | None) -> StepOutcome:
+    """Arms C and D after the exposure: the selection call over the core block and the exposure in the profile's
+    candidate order (fixed, or seeded from the run seed, the step and the phase, D7), then the arguments call for the
+    one tool chosen. A selection or arguments answer that cannot be read proposes no call (the loop counts the parse)."""
+    p = sc.profile
+    if p.candidate_order == "fixed":
+        seed, order = None, exposure.tools
+    elif p.candidate_order == "seeded_shuffle":
+        seed = order_seed(p.sampling.get("seed"), sc.step_id, "selection")
+        order = seeded_order(exposure.tools, seed)
+    else:
+        raise ValueError(f"candidate_order {p.candidate_order} has no step driver (qualify probes only)")
+    listed = {e.name: e for e in sc.port.catalogue}
+    names = (*(s.name for s in core_specs(tuple(by_name.values()))), *order)
+    entries = [listed.get(n) or CatalogueEntry(n, "", "", (), by_name[n].description, by_name[n].description) for n in names]
+    shown = {"phase1_answer": answer, "categories": list(exposure.categories), "closure_added": list(exposure.closure_added),
+             "search_added": list(exposure.search_added), "search_dropped": list(exposure.search_dropped),
+             "tools": list(exposure.tools), "core_hash": core_hash(tuple(by_name.values())), "order_seed": seed,
+             "candidate_order": list(order)}
+    picked: list[tuple[str | None, tuple[str, ...], str]] = []
+
+    def read(r: ModelResponse) -> dict[str, Any]:
+        picked.append(parse_selection(r.text, names))
+        return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1])}
+
+    resp, _ = await _phase(sc, history, "selection", (), selection_prompt(entries), exposure=shown, read=read)
+    chosen, _, status = picked[-1]
+    if resp.stop_reason == "refusal":
+        return StepOutcome((), resp.text, False, False, refused=True)
+    if chosen is None:
+        return StepOutcome((), resp.text, status == "failed", False)
+    if (halt := _between_calls(sc)) is not None:
+        return StepOutcome((), "", False, False, halted=halt)
+    args: list[tuple[dict | None, str]] = []
+
+    def read_args(r: ModelResponse) -> dict[str, Any]:
+        args.append(parse_json_object(r.text))
+        return {"parse": args[-1][1]}
+
+    resp, _ = await _phase(sc, history, "arguments", (), arguments_prompt(by_name[chosen]), read=read_args,
+                           request={"arg_mode": p.arg_mode, "arg_context": p.arg_context})
+    if resp.stop_reason == "refusal":
+        return StepOutcome((), resp.text, False, False, refused=True)
+    if args[-1][0] is None:
+        return StepOutcome((), resp.text, True, False)
+    return StepOutcome((ToolCallReq(id="call_0", name=chosen, args=args[-1][0]),), resp.text, False, False)
 
 
 def _native(resp: ModelResponse) -> StepOutcome:
@@ -150,7 +216,8 @@ def _between_calls(sc: StepContext) -> str | None:
 
 async def _phase(sc: StepContext, history: Sequence[Event], phase: str, tools: Sequence[ToolSpec],
                  prompt: str | None, *, exposure: dict | None = None,
-                 read: Callable[[ModelResponse], dict[str, Any]] = lambda r: {}) -> tuple[ModelResponse, Event]:
+                 read: Callable[[ModelResponse], dict[str, Any]] = lambda r: {},
+                 request: dict[str, Any] | None = None) -> tuple[ModelResponse, Event]:
     """One phase call (PHASE_LAYOUT): the history rendered with `tools`, plus `prompt` as a trailing user message."""
     rendered = render(history, sc.profile, tools, sc.log.blobs, views=sc.port.views)
     req, hashes = rendered.request, rendered.message_hashes
@@ -160,7 +227,7 @@ async def _phase(sc: StepContext, history: Sequence[Event], phase: str, tools: S
     req = req.model_copy(update={"phase": phase})
     return await _exchange(sc, req, hashes, rendered.render_policy,
                            {"phase": phase, **({"exposure": exposure} if exposure is not None else {})},
-                           {"phase": phase}, lambda r: {"phase": phase, **read(r)})
+                           {"phase": phase, **(request or {})}, lambda r: {"phase": phase, **read(r)})
 
 
 async def _exchange(sc: StepContext, req: ModelRequest, hashes: Sequence[str], policy: str, rendered_extra: dict,

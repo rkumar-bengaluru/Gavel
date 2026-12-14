@@ -5,8 +5,11 @@ model-call result through its tool's view (gavel/core/views.py: enum names, list
 line to a result that looks mis-decoded; the log keeps the raw text. A viewed result above the profile's spill_tokens
 is shown as a line- and character-bounded preview plus a handle the artifact tools read (C10, §8.4).
 
-v4 (M6 D11) marks the small-model tool interface: replay refuses every earlier recording. Its rules for phased steps
-and failed parses arrive with their triggers (Tasks 9 and 15); a log with none of them renders exactly as v3 did."""
+v4 (M6 D11) marks the small-model tool interface: replay refuses every earlier recording. Rule (a): a step whose
+responses carry a phase other than `single` renders as one assistant message holding the step's proposed calls and
+none of its phase answers. Rule (c): a step whose last answer failed to parse and proposed no call renders as one
+user message naming the format. Rule (b) arrives with its trigger (Task 15); a log with none of the triggers renders
+exactly as v3 did."""
 
 from __future__ import annotations
 
@@ -33,6 +36,14 @@ SPILL_LINE = ("[Gavel: output is {lines} lines ({chars} characters); the first {
               "grep_artifact(handle, text).]")
 SPILL_CUT = " (line {shown} is cut; read it whole from offset {offset})"  # {cut} when the last shown line was cut
 ARTIFACT_TOOLS = frozenset({"read_artifact", "grep_artifact"})  # their own results are never spilled (C10)
+# What a failed answer should have been, by phase (or by part, for the packaging call): rule (c), D11c.
+FAILED_PARSE_FORMAT: Mapping[str, str] = {
+    "category": "one or two category names",
+    "selection": "lines of the form name: YES or NO",
+    "arguments": "one JSON object",
+    "pack": "one JSON object",
+    "single": "one fenced tool call",
+}
 ARTIFACT_ACTOR = "server:gavel"  # ... when the local server `gavel` answered them (not a same-named tool)
 
 
@@ -65,6 +76,16 @@ def render(
     receipts: dict[str | None, list[Event]] = {}
     last_tool: dict[str | None, int] = {}
     notes = gavel_notes(events)
+    proposed: dict[str | None, list[Event]] = {}
+    last_response: dict[str | None, int] = {}
+    phased: set[str | None] = set()  # steps whose responses are phase answers (rule a)
+    for e in events:
+        if e.kind == "tool.proposed":
+            proposed.setdefault(e.step_id, []).append(e)
+        elif e.kind == "model.response":
+            last_response[e.step_id] = e.seq
+            if e.payload.get("phase", "single") != "single":
+                phased.add(e.step_id)
     for e in events:
         if e.kind == "receipt.emitted":
             receipts.setdefault(e.step_id, []).append(e)
@@ -73,16 +94,9 @@ def render(
     for e in events:
         p = e.payload
         if e.kind == "model.response":
-            blocks = blobs.get_json(e.blobs["response"]).get("provider_blocks")
-            messages.append(
-                Message(
-                    role="assistant",
-                    text=p["text"],
-                    tool_calls=tuple(ToolCallReq(**c) for c in p["tool_calls"]),
-                    provider=p["provider"],
-                    provider_blocks=blocks,
-                )
-            )
+            m = _model_message(e, blobs, e.step_id in phased, e.seq == last_response[e.step_id], proposed.get(e.step_id, []))
+            if m is not None:
+                messages.append(m)
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             messages.append(
@@ -105,6 +119,25 @@ def render(
     )
     hashes = tuple(sha256_hex(m.model_dump(mode="json")) for m in messages)
     return RenderedRequest(request=request, message_hashes=hashes)
+
+
+def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: Sequence[Event]) -> Message | None:
+    """The message a model.response renders as, or None when it renders as nothing. Rule (a): in a phased step only
+    the last response renders, as one assistant message with empty text and the step's proposed calls (named as the
+    model called them, `name_as_called`, else the tool's own name, P16). Rule (c): the last answer of a step that
+    proposed no call renders as the failed-parse line when it did not parse (or hit its thinking cap)."""
+    p = e.payload
+    if phased and not last:
+        return None
+    if last and not calls and (p.get("parse") == "failed" or p.get("think_capped")):
+        fmt = FAILED_PARSE_FORMAT["pack" if p.get("part") == "pack" else p.get("phase", "single")]
+        return Message(role="user", text=f"Gavel: your last answer could not be read as {fmt}.")
+    if phased:
+        return Message(role="assistant", text="", provider=p["provider"], tool_calls=tuple(
+            ToolCallReq(id=c.payload["call_id"], name=c.payload.get("name_as_called") or c.payload["name"],
+                        args=c.payload["args"], parse_error=c.payload.get("parse_error")) for c in calls)) if calls else None
+    return Message(role="assistant", text=p["text"], tool_calls=tuple(ToolCallReq(**c) for c in p["tool_calls"]),
+                   provider=p["provider"], provider_blocks=blobs.get_json(e.blobs["response"]).get("provider_blocks"))
 
 
 def artifact_handle(step_id: str | None, call_id: str) -> str:

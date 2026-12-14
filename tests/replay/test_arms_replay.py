@@ -117,3 +117,41 @@ async def test_v3_recording_refused(tmp_path, monkeypatch):
     with pytest.raises(ReplayRefused) as ei:
         prepare(log.run_dir)
     assert str(ei.value) == "recorded with render policy v3 (before M6); re-record the run"
+
+
+# --- Task 9: NLT arms C and D
+
+_COUNT = [make_response("word_count: YES"), make_response('{"text": "a b"}')]
+_DONE = [make_response("finish: YES"), make_response('{"summary": "Two words."}')]
+
+
+async def test_arm_d_run_replays_equal(tmp_path):
+    """Review Focus 4: category, selection and arguments calls, a seeded candidate order and a search result in the
+    exposure all replay without a diff."""
+    script = [make_response("text"), *_COUNT, make_response("text"), *_DONE]
+    result, log, _ = await record_arm(tmp_path / f"{RUN}I", "D", script)
+    assert result.status == "completed" and result.steps == 2
+    await _replays_equal(log, tmp_path)
+
+
+async def test_arm_c_run_replays_equal_with_a_failed_parse(tmp_path):
+    script = [make_response("no idea"), *_COUNT, make_response("word_count: YES"), make_response("{not json"), *_DONE]
+    result, log, _ = await record_arm(tmp_path / f"{RUN}J", "C", script)
+    assert result.status == "completed" and result.steps == 4
+    await _replays_equal(log, tmp_path)
+
+
+async def test_arm_d_interrupted_in_arguments_reproduces(tmp_path):
+    """F6: the run was interrupted in step 1's arguments call, after its recorded category and selection calls."""
+    script = [make_response("text"), make_response("word_count: YES"), KeyboardInterrupt()]
+    result, log, _ = await record_arm(tmp_path / f"{RUN}K", "D", script)
+    assert result.status == "interrupted" and result.steps == 1
+    assert len(of_kind(log, kinds.CONTEXT_RENDERED)) == 3 and len(of_kind(log, kinds.MODEL_RESPONSE)) == 2
+    await _replays_equal(log, tmp_path)
+
+
+async def test_arm_c_budget_stop_between_selection_and_arguments_replays_equal(tmp_path):
+    result, log, _ = await record_arm(tmp_path / f"{RUN}L", "C", [make_response("word_count: YES")],
+                                      budgets=Budgets(tokens=10))
+    assert result.status == "budget_exhausted"
+    await _replays_equal(log, tmp_path)

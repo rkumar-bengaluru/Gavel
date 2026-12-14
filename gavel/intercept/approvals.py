@@ -159,8 +159,10 @@ class ApprovalMixin:
             return None, Deny(reason, f"Could not read the current state of '{shown.args.get('name')}': {text}")
 
     def _agent_says(self) -> str | None:
-        """The text of the last model.response: shown on the card as unverified, never as evidence."""
-        last = next((e for e in reversed(self.log.events) if e.kind == kinds.MODEL_RESPONSE), None)
+        """The text of the last model.response that is the model's own words (no phase, a `single` call or a `reason`
+        part, not a phase answer like "name: YES"): shown on the card as unverified, never as evidence (F30)."""
+        last = next((e for e in reversed(self.log.events) if e.kind == kinds.MODEL_RESPONSE
+                     and (e.payload.get("phase", "single") == "single" or e.payload.get("part") == "reason")), None)
         text = last.payload.get("text") if last is not None else None
         return text if isinstance(text, str) and text else None
 

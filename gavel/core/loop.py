@@ -151,6 +151,13 @@ async def _run(
             if out.halted is not None:  # F12: a budget ran out between two calls of the step (as at the tick, R11)
                 return await done("budget_exhausted", reason=out.halted)
             if not out.calls:
+                if out.parse_failed:  # a phase answer that could not be read: no call, the run goes on (rule c)
+                    emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
+                    log.sync()
+                    state.parse_streak += 1
+                    if state.parse_streak >= budgets.parse_failures:
+                        return await done("halted", reason="parse_failures")
+                    continue
                 final = await port.output(out.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
                 log.sync()
