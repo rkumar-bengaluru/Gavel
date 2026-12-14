@@ -8,6 +8,7 @@ from gavel.models.profiles import (
     ModelProfile,
     ProfileError,
     apply_overrides,
+    check_profile,
     load_profile,
     profile_hash,
 )
@@ -26,7 +27,7 @@ def test_shipped_profiles_stay_frontier():  # answer C; hashes are guarded by te
     ({"tool_format": "text_fallback", "size_class": "small", "thinking": "both"}, "think_budget"),
     ({"tool_format": "nlt_two_phase", "arg_mode": "prompt_json_validated", "thinking": "off"}, "size_class"),
     ({"candidate_order": "rotate:3"}, "rotate"),
-    ({"candidate_order": "seeded_shuffle", "sampling": {}}, "sampling"),
+    ({"sampling": {}}, "unknown override key"),
     ({"bogus": 1}, "bogus")])
 def test_null_needed_field_refuses_load(ov, msg):
     with pytest.raises(ProfileError, match=msg):
@@ -88,3 +89,11 @@ def test_new_fields_at_default_leave_the_hash_alone():
     assert profile_hash(p) == profile_hash(apply_overrides(p, {"size_class": "frontier", "exposure": "all"}))
     assert profile_hash(load_profile("qwen3-8b", SMALL_TEST)) != profile_hash(p)
     assert isinstance(p, ModelProfile)
+
+
+def test_seeded_shuffle_needs_sampling_seed():
+    p = load_profile("qwen3-8b")
+    no_seed = ModelProfile(**{**p.model_dump(), "candidate_order": "seeded_shuffle", "sampling": {"temperature": 0.6}})
+    with pytest.raises(ProfileError, match="sampling.seed"):
+        check_profile(no_seed)
+    check_profile(ModelProfile(**{**no_seed.model_dump(), "sampling": {"seed": 1}}))
