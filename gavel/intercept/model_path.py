@@ -68,6 +68,7 @@ class ModelPathMixin:
     _open_servers: Callable[[], Awaitable[None]]
     tool_lists: ToolLists
     _run_harness_reads: Callable[..., Awaitable[dict[str, dict]]]
+    escalate_reconciled: Callable[[str | None], Awaitable[bool]]
     aclose: Callable[[], Awaitable[None]]
     executor: Any
     views: Any
@@ -118,6 +119,9 @@ class ModelPathMixin:
             self.log.sync()
             raise
         await self._startup_checks(None)
+        await self.executor.inherit()  # D19: after the startup gates, never on a restart; F3: escalate only
+        if await self.escalate_reconciled(None):
+            raise PipelineHalted(self.halted or "escalated")
 
     async def after_restart(self, server: str) -> None:
         """D16, F15: a restarted server's requested and wam_pending entries expire, then _startup_checks for it (with

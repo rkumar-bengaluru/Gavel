@@ -3,18 +3,22 @@
 WAM's gated tools take two calls (the request returns a confirmationId; confirm_action executes it), and "WAM
 holds a request" and "WAM may have executed" need opposite recovery, so the ledger tracks both phases. Every
 entry opens at `requested` (B5) and moves only along TRANSITIONS; anything else raises LedgerError. The ledger
-lives in memory and in the log (ledger.opened / ledger.advanced / ledger.reconciled); the persisted
-ledger.sqlite is M4.
+lives in memory and in the log (ledger.opened / ledger.advanced / ledger.reconciled), and, given a store, in
+`<runs_dir>/ledger.sqlite` (M4b-1 D18: upserted before each open or advance is logged, and after each reconcile, so
+a crash leaves the store at least as open as the log).
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol, get_args
+from dataclasses import asdict, dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+
+if TYPE_CHECKING:
+    from gavel.core.ledger_store import LedgerStore, StoredEntry
 
 LedgerState = Literal[
     "requested", "wam_pending", "dispatched", "verified", "mismatch", "rolled_back", "unknown", "cancelled", "expired"
@@ -22,8 +26,9 @@ LedgerState = Literal[
 Outcome = Literal["verified", "mismatch", "rolled_back", "unknown"]
 OPEN: frozenset[str] = frozenset({"requested", "wam_pending", "dispatched", "unknown"})
 # 6.8's phases, plus confirm_expired: the evidence (WAM answered the confirm "not found or expired") that is the
-# only thing that may move a dispatched entry to expired.
-FailurePhase = Literal["pre_dispatch", "mid_mutation", "post_commit_pre_ack", "confirm_expired"]
+# only thing that may move a dispatched entry to expired; and env_reverted (M4b-1 D19): the store's entry described a
+# machine an environment revert has since replaced (LedgerStore.invalidate).
+FailurePhase = Literal["pre_dispatch", "mid_mutation", "post_commit_pre_ack", "confirm_expired", "env_reverted"]
 PHASES: frozenset[str] = frozenset(get_args(FailurePhase))
 
 # Second review C8. requested/wam_pending -> unknown exist only for abandon and the exception path of the
@@ -111,9 +116,16 @@ class _Hook:
 
 
 class Ledger:
-    def __init__(self, append: Callable[[str, dict], Awaitable[Any]]) -> None:
-        """append(kind, payload) writes one harness event (the executor binds Pipeline.append)."""
+    def __init__(self, append: Callable[..., Awaitable[Any]], store: LedgerStore | None = None,
+                 context: Callable[[LedgerEntry], dict[str, Any]] | None = None) -> None:
+        """append(kind, payload) writes one harness event (the executor binds Pipeline.append). With a store, each
+        entry is upserted with the keywords context(entry) gives (LedgerStore.upsert: run_id, run_dir, step_id,
+        args, server_fp, manifest_hash, snapshot_ref)."""
+        if store is not None and context is None:
+            raise ValueError("a ledger store needs a context")
         self._append = append
+        self._store = store
+        self._context = context
         self._entries: list[LedgerEntry] = []  # every entry ever opened, in order (the report's order)
         self._by_key: dict[str, LedgerEntry] = {}  # the latest entry per intent key
         self._rerequested: set[int] = set()  # ids of entries that used their one expired -> requested
@@ -138,6 +150,10 @@ class Ledger:
         entry = self._by_key.get(key)
         return entry is not None and id(entry) in self._sent
 
+    def _persist(self, entry: LedgerEntry) -> None:
+        if self._store is not None and self._context is not None:
+            self._store.upsert(entry, **self._context(entry))
+
     def __len__(self) -> int:
         """How many entries were ever opened (cancelled and expired ones included)."""
         return len(self._entries)
@@ -158,12 +174,39 @@ class Ledger:
             target = call.args.get("name") if isinstance(call.args, dict) else None
         entry = LedgerEntry(key, call.id, call.server, call.name, call.args_hash,
                             target if isinstance(target, str) else None, "requested")
+        self._persist(entry)  # D18: the store first, then the log
         await self._append(kinds.LEDGER_OPENED, {
             "intent_key": key, "call_id": entry.call_id, "server": entry.server, "tool": entry.tool,
             "args_hash": entry.args_hash, "target": entry.target, "state": "requested",
         })
         self._entries.append(entry)
         self._by_key[key] = entry
+        return entry
+
+    async def adopt(self, stored: StoredEntry, *, server: str | None = None,
+                    blobs: dict[str, str] | None = None) -> LedgerEntry:
+        """D19: take over a dead run's open entry in its stored state, logged as ledger.opened{..., state,
+        failure_phase, manifest_hash, inherited_from: {run_id, intent_key}} (with `blobs`: its args and the copied
+        snapshot). `server` is the configured server with the entry's fingerprint (default: the stored name). An
+        env_reverted entry is logged but not kept: the machine it described is gone (the executor closes it)."""
+        old = self._by_key.get(stored.intent_key)
+        if old is not None and old.state in OPEN:
+            raise LedgerError(f"intent {stored.intent_key} is already open ({old.state})")
+        if stored.state not in OPEN:
+            raise LedgerError(f"a stored entry in state {stored.state} is not open: nothing to adopt")
+        phase = stored.failure_phase if stored.failure_phase in PHASES else None
+        entry = LedgerEntry(stored.intent_key, stored.call_id, server or stored.server, stored.tool,
+                            stored.args_hash, stored.target, stored.state, phase)  # type: ignore[arg-type]
+        self._persist(entry)  # D18: the store first (this run owns it now), then the log
+        await self._append(kinds.LEDGER_OPENED, {
+            "intent_key": entry.intent_key, "call_id": entry.call_id, "server": entry.server, "tool": entry.tool,
+            "args_hash": entry.args_hash, "target": entry.target, "state": entry.state,
+            "failure_phase": entry.failure_phase, "manifest_hash": stored.manifest_hash,
+            "inherited_from": {"run_id": stored.run_id, "intent_key": stored.intent_key},
+        }, blobs=dict(blobs or {}))
+        if phase != "env_reverted":
+            self._entries.append(entry)
+            self._by_key[entry.intent_key] = entry
         return entry
 
     def _check(self, entry: LedgerEntry, to: str, failure_phase: str | None) -> None:
@@ -183,6 +226,8 @@ class Ledger:
         entry = self._get(key)
         self._check(entry, to, failure_phase)
         frm = entry.state
+        self._persist(replace(entry, state=to, failure_phase=failure_phase if failure_phase is not None else (
+            None if frm == "expired" and to == "requested" else entry.failure_phase)))  # D18: before the log
         await self._append(kinds.LEDGER_ADVANCED, {"intent_key": key, "from": frm, "to": to,
                                                    "failure_phase": failure_phase})
         entry.state = to
@@ -206,6 +251,7 @@ class Ledger:
         await self._append(kinds.LEDGER_RECONCILED, {"intent_key": key, "outcome": outcome, "late": late,
                                                      "failure_phase": phase})
         entry.state, entry.failure_phase, entry.late = outcome, phase, late
+        self._persist(entry)  # D18: after the reconcile
 
     def open_for(self, server: str, tool: str, args_hash: str) -> LedgerEntry | None:
         """The open entry of an identical call, if any."""

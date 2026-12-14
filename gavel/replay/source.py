@@ -330,13 +330,14 @@ def run_replay(
     recorded = src.recorded
     # The executor's logic on the recorded clock, with the recorded authority (D7); the in-process one would
     # settle on MonotonicClock and really sleep (C12).
-    executor = executor_factory(registry, recorded, servers=src.servers)  # the probe server live used (Task 3)
+    recorded_blobs = BlobStore(src.run_dir / "blobs")
+    # The probe server live used (Task 3); inherited ledger entries and their snapshots come from the recording (D19).
+    executor = executor_factory(registry, recorded, servers=src.servers, recorded_blobs=recorded_blobs)
     budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
     state = BudgetState()
     members = required_interceptors(registry, budgets, state, executor)
     _apply_recorded_modes(src.config, members, extra_interceptors, src.servers)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
-    recorded_blobs = BlobStore(src.run_dir / "blobs")
     adapter = RecordedAdapter(recorded, recorded_blobs, src.profile)
     approvals = ReplayApprovalPort(recorded)
     mint_clock, check_clock = recorded_token_clocks(recorded)

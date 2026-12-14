@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from gavel.change import actions as harness  # not `actions`: that names a rollback's own list below
 from gavel.change import rows
 from gavel.change.probes import McpProbes, Probes
+from gavel.change.reconcile import ReconcileMixin  # D18, D19: the store context, inherit, reconcile_open
 from gavel.change.rows import ROW_PROBES as _ROW_PROBES
 from gavel.change.rows import joined as _joined  # noqa: F401 - old names
 from gavel.change.rows import restore_settle, service_preview, service_row
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from gavel.core.ledger import LedgerHook
+    from gavel.core.ledger_store import LedgerStore
     from gavel.intercept.contract import ApprovalToken, Finding, TransportResult
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
 YOU_MAY = "stop and call escalate(reason) if you cannot make progress"
 
 
-class InProcessChangeExecutor:
+class InProcessChangeExecutor(ReconcileMixin):
     authority: Literal["gavel", "broker"] = "gavel"
 
     def __init__(
@@ -62,6 +64,7 @@ class InProcessChangeExecutor:
         clock: SettleClock | None = None,
         probes_factory: Callable[..., Probes] = McpProbes,
         servers: Sequence[ServerSpec] = (),
+        store: LedgerStore | None = None,  # D18: <runs_dir>/ledger.sqlite (live runs only; replay never opens it)
     ) -> None:
         self.registry = registry
         self.clock: SettleClock = clock if clock is not None else MonotonicClock()
@@ -79,6 +82,7 @@ class InProcessChangeExecutor:
         self._step_of: dict[str, str | None] = {}
         self._elapsed: dict[tuple[str | None, str], float] = {}  # each verification's elapsed_s, for its receipt
         self._host: dict[str, dict] = {}  # D25: each server's recorded startup host_info facts (set_host_facts)
+        self._init_reconcile(store)
 
     def bind(self, ports: ExecutorPorts) -> None:
         if self._ports is not None:
@@ -86,7 +90,7 @@ class InProcessChangeExecutor:
         self._ports = ports
         default = self._probes_factory is McpProbes
         self._probes = McpProbes.for_servers(ports.read, self._servers) if default else self._probes_factory(ports.read)
-        self._ledger = Ledger(self._ledger_append)  # the executor owns the run's ledger (design 4.11)
+        self._ledger = Ledger(self._ledger_append, self._store, self._store_context if self._store else None)
 
     @property
     def ledger(self) -> Ledger:
@@ -94,10 +98,10 @@ class InProcessChangeExecutor:
             raise RuntimeError("executor is not bound to a pipeline")
         return self._ledger
 
-    async def _ledger_append(self, kind: str, payload: dict) -> Any:
+    async def _ledger_append(self, kind: str, payload: dict, **kw: Any) -> Any:
         """A ledger event, under the step of the call that opened its entry."""
         ports, _ = self._bound()
-        return await ports.append(kind, payload, step_id=self._step_of.get(payload.get("intent_key", "")))
+        return await ports.append(kind, payload, step_id=self._step_of.get(payload.get("intent_key", "")), **kw)
 
     def fingerprint(self) -> dict:
         return {"id": "inprocess", "authority": "gavel"}
@@ -269,7 +273,7 @@ class InProcessChangeExecutor:
                                               lists=self.registry.lists)  # D8, D25: nothing opened or sent yet
             if refusal is not None:
                 await self._refuse(call, step_id, "precheck@1", *refusal)
-            self._step_of[key] = step_id
+            self._step_of[key], self._calls[key] = step_id, (call, snap)  # D19: what a later reconcile reads
             pv = self.cached_preview(step_id, call.id, call.args_hash)
             await ledger.open(key, call, target=rows.resource_target(call, snap, pv))  # F7: the scope key, else name
             self._keys[slot] = key

@@ -381,7 +381,7 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     adapter = FakeAdapter(profile, [make_response(tool_calls=[c1]), make_response("three words")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: adapter)
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), "count"]) == 0
-    (run_dir,) = list((tmp_path / "runs").iterdir())
+    (run_dir,) = [p for p in (tmp_path / "runs").iterdir() if p.is_dir()]  # not ledger.sqlite (D18)
     recorded, _ = read_events(run_dir / "events.jsonl")
     assert "tool.dispatched" in [e.kind for e in recorded]
 

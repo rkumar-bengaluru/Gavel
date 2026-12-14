@@ -368,7 +368,8 @@ def test_run_replay_passes_the_recorded_servers_to_the_executor(tmp_path):
         registry.set_definitions("toy", [], impl="local")
     out = run_replay(src, tmp_path / "out", registry, run_id="R2", executor_factory=factory)
     assert out.divergence is None
-    assert seen == [{"servers": src.servers}] and src.servers and all(s.replayed for s in src.servers)
+    assert [k["servers"] for k in seen] == [src.servers] and src.servers and all(s.replayed for s in src.servers)
+    assert seen[0]["recorded_blobs"].root == src.run_dir / "blobs"  # D19: inherited entries come from the recording
 
 
 # --- M4a Task 12: the recorded approval port (config.port.approval_port) -----------------------------------------

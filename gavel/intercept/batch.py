@@ -88,6 +88,15 @@ class BatchMixin:
         for server, came_back in await self._restart_servers(step_id):  # a failed one's old process is gone too
             await (self.after_restart(server) if came_back else self.executor.on_server_restarted(server))
         await self.tool_lists.apply(self.registry, self.append, self.log.blobs, step_id, replay=self.run_mode == "replay")
+        await self.executor.reconcile_open(step_id)  # D19: every unknown entry gets one more read
+        await self.escalate_reconciled(step_id)
+
+    async def escalate_reconciled(self, step_id: str | None) -> bool:
+        """F3: each inherited or re-reconciled outcome the executor queued goes to the human on the post-execution
+        card (escalate_after), as escalate only: never a rollback. True when the run is halted afterwards."""
+        for call, outcome in self.executor.take_escalations():
+            await self.escalate_after(call, outcome, self._tool_ctx(step_id))
+        return self.halted is not None
 
     def _manifest(self, name: str) -> ToolManifest:
         resolved = self.registry.resolve(name)
@@ -198,9 +207,10 @@ class BatchMixin:
 
     async def tool_batch(self, calls: Sequence[ToolCallReq], *, step_id: str | None) -> list[ToolResult]:
         """Evaluate and dispatch one model turn's calls under the approval barrier (design 4.8)."""
+        if self.halted is None:
+            await self._apply_list_changes(step_id)  # before any gate of this batch runs; may escalate (D19)
         if self.halted is not None:  # nothing dispatches once the run is halted
             return [_harness(r.id, r.name, HALTED_TEXT) for r in calls]
-        await self._apply_list_changes(step_id)  # before any gate of this batch runs
         ctx = self._tool_ctx(step_id)
         results: list[ToolResult | None] = [None] * len(calls)
         work: list[tuple[int, ToolCall]] = []

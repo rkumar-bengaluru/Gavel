@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
+from gavel.core.canon import sha256_hex
 from gavel.tools import wam
 from gavel.windows.ps import (  # hashlib over the shipped .ps1 files: runs no PowerShell
     ACTION_SCRIPTS_ROOT,
@@ -80,6 +81,13 @@ class ServerSpec:
             "commit": self.commit,
             "launch": dict(self.launch),
         }
+
+
+def server_fp(spec: ServerSpec) -> str:
+    """M4b-1 D18: the server fingerprint a ledger entry is opened on, sha256_hex(JCS(spec.fingerprint())): its impl
+    plus its launch facts (the scenario hash and the D17 state-file identity for WinSim, the WAM_PIN fields for real
+    WAM). Crash inheritance (D19) matches it exactly, so a WinSim entry is never inherited by real WAM, nor the reverse."""
+    return sha256_hex(spec.fingerprint())
 
 
 def winsim_spec(

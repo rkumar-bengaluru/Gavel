@@ -146,7 +146,7 @@ class Pipeline(
             raise ValueError("an interceptor holds another executor: pass the Pipeline the same executor=")
         self.executor.bind(ExecutorPorts(
             read=self._probe_read, act=self._harness_action, append=self.append, put_blob=self.log.blobs.put_json,
-            put_bytes=self.log.blobs.put,
+            put_bytes=self.log.blobs.put, run_dir=log.run_dir,
             origin_run_id=origin_run_id if origin_run_id is not None else log.run_id,
         ))
 

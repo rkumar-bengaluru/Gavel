@@ -10,6 +10,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
@@ -117,7 +118,8 @@ class ExecutorPorts:
     action (a rollback action of rollback_of, Task 13b) under a rollback ticket, through the executor's dispatch.
     append: Pipeline.append. put_blob: the run's BlobStore.put_json (returns the blob's sha256). put_bytes: its
     BlobStore.put, for raw text such as a traceback (stored as wraps and gates store one).
-    origin_run_id: the run id intent keys use (the recorded one in replay, D9)."""
+    origin_run_id: the run id intent keys use (the recorded one in replay, D9). run_dir: the run's folder, which the
+    persisted ledger records per entry (M4b-1 D18, D19: where the owner lock and the snapshot blobs are)."""
 
     read: Callable[[ToolKey, dict], Awaitable[TransportResult]]
     act: HarnessAction
@@ -125,6 +127,7 @@ class ExecutorPorts:
     put_blob: Callable[[Any], str]
     put_bytes: Callable[[bytes], str]
     origin_run_id: str
+    run_dir: Path | None = None
 
 
 class ShadowWrite(Exception):

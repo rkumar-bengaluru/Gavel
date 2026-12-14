@@ -266,7 +266,7 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
 
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
-    (run_dir,) = list(tmp_path.iterdir())
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]  # not ledger.sqlite (D18)
     events, _ = read_events(run_dir / "events.jsonl")
     kinds = [e.kind for e in events]
     assert kinds[:5] == ["run.started", "prompt.pinned", "manifest.loaded", "tools.listed", "tools.listed"]

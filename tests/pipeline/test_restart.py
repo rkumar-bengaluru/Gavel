@@ -180,14 +180,18 @@ async def test_hang_after_commit_restarts_and_reconciles(tmp_path):
 
 async def test_hang_before_commit_expires_pending(tmp_path):
     """--hang before: nothing ran. A wam_pending entry on the server (WAM held its request) expires with the
-    restart; the hung call's own entry (unknown) does not, and Spooler still runs."""
+    restart; the hung call's own entry (unknown) does not, and Spooler still runs. Task 11 (D19): the batch start
+    reads the unknown entry once more and finds Spooler Running, so it closes mismatch and escalates (never rolled
+    back)."""
     r = await Rig(tmp_path, "before").start()
     try:
         await _hung(r)
         held = await r.seed("held", "Dhcp", "wam_pending")
         (got,) = await r.batch(GET_SPOOLER, step="step-2")
         assert r.executor.ledger.entry(held).state == "expired"
-        assert r.entry().state == "unknown"
+        assert r.entry().state == "mismatch"
+        post = [e.payload for e in r.events(kinds.APPROVAL_REQUESTED) if e.payload.get("kind") == "post_execution"]
+        assert post[-1]["response"] == "escalate" and not r.events(kinds.ROLLBACK_STARTED)
         expired = [e for e in r.events(kinds.LEDGER_ADVANCED) if e.payload["to"] == "expired"]
         assert [(e.payload["intent_key"], e.payload["from"]) for e in expired] == [(held, "wam_pending")]
         (listed,) = r.restarts()
@@ -199,7 +203,8 @@ async def test_hang_before_commit_expires_pending(tmp_path):
 
 async def test_restart_never_expires_dispatched(tmp_path):
     """C8: a restart expires only requested and wam_pending entries; dispatched and unknown ones stay open, and the
-    ledger still refuses dispatched -> expired without WAM's confirm_expired answer."""
+    ledger still refuses dispatched -> expired without WAM's confirm_expired answer. (Task 11, D19: the hung call's
+    unknown entry is read once more at step 2's batch start and closes verified, late: reconciled, never expired.)"""
     r = await Rig(tmp_path, "after").start()
     try:
         await _hung(r)
@@ -208,10 +213,12 @@ async def test_restart_never_expires_dispatched(tmp_path):
         await r.batch(GET_SPOOLER, step="step-2")
         ledger = r.executor.ledger
         assert ledger.entry(requested).state == "expired"
-        assert ledger.entry(sent).state == "dispatched" and r.entry().state == "unknown"
+        assert ledger.entry(sent).state == "dispatched" and (r.entry().state, r.entry().late) == ("verified", True)
+        assert not [e for e in r.events(kinds.LEDGER_ADVANCED) if e.payload["intent_key"] == r.entry().intent_key
+                    and e.payload["to"] == "expired"]
         with pytest.raises(LedgerError):
             await ledger.advance(sent, "expired")
-        assert {e["intent_key"] for e in ledger.report()["unknown"]} >= {sent, r.entry().intent_key}
+        assert {e["intent_key"] for e in ledger.report()["unknown"]} >= {sent}
     finally:
         await r.close()
 
@@ -260,8 +267,10 @@ async def test_restart_run_replays_equal(tmp_path):
     result = await asyncio.wait_for(run("stop the spooler", profile=PROFILE, port=live.pipeline, log=live.log,
                                         principal="tester", budgets=live.budgets, budget_state=live.state), 120)
     live.log.close()
-    finished = live.log.events[-1].payload  # the stop's entry stays unknown: the run ends halted, as it must
-    assert (result.status, finished["reason"]) == ("halted", "unknown_outcomes_open"), finished
+    finished = live.log.events[-1].payload  # Task 11 (D19): step 2's batch start reconciles the stop, verified late
+    assert result.status == "completed" and finished["ledger"]["unknown"] == [], finished
+    assert [e.payload["late"] for e in live.events(kinds.LEDGER_RECONCILED) if e.payload["outcome"] == "verified"] == [
+        True]
     assert len(live.restarts()) == 1
     recorded = live.log.events
     registry = _registry()
