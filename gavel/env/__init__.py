@@ -2,8 +2,9 @@
 ready, collect its logs and read its state out of band, with no MCP and no dispatcher.
 
 Backends: WinSimEnv (gavel/env/stub.py) over WinSim's state file; M4b-2 adds HyperVEnv. `check_ready` is a pure
-data check of what a backend reports: it runs nothing. This package imports no gavel.mcp, no gavel.intercept and
-no MCP SDK (import-linter contracts 1 and 2; tests/env/test_env_contract.py).
+data check of what a backend reports: it runs nothing. Importing this package pulls in no gavel.mcp, no MCP SDK and
+no pipeline, batch or dispatcher module, and its own files import no gavel.intercept (import-linter contracts 1 and
+2; tests/env/test_env_contract.py).
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from gavel.tools.wam import WAM_PIN, WamPin
 
 MIN_PWSH = (7, 5)  # the M4a runner limit (gavel/windows/ps.py): pwsh below 7.5 is refused
 CODES = ("guest_not_elevated", "wam_pin_mismatch", "pwsh_too_old", "ssh_unreachable", "servers_open",
-         "unknown_checkpoint", "unknown_probe", "not_found")
+         "unknown_checkpoint", "unknown_probe", "not_found", "write_failed")
 
 
 class EnvError(Exception):

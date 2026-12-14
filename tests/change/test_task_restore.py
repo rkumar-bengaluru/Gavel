@@ -330,3 +330,13 @@ async def test_shadowed_policy_gate_hides_both_tools(tmp_path):
         assert registry.manifest(SCHED).unenforced(registry.enforced) == ["args_policy.taskPath.escalate_if_matches"]
     finally:
         await p.aclose()
+
+
+def test_windows_actions_constants_match_gavel_change():
+    """Final review M8: gavel/windows/actions.py duplicates the XML cap and the task namespace (import contract 3);
+    the copies stay equal."""
+    from gavel.change import rows
+    from gavel.windows import actions as win_actions
+
+    assert win_actions.XML_CAP == rows.XML_CAP
+    assert win_actions._TASK_NS == "{" + rows.TASK_NS + "}"

@@ -118,10 +118,10 @@ class _Hook:
 
 class Ledger:
     def __init__(self, append: Callable[..., Awaitable[Any]], store: LedgerStore | None = None,
-                 context: Callable[[LedgerEntry], dict[str, Any]] | None = None) -> None:
+                 context: Callable[[LedgerEntry], dict[str, Any] | None] | None = None) -> None:
         """append(kind, payload) writes one harness event (the executor binds Pipeline.append). With a store, each
         entry is upserted with the keywords context(entry) gives (LedgerStore.upsert: run_id, run_dir, step_id,
-        args, server_fp, manifest_hash, snapshot_ref)."""
+        args, server_fp, manifest_hash, snapshot_ref, machine_id), or not at all when it gives None."""
         if store is not None and context is None:
             raise ValueError("a ledger store needs a context")
         self._append = append
@@ -155,7 +155,9 @@ class Ledger:
 
     def _persist(self, entry: LedgerEntry) -> None:
         if self._store is not None and self._context is not None:
-            self._store.upsert(entry, **self._context(entry))
+            context = self._context(entry)
+            if context is not None:  # None: an entry on a machine that does not outlive the run is not stored
+                self._store.upsert(entry, **context)
 
     def __len__(self) -> int:
         """How many entries were ever opened (cancelled and expired ones included, and adopted env_reverted ones)."""
@@ -265,18 +267,6 @@ class Ledger:
         """The open entry of an identical call, if any."""
         return next((e for e in self._entries if e.state in OPEN and (e.server, e.tool, e.args_hash) ==
                      (server, tool, args_hash)), None)
-
-    def open_on_target(self, server: str, target: str) -> list[LedgerEntry]:
-        """Every open entry on the same resource (args["name"], case-insensitive), oldest first."""
-        want = target.casefold()
-        return [e for e in self._entries if e.state in OPEN and e.server == server and e.target is not None
-                and e.target.casefold() == want]
-
-    def open_for_target(self, server: str, target: str) -> LedgerEntry | None:
-        """An open entry on the same resource (args["name"], case-insensitive), if any."""
-        want = target.casefold()
-        return next((e for e in self._entries if e.state in OPEN and e.server == server and e.target is not None
-                     and e.target.casefold() == want), None)
 
     def report(self) -> dict[str, list[dict[str, Any]]]:
         """The final report's three lists (6.9, B9): verified; unverified (mismatch, rolled_back: the requested

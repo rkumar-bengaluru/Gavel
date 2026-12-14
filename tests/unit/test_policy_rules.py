@@ -137,3 +137,21 @@ def test_rules_hash_is_stable_and_content_sensitive():
     base = shipped_rules()
     assert len(base.hash()) == 64 and base.hash() == shipped_rules().hash()
     assert PolicyRules(1, base.rules[:-1]).hash() != base.hash()
+
+
+def test_rules_yaml_duplicate_key_refused(tmp_path):
+    """Final review I4: a repeated key in rules.yaml (here a second `then` that would turn a deny into an allow) is
+    refused, never silently kept last."""
+    p = tmp_path / "rules.yaml"
+    p.write_text("version: 1\nrules:\n  - id: R-x\n    when: {risk: destructive}\n    then: deny\n    then: allow\n",
+                 encoding="utf-8")
+    with pytest.raises(PolicyError, match="duplicate key"):
+        PolicyRules.load(p, PolicyLists({"l": ("x",)}))
+
+
+def test_lists_yaml_duplicate_key_refused(tmp_path):
+    """Final review I4: a list named twice in lists.yaml (the second would replace the first) is refused."""
+    p = tmp_path / "lists.yaml"
+    p.write_text("critical_services: [lsass, csrss]\ncritical_services: [spooler]\n", encoding="utf-8")
+    with pytest.raises(PolicyError, match="duplicate key"):
+        PolicyLists.load(p)

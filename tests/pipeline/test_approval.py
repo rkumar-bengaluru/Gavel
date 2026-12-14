@@ -664,3 +664,30 @@ async def test_compensate_offered_on_card(tmp_path):
     console = Console(record=True, width=300)
     CLIApprovalPort(console, input_fn=lambda _p: "h").render(post)
     assert f"Compensate Offered to you (Gavel will not do this): relaunch {exe} n.exe --flag" in console.export_text()
+
+
+async def test_re_reconciled_escalation_card_offers_compensate(tmp_path):
+    """Final review M2: an escalation the executor queues for a call it holds (as reconcile_open and inherit queue
+    them) goes to the human at the next batch start, before that batch dispatches anything, so no dispatch of the
+    current step is its own: its card fills compensate from the snapshot the executor holds for the call."""
+    from fakes.taskproc import FakeProc, taskproc_rig
+
+    from gavel.approval.cards import COMPENSATE_LABEL
+
+    exe = "C:\apps\n.exe"
+    proc = FakeProc(4242, "n.exe", exe, "n.exe --flag", "2026-12-01T10:00:00.1234567Z", "gavel")
+    approve = ApprovalDecision("approve", "human:t")
+    rig = await taskproc_rig(tmp_path, [], [proc], noop=True, decisions=[approve] * 4)
+    try:
+        [first] = await rig.batch(("processes_kill", {"pid": 4242}))
+        assert (first.verification, first.response) == ("unknown", "ledger_escalate"), first.text
+        ((call, snap),) = rig.executor._calls.values()
+        assert snap is not None and rig.executor.held_snapshot(call) == (True, snap)
+        rig.executor._escalate(call, "unknown", None)  # what a re-reconcile or an adoption queues (F3)
+        n = len(rig.approvals.cards)
+        await rig.batch(("processes_get", {"pid": 4242}), step_id="step-2")
+    finally:
+        await rig.pipeline.aclose()
+    post = rig.approvals.cards[n]
+    assert post.kind == "post_execution"
+    assert post.finding["compensate"] == f"{COMPENSATE_LABEL}relaunch {exe} n.exe --flag"

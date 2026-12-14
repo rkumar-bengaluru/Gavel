@@ -90,6 +90,25 @@ def server_fp(spec: ServerSpec) -> str:
     return sha256_hex(spec.fingerprint())
 
 
+def machine_id(spec: ServerSpec) -> str | None:
+    """The identity of the machine behind `spec`, whatever its other launch facts (seed, fault, ...): what an
+    environment revert invalidates by (D19). WinSim's is its state file's identity (`winsim:<state_file id>`); M4b-2
+    adds the guest identity. None when Gavel knows no identity (a WinSim with no state file, a test fake, real WAM)."""
+    if spec.impl == "winsim":
+        sf = dict(spec.launch).get("state_file")
+        return f"winsim:{sf}" if isinstance(sf, str) else None
+    return None
+
+
+def persists(spec: ServerSpec) -> bool:
+    """Whether the machine behind `spec` outlives the run (D19: only such a server's entries are stored and
+    inherited). A WinSim without a state file is a fresh machine every launch and a test fake is in-process, so
+    neither does; real WAM and the other real impls do."""
+    if spec.impl == "test":
+        return False
+    return spec.impl != "winsim" or machine_id(spec) is not None
+
+
 def winsim_spec(
     scenario: Path,
     seed: int,

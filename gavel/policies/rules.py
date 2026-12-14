@@ -12,7 +12,7 @@ import yaml
 
 from gavel.core.canon import sha256_hex
 from gavel.intercept.pdp import AuthzRequest, PolicyDecision
-from gavel.policies import PolicyError, PolicyLists, shipped_lists
+from gavel.policies import PolicyError, PolicyLists, load_strict, shipped_lists
 
 RULES_PATH = Path(__file__).with_name("rules.yaml")
 VERSION = 1
@@ -38,7 +38,7 @@ class PolicyRules:
     @classmethod
     def load(cls, path: Path, lists: PolicyLists) -> PolicyRules:
         try:
-            raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            raw = load_strict(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             raise PolicyError(f"{path}: {exc}") from exc
         rules = _parse(raw, Path(path))

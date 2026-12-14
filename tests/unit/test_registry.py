@@ -536,11 +536,13 @@ def test_executor_is_always_bound_but_does_not_enforce_the_harness_action():
 
 
 def test_pipeline_binds_the_enforcing_interceptor_ids(tmp_path):
-    """D26: the ids in mode enforce, plus those in shadow in a replay; never an off one."""
+    """D26 (amended, final review I5): the ids in mode enforce, in every run mode; never a shadow or off one, not even
+    in a replay (which keeps the recorded modes, so it binds what its recording bound)."""
     from gavel.intercept.builtin.policy_gate import PolicyGate
 
     for n, (mode, run_mode, bound) in enumerate((("enforce", "live", True), ("shadow", "live", False),
-                                                 ("shadow", "replay", True), ("off", "replay", False),
+                                                 ("shadow", "replay", False), ("off", "replay", False),
+                                                 ("enforce", "replay", True),
                                                  ("shadow", "bench", False))):
         reg = _registry_with_wam_definitions(enforcers=None)
         Pipeline([ManifestGate(reg), PolicyGate(reg, mode=mode)], EventLog.create(tmp_path / str(n)), PRINCIPAL,

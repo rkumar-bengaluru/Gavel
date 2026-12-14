@@ -355,8 +355,10 @@ class WinSimState:
 
 
 def sim_now(doc: dict[str, Any], now_wall: float) -> float:
-    """P13: a state file's WinSim time at wall time now_wall, read from outside the process that saved it."""
-    return float(doc["clock_now"]) + (now_wall - float(doc["saved_wall"])) * float(doc["rate"])
+    """P13: a state file's WinSim time at wall time now_wall, read from outside the process that saved it. Never
+    before the saved clock_now (a wall clock behind saved_wall moves nothing back: final review M11)."""
+    clock_now = float(doc["clock_now"])
+    return max(clock_now, clock_now + (now_wall - float(doc["saved_wall"])) * float(doc["rate"]))
 
 
 @dataclass

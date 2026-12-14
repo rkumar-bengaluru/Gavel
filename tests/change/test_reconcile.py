@@ -42,7 +42,7 @@ from gavel.models.profiles import load_profile
 from gavel.replay.exact import ReplayApprovalPort, compare_events
 from gavel.replay.recorded import recorded_token_clocks
 from gavel.tools import local_registry
-from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec, server_fp, winsim_spec
+from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec, machine_id, server_fp, winsim_spec
 
 WAM = "windows-admin-mcp"
 STOP = "services_stop"
@@ -124,7 +124,7 @@ def _scenario() -> Machine:
 
 def _seed(store: LedgerStore, runs: Path, run_id: str, *, state: str, name: str = "Spooler", fp: str,
           manifest_hash: str | None = None, call_id: str = "c1", phase: str | None = None,
-          args_hash: str | None = None, tool: str = STOP) -> str:
+          args_hash: str | None = None, tool: str = STOP, machine: str | None = None) -> str:
     """What a crashed run leaves in the store: one open services_stop entry."""
     args = {**STOP_ARGS, "name": name}
     key = intent_key(run_id, tool, args, f"appr-{run_id}-{name}")
@@ -133,8 +133,15 @@ def _seed(store: LedgerStore, runs: Path, run_id: str, *, state: str, name: str 
     store.upsert(LedgerEntry(key, call_id, WAM, tool, args_hash or sha256_hex(args), name, state,  # type: ignore[arg-type]
                              phase),
                  run_id=run_id, run_dir=runs / run_id, step_id="step-1", args=args, server_fp=fp,
-                 manifest_hash=manifest_hash, snapshot_ref=None)
+                 manifest_hash=manifest_hash, snapshot_ref=None, machine_id=machine)
     return key
+
+
+def _mid(state_file: Path) -> str:
+    """The machine id of a WinSim on `state_file` (what an environment revert invalidates by, final review I3)."""
+    mid = machine_id(_spec(None, WINSIM_SCENARIO, state_file))
+    assert mid is not None
+    return mid
 
 
 def _fp(state_file: Path, scenario_file: Path = WINSIM_SCENARIO) -> str:
@@ -334,14 +341,14 @@ async def test_adoption_order_is_deterministic(tmp_path):
 
 
 async def test_env_revert_invalidates_and_closes(tmp_path):
-    """F3, P18: invalidate(fp) marks the open entries unknown/env_reverted; the next run logs each once as
+    """F3, P18: invalidate(machine_id) marks the open entries unknown/env_reverted; the next run logs each once as
     ledger.opened{state: unknown, failure_phase: env_reverted, inherited_from} plus the inherited-unknown escalation
     (no new kind), keeps none open, and the store shows closed_by env_reverted; a third run sees none."""
     x = tmp_path / "x.json"
     store = LedgerStore(tmp_path / "ledger.sqlite")
-    k1 = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x))
-    k2 = _seed(store, tmp_path, "RUN0", state="wam_pending", name="Dhcp", fp=_fp(x))
-    assert store.invalidate(_fp(x), reason="env_reverted") == 2
+    k1 = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x), machine=_mid(x))
+    k2 = _seed(store, tmp_path, "RUN0", state="wam_pending", name="Dhcp", fp=_fp(x), machine=_mid(x))
+    assert store.invalidate(machine_id=_mid(x), reason="env_reverted") == 2
     r = await Run(tmp_path, _scenario(), state_file=x).start()
     try:
         opened = r.inherited()
@@ -434,8 +441,8 @@ async def test_env_reverted_without_a_card_is_reported(tmp_path):
     the run's final report as env_reverted (carded false), and then closed in the store."""
     x = tmp_path / "x.json"
     store = LedgerStore(tmp_path / "ledger.sqlite")
-    key = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x), tool="services_frobnicate")
-    store.invalidate(_fp(x), reason="env_reverted")
+    key = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x), tool="services_frobnicate", machine=_mid(x))
+    store.invalidate(machine_id=_mid(x), reason="env_reverted")
     r = await Run(tmp_path, _scenario(), state_file=x).start()
     try:
         (opened,) = r.inherited()
@@ -492,3 +499,109 @@ async def test_pre_task11_recording_diverges_rather_than_drifts(tmp_path, monkey
         log.close()
     assert raised is not None or p.replay_divergence is not None or executor.clock.divergence is not None
     assert not compare_events(recorded, log.events).equal
+
+
+# --- final review fixes ------------------------------------------------------------------------------------------
+
+
+async def test_no_state_file_machine_stores_and_inherits_nothing(tmp_path):
+    """Final review I1: a WinSim with no state file is a fresh machine every launch (same fingerprint each time).
+    A run that leaves an unknown entry on it stores nothing, and the next identical run inherits nothing, not even
+    a row some older build left in the store."""
+    r = await Run(tmp_path, _scenario(), state_file=None, fault="late_commit").start()  # type: ignore[arg-type]
+    try:
+        (res,) = await r.batch((STOP, STOP_ARGS), step="step-1")
+        assert res.verification == "unknown"
+        (opened,) = r.events(kinds.LEDGER_OPENED)
+        key = opened.payload["intent_key"]
+        assert r.executor.ledger.entry(key).state == "unknown"
+    finally:
+        await r.close()
+    assert r.store.get(key) is None and r.store.all_open() == []
+    old = _seed(r.store, tmp_path, "RUN0", state="dispatched", fp=server_fp(_spec(None)))
+    r2 = await Run(tmp_path, _scenario(), state_file=None).start()  # type: ignore[arg-type]
+    try:
+        assert r2.inherited() == [] and len(r2.executor.ledger) == 0
+    finally:
+        await r2.close()
+    assert r2.store.get(old).run_id == "RUN0"
+
+
+async def test_live_owner_seen_from_another_cwd_is_not_adopted(tmp_path, monkeypatch):
+    """Final review I2: the first run recorded its run dir relative to its cwd; a second run started from another
+    cwd while the first is alive still finds its owner lock, and adopts nothing."""
+    x = tmp_path / "x.json"
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    store = LedgerStore(Path("runs") / "ledger.sqlite")
+    key = _seed(store, Path("runs"), "RUN0", state="wam_pending", fp=_fp(x))
+    with OwnerLock(Path("runs") / "RUN0"):
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        r = await Run(tmp_path / "runs", _scenario(), state_file=x).start()
+        try:
+            assert r.inherited() == [] and len(r.executor.ledger) == 0
+        finally:
+            await r.close()
+    assert (store.get(key).run_id, store.get(key).state) == ("RUN0", "wam_pending")
+
+
+async def test_claim_never_strands_the_snapshot_blob(tmp_path, monkeypatch):
+    """Final review I2a: the dead run's snapshot blob is copied into the adopting run's blob store before the claim
+    moves the entry's run_dir there, so a crash right after the claim still leaves the blob where the next
+    inheritor looks."""
+    from gavel.core.blobs import BlobStore
+
+    x = tmp_path / "x.json"
+    store = LedgerStore(tmp_path / "ledger.sqlite")
+    key = _seed(store, tmp_path, "RUN0", state="dispatched", fp=_fp(x))
+    ref = BlobStore(tmp_path / "RUN0" / "blobs").put(b'{"scope": {}}')
+    row = store.get(key)
+    store.upsert(LedgerEntry(key, row.call_id, WAM, STOP, row.args_hash, row.target, "dispatched"),  # type: ignore[arg-type]
+                 run_id="RUN0", run_dir=tmp_path / "RUN0", step_id="step-1", args=row.args, server_fp=row.server_fp,
+                 manifest_hash=row.manifest_hash, snapshot_ref=ref)
+    real_claim = LedgerStore.claim
+
+    def claim_then_crash(self, *a, **kw):  # the claim lands, then the process dies
+        real_claim(self, *a, **kw)
+        raise RuntimeError("crashed after the claim")
+
+    monkeypatch.setattr(LedgerStore, "claim", claim_then_crash)
+    new_blobs = BlobStore(tmp_path / "RUNA" / "blobs")
+    ex = InProcessChangeExecutor(local_registry(), servers=[_spec(None, WINSIM_SCENARIO, x)], store=store)
+
+    async def append(kind: str, payload: dict, **_: object) -> None: ...
+
+    with OwnerLock(tmp_path / "RUNA"):
+        ex.bind(ExecutorPorts(read=None, act=None, append=append, put_blob=lambda o: "b",  # type: ignore[arg-type]
+                              put_bytes=new_blobs.put, origin_run_id="RUNA", run_dir=tmp_path / "RUNA"))
+        with pytest.raises(RuntimeError, match="crashed"):
+            await ex.inherit()
+    moved = store.get(key)
+    assert moved.run_id == "RUNA"
+    assert BlobStore(store.run_dir_of(moved) / "blobs").get(ref) == b'{"scope": {}}'
+
+
+async def test_reconcile_open_reads_facts_under_the_entry_step(tmp_path):
+    """Final review M1: the batch-start re-read of an unknown entry looks its preview facts up under the step that
+    opened it (step-1), not the current batch's step (where the same call id may be another call); its events
+    still land in the current step."""
+    sc = _scenario()
+    r = await Run(tmp_path, sc, state_file=tmp_path / "x.json", fault="late_commit").start()
+    try:
+        (res,) = await r.batch((STOP, STOP_ARGS), step="step-1")
+        assert res.verification == "unknown"
+        seen: list[str | None] = []
+        real = r.executor._effect_facts
+
+        async def spy(call, snap, probes, plan, step_id):
+            seen.append(step_id)
+            return await real(call, snap, probes, plan, step_id)
+
+        r.executor._effect_facts = spy  # type: ignore[method-assign]
+        sc.clock.advance(200.0)
+        await r.batch(("services_get", {"name": "Spooler"}), step="step-2")
+        assert seen == ["step-1"]
+        polls = [e for e in r.events(kinds.SETTLE_POLLED) if e.payload.get("reconcile")]
+        assert [e.step_id for e in polls] == ["step-2"]
+    finally:
+        await r.close()

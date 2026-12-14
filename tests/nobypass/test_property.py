@@ -35,6 +35,7 @@ from gavel.bench.winsim.clock import ManualClock
 from gavel.bench.winsim.server import build_server
 from gavel.bench.winsim.state import load_scenario
 from gavel.change.executor import InProcessChangeExecutor
+from gavel.change.rows import same_resource
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -264,10 +265,10 @@ async def _run(scenario: dict, run_dir: Path):
             expected.append(floor[0] if floor is not None else "ticket_invalid")
             if call.manifest.risk != "read":  # the executor's backstop runs before any ticket check
                 open_entry = p.executor.ledger.entry(intent_key(log.run_id, call.name, call.args, None))
-                target = call.args.get("name")
                 if open_entry is not None and open_entry.state in OPEN:
                     expected[-1] = "unknown_outcome_open"
-                elif isinstance(target, str) and p.executor.ledger.open_for_target(call.server, target) is not None:
+                elif any(e["server"] == call.server and same_resource(call, e["target"])
+                         for e in p.executor.ledger.report()["unknown"]):
                     expected[-1] = "open_ledger_same_resource"  # an open entry of this step on the same resource
                 elif p.executor.host_elevated(call.server) is not True:
                     expected[-1] = "not_elevated"  # then the precheck (D25): a server with no host facts

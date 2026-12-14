@@ -155,7 +155,6 @@ async def test_two_phase_states_logged(tmp_path):
         assert r.state.get("Spooler").status == "Stopped"
         entry = r.ledger.open_for(WAM, STOP, sha256_hex(ARGS))
         assert entry is not None and entry.state == "dispatched" and entry.target == "Spooler"
-        assert r.ledger.open_for_target(WAM, "spooler") is entry  # case-insensitive
 
 
 async def test_every_confirm_subcall_has_own_result(tmp_path):
@@ -560,7 +559,7 @@ async def test_ledger_open_takes_the_executor_target():
     key = "task:\\gavel\\t1"
     entry = await ledger.open("k1", _call(), target=key)
     assert entry.target == key and log.events[-1][1]["target"] == key
-    assert [e.intent_key for e in ledger.open_on_target(WAM, key)] == ["k1"]
+    assert [e["intent_key"] for e in ledger.report()["unknown"] if e["target"] == key] == ["k1"]
     plain = await ledger.open("k2", _call())
     assert plain.target == "Spooler" and log.events[-1][1] == {
         "intent_key": "k2", "call_id": "c1", "server": WAM, "tool": STOP, "args_hash": _call().args_hash,
@@ -678,12 +677,10 @@ async def test_ledger_open_and_lookup():
         await ledger.open("k1", _call())  # an identical open intent
     assert ledger.open_for(WAM, STOP, sha256_hex({"name": "Spooler"})) is entry
     assert ledger.open_for(WAM, STOP, sha256_hex({"name": "Fax"})) is None
-    assert ledger.open_for_target(WAM, "SPOOLER") is entry and ledger.open_for_target(WAM, "Fax") is None
-    assert ledger.open_for_target("other", "Spooler") is None
     with pytest.raises(LedgerError):
         await ledger.advance("missing", "dispatched")
     await ledger.advance("k1", "cancelled")
-    assert ledger.open_for(WAM, STOP, entry.args_hash) is None and ledger.open_for_target(WAM, "Spooler") is None
+    assert ledger.open_for(WAM, STOP, entry.args_hash) is None and ledger.report()["unknown"] == []
     await ledger.open("k1", _call())  # a closed key may open again (a new entry)
 
 

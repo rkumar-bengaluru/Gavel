@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -13,6 +13,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from gavel.core.canon import sha256_hex
+from gavel.policies import StrictLoader as _StrictLoader  # shared with rules.yaml and lists.yaml
 from gavel.policies import list_name
 
 ToolKey = tuple[str, str]  # (server, tool)
@@ -485,21 +486,6 @@ def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: M
             problems.append(f"on_outcome.{outcome} is {declared!r}, but the 6.7 table the code applies "
                             f"(risk {risk}, reversibility {reversibility}) gives {applied!r}")
     return problems
-
-
-class _StrictLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a repeated mapping key instead of keeping the last."""
-
-    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
-        seen = set()
-        for key_node, _ in node.value:
-            key = self.construct_object(key_node, deep=True)
-            if not isinstance(key, Hashable):  # e.g. `? [a, b]`: a YAMLError, never a bare TypeError
-                raise yaml.constructor.ConstructorError(None, None, f"unhashable key {key!r}", key_node.start_mark)
-            if key in seen:
-                raise yaml.YAMLError(f"duplicate key {key!r}")
-            seen.add(key)
-        return super().construct_mapping(node, deep)
 
 
 def load_manifests(root: Path) -> dict[ToolKey, ToolManifest]:

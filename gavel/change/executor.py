@@ -17,7 +17,6 @@ from gavel.change import rows
 from gavel.change.probes import McpProbes, Probes
 from gavel.change.reconcile import ReconcileMixin  # D18, D19: the store context, inherit, reconcile_open
 from gavel.change.rows import ROW_PROBES as _ROW_PROBES
-from gavel.change.rows import joined as _joined  # noqa: F401 - old names
 from gavel.change.rows import restore_settle, service_preview, service_row
 from gavel.change.rows import scope_row as _scope_row
 from gavel.change.rows import shown as _shown

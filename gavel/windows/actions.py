@@ -52,7 +52,9 @@ SERVER_NAME = "gavel-actions"
 SERVER_VERSION = "m4b1"
 PREFIX = "action_"
 GUEST_MARKER = Path("C:\\gavel\\wam\\.gavel-pin.json")  # the golden image's pin record (M4b-2); never on the laptop
-XML_CAP = 256 * 1024  # D10's parse cap, in UTF-8 bytes; the command-line limit (F9) is the tighter one in practice
+# D10's parse cap, in UTF-8 bytes; the command-line limit (F9) is the tighter one in practice. Duplicated on purpose
+# from gavel/change/rows.py::XML_CAP (gavel.windows imports nothing from gavel.change: import contract 3): keep equal.
+XML_CAP = 256 * 1024
 TIMEOUT_S = 60.0
 _WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 # action -> (description, {argument: JSON schema}); a "pattern" is matched with re.fullmatch(..., re.ASCII).
@@ -104,6 +106,8 @@ def check_args(action: str, args: Any) -> dict[str, str] | str:
     return _uri_ok(args) or dict(args)
 
 
+# Export-ScheduledTask's default namespace, duplicated from gavel/change/rows.py::TASK_NS (import contract 3: no
+# gavel.change here), in Clark notation; keep the two equal.
 _TASK_NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 
 

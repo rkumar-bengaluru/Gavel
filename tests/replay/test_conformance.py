@@ -293,6 +293,33 @@ def test_duration_none_without_a_returned_confirm_result(monkeypatch):
     assert traces(FIXTURE)[0].duration_s is None
 
 
+def test_duration_none_when_the_result_precedes_the_dispatch(monkeypatch):
+    """Final review M10: a confirm_action result whose ts is before its dispatch's (a clock step back) gives a
+    negative delta, which is never a duration: None."""
+    import dataclasses
+    from datetime import timedelta
+
+    events, _ = conformance.read_events(FIXTURE / "events.jsonl")
+    dispatch = next(e for e in events if e.kind == kinds.TOOL_DISPATCHED and e.payload.get("step") == "confirm_action")
+    early = conformance._ts(dispatch) - timedelta(seconds=1)
+    events = [dataclasses.replace(e, ts=early.isoformat()) if e.kind == kinds.TOOL_RESULT
+              and e.parent_seq == dispatch.seq else e for e in events]
+    monkeypatch.setattr(conformance, "read_events", lambda path: (events, None))
+    (t,) = traces(FIXTURE)
+    assert t.duration_s is None and t.tool == "services_stop"
+
+
+def test_duration_none_without_a_confirm_result(monkeypatch):
+    """Final review M10: a confirm_action dispatch with no raw result at all (lost): no end, so no duration; the
+    text falls back to the loop's model_call result."""
+    events, _ = conformance.read_events(FIXTURE / "events.jsonl")
+    dispatch = next(e for e in events if e.kind == kinds.TOOL_DISPATCHED and e.payload.get("step") == "confirm_action")
+    events = [e for e in events if not (e.kind == kinds.TOOL_RESULT and e.parent_seq == dispatch.seq)]
+    monkeypatch.setattr(conformance, "read_events", lambda path: (events, None))
+    (t,) = traces(FIXTURE)
+    assert t.duration_s is None and t.tool == "services_stop"
+
+
 @pytest.mark.skipif(not RECORDING.exists(), reason="runs/ is gitignored; the recording is local")
 def test_real_gavel_run_duration_is_the_confirm_action_span():
     first, *rest = traces(RECORDING)

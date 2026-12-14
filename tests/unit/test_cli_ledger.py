@@ -70,6 +70,33 @@ def test_ledger_close_owner_only(tmp_path, monkeypatch, capsys):
     assert "no open ledger entry" in capsys.readouterr().out
 
 
+def test_ledger_close_refuses_while_the_owner_runs(tmp_path, monkeypatch, capsys):
+    """Final review M4: an entry whose run still holds its owner lock is refused (exit 2) before any prompt: the
+    live run may yet reconcile it."""
+    store, key = _store(tmp_path)
+    monkeypatch.setattr("sys.stdin", _Stdin(True))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("prompted while the owner is live"))
+    with OwnerLock(tmp_path / "RUN1"):
+        assert main(["ledger", "close", key, "--runs-dir", str(tmp_path)]) == 2
+    assert "still running" in capsys.readouterr().out and store.get(key).closed_by is None
+
+
+def test_ledger_list_owner_liveness_from_another_cwd(tmp_path, monkeypatch, capsys):
+    """Final review I2: `gavel ledger list` resolves a run dir against the store's folder, not the cwd."""
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    store = LedgerStore(Path("runs") / "ledger.sqlite")
+    store.upsert(LedgerEntry("k" * 64, "c1", "windows-admin-mcp", "services_stop", "h", "Spooler", "unknown"),
+                 run_id="RUN1", run_dir=Path("runs") / "RUN1", step_id="step-1", args={"name": "Spooler"},
+                 server_fp="f", manifest_hash="m", snapshot_ref=None)
+    with OwnerLock(Path("runs") / "RUN1"):
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        assert cli_ledger.cmd_list(str(tmp_path / "runs")) == 0
+        assert "owner live" in capsys.readouterr().out
+        monkeypatch.chdir(tmp_path)
+
+
 def test_ledger_close_unknown_key_and_no_store(tmp_path, monkeypatch, capsys):
     assert _close(monkeypatch, tmp_path, "nope", tty=True, typed="nope") == 2  # no store at all
     assert not (tmp_path / "ledger.sqlite").exists()
@@ -123,5 +150,6 @@ def test_gavel_run_holds_the_owner_lock_and_opens_the_store(tmp_path, monkeypatc
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     assert seen == [True] and not OwnerLock.is_held(run_dir) and (run_dir / ".owner.lock").is_file()
     (store,) = stores
-    assert isinstance(store, LedgerStore) and store.path == tmp_path / "ledger.sqlite" and store.path.is_file()
+    assert isinstance(store, LedgerStore) and store.path == (tmp_path / "ledger.sqlite").resolve()
+    assert store.path.is_file()
     capsys.readouterr()

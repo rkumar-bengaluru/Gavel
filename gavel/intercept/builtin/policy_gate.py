@@ -1,7 +1,9 @@
 """PolicyGate: the policy decision point at priority 60 (design 4.6, 10.6; plan D2).
 
-Runs every decider in order and combines them deny-overrides. A decider that raises makes the gate raise (the
-pipeline turns that into host_error); a decider that returns something other than a PolicyDecision denies."""
+Runs every decider in order and combines them deny-overrides. ManifestArgsDecider is always first unless given:
+the gate's id enforces the manifest fields D26 maps to policy_gate, so no construction may leave it out. A decider
+that raises makes the gate raise (the pipeline turns that into host_error); a decider that returns something other
+than a PolicyDecision denies."""
 
 from __future__ import annotations
 
@@ -38,10 +40,10 @@ class PolicyGate:
     ) -> None:
         self.registry = registry
         self.mode: Mode = mode
-        self.deciders: tuple[PolicyDecider, ...] = (
-            tuple(deciders) if deciders is not None
-            else (ManifestArgsDecider(registry), YamlRulesDecider(registry.rules, registry.lists))
-        )
+        chain = tuple(deciders) if deciders is not None else (YamlRulesDecider(registry.rules, registry.lists),)
+        if not any(isinstance(d, ManifestArgsDecider) for d in chain):  # D26: it enforces the manifest's args_policy
+            chain = (ManifestArgsDecider(registry), *chain)  # fields, so a PolicyGate is never bound without it (M3)
+        self.deciders: tuple[PolicyDecider, ...] = chain
 
     async def evaluate(self, ctx: InterceptContext) -> Verdict | None:
         assert ctx.tool is not None

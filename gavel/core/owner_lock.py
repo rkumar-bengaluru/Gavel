@@ -82,6 +82,7 @@ class OwnerLock:
     def __init__(self, run_dir: Path) -> None:
         self.path = Path(run_dir) / LOCK_NAME
         self._f: IO[bytes] | None = None
+        self._held_key: str | None = None  # the resolved lock path held_here knows it by, fixed at acquire
 
     def acquire(self) -> Self:
         if self._f is not None:
@@ -94,12 +95,15 @@ class OwnerLock:
             f.close()
             raise
         self._f = f
-        _HELD.add(str(self.path.resolve()))
+        self._held_key = str(self.path.resolve())  # resolved once: a later chdir cannot make release miss it
+        _HELD.add(self._held_key)
         return self
 
     def release(self) -> None:
         if self._f is not None:
-            _HELD.discard(str(self.path.resolve()))
+            if self._held_key is not None:
+                _HELD.discard(self._held_key)
+                self._held_key = None
             try:
                 _unlock(self._f)
             finally:

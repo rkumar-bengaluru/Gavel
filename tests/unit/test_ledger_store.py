@@ -30,10 +30,11 @@ def _context(run_dir: Path):
     return ctx
 
 
-def _entry(store: LedgerStore, key: str, run_id: str, run_dir: Path, state: str = "dispatched", fp: str = FP) -> None:
+def _entry(store: LedgerStore, key: str, run_id: str, run_dir: Path, state: str = "dispatched", fp: str = FP,
+           machine: str | None = "winsim:m1") -> None:
     store.upsert(LedgerEntry(key, "c1", "windows-admin-mcp", "services_stop", "h", "Spooler", state), run_id=run_id,
                  run_dir=run_dir, step_id="step-1", args={"name": "Spooler"}, server_fp=fp, manifest_hash="m",
-                 snapshot_ref=None)
+                 snapshot_ref=None, machine_id=machine)
 
 
 async def test_store_is_written_before_the_log(tmp_path):
@@ -86,7 +87,7 @@ def test_store_needs_a_context(tmp_path):
 def test_stored_entry_has_the_d18_columns_and_is_frozen(tmp_path):
     assert COLUMNS == ("intent_key", "run_id", "run_dir", "step_id", "call_id", "server", "server_fp", "tool",
                        "args_json", "args_hash", "target", "state", "failure_phase", "manifest_hash", "snapshot_ref",
-                       "closed_by")
+                       "closed_by", "machine_id")
     store = LedgerStore(tmp_path / "ledger.sqlite")
     _entry(store, "k1", "RUN1", tmp_path / "RUN1")
     row = store.get("k1")
@@ -115,10 +116,14 @@ def test_invalidate_and_close(tmp_path):
     store = LedgerStore(tmp_path / "ledger.sqlite")
     _entry(store, "k1", "RUN1", tmp_path / "RUN1")
     _entry(store, "k2", "RUN1", tmp_path / "RUN1", state="wam_pending")
-    _entry(store, "k3", "RUN1", tmp_path / "RUN1", fp="0" * 64)
-    assert store.invalidate(FP, reason="env_reverted") == 2
+    _entry(store, "k3", "RUN1", tmp_path / "RUN1", machine="winsim:other")
+    _entry(store, "k4", "RUN1", tmp_path / "RUN1", machine=None)
+    with pytest.raises(ValueError):
+        store.invalidate(machine_id="", reason="env_reverted")  # no machine: never "every entry without one"
+    assert store.invalidate(machine_id="winsim:m1", reason="env_reverted") == 2
     assert {(r.intent_key, r.state, r.failure_phase) for r in store.all_open()} == {
-        ("k1", "unknown", "env_reverted"), ("k2", "unknown", "env_reverted"), ("k3", "dispatched", None)}
+        ("k1", "unknown", "env_reverted"), ("k2", "unknown", "env_reverted"), ("k3", "dispatched", None),
+        ("k4", "dispatched", None)}
     store.close("k1", by="owner")
     assert store.get("k1").closed_by == "owner" and "k1" not in {r.intent_key for r in store.all_open()}
     with pytest.raises(KeyError):
@@ -166,7 +171,8 @@ def test_claim_is_atomic_and_single(tmp_path):
     assert store.claim("k1", from_run="RUN0", run_id="RUNA", run_dir=tmp_path / "RUNA") is True
     assert other.claim("k1", from_run="RUN0", run_id="RUNB", run_dir=tmp_path / "RUNB") is False
     row = store.get("k1")
-    assert (row.run_id, row.run_dir, row.state) == ("RUNA", str(tmp_path / "RUNA"), "dispatched")
+    assert (row.run_id, row.run_dir, row.state) == ("RUNA", "RUNA", "dispatched")  # relative to the store's folder
+    assert store.run_dir_of(row) == (tmp_path / "RUNA").resolve()
     store.close("k1", by="owner")
     assert store.claim("k1", from_run="RUNA", run_id="RUNC", run_dir=tmp_path / "RUNC") is False
     assert store.claim("nope", from_run="RUN0", run_id="RUNA", run_dir=tmp_path) is False
@@ -179,3 +185,32 @@ def test_owner_lock_held_here(tmp_path):
         assert OwnerLock.held_here(run) and OwnerLock.is_held(run)
         assert OwnerLock.is_held(run)  # a probe releases only its own try, never the holder's lock
     assert not OwnerLock.held_here(run) and not OwnerLock.is_held(run)
+
+
+def test_run_dir_is_kept_relative_to_the_store_not_the_cwd(tmp_path, monkeypatch):
+    """Final review I2: a run dir given relative to the cwd is stored relative to the store's folder (one outside it
+    absolute) and read back against the store's folder, so a live owner is still live seen from another cwd."""
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    store = LedgerStore(Path("runs") / "ledger.sqlite")
+    _entry(store, "k1", "RUN0", Path("runs") / "RUN0")
+    _entry(store, "k2", "RUNX", tmp_path / "outside" / "RUNX")
+    assert store.get("k1").run_dir == "RUN0"
+    assert store.get("k2").run_dir == str((tmp_path / "outside" / "RUNX").resolve())
+    with OwnerLock(Path("runs") / "RUN0"):
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        assert store.run_dir_of(store.get("k1")) == (tmp_path / "runs" / "RUN0").resolve()
+        again = LedgerStore(tmp_path / "runs" / "ledger.sqlite")
+        assert [r.intent_key for r in again.open_entries(exclude_run="RUN9", server_fps=frozenset({FP}))] == ["k2"]
+        monkeypatch.chdir(tmp_path)
+
+
+def test_owner_lock_release_discards_the_key_it_took(tmp_path, monkeypatch):
+    """Final review I2b: the key held_here knows a lock by is resolved once, at acquire, so a release after a chdir
+    still discards it (a relative run dir no longer resolves to the same path)."""
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    lock = OwnerLock(Path("RUN1")).acquire()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    lock.release()
+    assert not OwnerLock.held_here(tmp_path / "RUN1")

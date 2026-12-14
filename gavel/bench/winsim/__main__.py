@@ -55,9 +55,16 @@ def owner_lock(state_file: Path) -> Iterator[IO[bytes]]:
             import fcntl
 
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield f
+        try:
+            yield f
+        finally:  # unlock byte 0 before the close: on Windows closing alone leaves the release to the OS, later
+            f.seek(0)
+            if sys.platform == "win32":
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
     finally:
-        f.close()  # closing the handle releases the lock
+        f.close()
 
 
 def main(argv: list[str] | None = None) -> None:

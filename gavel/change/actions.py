@@ -13,7 +13,9 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from gavel.tools.host_mode import WAM_SERVER
 from gavel.tools.manifest import Effect
+from gavel.tools.servers import ACTIONS_SERVER_NAME
 from gavel.windows.ps import ACTION_SCRIPTS_ROOT, MAX_COMMAND_LINE, encoded_length  # pure: no PowerShell runs
 
 if TYPE_CHECKING:
@@ -21,8 +23,7 @@ if TYPE_CHECKING:
     from gavel.tools.manifest import ToolKey, ToolManifest
     from gavel.tools.servers import ServerSpec
 
-ACTIONS_SERVER = "gavel-actions"
-WAM_SERVER = "windows-admin-mcp"
+ACTIONS_SERVER = ACTIONS_SERVER_NAME
 # action -> its fixed script id in gavel/windows/action_scripts (gavel/windows/actions.py serves the same set).
 HARNESS_ACTIONS: Mapping[str, str] = MappingProxyType({"task_restore_xml": "task_restore_xml"})
 ACTION_IMPLS = frozenset({"actions", "test"})  # M4b-2 adds vm_actions

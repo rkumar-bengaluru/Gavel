@@ -46,7 +46,7 @@ from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.tools import local_registry
-from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec, server_fp
+from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec, machine_id, server_fp, winsim_spec
 from gavel.tools.wam import WAM_PIN
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -243,13 +243,15 @@ async def test_revert_refused_while_server_runs(backend, tmp_path):
     assert (await env.oob_probe("svc_state", {"name": "Spooler"}))["status"] == "Running"
 
 
-def _seed(store: LedgerStore, runs: Path, run_id: str, fp: str, name: str = "Spooler",
+def _seed(store: LedgerStore, runs: Path, run_id: str, spec: ServerSpec, name: str = "Spooler",
           state: str = "dispatched") -> str:
+    """What a run on `spec` leaves in the store: its fingerprint and its machine id, as the executor upserts them."""
     args = {**STOP_ARGS, "name": name}
     key = intent_key(run_id, "services_stop", args, f"appr-{run_id}-{name}")
     store.upsert(LedgerEntry(key, "c1", WAM, "services_stop", sha256_hex(args), name, state),
-                 run_id=run_id, run_dir=runs / run_id, step_id="step-1", args=args, server_fp=fp,
-                 manifest_hash=local_registry().manifest((WAM, "services_stop")).hash(), snapshot_ref=None)
+                 run_id=run_id, run_dir=runs / run_id, step_id="step-1", args=args, server_fp=server_fp(spec),
+                 manifest_hash=local_registry().manifest((WAM, "services_stop")).hash(), snapshot_ref=None,
+                 machine_id=machine_id(spec))
     return key
 
 
@@ -259,10 +261,10 @@ async def test_revert_invalidates_store_entries(backend, tmp_path):
     runs = tmp_path / "runs"
     store = LedgerStore(runs / "ledger.sqlite")
     env = _env(backend, tmp_path, store=store)
-    mine = _seed(store, runs, "RUN0", server_fp(env.server_specs()[0]))
-    pending = _seed(store, runs, "RUN0", server_fp(env.server_specs()[0]), name="Dhcp", state="wam_pending")
+    mine = _seed(store, runs, "RUN0", env.server_specs()[0])
+    pending = _seed(store, runs, "RUN0", env.server_specs()[0], name="Dhcp", state="wam_pending")
     other_env = WinSimEnv(WINSIM_SCENARIO, SEED, tmp_path / "other.json", time_scale=0)
-    other = _seed(store, runs, "RUN0", server_fp(other_env.server_specs()[0]), name="Fax")
+    other = _seed(store, runs, "RUN0", other_env.server_specs()[0], name="Fax")
     r = await Run(tmp_path, env.server_specs()).start()  # no store: this run inherits nothing
     try:
         with pytest.raises(EnvError):
@@ -275,6 +277,41 @@ async def test_revert_invalidates_store_entries(backend, tmp_path):
         row = store.get(key)
         assert (row.state, row.failure_phase, row.closed_by) == ("unknown", "env_reverted", None)
     assert (store.get(other).state, store.get(other).failure_phase) == ("dispatched", None)
+
+
+async def test_revert_invalidates_by_machine_not_fingerprint(backend, tmp_path):
+    """Final review I3: an entry a run with other launch facts (a fault, another seed) left on the same state file
+    is on the same machine, so the revert invalidates it too; an entry on another state file is untouched."""
+    runs = tmp_path / "runs"
+    store = LedgerStore(runs / "ledger.sqlite")
+    env = _env(backend, tmp_path, store=store)
+    faulted = winsim_spec(WINSIM_SCENARIO, SEED + 1, 0, fault="late_commit", state_file=env.state_file)
+    assert server_fp(faulted) != server_fp(env.server_specs()[0])
+    key = _seed(store, runs, "RUN0", faulted)
+    elsewhere = _seed(store, runs, "RUN0", winsim_spec(WINSIM_SCENARIO, SEED, 0, state_file=tmp_path / "o.json"),
+                      name="Fax")
+    await env.revert(CHECKPOINT)
+    assert (store.get(key).state, store.get(key).failure_phase) == ("unknown", "env_reverted")
+    assert (store.get(elsewhere).state, store.get(elsewhere).failure_phase) == ("dispatched", None)
+
+
+async def test_revert_write_failure_is_distinct_and_invalidates_nothing(backend, tmp_path, monkeypatch):
+    """Final review I3: a write that fails is EnvError write_failed (not servers_open), and nothing is invalidated."""
+    runs = tmp_path / "runs"
+    store = LedgerStore(runs / "ledger.sqlite")
+    env = _env(backend, tmp_path, store=store)
+    key = _seed(store, runs, "RUN0", env.server_specs()[0])
+
+    def fail(*a, **kw):
+        raise OSError("disk full")
+
+    from gavel.bench.winsim.state import WinSimState
+
+    monkeypatch.setattr(WinSimState, "save_state", fail)
+    with pytest.raises(EnvError) as e:
+        await env.revert(CHECKPOINT)
+    assert e.value.code == "write_failed"
+    assert (store.get(key).state, store.get(key).failure_phase) == ("dispatched", None)
 
 
 async def test_collect_logs(backend, tmp_path):
@@ -333,7 +370,8 @@ def _imports(path: Path) -> list[str]:
 
 def test_oob_probe_uses_no_dispatcher():
     """gavel/env and WinSim's oob.py import no gavel.mcp, no gavel.intercept and no MCP SDK (directly), and
-    importing gavel.env pulls in no gavel.mcp and no MCP SDK at all: out of band means no dispatcher."""
+    importing gavel.env pulls in no gavel.mcp (gavel.mcp.* included), no MCP SDK and no pipeline or batch module at
+    all: out of band means no dispatcher."""
     files = sorted((ROOT / "gavel" / "env").glob("*.py")) + [ROOT / "gavel" / "bench" / "winsim" / "oob.py"]
     assert len(files) >= 3
     banned = ("gavel.mcp", "gavel.intercept", "mcp", "mcp_types")
@@ -341,7 +379,8 @@ def test_oob_probe_uses_no_dispatcher():
     assert bad == []
     code = ("import sys, gavel.env, gavel.env.stub; "
             "print(sorted(m for m in sys.modules if m.split('.')[0] in ('mcp', 'mcp_types') "
-            "or m == 'gavel.mcp' or m.startswith('gavel.mcp.')))")
+            "or m == 'gavel.mcp' or m.startswith('gavel.mcp.') "
+            "or m in ('gavel.intercept.pipeline', 'gavel.intercept.batch')))")
     out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=120, cwd=ROOT)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "[]"

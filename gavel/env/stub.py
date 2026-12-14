@@ -10,6 +10,7 @@ rate (P13): no MCP, no dispatcher. Nothing here runs PowerShell, SSH or an eleva
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -21,7 +22,7 @@ from gavel.bench.winsim.clock import ManualClock
 from gavel.bench.winsim.state import Scenario, load_scenario
 from gavel.core.owner_lock import exclusive
 from gavel.env import EnvError, EnvReady
-from gavel.tools.servers import ServerSpec, server_fp, winsim_spec
+from gavel.tools.servers import ServerSpec, machine_id, winsim_spec
 from gavel.tools.wam import WAM_PIN
 
 if TYPE_CHECKING:
@@ -54,19 +55,26 @@ class WinSimEnv:
         return load_scenario(self.scenario, clock=ManualClock(), seed=self.seed)
 
     async def revert(self, checkpoint: str) -> None:
-        """Write the scenario's initial state to the state file, then mark this server's open ledger entries
-        unknown/env_reverted when a store is given (D19). EnvError servers_open while a WinSim holds the file."""
+        """Write the scenario's initial state to the state file, then, still holding the state-file lock, mark every
+        open ledger entry on this machine (the state file's identity, whatever the seed or fault it was opened
+        with) unknown/env_reverted when a store is given (D19). EnvError servers_open while a WinSim holds the file;
+        write_failed when the write itself fails (nothing is invalidated then)."""
         if checkpoint != CHECKPOINT:
             raise EnvError("unknown_checkpoint", f"{checkpoint!r}; WinSim has only {CHECKPOINT!r}")
         initial = self._load()
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with exclusive(self.state_file.with_name(self.state_file.name + ".lock")):
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(exclusive(self.state_file.with_name(self.state_file.name + ".lock")))
+            except OSError as e:
+                raise EnvError("servers_open", f"a WinSim server holds {self.state_file.name}: {e}") from e
+            try:
                 initial.state.save_state(self.state_file, wall=self._wall)
-        except OSError as e:
-            raise EnvError("servers_open", f"a WinSim server holds {self.state_file.name}: {e}") from e
-        if self.store is not None:  # after the write: a failed revert never claims the machine is gone
-            self.store.invalidate(server_fp(self.server_specs()[0]), reason="env_reverted")
+            except OSError as e:
+                raise EnvError("write_failed", f"{self.state_file.name}: {e}") from e
+            machine = machine_id(self.server_specs()[0])
+            if self.store is not None and machine is not None:  # after the write: a failed one never claims it
+                self.store.invalidate(machine_id=machine, reason="env_reverted")
 
     async def start(self) -> None:
         """Nothing to start: the Pipeline launches WinSim from server_specs()."""

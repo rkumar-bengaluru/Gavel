@@ -455,3 +455,47 @@ def test_bad_state_file_names_the_state_file(tmp_path):
     done = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert done.returncode != 0
     assert f"state file {state}".encode() in done.stderr and b"scenario" not in done.stderr.split(b"error:")[-1]
+
+
+def test_winsim_owner_lock_unlocks_before_close(tmp_path, monkeypatch):
+    """Final review M5: WinSim's state-file lock releases byte 0 explicitly before its handle closes (on Windows,
+    closing alone leaves the release to the OS, later), so a revert right after a WinSim exits is not refused."""
+    from gavel.bench.winsim.__main__ import owner_lock
+
+    seen: list[object] = []
+    if sys.platform == "win32":
+        import msvcrt
+
+        real = msvcrt.locking
+
+        def locking(fd, mode, n):
+            seen.append(mode)
+            return real(fd, mode, n)
+
+        monkeypatch.setattr(msvcrt, "locking", locking)
+        want = [msvcrt.LK_NBLCK, msvcrt.LK_UNLCK]
+    else:
+        import fcntl
+
+        real = fcntl.flock
+
+        def flock(fd, op):
+            seen.append(op)
+            return real(fd, op)
+
+        monkeypatch.setattr(fcntl, "flock", flock)
+        want = [fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_UN]
+    with owner_lock(tmp_path / "s.json") as f:
+        assert seen == want[:1]
+        handle = f
+    assert seen == want and handle.closed
+
+
+def test_sim_now_never_goes_back_before_the_saved_clock():
+    """Final review M11: a wall clock behind the file's saved_wall (a clock step back, another machine) never puts
+    WinSim time before the clock_now it saved, so a pending deadline already reached stays reached."""
+    from gavel.bench.winsim.state import sim_now
+
+    doc = {"clock_now": 100.0, "saved_wall": 1000.0, "rate": 2.0}
+    assert sim_now(doc, 1010.0) == 120.0
+    assert sim_now(doc, 900.0) == 100.0

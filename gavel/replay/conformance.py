@@ -108,7 +108,8 @@ def traces(run_dir: Path) -> list[Trace]:
     is the confirm_action result's, else the loop's model_call result. Calls are keyed by their dispatch seq, and a
     settle or verification event belongs to the latest dispatch with its call_id (ids are reused per step).
     transitions is the de-duplicated status sequence the settle polls saw, then outcome:<outcome> from
-    verification.completed."""
+    verification.completed. Limit: calls in flight at once that share a call_id (two dispatches of one id before
+    the first one's settle ends) are not supported; their settle and verification events go to the later one."""
     events, _ = read_events(Path(run_dir) / "events.jsonl")
     faults = sorted({str(e.payload.get("fault")) for e in events if e.kind == kinds.FAULT_ARMED})
     condition = "+".join(faults) if faults else "clean"
@@ -177,8 +178,9 @@ def ks_exact_p(d: float, n: int, m: int, boundaries: Collection[int] | None) -> 
     """P(D >= d) exactly for samples of sizes n and m: the share of the C(n+m, n) equally likely label assignments
     over the pooled sorted sample whose path leaves the band |i/n - j/m| < d, by the lattice-path DP over the
     (n+1) x (m+1) grid (integer path counts, O(n*m)). boundaries are the pooled tie-block ends (cell counts
-    i + j at which the ECDF difference is evaluated); None means no ties, every cell counts (callers must say so). With ties this is the
-    exact permutation p-value. d is rounded to a multiple of 1/(n*m), which is what D is."""
+    i + j at which the ECDF difference is evaluated); None means no ties, every cell counts (callers must say
+    so). With ties this is the exact permutation p-value. d is rounded to a multiple of 1/(n*m), which is what D
+    is."""
     k = round(d * n * m)  # |i*m - j*n| < k keeps a path inside
     inside = [[0] * (m + 1) for _ in range(n + 1)]
     for i in range(n + 1):
@@ -217,8 +219,8 @@ def _ks_d(a: Sequence[float], b: Sequence[float]) -> Fraction:
 def ks_2samp(a: Sequence[float], b: Sequence[float]) -> tuple[float, float]:
     """(D, p) for two samples. Exact p (permutation, ties handled) when len(a) * len(b) <= 10 000, else the
     asymptotic value with Stephens' correction lam = (sqrt(ne) + 0.12 + 0.11 / sqrt(ne)) * D, ne = n*m/(n+m).
-    The asymptotic path ignores ties, which makes it conservative (the p is not smaller than the exact one would be).
-    Empty samples: (0, 1) when both are empty, else (1, 0)."""
+    The asymptotic path ignores ties: it uses the continuous-distribution formula as if there were none. Empty
+    samples: (0, 1) when both are empty, else (1, 0)."""
     n, m = len(a), len(b)
     if not n or not m:
         return (0.0, 1.0) if n == m else (1.0, 0.0)
@@ -234,8 +236,8 @@ def compare(real: Sequence[Trace], sim: Sequence[Trace], *, alpha: float = 0.05,
     """One Row per (tool, condition) seen in either side, sorted. n_real and n_sim count traces. Verdict, in order:
     insufficient when either side has no trace; fail when the result shapes (with is_error) or the transition
     sequences differ as sets (a definite mismatch beats thin samples); insufficient when either side has fewer than
-    min_n timed traces (non-None duration_s; none at all included; ks_p is then 0.0, never a pass); else fail when the KS test on the durations
-    rejects at alpha, else pass."""
+    min_n timed traces (non-None duration_s; none at all included; ks_p is then 0.0, never a pass); else fail
+    when the KS test on the durations rejects at alpha, else pass."""
     groups: dict[tuple[str, str], tuple[list[Trace], list[Trace]]] = defaultdict(lambda: ([], []))
     for side, ts in ((0, real), (1, sim)):
         for t in ts:

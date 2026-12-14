@@ -102,6 +102,17 @@ def test_policy_gate_shape_and_default_deciders():
     assert REQUIRED_BUNDLE["policy_gate"] is PolicyGate
 
 
+def test_policy_gate_always_has_the_manifest_args_decider():
+    """Final review M3: the gate's id enforces the manifest fields D26 maps to policy_gate, so given deciders without
+    ManifestArgsDecider get it prepended; one already given is kept where it is, not doubled."""
+    reg = local_registry([])
+    yaml_only = YamlRulesDecider(reg.rules, reg.lists)
+    assert [type(d) for d in PolicyGate(reg, [yaml_only]).deciders] == [ManifestArgsDecider, YamlRulesDecider]
+    assert [type(d) for d in PolicyGate(reg, []).deciders] == [ManifestArgsDecider]
+    mine = ManifestArgsDecider(reg)
+    assert PolicyGate(reg, [yaml_only, mine]).deciders == (yaml_only, mine)
+
+
 def test_policy_gate_on_winsim(tmp_path):
     approvals = human()
     run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=approvals)

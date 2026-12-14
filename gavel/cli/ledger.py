@@ -17,9 +17,9 @@ from gavel.core.owner_lock import OwnerLock
 STORE_NAME = "ledger.sqlite"
 
 
-def _line(e: StoredEntry) -> str:
+def _line(store: LedgerStore, e: StoredEntry) -> str:
     state = f"{e.state}, {e.failure_phase}" if e.failure_phase else e.state
-    owner = "live" if OwnerLock.is_held(Path(e.run_dir)) else "dead"
+    owner = "live" if OwnerLock.is_held(store.run_dir_of(e)) else "dead"  # the store's rule, never the cwd (I2)
     return escape_text(f"{e.intent_key} {e.server} {e.tool} {e.target} {state} (run {e.run_id}, owner {owner}, "
                        f"call {e.call_id})")
 
@@ -27,18 +27,19 @@ def _line(e: StoredEntry) -> str:
 def cmd_list(runs_dir: str) -> int:
     """Print every open entry of the store, one per line (exit 0, also when there is none or no store)."""
     path = Path(runs_dir) / STORE_NAME
-    entries = LedgerStore(path).all_open() if path.is_file() else []
-    if not entries:
+    store = LedgerStore(path) if path.is_file() else None
+    entries = store.all_open() if store is not None else []
+    if store is None or not entries:
         print("no open ledger entries")
         return 0
     for e in entries:
-        print(_line(e))
+        print(_line(store, e))
     return 0
 
 
 def cmd_close(intent_key: str, runs_dir: str) -> int:
-    """Close one open entry (closed_by owner): 0 closed; 2 refused (stdin not a TTY, no such open entry, or the
-    key not typed back)."""
+    """Close one open entry (closed_by owner): 0 closed; 2 refused (stdin not a TTY, no such open entry, its run
+    still alive, or the key not typed back)."""
     if not sys.stdin.isatty():
         print("refused: gavel ledger close needs the owner at a terminal (stdin is not a TTY)")
         return 2
@@ -49,7 +50,10 @@ def cmd_close(intent_key: str, runs_dir: str) -> int:
             "requested", "wam_pending", "dispatched", "unknown"):
         print(f"refused: no open ledger entry {escape_text(intent_key)}")
         return 2
-    print(_line(entry))
+    if OwnerLock.is_held(store.run_dir_of(entry)):  # its run is still alive and may yet reconcile it (M4)
+        print(f"refused: the run that owns {escape_text(intent_key)} is still running")
+        return 2
+    print(_line(store, entry))
     print("Closing it records that the owner resolved it by hand; Gavel does not touch the machine.")
     try:
         typed = input("Type the intent key to close it: ")

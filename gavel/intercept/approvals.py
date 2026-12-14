@@ -215,10 +215,11 @@ class ApprovalMixin:
         self.escalations_requested += 1
         approval_id = self._new_approval_id()  # replay serves it from the recorded approval.requested
         ran = self.executor.dispatched_for(ctx.step_id, call.id)  # D14: compensate is filled from its snapshot
+        held, snap = self.executor.held_snapshot(call)  # M2: an inherited or re-reconciled call's own snapshot first
         card = build_escalation_card(
             call, outcome, self.executor.ledger.report()["unknown"], self.escalations_requested,
             self.max_escalations, elapsed_s=self.executor.settle_elapsed(ctx.step_id, call.id),
-            compensate=compensate_text(call, ran.snapshot if ran is not None else None),
+            compensate=compensate_text(call, snap if held else ran.snapshot if ran is not None else None),
         )
         await self.append(
             kinds.APPROVAL_REQUESTED,
