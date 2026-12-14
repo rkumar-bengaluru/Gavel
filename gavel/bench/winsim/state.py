@@ -14,12 +14,13 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from gavel.bench.winsim import oob
 from gavel.bench.winsim.clock import SimClock
 
 
@@ -277,25 +278,31 @@ class WinSimState:
         self._move(svc, "Stopped", "stop")
 
     def advance(self) -> None:
-        """Apply scheduled crashes, recovery restarts and late commits that are due at clock.now(), in due order."""
-        now = self._clock.now()
-        while True:
-            due = sorted((e for e in self._events if e.due <= now), key=lambda e: (e.due, e.seq))
-            if not due:
-                return
-            ev = due[0]
-            self._events.remove(ev)
-            svc = self._services[ev.service.lower()]
-            if ev.generation != self._generation[svc.name.lower()]:
-                continue
-            if ev.kind == "crash" and svc.status == "Running":
-                self._move(svc, "Stopped", "crash", ev.due)
-                if svc.recovery_restart is not None:
-                    self._schedule(ev.due + svc.recovery_restart, "recovery", svc)
-            elif ev.kind == "commit":
-                self._move(svc, ev.to, "late_commit", ev.due)
-            elif ev.kind == "recovery" and svc.status == "Stopped":
-                self._move(svc, "Running", "recovery", ev.due)  # fidelity: unconfirmed (M4 traces): a recovered service never re-crashes
+        """Apply scheduled crashes, recovery restarts and late commits that are due at clock.now(), in due order,
+        by oob.settle: the one rule, which an out-of-band reader of the state file applies too (F28)."""
+        moves, pending, self._seq = oob.settle(
+            {s.name: s.status for s in self._services.values()},
+            {self._services[k].name: g for k, g in self._generation.items()},
+            [asdict(e) for e in self._events], self._seq,
+            {s.name: s.recovery_restart for s in self._services.values()}, self._clock.now(),
+        )
+        self._events = [_Event(**e) for e in pending]
+        for m in moves:
+            self._move(self._services[m["service"].lower()], m["to"], m["cause"], m["t"])
+
+    def oob_view(self) -> dict[str, Any]:
+        """The state view oob.probe reads (gavel.bench.winsim.oob): each service's scenario fields, true status
+        (never a masked read), generation and pending events."""
+        pending: dict[str, list[dict]] = {}
+        for e in self._events:
+            pending.setdefault(e.service, []).append(asdict(e))
+        return {"services": {key: {
+            "name": s.name, "display_name": s.display_name, "status": s.status, "start_mode": s.start_mode,
+            "delayed_auto": s.delayed_auto, "depends_on": list(s.depends_on), "dependents": list(s.dependents),
+            "recovery_restart": s.recovery_restart, "recovery_non_crash": s.recovery_non_crash,
+            "triggers": [dict(t) for t in s.triggers], "generation": self._generation[key],
+            "pending": pending.get(s.name, []),
+        } for key, s in self._services.items()}}
 
     # ---- the state file (D17) ------------------------------------------------------------------------------------
 

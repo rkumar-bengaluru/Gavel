@@ -1550,6 +1550,13 @@ gavel/
     probes.py            # probe functions (5.3)
     scripts/*.ps1        # fixed probe and harness-action scripts, hashed (scripts_sha256)
     broker/              # elevated broker (M8)
+  env/                   # environment controller (M4b-1): imports no gavel.mcp, no gavel.intercept, no MCP SDK
+    __init__.py          # EnvController protocol (revert, start, wait_ready, collect_logs, oob_probe,
+                         # server_specs), EnvReady, EnvError, check_ready (a pure data check: runs nothing)
+    stub.py              # WinSimEnv over WinSim's state file: revert refused (servers_open) while WinSim holds
+                         # <state-file>.lock, invalidates the ledger store's open entries (env_reverted);
+                         # oob_probe reads the file through bench/winsim/oob.py at simulated time
+                         # clock_now + (now_wall - saved_wall) * rate; HyperVEnv joins in M4b-2
   verify/
     effects.py  contract.py  collateral.py  normalise.py
   policy/
@@ -1561,7 +1568,8 @@ gavel/
   replay/
     exact.py  cutpoint.py  fork.py  cache.py
   bench/
-    winsim/              # simulated Windows MCP server
+    winsim/              # simulated Windows MCP server; oob.py: its service probes and pending-state rule
+                         # (status_at) as pure functions, shared by its handlers and WinSimEnv's out-of-band reads
     faults.py  tasks.py  grade.py  stats.py  run.py
     data/                # task splits, SEALED.json
   prompts/system/v1.md
@@ -1572,6 +1580,7 @@ gavel/
                          # bench | models qualify
 tests/
   unit/  pipeline/  nobypass/  winsim/  replay/  windows_vm/   (windows_vm marked, skipped by default)
+  env/                   # the EnvController contract, parametrized by backend (winsim; hyperv in M4b-2)
   windows_host/          # real PowerShell and WAM on this machine, read-only, never elevated (M4a);
                          # marked windows_host, deselected by default; test-only scripts in windows_host/scripts/
 docs/design/

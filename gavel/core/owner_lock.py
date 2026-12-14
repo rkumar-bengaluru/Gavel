@@ -7,7 +7,9 @@ conflicts across handles, in one process too), fcntl.flock elsewhere, as WinSim'
 
 from __future__ import annotations
 
+import contextlib
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Self
 
@@ -35,6 +37,21 @@ def _unlock(f: IO[bytes]) -> None:
 
         f.seek(0)
         msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextlib.contextmanager
+def exclusive(path: Path) -> Iterator[None]:
+    """Hold an exclusive lock on the lock file `path` (made if needed) for the with block; OSError at once when
+    another handle holds it. WinSimEnv.revert holds WinSim's `<state-file>.lock` so while it writes (D21, F28)."""
+    f = open(Path(path), "a+b")  # noqa: SIM115 - closed below; closing releases the lock
+    try:
+        _lock(f)
+        try:
+            yield
+        finally:
+            _unlock(f)
+    finally:
+        f.close()
 
 
 def lock_is_held(path: Path) -> bool:

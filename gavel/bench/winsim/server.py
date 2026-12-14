@@ -26,6 +26,7 @@ from mcp.types import (
     Tool,
 )
 
+from gavel.bench.winsim import oob
 from gavel.bench.winsim.faults import FaultPlan, FaultSpec, inject, would_start, would_stop
 from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService, glob_match
 from gavel.bench.winsim.wam_text import (
@@ -486,52 +487,29 @@ class _WinSim:
 
     # ---- WinSim-only probes (design 5.3): read by the harness through manifest harness_read, never model-visible --
 
-    def _probe_target(self, args: dict[str, Any]) -> Service | None:
-        name = args["name"]
-        return None if _is_wildcard(name) else self.state.get(name)
-
-    async def _probe(self, args: dict[str, Any], build: Callable[[Service], Any]) -> CallToolResult:
-        svc = self._probe_target(args)
-        if svc is None:
+    async def _probe(self, probe: str, args: dict[str, Any]) -> CallToolResult:
+        """oob.probe over this WinSim's live state (F28: the one implementation), with its reads as WinSim makes them
+        (a masked read under the delayed fault uses one up). The state was advanced to now as this call began."""
+        try:
+            out = oob.probe(self.state.oob_view(), probe, args, now=self.clock.now(), read=self.state.read_status)
+        except oob.ProbeNotFound:
             return _text(f"not_found: {args['name']}", error=True)
-        return _text(dump(build(svc)))
+        return _text(dump(out))
 
     async def probe_state(self, args: dict[str, Any]) -> CallToolResult:
-        return await self._probe(args, lambda s: {"name": s.name, "status": self.state.read_status(s.name)})
+        return await self._probe("svc_state", args)
 
     async def probe_config(self, args: dict[str, Any]) -> CallToolResult:
-        return await self._probe(
-            args,
-            lambda s: {
-                "name": s.name,
-                "display_name": s.display_name,
-                "start_mode": s.start_mode,
-                "delayed_auto": s.delayed_auto,
-                "start_name": "LocalSystem",
-                "path_name": None,
-                # What services_start's scope, effects and inverse expand (B7). fidelity: M4 probe reads (Get-Service X).ServicesDependedOn
-                "depends_on": [self.state.get(d).name for d in s.depends_on],  # canonical case, as the loader matches
-            },
-        )
+        return await self._probe("svc_config", args)
 
     async def probe_dependents(self, args: dict[str, Any]) -> CallToolResult:
-        # fidelity: differs from the real probe: .NET DependentServices (EnumDependentServices) is transitive,
-        # direct and indirect dependents; this is the direct dependents only
-        return await self._probe(
-            args, lambda s: [{"name": d, "status": self.state.read_status(d)} for d in s.dependents]
-        )
+        return await self._probe("svc_dependents", args)
 
     async def probe_recovery(self, args: dict[str, Any]) -> CallToolResult:
-        def build(s: Service) -> dict[str, Any]:
-            actions = [] if s.recovery_restart is None else [{"type": "restart", "delay_ms": js_round(s.recovery_restart * 1000)}]
-            return {"actions": actions, "reset_s": 86400, "non_crash_failures": s.recovery_non_crash}
-
-        return await self._probe(args, build)
+        return await self._probe("svc_recovery", args)
 
     async def probe_triggers(self, args: dict[str, Any]) -> CallToolResult:
-        return await self._probe(
-            args, lambda s: [{"type": t["type"], "action": t["action"], "subtype": t["subtype"]} for t in s.triggers]
-        )
+        return await self._probe("svc_triggers", args)
 
     async def probe_host_info(self, args: dict[str, Any]) -> CallToolResult:
         """D25: the scenario's `elevated`, as gavel-probes' probe_host_info reports the real token's."""

@@ -241,6 +241,9 @@ def test_import_contract_covers_every_subpackage():
     sdk = next(c for n, c in by_name.items() if n.startswith("Nothing imports the MCP SDK"))
     bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench and gavel.windows are standalone"))
     assert standalone <= expected
+    # M4b-1 D20: the environment controller reads out of band, so it is held to no gavel.mcp and no MCP SDK.
+    assert "gavel.env" in expected
+    assert "gavel.env" in dispatcher["source_modules"] and "gavel.env" in sdk["source_modules"]
     assert set(dispatcher["source_modules"]) == expected
     assert set(sdk["source_modules"]) == expected - standalone
     assert set(bench["source_modules"]) == standalone
