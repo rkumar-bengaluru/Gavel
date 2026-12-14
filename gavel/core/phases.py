@@ -53,7 +53,7 @@ def category_prompt(categories: Sequence[str]) -> str:
 def selection_prompt(candidates: Sequence[CatalogueEntry]) -> str:
     """The selection phase's prompt: selection.md with `{candidates}` replaced by one `- name: summary` line per
     candidate, in the given order (core block first, then the exposure in its logged order, D7)."""
-    lines = "\n".join(f"- {c.name}: {' '.join(c.summary.split())}" for c in candidates)
+    lines = "\n".join(f"{c.name}: {' '.join(c.summary.split())}" for c in candidates)
     return phase_prompt(PHASE_LAYOUT["selection"]["prompt"]).replace("{candidates}", lines)
 
 

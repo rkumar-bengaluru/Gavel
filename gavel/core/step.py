@@ -21,7 +21,6 @@ from gavel.core.canon import sha256_hex
 from gavel.core.exposure import (
     CORE_BLOCK,
     CORE_CATEGORY,
-    CatalogueEntry,
     Exposure,
     core_hash,
     core_specs,
@@ -168,7 +167,9 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
         raise ValueError(f"candidate_order {p.candidate_order} has no step driver (qualify probes only)")
     listed = {e.name: e for e in sc.port.catalogue}
     names = (*(s.name for s in core_specs(tuple(by_name.values()))), *order)
-    entries = [listed.get(n) or CatalogueEntry(n, "", "", (), by_name[n].description, by_name[n].description) for n in names]
+    if unlisted := [n for n in names if n not in listed]:  # fail closed: no uncut description stands in
+        raise ValueError(f"candidates not in the port's catalogue: {', '.join(unlisted)}")
+    entries = [listed[n] for n in names]
     shown = {"phase1_answer": answer, "categories": list(exposure.categories), "closure_added": list(exposure.closure_added),
              "search_added": list(exposure.search_added), "search_dropped": list(exposure.search_dropped),
              "tools": list(exposure.tools), "core_hash": core_hash(tuple(by_name.values())), "order_seed": seed,

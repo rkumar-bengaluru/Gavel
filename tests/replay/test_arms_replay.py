@@ -128,9 +128,10 @@ _DONE = [make_response("finish: YES"), make_response('{"summary": "Two words."}'
 async def test_arm_d_run_replays_equal(tmp_path):
     """Review Focus 4: category, selection and arguments calls, a seeded candidate order and a search result in the
     exposure all replay without a diff."""
-    script = [make_response("text"), *_COUNT, make_response("text"), *_DONE]
+    search = [make_response("search_tools: YES"), make_response('{"query": "count words"}')]
+    script = [make_response("text"), *search, make_response("text"), *_COUNT, make_response("text"), *_DONE]
     result, log, _ = await record_arm(tmp_path / f"{RUN}I", "D", script)
-    assert result.status == "completed" and result.steps == 2
+    assert result.status == "completed" and result.steps == 3
     await _replays_equal(log, tmp_path)
 
 

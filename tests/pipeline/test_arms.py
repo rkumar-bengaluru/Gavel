@@ -176,7 +176,7 @@ async def test_arm_nlt_phases_logged(tmp_path, arm, calls):
     shown = sel.payload["exposure"]
     # the selection prompt lists the core block first, then the exposure in the logged order, with the logged seed
     prompt = next(r for r in adapter.requests if r.phase == "selection").messages[-1].text
-    listed = [ln[2:].split(":")[0] for ln in prompt.splitlines() if ln.startswith("- ")]
+    listed = [ln.split(":")[0] for ln in prompt.splitlines() if ln.split(":")[0] in {*CORE, *shown["tools"]}]
     assert listed == [*CORE, *shown["candidate_order"]]
     assert sorted(shown["candidate_order"]) == shown["tools"] and "word_count" in shown["tools"]
     assert shown["order_seed"] == order_seed(7, "step-1", "selection")
@@ -206,7 +206,7 @@ async def test_arm_d_exposure_limits_the_candidates(tmp_path):
     assert set(d["tools"]) < set(shown(log_c)["tools"])
     left_out = min(set(shown(log_c)["tools"]) - set(d["tools"]))
     prompt = next(r for r in adapter.requests if r.phase == "selection").messages[-1].text
-    assert f"- {left_out}:" not in prompt and "- services_get:" in prompt
+    assert f"\n{left_out}:" not in prompt and "\nservices_get:" in prompt
 
 
 async def test_selection_tokens_and_seed_in_events(tmp_path):
@@ -215,6 +215,10 @@ async def test_selection_tokens_and_seed_in_events(tmp_path):
     assert (resp.payload["parse"], resp.payload["chosen"], resp.payload["yes"]) == ("recovered", "word_count", ["word_count"])
     (args,) = [e for e in of_kind(log, kinds.MODEL_RESPONSE, "step-1") if e.payload["phase"] == "arguments"]
     assert args.payload["parse"] == "strict"
+    (sel,) = [e for e in of_kind(log, kinds.CONTEXT_RENDERED, "step-1") if e.payload["phase"] == "selection"]
+    shown = sel.payload["exposure"]
+    assert shown["order_seed"] == order_seed(7, "step-1", "selection")
+    assert shown["candidate_order"] == list(seeded_order(shown["tools"], shown["order_seed"]))
     ticks = of_kind(log, kinds.BUDGET_TICK)
     assert [t.payload["tokens_used"] for t in ticks] == [0, 30]  # both calls of step 1 counted: (10 + 5) x 2
     assert of_kind(log, kinds.RUN_FINISHED)[0].payload["status"] == "completed" and result.steps == 2
@@ -278,3 +282,10 @@ async def test_budget_stop_between_selection_and_arguments(tmp_path):
     result, log, adapter = await record_arm(tmp_path / "r", "C", [make_response(SELECT_COUNT)], budgets=Budgets(tokens=10))
     assert result.status == "budget_exhausted" and len(adapter.requests) == 1
     assert of_kind(log, kinds.RUN_FINISHED)[0].payload["reason"] == "budget:tokens"
+
+
+async def test_candidate_missing_from_the_catalogue_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(Pipeline, "catalogue", property(lambda self: []))
+    result, log, adapter = await record_arm(tmp_path / "r", "C", [])
+    assert result.status == "errored" and not adapter.requests
+    assert "not in the port's catalogue" in of_kind(log, kinds.RUN_FINISHED)[0].payload["error"]

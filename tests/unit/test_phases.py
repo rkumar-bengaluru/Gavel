@@ -75,8 +75,8 @@ def test_selection_and_arguments_prompts():
     entries = [CatalogueEntry("services_get", "services", "read", (), "Get one\nservice.", "d"),
                CatalogueEntry("finish", "gavel", "read", (), "End the task.", "d")]
     text = phases.selection_prompt(entries)
-    assert "- services_get: Get one service.\n- finish: End the task." in text and "{candidates}" not in text
-    assert "tool_name: YES" in text
+    assert "\nservices_get: Get one service.\nfinish: End the task.\n" in text and "{candidates}" not in text
+    assert "example_tool: YES" in text
     spec = ToolSpec(name="t", description="uses {schema} and {name}", input_schema={"type": "object", "b": 1, "a": 2})
     out = phases.arguments_prompt(spec)
     assert "You chose the tool t." in out and "uses {schema} and {name}" in out  # one pass: no re-substitution
@@ -112,3 +112,13 @@ def test_parse_json_object_failures(text):
 
 def test_object_inside_fence_counted_once():
     assert phases.parse_json_object('```json\n{"a": 1}\n```') == ({"a": 1}, "recovered")
+
+
+def test_selection_prompt_example_answer_parses_strict():
+    """The answer form the prompt shows must be one the anchored parser (F18) reads: bare `name: YES` lines."""
+    text = phases.selection_prompt([CatalogueEntry("example_tool", "x", "read", (), "A.", "A."),
+                                    CatalogueEntry("other_tool", "x", "read", (), "B.", "B.")])
+    example = [ln for ln in text.splitlines() if ln.endswith((": YES", ": NO")) and ln.startswith(("example", "other"))]
+    assert example == ["example_tool: YES", "other_tool: NO"] and "`" not in text
+    assert phases.parse_selection("\n".join(example), ["example_tool", "other_tool"]) == \
+        ("example_tool", ("example_tool",), "strict")

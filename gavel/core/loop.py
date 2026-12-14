@@ -150,14 +150,7 @@ async def _run(
                 return await done("refused", out.text or None)
             if out.halted is not None:  # F12: a budget ran out between two calls of the step (as at the tick, R11)
                 return await done("budget_exhausted", reason=out.halted)
-            if not out.calls:
-                if out.parse_failed:  # a phase answer that could not be read: no call, the run goes on (rule c)
-                    emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
-                    log.sync()
-                    state.parse_streak += 1
-                    if state.parse_streak >= budgets.parse_failures:
-                        return await done("halted", reason="parse_failures")
-                    continue
+            if not out.calls and not out.parse_failed:  # a parse failure with no call goes on (rule c)
                 final = await port.output(out.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
                 log.sync()
@@ -178,7 +171,7 @@ async def _run(
                     step_id=step_id,
                 )
                 proposals[c.id] = ev.seq
-            results = await port.run_batch(out.calls, step_id=step_id)
+            results = await port.run_batch(out.calls, step_id=step_id) if out.calls else []
             for r in results:
                 emit(
                     kinds.TOOL_RESULT,

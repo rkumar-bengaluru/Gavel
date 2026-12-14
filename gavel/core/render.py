@@ -133,9 +133,11 @@ def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: 
         fmt = FAILED_PARSE_FORMAT["pack" if p.get("part") == "pack" else p.get("phase", "single")]
         return Message(role="user", text=f"Gavel: your last answer could not be read as {fmt}.")
     if phased:
+        if not calls:
+            return None
         return Message(role="assistant", text="", provider=p["provider"], tool_calls=tuple(
             ToolCallReq(id=c.payload["call_id"], name=c.payload.get("name_as_called") or c.payload["name"],
-                        args=c.payload["args"], parse_error=c.payload.get("parse_error")) for c in calls)) if calls else None
+                        args=c.payload["args"], parse_error=c.payload.get("parse_error")) for c in calls))
     return Message(role="assistant", text=p["text"], tool_calls=tuple(ToolCallReq(**c) for c in p["tool_calls"]),
                    provider=p["provider"], provider_blocks=blobs.get_json(e.blobs["response"]).get("provider_blocks"))
 
