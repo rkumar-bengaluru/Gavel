@@ -32,8 +32,9 @@ APPROVAL_LABEL = "local approval (development mode, VM only)"
 class ReplayDivergence(Exception):
     """Replay could not follow the recording (re-exported by gavel.replay.exact)."""
 
-    def __init__(self, step: int, expected: Any, got: Any) -> None:
-        super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")
+    def __init__(self, step: int, expected: Any, got: Any, *, at: str = "step") -> None:
+        # `at` names what `step` counts: a step, or a model call (a step may make several, M6 D8)
+        super().__init__(f"replay diverged at {at} {step}: expected {expected!r}, got {got!r}")
         self.step = step
         self.expected = expected
         self.got = got

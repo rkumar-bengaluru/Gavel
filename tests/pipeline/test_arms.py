@@ -15,6 +15,8 @@ from gavel.cli.main import main
 from gavel.core import kinds, phases
 from gavel.core.budgets import Budgets
 from gavel.core.events import read_events
+from gavel.core.exposure import CatalogueEntry
+from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import load_profile
 
 CORE = ["escalate", "finish", "read_artifact", "grep_artifact", "search_tools", "list_category"]
@@ -50,7 +52,8 @@ async def test_arm_phases_logged(tmp_path, arm, calls):
         assert exposure(log, "step-1")["phase1_answer"] is None
 
 
-async def test_failed_category_parse_offers_core_only(tmp_path):
+async def test_failed_category_parse_offers_core_and_searched(tmp_path):
+    """R12: a failed category parse offers the core block, plus the groups of earlier searches (none yet here)."""
     script = [make_response("no idea"), make_response(tool_calls=[call("finish", {"summary": "Stopped."})])]
     result, log, adapter = await record_arm(tmp_path / "r", "B", script)
     assert result.status == "completed"
@@ -59,10 +62,33 @@ async def test_failed_category_parse_offers_core_only(tmp_path):
     assert exposure(log, "step-1")["tools"] == [] and offered(adapter.requests[1]) == CORE
 
 
+async def test_failed_category_parse_keeps_an_earlier_search(tmp_path):
+    """R12 (F14): step 1 searches and finds word_count; step 2's category answer names nothing, and word_count is
+    still offered after the core block."""
+    script = [make_response("text"), make_response(tool_calls=[call("search_tools", {"query": "count words"})]),
+              make_response("no idea"), make_response(tool_calls=[call("finish", {"summary": "Stopped."})])]
+    result, log, adapter = await record_arm(tmp_path / "r", "B", script)
+    assert result.status == "completed"
+    step2 = exposure(log, "step-2")
+    assert (step2["categories"], step2["search_added"], step2["tools"]) == ([], ["word_count"], ["word_count"])
+    assert offered(adapter.requests[3]) == [*CORE, "word_count"]
+
+
+async def test_exposed_tool_the_port_does_not_offer_fails_closed(tmp_path, monkeypatch):
+    """The logged exposure is what is offered: a catalogue name missing from port.specs refuses the step."""
+    listed = Pipeline.catalogue
+    ghost = CatalogueEntry("ghost", "text", "read", (), "Ghost.", "Ghost.")
+    monkeypatch.setattr(Pipeline, "catalogue", property(lambda self: (*listed.fget(self), ghost)))
+    result, log, adapter = await record_arm(tmp_path / "r", "B", [make_response("text")])
+    assert result.status == "errored" and len(adapter.requests) == 1
+    assert log.events[-1].payload["error"] == "ValueError: exposed tools not offered by the port: ghost"
+
+
 async def test_budget_checked_between_phases(tmp_path):
-    """F12: the category call's tokens (15) reach the budget (10): no single call is made."""
+    """F12: the category call's tokens (15) reach the budget (10): no single call is made, and the run ends as a
+    tick's budget stop does (R11)."""
     result, log, adapter = await record_arm(tmp_path / "r", "B", [make_response("text")], budgets=Budgets(tokens=10))
-    assert result.status == "halted" and len(adapter.requests) == 1
+    assert result.status == "budget_exhausted" and len(adapter.requests) == 1
     assert log.events[-1].payload["reason"] == "budget:tokens"
     assert [e.payload["phase"] for e in of_kind(log, kinds.MODEL_RESPONSE)] == ["category"]
     assert of_kind(log, kinds.TOOL_PROPOSED) == []
@@ -92,6 +118,10 @@ def test_frontier_events_unchanged(tmp_path, monkeypatch, capsys):
     events = read_events(run_dir / "events.jsonl")[0]
     assert len([e for e in events if e.kind == kinds.MODEL_RESPONSE]) == 2
     assert all(not (M6_FIELDS & set(e.payload)) for e in events)
+    # The request hashes at base 159e8df (before M6's step driver): a frontier request is byte-identical.
+    assert [e.payload["request_hash"] for e in events if e.kind == kinds.MODEL_REQUEST] == [
+        "b97fd224af07b84b820322f61d956982d48cdb8bfa1aa2d294c94b2dcb5c445f",
+        "e731625b616e458e8def3bf1ab71bc0ccd13fd72387506d63c252b74b252bce5"]
     config = events[0].payload["fingerprint"]["config"]
     assert "phase_prompts_hash" not in config and "core_tools" not in config["port"]
     assert config["render_policy"] == "v4"

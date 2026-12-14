@@ -45,7 +45,7 @@ class RecordedAdapter:
         raise RuntimeError("replay builds no provider payload")
 
     def _diverge(self, step: int, expected: object, got: object) -> ReplayDivergence:
-        div = ReplayDivergence(step, expected, got)
+        div = ReplayDivergence(step, expected, got, at="model call")
         if self.divergence is None:
             self.divergence = div
         return div

@@ -120,13 +120,14 @@ async def model_step(sc: StepContext) -> StepOutcome:
             return StepOutcome((), resp.text, False, False, refused=True)
         if (halt := _between_calls(sc)) is not None:
             return StepOutcome((), "", False, False, halted=halt)
-        categories, status = parsed[-1]
-        # A failed parse offers the core block only: nothing is guessed, and the escape hatch is in it (D7).
-        searched = searched_names(sc.log.events, sc.step_id) if status != "failed" else ()
-        exposure = expose(catalogue, categories, k=p.exposure_k or 0, searched=searched)
+        # A failed parse (no category) offers the core block and the searched groups: nothing is guessed, and the
+        # escape hatch is in it (D7); what the model searched for stays offered (F14 outranks D7's wording, R12).
+        exposure = expose(catalogue, parsed[-1][0], k=p.exposure_k or 0, searched=searched_names(sc.log.events, sc.step_id))
         answer = ev.seq
     by_name = {s.name: s for s in specs}
-    tools = (*core_specs(specs), *(by_name[n] for n in exposure.tools if n in by_name))
+    if missing := [n for n in exposure.tools if n not in by_name]:  # the logged exposure is what is offered
+        raise ValueError(f"exposed tools not offered by the port: {', '.join(missing)}")
+    tools = (*core_specs(specs), *(by_name[n] for n in exposure.tools))
     shown = {"phase1_answer": answer, "categories": list(exposure.categories),
              "closure_added": list(exposure.closure_added), "search_added": list(exposure.search_added),
              "search_dropped": list(exposure.search_dropped), "tools": list(exposure.tools), "core_hash": core_hash(specs),

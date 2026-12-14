@@ -14,8 +14,11 @@ from fakes.arm_run import call, exposure, of_kind, record_arm
 
 from gavel.core import kinds
 from gavel.core.budgets import Budgets
+from gavel.policies import shipped_lists
+from gavel.replay.cut_point import replay_cut_point
 from gavel.replay.exact import ReplayRefused, replay_exact
 from gavel.replay.source import prepare
+from gavel.tools.policy import load_policy_bundle
 from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 
 RUN = "01JREC0000000000000000000"
@@ -66,7 +69,7 @@ async def test_search_added_tool_exposed_next_step_and_replays(tmp_path):
 
 async def test_budget_stop_between_phases_replays_equal(tmp_path):
     result, log, _ = await record_arm(tmp_path / f"{RUN}C", "B", [make_response("text")], budgets=Budgets(tokens=10))
-    assert result.status == "halted" and log.events[-1].payload["reason"] == "budget:tokens"
+    assert result.status == "budget_exhausted" and log.events[-1].payload["reason"] == "budget:tokens"
     await _replays_equal(log, tmp_path)
 
 
@@ -90,6 +93,21 @@ async def test_arm_a_run_replays_equal(tmp_path):
     result, log, _ = await record_arm(tmp_path / f"{RUN}F", "A", script)
     assert result.status == "completed"
     await _replays_equal(log, tmp_path)
+
+
+async def test_arm_b_cut_point_replay_finds_no_divergence(tmp_path):
+    """Cut-point replay re-runs every decision of a 3-step arm-B run under the shipped policy: none diverges."""
+    script = [make_response("text"), make_response(tool_calls=[call("search_tools", {"query": "count words"})]),
+              make_response("text"), make_response(tool_calls=[call("word_count", {"text": "a b"})]),
+              make_response("no idea"), _finish("Two words.")]
+    result, log, _ = await record_arm(tmp_path / f"{RUN}H", "B", script)
+    assert result.status == "completed" and result.steps == 3
+    root = tmp_path / "policy"
+    root.mkdir()
+    (root / "lists.yaml").write_text(yaml.safe_dump({k: list(v) for k, v in shipped_lists().lists.items()}),
+                                     encoding="utf-8")
+    r = await asyncio.to_thread(replay_cut_point, log.run_dir, tmp_path / "cp", load_policy_bundle(root))
+    assert r.divergence is None and r.calls == 3
 
 
 async def test_v3_recording_refused(tmp_path, monkeypatch):

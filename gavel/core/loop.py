@@ -148,8 +148,8 @@ async def _run(
                 return await done("refused")
             if out.refused:
                 return await done("refused", out.text or None)
-            if out.halted is not None:  # F12: a budget ran out between two calls of the step
-                return await done("halted", reason=out.halted)
+            if out.halted is not None:  # F12: a budget ran out between two calls of the step (as at the tick, R11)
+                return await done("budget_exhausted", reason=out.halted)
             if not out.calls:
                 final = await port.output(out.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
