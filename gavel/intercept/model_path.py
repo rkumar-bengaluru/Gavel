@@ -13,6 +13,7 @@ from gavel.core import kinds
 from gavel.core.ports import PipelineHalted, Stop, ToolResult
 from gavel.intercept.bundle import BundleMissing, check_bundle
 from gavel.intercept.contract import Deny, Escalate, Halt, Hook, InterceptContext, Substitute
+from gavel.intercept.elevation import host_facts
 from gavel.intercept.wraps import POLICY_NEUTRAL, WrapFailed, run_wraps
 from gavel.models.base import ModelRequest, ModelResponse
 from gavel.tools.artifacts import artifact_tools
@@ -121,6 +122,8 @@ class ModelPathMixin:
             if unsafe := sorted(n for n, k in visible if not host_allows(k, self.registry.manifest(k))):
                 raise PipelineHalted("read_only_host:" + ",".join(unsafe))
         reads = await self._run_harness_reads("startup")  # replay: a read the recording cannot serve raises (and is kept)
+        for server, facts in host_facts(reads).items():  # D25: each target's recorded elevation, for gate and precheck
+            self.executor.set_host_facts(server, facts)
         servers = {s.name: s.impl for s in self.servers}  # wam_config (C13) keys on "WAM configured", not on the read
         await self._gate_or_halt(Hook.AGENT_STARTUP, attrs={"harness_reads": reads, "servers": servers})
 

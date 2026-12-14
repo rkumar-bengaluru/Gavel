@@ -32,7 +32,8 @@ def _other_member_present(arg: str, one_of: list[str], args: dict) -> bool:
     return any(o != arg and o in args for o in one_of)
 
 
-def _shown(text: str) -> str:
+def shown_ascii(text: str) -> str:
+    """Machine- or model-supplied text as printable ASCII: anything else (control, bidi, non-ASCII) becomes "?"."""
     return "".join(c if 0x20 <= ord(c) <= 0x7E else "?" for c in text)
 
 
@@ -41,16 +42,16 @@ def _read_only_host(call: ToolCall, key: ToolKey | None, manifest: ToolManifest 
     leave WAM's PowerShell quoting (every tool but the two local artifact tools)."""
     name = call.name
     if key is None:  # unknown here (a misspelled read, say): refused all the same, but not called a mutation
-        return "read_only_host", f"Tool '{_shown(name)}' is not available here; Gavel is in read-only mode on this machine."
+        return "read_only_host", f"Tool '{shown_ascii(name)}' is not available here; Gavel is in read-only mode on this machine."
     if not host_allows(key, manifest):
         return "read_only_host", (
-            f"Gavel is in read-only mode on this machine; '{_shown(name)}' changes the system and cannot run here."
+            f"Gavel is in read-only mode on this machine; '{shown_ascii(name)}' changes the system and cannot run here."
         )
     if key[0] == ARTIFACT_SERVER and key[1] in ARTIFACT_TOOLS:
         return None
     if (arg := host_args_bad(call.args)) is not None:
         return "read_only_host_arg", (
-            f"Gavel is in read-only mode on this machine; argument '{_shown(arg)}' of '{name}' contains characters "
+            f"Gavel is in read-only mode on this machine; argument '{shown_ascii(arg)}' of '{name}' contains characters "
             "Gavel will not pass to PowerShell here (quotes, $, backtick or non-ASCII)."
         )
     return None

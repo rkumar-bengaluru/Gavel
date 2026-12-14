@@ -10,7 +10,12 @@ and sim_probe_proc_* probes (their manifests ship in gavel/tools/manifests/windo
 the pinned fork's source (src/modules/scheduler/index.ts, src/modules/processes/index.ts, src/safety.ts): the
 confirm flow's stored params included, so a processes_kill request stores {pid, force, resolvedPids} as WAM does.
 Task 9 adds sim_action_task_restore_xml, together with its manifest (P5). `noop=True` makes every confirmed
-action report success and change nothing (a silent drop), for the verifier's mismatch path.
+action report success and change nothing (a silent drop), for the verifier's mismatch path. `elevated` is what its
+sim_probe_host_info startup read reports (D25; None: the tool is not served at all).
+
+Hooks change the fake's state just before it answers the n-th read of one probe (`on_read`), so a test can make the
+machine change between Gavel's reads: `swap_before_snapshot` replaces the process with a pid by another (a new
+start time: PID reuse), `recreate_before_snapshot` replaces a task by one with another definition (F1).
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from typing import Any
 from mcp.server import Server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
-from fakes import unproven_registry
+from fakes import HOST_INFO, HOST_INFO_DEF, host_info_text, unproven_registry
 from gavel.policies import shipped_lists
 from gavel.tools import MANIFEST_ROOT
 from gavel.tools.manifest import load_manifests
@@ -46,8 +51,9 @@ _SIM = {
                              {"pid": {"type": "string"}, "start_time": {"type": "string"}}),
 }
 SIM_DEFS = [
-    ToolDefinition(WAM, name, desc, {"type": "object", "properties": props, "required": sorted(props)}, None)
-    for name, (desc, props) in _SIM.items()
+    *(ToolDefinition(WAM, name, desc, {"type": "object", "properties": props, "required": sorted(props)}, None)
+      for name, (desc, props) in _SIM.items()),
+    HOST_INFO_DEF,
 ]
 BLOCKLIST = ["TrustedInstaller", "lsass", "csrss", "wininit", "smss", "services", "winlogon", "svchost"]  # config.ts
 
@@ -89,13 +95,15 @@ def _dump(x: Any) -> str:
 
 
 class _Fake:
-    def __init__(self, tasks: list[FakeTask], procs: list[FakeProc], noop: bool) -> None:
-        self.tasks, self.procs, self.noop = tasks, procs, noop
+    def __init__(self, tasks: list[FakeTask], procs: list[FakeProc], noop: bool, elevated: Any = True) -> None:
+        self.tasks, self.procs, self.noop, self.elevated = tasks, procs, noop, elevated
         self.pending: dict[str, tuple[str, dict, str, Callable[[], Awaitable[str]]]] = {}
         self.calls: list[tuple[str, dict]] = []
         self._n = 0
+        self._hooks: list[tuple[str, int, Callable[[_Fake], None]]] = []
         wam = load_pinned_definitions(WAM, "wam")
-        self.defs = [wam[(WAM, t)] for t in WAM_TOOLS] + SIM_DEFS
+        self.defs = [wam[(WAM, t)] for t in WAM_TOOLS] + [d for d in SIM_DEFS if d.name != HOST_INFO or
+                                                          elevated is not None]
         self.handlers: dict[str, Callable[[dict], Awaitable[CallToolResult]]] = {
             "scheduler_delete": self.scheduler_delete, "processes_kill": self.processes_kill,
             "scheduler_list": self.scheduler_list, "processes_list": self.processes_list,
@@ -106,6 +114,12 @@ class _Fake:
             "sim_probe_task_running_instances": self.task_running_instances,
             "sim_probe_proc_snapshot": self.proc_snapshot, "sim_probe_proc_alive": self.proc_alive,
         }
+        if elevated is not None:
+            self.handlers[HOST_INFO] = self.host_info
+
+    def on_read(self, tool: str, nth: int, fn: Callable[[_Fake], None]) -> None:
+        """Run fn(fake) just before answering the nth call (1-based) of `tool`."""
+        self._hooks.append((tool, nth, fn))
 
     def tools(self) -> ListToolsResult:
         return ListToolsResult(tools=[Tool(name=d.name, description=d.description, input_schema=d.input_schema,
@@ -113,6 +127,9 @@ class _Fake:
 
     async def call(self, name: str, args: dict) -> CallToolResult:
         self.calls.append((name, dict(args)))
+        n = sum(1 for c, _ in self.calls if c == name)
+        for fn in [fn for tool, nth, fn in self._hooks if tool == name and nth == n]:
+            fn(self)
         handler = self.handlers.get(name)
         if handler is None:
             return _text(f"MCP error -32602: Tool {name} not found", error=True)
@@ -225,6 +242,9 @@ class _Fake:
 
     # --- probes ---------------------------------------------------------------------------------------------
 
+    async def host_info(self, args: dict) -> CallToolResult:
+        return _text(host_info_text(self.elevated))
+
     def _probe_task(self, args: dict) -> FakeTask | CallToolResult:
         task = self._task(args["path"], args["task"])
         return task if task is not None else _text(f"not_found: {args['path']}{args['task']}", error=True)
@@ -267,8 +287,29 @@ class _Failed(Exception):
         self.text = text
 
 
-def taskproc_server(tasks: list[FakeTask], procs: list[FakeProc], *, noop: bool = False) -> tuple[Server, _Fake]:
-    fake = _Fake(tasks, procs, noop)
+def swap_process(nth: int, new: FakeProc, tool: str = "sim_probe_proc_snapshot") -> tuple[str, int, Callable]:
+    """A hook: before the nth `tool` read, the process with new.pid is gone and `new` runs under that pid."""
+    def fn(fake: _Fake) -> None:
+        fake.procs[:] = [p for p in fake.procs if p.pid != new.pid] + [new]
+    return tool, nth, fn
+
+
+def recreate_task(nth: int, new: FakeTask, tool: str = "sim_probe_task_exists") -> tuple[str, int, Callable]:
+    """A hook: before the nth `tool` read, the task at new.path/new.name is deleted and registered again as `new`."""
+    def fn(fake: _Fake) -> None:
+        fake.tasks[:] = [t for t in fake.tasks if (t.path, t.name) != (new.path, new.name)] + [new]
+    return tool, nth, fn
+
+
+def taskproc_server(tasks: list[FakeTask], procs: list[FakeProc], *, noop: bool = False, elevated: Any = True,
+                    swap_before_snapshot: tuple[str, int, Callable] | None = None,
+                    recreate_before_snapshot: tuple[str, int, Callable] | None = None) -> tuple[Server, _Fake]:
+    """The fake server and its state. swap_before_snapshot / recreate_before_snapshot take swap_process(...) /
+    recreate_task(...), the read number counted over the whole run (each Gavel read of that probe counts)."""
+    fake = _Fake(tasks, procs, noop, elevated)
+    for hook in (swap_before_snapshot, recreate_before_snapshot):
+        if hook is not None:
+            fake.on_read(*hook)
 
     async def on_list_tools(ctx, params):
         return fake.tools()
@@ -279,16 +320,79 @@ def taskproc_server(tasks: list[FakeTask], procs: list[FakeProc], *, noop: bool 
     return Server(WAM, version="1.1.0+taskproc-fake", on_list_tools=on_list_tools, on_call_tool=on_call_tool), fake
 
 
-def taskproc_spec(tasks: list[FakeTask], procs: list[FakeProc], *, noop: bool = False) -> ServerSpec:
+def taskproc_spec(tasks: list[FakeTask], procs: list[FakeProc], *, noop: bool = False, elevated: Any = True,
+                  **hooks: Any) -> ServerSpec:
     """The fake as an in-process server spec (impl test). The lists are the fake's state: change them to change
-    what the probes see."""
-    server, _ = taskproc_server(tasks, procs, noop=noop)
+    what the probes see. `hooks`: swap_before_snapshot, recreate_before_snapshot (taskproc_server)."""
+    server, _ = taskproc_server(tasks, procs, noop=noop, elevated=elevated, **hooks)
     return ServerSpec(name=WAM, impl="test", executable="", argv=(), package="taskproc-fake", commit=None,
                       launch=(), call_timeout_s=5, inproc=server)
 
 
 def taskproc_registry() -> ToolRegistry:
     """The shipped manifests, pinned for the fake's tools (the WAM pins and the probes' own), not hiding the
-    AWAITING_VM_PROOF tools. Their unimplemented fields (D26) still hide them from the model."""
+    AWAITING_VM_PROOF tools. scheduler_delete's unimplemented harness_action inverse (D26) still hides it from the
+    model; processes_kill is offered once target_resolve is bound."""
     pins = load_pins(WAM, "wam") | pins_from_definitions(SIM_DEFS)
     return unproven_registry(load_manifests(MANIFEST_ROOT), pins)
+
+
+@dataclass
+class TaskprocRig:
+    """A live Pipeline (the required bundle, enforcing; an approval port answering from `decisions`) over the fake."""
+
+    pipeline: Any
+    executor: Any
+    log: Any
+    fake: _Fake
+    approvals: Any
+    tasks: list[FakeTask]
+    procs: list[FakeProc]
+
+    async def batch(self, *calls: tuple[str, dict], step_id: str = "step-1") -> list:
+        from gavel.models.base import ToolCallReq
+
+        reqs = [ToolCallReq(id=f"c{n}", name=name, args=args) for n, (name, args) in enumerate(calls, 1)]
+        return await self.pipeline.tool_batch(reqs, step_id=step_id)
+
+    def sent(self, tool: str) -> list[dict]:
+        """The args of every call of `tool` the fake received."""
+        return [a for t, a in self.fake.calls if t == tool]
+
+
+async def taskproc_rig(tmp_path: Any, tasks: list[FakeTask], procs: list[FakeProc], *, decisions: Any = None,
+                       elevated: Any = True, noop: bool = False, **hooks: Any) -> TaskprocRig:
+    """Build and start the rig (agent_startup: the fake's config_get and sim_probe_host_info startup reads)."""
+    from gavel.approval.port import ApprovalDecision
+    from gavel.bench.winsim.clock import ManualClock
+    from gavel.change.executor import InProcessChangeExecutor
+    from gavel.core import kinds
+    from gavel.core.budgets import Budgets, BudgetState
+    from gavel.core.events import EventLog
+    from gavel.intercept.bundle import required_interceptors
+    from gavel.intercept.contract import Principal
+    from gavel.intercept.pipeline import Pipeline
+
+    class _Port:
+        def __init__(self, answers: list) -> None:
+            self.answers, self.cards = answers, []
+
+        async def request(self, card: Any) -> Any:
+            self.cards.append(card)
+            return self.answers.pop(0)
+
+    server, fake = taskproc_server(tasks, procs, noop=noop, elevated=elevated, **hooks)
+    spec = ServerSpec(name=WAM, impl="test", executable="", argv=(), package="taskproc-fake", commit=None,
+                      launch=(), call_timeout_s=5, inproc=server)
+    registry = taskproc_registry()
+    log = EventLog.create(tmp_path / "fake")
+    executor = InProcessChangeExecutor(registry, clock=ManualClock())
+    port = _Port(list(decisions) if decisions is not None else [ApprovalDecision("approve", "human:t")] * 10)
+    pipeline = Pipeline(
+        required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), executor), log,
+        Principal(user="tester", host="h", elevation="standard", session_id="s"), port,
+        registry=registry, servers=[spec], executor=executor,
+    )
+    await pipeline.append(kinds.RUN_STARTED, {"fingerprint": {"config": {"port": pipeline.fingerprint()}}})
+    await pipeline.agent_startup()
+    return TaskprocRig(pipeline, executor, log, fake, port, tasks, procs)

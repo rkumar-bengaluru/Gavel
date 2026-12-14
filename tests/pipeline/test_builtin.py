@@ -14,6 +14,7 @@ from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.builtin.rollback import RollbackWrap
 from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
 from gavel.intercept.builtin.snapshot import SnapshotWrap
+from gavel.intercept.builtin.target_resolve import TargetResolve
 from gavel.intercept.builtin.tool_pin import ToolPin
 from gavel.intercept.bundle import REQUIRED_BUNDLE, BundleMissing, check_bundle
 from gavel.intercept.contract import (
@@ -61,7 +62,7 @@ def ctx_for(name, args, manifest=M_READ, hook=Hook.PRE_TOOL_CALL):
 
 def all_five(executor=None):
     """The required bundle by hand (five M2 gates, since M3b Task 12b LedgerGate over `executor`, and since
-    Task 13a/13b the safe-change wraps over it, and since M4b-1 PolicyGate)."""
+    Task 13a/13b the safe-change wraps over it, and since M4b-1 PolicyGate and Task 8 TargetResolve)."""
     reg = registry_of([M_READ], [WORD_COUNT])
     ex = executor if executor is not None else InProcessChangeExecutor(reg)
     return [
@@ -75,6 +76,7 @@ def all_five(executor=None):
         SnapshotWrap(ex),
         RollbackWrap(ex),
         SettleVerifyWrap(ex),
+        TargetResolve(ex, reg),
     ]
 
 

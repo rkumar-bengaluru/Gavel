@@ -46,7 +46,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.core import kinds
-from gavel.intercept.contract import Hook, InterceptContext, Interceptor, Kind, Substitute
+from gavel.intercept.contract import DispatchRefused, Hook, InterceptContext, Interceptor, Kind, Substitute
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
@@ -163,8 +163,8 @@ async def run_wraps(
         try:
             out = await w.around(wctx, call_next)  # type: ignore[attr-defined]
         except Exception as exc:
-            if exc is inner.exc:
-                raise
+            if exc is inner.exc or (isinstance(exc, DispatchRefused) and not shadow):
+                raise  # an enforce wrap's DispatchRefused (SnapshotWrap's identity check, D8) is a refusal, not an error
             return await _failed(w, c, inner, f"host_error:{type(exc).__name__}", start, exc)
         try:
             result = accept(out)

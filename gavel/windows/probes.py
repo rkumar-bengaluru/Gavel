@@ -150,7 +150,8 @@ PROBES: Mapping[str, ProbeSpec] = MappingProxyType({
 
 
 # Host facts for the record (Task 3, read at startup through probe_host_info): not a design 5.3 probe, so not in PROBES.
-HOST_INFO = ProbeSpec("host_info", {}, True, _record(ps_version=_str, ps_edition=_str, os_build=_int))
+# M4b-1 D25: `elevated`, whether the token is in the Administrators role, gates every mutation on the target.
+HOST_INFO = ProbeSpec("host_info", {}, True, _record(ps_version=_str, ps_edition=_str, os_build=_int, elevated=_bool))
 
 
 def _check_args(name: str, spec: ProbeSpec, args: Mapping[str, str]) -> dict[str, str]:
@@ -175,7 +176,8 @@ def run_probe(
 
 
 def run_host_info(*, shell: Shell, pwsh_path: str | None = None, timeout_s: float = 30) -> dict:
-    """The shell's version and edition and the OS build number: {ps_version, ps_edition, os_build}."""
+    """The shell's version and edition, the OS build number and the token's elevation:
+    {ps_version, ps_edition, os_build, elevated}."""
     return _run_spec("host_info", HOST_INFO, {}, shell=shell, pwsh_path=pwsh_path, timeout_s=timeout_s)
 
 

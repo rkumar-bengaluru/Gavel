@@ -13,7 +13,7 @@ from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.policies.rules import PolicyRules, shipped_rules
 from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
-from gavel.tools.manifest import UNIMPLEMENTED, ToolKey, ToolManifest
+from gavel.tools.manifest import EXECUTOR, UNIMPLEMENTED, ToolKey, ToolManifest
 from gavel.tools.proof import AWAITING_VM_PROOF
 
 
@@ -111,8 +111,9 @@ class ToolRegistry:
 
     def bind_enforcers(self, ids: Iterable[str]) -> None:
         """Set the enforcing interceptor ids (the Pipeline, at construction, before anything calls visible()).
-        UNIMPLEMENTED is never bound: it marks fields whose enforcing code has not landed (D26)."""
-        self._enforced = frozenset(ids) - {UNIMPLEMENTED}
+        UNIMPLEMENTED is never bound: it marks fields whose enforcing code has not landed (D26). EXECUTOR is always
+        bound: every Pipeline has a change executor, whose dispatch runs the precheck (D8)."""
+        self._enforced = (frozenset(ids) | {EXECUTOR}) - {UNIMPLEMENTED}
 
     def awaiting_proof(self, key: ToolKey) -> bool:
         """Hidden and refused until proven on a real machine (D14, gavel/tools/proof.py)."""

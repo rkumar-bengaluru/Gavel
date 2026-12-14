@@ -143,6 +143,9 @@ class _WinSim:
             *json.loads(TOOLS_FILE.read_text(encoding="utf-8")),
             *json.loads(SIM_TOOLS_FILE.read_text(encoding="utf-8")),
         ]
+        self.elevated = scenario.elevated
+        if self.elevated is None:  # D25 tests: no host_info read at all (fail closed)
+            self.tools = [t for t in self.tools if t["name"] != "sim_probe_host_info"]
         self.by_name = {t["name"]: t for t in self.tools}
         for t in self.tools:
             _check_schema(t["name"], t["inputSchema"])
@@ -169,6 +172,8 @@ class _WinSim:
             "sim_probe_svc_triggers": self.probe_triggers,
             "sim_state_dump": self.state_dump,
         }
+        if self.elevated is not None:
+            self.handlers["sim_probe_host_info"] = self.probe_host_info
         assert set(self.handlers) == set(self.by_name)
 
     # ---- tools/list and tools/call -------------------------------------------------------------------------
@@ -527,6 +532,10 @@ class _WinSim:
         return await self._probe(
             args, lambda s: [{"type": t["type"], "action": t["action"], "subtype": t["subtype"]} for t in s.triggers]
         )
+
+    async def probe_host_info(self, args: dict[str, Any]) -> CallToolResult:
+        """D25: the scenario's `elevated`, as gavel-probes' probe_host_info reports the real token's."""
+        return _text(dump({"elevated": self.elevated}))
 
     async def state_dump(self, args: dict[str, Any]) -> CallToolResult:
         return _text(

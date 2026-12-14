@@ -395,6 +395,7 @@ async def test_ticket_binds_server(tmp_path):
     ticket = p._ticket_mint.mint(call, None, log.run_id, "st")
     assert ticket.server == "s"
     moved = dataclasses.replace(call, server="evil")
+    p.executor.set_host_facts("evil", {"elevated": True})  # D25: past the elevation backstop, to the ticket check
     with pytest.raises(DispatchRefused) as e:
         await p.run_wrap_tool(make_ctx(), moved, ticket, None)
     assert e.value.reason == "ticket_mismatch"

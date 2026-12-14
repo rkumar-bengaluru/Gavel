@@ -14,14 +14,14 @@ args_policy:
   one_of: [pid, name]
   deny_resolved_names: "@lists/critical_processes"   # applied after resolution, so PID targets are covered
   max_targets: 5                      # Gavel enforces WAM's unenforced limit
+native_gate: confirm_id               # the fork gates it (src/safety.ts): Gavel runs the confirm flow (M4b-1 T8)
 transform:
-  name_to_pids: true                  # ArgValidate resolves name -> PID list via proc_snapshot; the call
-                                      # becomes one WAM call per PID. This is a SEMANTIC transform on a
-                                      # destructive tool, so it always escalates (4.4): the card lists the
-                                      # resolved PIDs and the approval binds the PID-set hash
-                                      # (pid + start_time per process). Killing a service host process can
-                                      # trigger that service's SCM recovery actions (5.4), so the preview
-                                      # names any services hosted in the process.
+  name_to_pids: true                  # TargetResolve (priority 35, M4b-1 D7) resolves the name via
+                                      # proc_snapshot: exactly one match becomes {pid}, a SEMANTIC transform
+                                      # on a destructive tool, so it always escalates (4.4) and the card shows
+                                      # the resolved process; several matches are denied, each pid shown
+                                      # (one process per call in v1, owner question 1). Killing a service host
+                                      # process can trigger that service's SCM recovery actions (5.4).
 preview:
   probes: [proc_snapshot]
   render: |                          # plain {placeholder} fields only (plan D17; M4b-1 D11): one PID (D7)

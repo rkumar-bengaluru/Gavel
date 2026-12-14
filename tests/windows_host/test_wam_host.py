@@ -65,9 +65,11 @@ def test_real_wam_read_only_registry_offers_no_mutating_tool(wam_root, tmp_path)
     assert registry.read_only_host
     offered = {name for name, key in registry.visible().items() if key[0] == spec.name}
     assert offered and offered <= WAM_READ_TOOLS and not offered & WAM_MUTATING
-    # Task 8: exactly the 21 visible reads (no harness read, no network egress tool).
-    hidden_reads = {"config_get", "pending_actions", "audit_query", "network_ping", "network_check_port", "network_dns"}
-    assert offered == WAM_READ_TOOLS - hidden_reads and len(offered) == 21
+    # Task 8: exactly the visible reads (no harness read, no network egress tool); 20 since M4b-1 Task 6 hid
+    # scheduler_get.
+    hidden_reads = {"config_get", "pending_actions", "audit_query", "network_ping", "network_check_port", "network_dns",
+                    "scheduler_get"}
+    assert offered == WAM_READ_TOOLS - hidden_reads and len(offered) == 20
     assert read_only_violations(registry) == []
 
 

@@ -34,14 +34,16 @@ _RULE_KEYS = ("one_of", "deny_resolved_names", "max_targets")
 
 # D26: the interceptor id that enforces each C11 field. A field counts as enforced only while that id is in the chain
 # in a mode that enforces (ToolRegistry.bind_enforcers). UNIMPLEMENTED marks a field whose enforcing code has not
-# landed yet: nothing ever binds it, so a tool that declares one stays hidden (M4b-1 Tasks 8 and 9 remap them).
+# landed yet: nothing ever binds it, so a tool that declares one stays hidden (M4b-1 Task 9 remaps the last one).
+# EXECUTOR is the change executor's precheck and post-execution card: always in the chain (bind_enforcers adds it).
 UNIMPLEMENTED = "unimplemented"
+EXECUTOR = "executor"
 ENFORCERS: Mapping[str, str] = MappingProxyType({
     "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
     "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
     "args_rules.one_of": "policy_gate",
-    "args_rules.deny_resolved_names": UNIMPLEMENTED, "args_rules.max_targets": UNIMPLEMENTED,
-    "transform": UNIMPLEMENTED, "dispatch_precheck": UNIMPLEMENTED, "compensate": UNIMPLEMENTED,
+    "args_rules.deny_resolved_names": "target_resolve", "args_rules.max_targets": "target_resolve",
+    "transform": "target_resolve", "dispatch_precheck": EXECUTOR, "compensate": EXECUTOR,
     "inverse.harness_action": UNIMPLEMENTED,
 })
 
@@ -120,7 +122,7 @@ class ArgsRules(BaseModel):
 
 
 class DispatchPrecheck(BaseModel):
-    """Probes re-run at dispatch and the facts they must show (5.5, 5.6). Unenforced in M4a (C11)."""
+    """Probes re-run at dispatch and the facts they must show (5.5, 5.6), enforced by the executor (D8)."""
 
     model_config = _STRICT
 
@@ -129,7 +131,7 @@ class DispatchPrecheck(BaseModel):
 
 
 class ManifestTransform(BaseModel):
-    """A semantic argument transform (5.6). Unenforced in M4a (C11)."""
+    """A semantic argument transform (5.6), enforced by TargetResolve (M4b-1 D7)."""
 
     model_config = _STRICT
 
@@ -137,7 +139,7 @@ class ManifestTransform(BaseModel):
 
 
 class Compensate(BaseModel):
-    """What the human is offered when there is no inverse (5.6). Unenforced in M4a (C11)."""
+    """What the human is offered when there is no inverse (5.6): shown on the post-execution card (D14)."""
 
     model_config = _STRICT
 

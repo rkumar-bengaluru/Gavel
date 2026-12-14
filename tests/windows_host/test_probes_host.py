@@ -198,3 +198,15 @@ def _dump(shell: dict) -> dict:
 def test_enum_tables_match_dotnet(shell):
     assert _dump(shell) == {"status": dict(enumerate(STATUS_NAMES, 1)), "start": dict(enumerate(START_TYPE_NAMES)),
                             "task": dict(enumerate(TASK_STATE_NAMES))}
+
+
+def test_host_info_elevated_is_a_bool_and_matches_an_independent_read(shell):
+    """M4b-1 D25, P15: the probe's `elevated` is a bool and agrees with shell32 IsUserAnAdmin, read in this process.
+    It asserts no machine state: Gavel's tests run non-elevated by the task's stop rule, not by this test."""
+    import ctypes
+
+    from gavel.windows.probes import run_host_info
+
+    value = run_host_info(**shell)["elevated"]
+    assert isinstance(value, bool)
+    assert value == bool(ctypes.windll.shell32.IsUserAnAdmin())

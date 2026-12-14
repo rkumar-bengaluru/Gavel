@@ -119,7 +119,8 @@ def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
     assert events[-1].payload["status"] == "completed"
     dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
-        ("harness_read", "config_get"), ("model_call", "services_list"), ("model_call", "services_get"),
+        ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"),  # D25: the target's elevation
+        ("model_call", "services_list"), ("model_call", "services_get"),
         ("harness_read", "sim_state_dump"),
     ]
     results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
@@ -194,7 +195,7 @@ def test_cli_run_interrupt_leaves_no_child(tmp_path, monkeypatch, capsys):
     events, _ = read_events(run_dir / "events.jsonl")
     assert events[-1].payload["status"] == "interrupted"
     assert [e.payload.get("tool") or e.payload["name"] for e in events if e.kind == "tool.result"] == [
-        "config_get", "services_list",
+        "config_get", "sim_probe_host_info", "services_list",
     ]
 
 

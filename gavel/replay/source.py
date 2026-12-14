@@ -219,6 +219,9 @@ def prepare(run_dir: Path) -> Source:
     port = config.get("port")
     if isinstance(port, dict) and "executor" in port and "policy_rules_hash" not in port:  # D5, after M3b's check
         raise ReplayRefused("recorded before M4b-1 (no PolicyGate); re-record the run")
+    rows = port.get("interceptors") if isinstance(port, dict) and "executor" in port else None
+    if isinstance(rows, list) and not any(isinstance(r, dict) and r.get("id") == "target_resolve" for r in rows):
+        raise ReplayRefused("recorded before M4b-1 T8 (no TargetResolve); re-record the run")  # P9
     # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
     if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(

@@ -1,7 +1,7 @@
 """Real windows-admin-mcp, read-only, on this machine (M4a Task 14): the `gavel run --impl wam` wiring with a
 scripted FakeAdapter (no model, nothing billed), under PowerShell 5.1 and 7 for gavel-probes.
 
-The script calls each of the 21 visible WAM reads once with fixed safe arguments, attempts four mutating calls and
+The script calls each of the 20 visible WAM reads once with fixed safe arguments, attempts four mutating calls and
 sends three unsafe argument payloads, then reads the spilled services_list back. Every attempted target is a
 non-existent object or the test's own PING child, and every payload a harmless one, so even a failed lock would
 change nothing. As a last guard the test's transport recorder refuses to forward any call that is not a WAM read
@@ -55,7 +55,8 @@ C15_EXITED = "C15 child exited naturally before the check"
 
 
 def _reads(pid: int) -> list[tuple[str, str, dict]]:
-    """The 21 visible WAM reads, once each, with fixed safe arguments: (call id, tool, args)."""
+    """The 20 visible WAM reads, once each, with fixed safe arguments: (call id, tool, args). No r13: scheduler_get
+    is hidden since M4b-1 Task 6 (it always fails on real WAM, design 5.7)."""
     return [
         ("r01", "diagnose_service", {"name": "EventLog"}),
         ("r02", "error_trends", {"hours": 24, "logName": "System"}),
@@ -69,7 +70,6 @@ def _reads(pid: int) -> list[tuple[str, str, dict]]:
         ("r10", "processes_get", {"pid": pid}),
         ("r11", "processes_list", {"limit": 5}),
         ("r12", "processes_ports", {"port": 135}),
-        ("r13", "scheduler_get", {"taskName": "ScheduledDefrag", "taskPath": "\\Microsoft\\Windows\\Defrag\\"}),
         ("r14", "scheduler_history", {"taskName": "ScheduledDefrag", "maxEvents": 5}),
         ("r15", "scheduler_list", {"state": "Ready", "taskPath": "\\Microsoft\\Windows\\Defrag\\"}),
         ("r16", "service_restarts", {"hours": 24}),

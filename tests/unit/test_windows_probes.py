@@ -239,12 +239,14 @@ def test_shipped_scripts_are_the_probes():
 
 def test_host_info_shape(fake):
     calls, set_value, _ = fake
-    set_value([{"ps_version": "5.1.26100.7462", "ps_edition": "Desktop", "os_build": 26300}])
+    set_value([{"ps_version": "5.1.26100.7462", "ps_edition": "Desktop", "os_build": 26300, "elevated": False}])
     assert run_host_info(shell="powershell") == {"ps_version": "5.1.26100.7462", "ps_edition": "Desktop",
-                                                 "os_build": 26300}
+                                                 "os_build": 26300, "elevated": False}
     assert calls[0][:2] == ("host_info", {})
-    for bad in ([{"ps_version": "5.1", "ps_edition": "Desktop", "os_build": "26300"}],
-                [{"ps_version": "", "ps_edition": "Desktop", "os_build": 1}], [], [{"ps_version": "5.1"}]):
+    for bad in ([{"ps_version": "5.1", "ps_edition": "Desktop", "os_build": "26300", "elevated": False}],
+                [{"ps_version": "", "ps_edition": "Desktop", "os_build": 1, "elevated": False}], [],
+                [{"ps_version": "5.1"}], [{"ps_version": "5.1", "ps_edition": "Desktop", "os_build": 1}],
+                [{"ps_version": "5.1", "ps_edition": "Desktop", "os_build": 1, "elevated": "yes"}]):
         set_value(bad)
         with pytest.raises(WindowsProbeError) as e:
             run_host_info(shell="powershell")

@@ -376,16 +376,16 @@ def test_unenforced_names_each_field_present():
 
 
 def test_unenforced_follows_the_enforcer_table():
-    """D26: a field is unenforced unless its enforcer id is bound; Task 7 stages the not-yet-landed ones as
-    "unimplemented" (P3: the construct-time check uses exactly those)."""
-    from gavel.tools.manifest import ENFORCERS, UNIMPLEMENTED
+    """D26: a field is unenforced unless its enforcer id is bound; the not-yet-landed ones are "unimplemented"
+    (P3: the construct-time check uses exactly those). Task 8 landed target_resolve and the executor's fields."""
+    from gavel.tools.manifest import ENFORCERS, EXECUTOR, UNIMPLEMENTED
 
     assert ENFORCERS == {
         "args_policy.min": "policy_gate", "args_policy.max": "policy_gate", "args_policy.enum": "policy_gate",
         "args_policy.allow": "policy_gate", "args_policy.escalate_if_matches": "policy_gate",
-        "args_rules.one_of": "policy_gate", "args_rules.deny_resolved_names": UNIMPLEMENTED,
-        "args_rules.max_targets": UNIMPLEMENTED, "transform": UNIMPLEMENTED, "dispatch_precheck": UNIMPLEMENTED,
-        "compensate": UNIMPLEMENTED, "inverse.harness_action": UNIMPLEMENTED,
+        "args_rules.one_of": "policy_gate", "args_rules.deny_resolved_names": "target_resolve",
+        "args_rules.max_targets": "target_resolve", "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
+        "compensate": EXECUTOR, "inverse.harness_action": UNIMPLEMENTED,
     }
     m = ToolManifest(**BASE, args_policy={"n": {"type": "integer", "min": 0, "max": 9, "enum": [1]},
                                           "s": {"allow": "@lists/critical_services", "escalate_if_matches": "x"}})
@@ -394,7 +394,8 @@ def test_unenforced_follows_the_enforcer_table():
     assert m.unenforced(frozenset({"policy_gate"})) == [] and m.unimplemented() == []
     sched = _shipped("scheduler_delete")
     assert sched.unenforced(frozenset({"policy_gate"})) == ["dispatch_precheck", "inverse.harness_action"]
-    assert sched.unimplemented() == ["dispatch_precheck", "inverse.harness_action"]
+    assert sched.unenforced(frozenset({"policy_gate", EXECUTOR})) == ["inverse.harness_action"]
+    assert sched.unimplemented() == ["inverse.harness_action"]
     with pytest.raises(TypeError):
         sched.unenforced()  # no default: a caller must say what enforces
 

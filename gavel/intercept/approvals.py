@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.approval.cards import build_card, build_escalation_card
+from gavel.change.rows import compensate_text
 from gavel.change.types import ProbeError, TemplateError
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
@@ -213,9 +214,11 @@ class ApprovalMixin:
             return
         self.escalations_requested += 1
         approval_id = self._new_approval_id()  # replay serves it from the recorded approval.requested
+        ran = self.executor.dispatched_for(ctx.step_id, call.id)  # D14: compensate is filled from its snapshot
         card = build_escalation_card(
             call, outcome, self.executor.ledger.report()["unknown"], self.escalations_requested,
             self.max_escalations, elapsed_s=self.executor.settle_elapsed(ctx.step_id, call.id),
+            compensate=compensate_text(call, ran.snapshot if ran is not None else None),
         )
         await self.append(
             kinds.APPROVAL_REQUESTED,

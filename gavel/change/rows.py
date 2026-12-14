@@ -16,13 +16,16 @@ import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from gavel.change.templates import render_preview
 from gavel.change.types import ProbeError, TemplateError
 from gavel.core.canon import sha256_hex
+from gavel.policies import list_name
 
 if TYPE_CHECKING:
     from gavel.change.probes import Probes
     from gavel.change.types import InverseAction, Preview, SnapshotRef
     from gavel.intercept.contract import ToolCall
+    from gavel.policies import PolicyLists
     from gavel.tools.manifest import Settle, ToolManifest
     from gavel.tools.registry import ToolRegistry
 
@@ -33,6 +36,12 @@ XML_CAP = 256 * 1024  # D10: task XML larger than this (UTF-8 bytes) is refused 
 # What verify compares for a task or a process (expected effects and collateral, D9): the other fields describe a
 # resource the change may have removed, so they would always differ.
 VERIFIED_FIELDS = {"task": ("path", "name", "exists", "running_instances"), "process": ("pid", "start_time", "alive")}
+# What must equal the approved preview at snapshot time (D8, F1): the same process, the same task definition.
+IDENTITY_FIELDS = {"process": ("start_time", "name", "path"), "task": ("exists", "xml_core_hash")}
+CRITICAL_LIST = "@lists/critical_processes"
+TARGET_CHANGED = "the target changed after you approved it"
+TASK_RUNNING = "task is running; deleting it does not stop the running instance"  # the design 5.5 text
+NOT_ELEVATED = "the target is not elevated; Gavel will not run a change there"  # D25
 
 
 def joined(names: list[str]) -> str:
@@ -263,14 +272,19 @@ def resource_preview(kind: str, row: dict) -> tuple[dict, dict[str, str]]:
     return facts, {k: _text(v) for k, v in facts.items()}
 
 
-def resource_target(call: ToolCall, snap: SnapshotRef | None) -> str | None:
-    """The ledger target (F7): the task or process scope key; None for a service (the ledger keeps `name`)."""
+def resource_target(call: ToolCall, snap: SnapshotRef | None, pv: Preview | None = None) -> str | None:
+    """The ledger target (F7): the task or process scope key; None for a service (the ledger keeps `name`). With
+    no snapshot, a pid-only process call falls back to the approved preview's `process:<pid>@<start_time>`."""
     kind = kind_of(call.manifest)
     if kind == "task":
         path, name = call.args.get("taskPath"), call.args.get("taskName")
         return f"task:{path}{name}" if isinstance(path, str) and isinstance(name, str) else None
     if kind == "process":
-        return next((k for k in (snap.scope if snap is not None else {}) if k.startswith("process:")), None)
+        key = next((k for k in (snap.scope if snap is not None else {}) if k.startswith("process:")), None)
+        pid, facts = call.args.get("pid"), pv.facts if pv is not None else {}
+        if key is None and isinstance(pid, int) and facts.get("pid") == pid and isinstance(facts.get("start_time"), str):
+            key = f"process:{pid}@{facts['start_time']}"
+        return key
     return None
 
 
@@ -295,3 +309,99 @@ def verified_snap(snap: SnapshotRef | None) -> SnapshotRef | None:
     if snap is None:
         return None
     return dataclasses.replace(snap, scope={res: verified_row(res, row) for res, row in snap.scope.items()})
+
+
+# --- TargetResolve, the snapshot identity check and the dispatch precheck (M4b-1 D7, D8, D25) -------------------
+
+
+def is_critical_name(name: Any, lists: PolicyLists, ref: str | None = CRITICAL_LIST) -> bool:
+    """Whether a resolved process name is on the deny list (`ref`, default critical_processes), casefolded with
+    `.exe` removed: the one test TargetResolve and the precheck both apply (P17). A non-string name is critical
+    (fail closed)."""
+    if not isinstance(name, str):
+        return True
+    return name.strip().casefold().removesuffix(".exe") in lists.folded(list_name(ref) or "")
+
+
+def same_resource(call: ToolCall, open_target: Any) -> bool:
+    """Whether an open ledger entry's target is this call's resource (P2, design 9.5): a service by `name`
+    (case-insensitive), a task by `task:<taskPath><taskName>`, a process by any `process:<pid>@...` of its pid."""
+    if not isinstance(open_target, str):
+        return False
+    kind, args = kind_of(call.manifest), call.args
+    if kind == "process":
+        pid = args.get("pid")
+        return isinstance(pid, int) and not isinstance(pid, bool) and open_target.startswith(f"process:{pid}@")
+    want = resource_target(call, None) if kind == "task" else args.get("name")
+    return isinstance(want, str) and want.casefold() == open_target.casefold()
+
+
+def identity_change(kind: str, preview_row: dict | None, snap_row: dict) -> str | None:
+    """The first identity field (IDENTITY_FIELDS) where the snapshot's target row differs from the approved
+    preview's facts, "preview" when there is no approved preview, else None (a service has no identity check)."""
+    if kind not in IDENTITY_FIELDS:
+        return None
+    if preview_row is None:
+        return "preview"
+    return next((f for f in IDENTITY_FIELDS[kind] if preview_row.get(f) != snap_row.get(f)), None)
+
+
+async def run_precheck(call: ToolCall, snap: SnapshotRef | None, probes: Any, *, elevated: bool | None,
+                       lists: PolicyLists) -> tuple[str, str] | None:
+    """The dispatch precheck (D8): (reason, model message) when the call must not be sent, else None.
+    - not_elevated: a non-read call to a target whose recorded elevation is not True (D25);
+    - unresolved_name: a name_to_pids tool that still carries `name` (F6: TargetResolve was shadowed or absent);
+    - critical_process: the snapshot row's name is on the manifest's deny_resolved_names list (F6);
+    - the manifest's dispatch_precheck probes against the snapshot: task_running_instances with its `require`
+      (task_running) and proc_alive on the snapshot's pid@start_time (target_changed, the PID-reuse guard).
+    A task or process call with no snapshot target row to compare is target_changed (fail closed)."""
+    m = call.manifest
+    if m.risk != "read" and elevated is not True:
+        return "not_elevated", NOT_ELEVATED
+    if m.transform is not None and m.transform.name_to_pids and "name" in call.args:
+        return "unresolved_name", f"'{call.name}' needs one pid; Gavel will not send it by name."
+    deny_ref = m.args_rules.deny_resolved_names if m.args_rules is not None else None
+    kind = kind_of(m)
+    if kind == "service" or (m.dispatch_precheck is None and deny_ref is None):
+        return None
+    key = resource_target(call, snap)
+    row = snap.scope.get(key) if snap is not None and key is not None else None
+    if row is None:
+        return "target_changed", TARGET_CHANGED
+    if deny_ref is not None and is_critical_name(row.get("name"), lists, deny_ref):
+        # lazily: the floor imports the registry, which imports this module
+        from gavel.intercept.floor import shown_ascii
+
+        name = shown_ascii(str(row.get("name")))  # a machine-supplied name (F32)
+        return "critical_process", f"'{name}' is a critical system process; Gavel will not run '{call.name}' on it."
+    check = m.dispatch_precheck
+    if check is not None and set(check.require) - {"running_instances"}:
+        raise TemplateError(f"unsupported dispatch_precheck require: {sorted(check.require)}")
+    for probe in check.probes if check is not None else []:
+        if probe == "task_running_instances":
+            running = await probes.probe(probe, {"path": row["path"], "task": row["name"]})
+            if not isinstance(running, list):
+                raise ProbeError(probe, key, f"unexpected shape: {running!r}")
+            want = check.require.get("running_instances")
+            if want is not None and len(running) != want:
+                return "task_running", TASK_RUNNING
+        elif probe == "proc_alive":
+            if await probes.probe(probe, {"pid": str(row["pid"]), "start_time": row["start_time"]}) is not True:
+                return "target_changed", f"process {row['pid']} is no longer the process that was approved"
+        else:
+            raise TemplateError(f"unsupported dispatch_precheck probe: {probe}")
+    return None
+
+
+def compensate_text(call: ToolCall, snap: SnapshotRef | None) -> str | None:
+    """The manifest's compensate.offer_to_human filled from the snapshot's target row (D14, D17 fields; a missing
+    value reads "unknown"); None when nothing is declared or there is no row to fill it from."""
+    m = call.manifest
+    key = resource_target(call, snap)
+    if m.compensate is None or snap is None or key not in snap.scope:
+        return None
+    values = {k: _text(v) for k, v in snap.scope[key].items() if not isinstance(v, dict | list)}
+    try:
+        return render_preview(m.compensate.offer_to_human, values)
+    except TemplateError:  # an offer that cannot be filled is not shown (it is never executed either way)
+        return None

@@ -150,7 +150,8 @@ class BatchMixin:
                 produced = (seq, None)  # the inner layer raised after the send began: it may have run
             if produced is not None:  # the call ran: never report it as not sent
                 return await self._ran_unknown(call, reason, produced, approval_id, ctx), True
-            return _harness(call.id, call.name, f"error: {reason}"), refused
+            shown = getattr(exc, "model_message", None) if refused else None  # D8: the executor's refusal text
+            return _harness(call.id, call.name, shown or f"error: {reason}"), refused
         finally:
             produced = self._produced.pop((ctx.step_id, call.id), None)
         result = _from_outcome(call, outcome, produced, approval_id)

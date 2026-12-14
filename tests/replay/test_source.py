@@ -485,3 +485,19 @@ def test_pin_choices_exclude_test(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["run", "--impl", "test", "hello"])
     assert exc.value.code == 2
+
+
+# --- M4b-1 Task 8 (P9): recordings made before TargetResolve ---------------------------------------------------
+
+
+def test_pre_t8_recording_refused(tmp_path):
+    run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
+
+    def edit(dicts):
+        port = dicts[0]["payload"]["fingerprint"]["config"]["port"]
+        port["interceptors"] = [r for r in port["interceptors"] if r["id"] != "target_resolve"]
+        return dicts
+
+    _rechain(run_dir, edit)
+    with pytest.raises(ReplayRefused, match=r"^recorded before M4b-1 T8 \(no TargetResolve\); re-record the run$"):
+        prepare(run_dir)

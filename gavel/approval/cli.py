@@ -103,6 +103,8 @@ class CLIApprovalPort:
         entries = f.get("open_ledger") or []
         shown = "; ".join(f"{e.get('tool')} {e.get('target')} {e.get('state')}" for e in entries) or "none"
         self._row("Open ledger", shown)
+        if f.get("compensate"):  # D14: an offer to the human, never executed
+            self._row("Compensate", f["compensate"])
         self._row("Why asked", f"6.7 response {f.get('response')}")
 
     async def _ask(self, prompt: str) -> str:

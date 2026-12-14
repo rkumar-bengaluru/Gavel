@@ -39,9 +39,10 @@ from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN, Ledger, intent_key
 from gavel.intercept.contract import DispatchRefused, Hook, ToolCall
 from gavel.tools.manifest import Effect
+from gavel.tools.servers import PROBES_SERVER_NAME
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from gavel.core.ledger import LedgerHook
     from gavel.intercept.contract import ApprovalToken, Finding, TransportResult
@@ -77,6 +78,7 @@ class InProcessChangeExecutor:
         self._dispatched: dict[tuple[str | None, str], DispatchResult] = {}
         self._step_of: dict[str, str | None] = {}
         self._elapsed: dict[tuple[str | None, str], float] = {}  # each verification's elapsed_s, for its receipt
+        self._host: dict[str, dict] = {}  # D25: each server's recorded startup host_info facts (set_host_facts)
 
     def bind(self, ports: ExecutorPorts) -> None:
         if self._ports is not None:
@@ -99,6 +101,33 @@ class InProcessChangeExecutor:
 
     def fingerprint(self) -> dict:
         return {"id": "inprocess", "authority": "gavel"}
+
+    def set_host_facts(self, server: str, facts: Mapping[str, Any]) -> None:
+        """A server's startup host_info read (D25; the Pipeline hands over the recorded reads, so replay agrees)."""
+        self._host[server] = dict(facts)
+
+    def host_elevated(self, server: str) -> bool | None:
+        """D25: the target's own host_info read, else gavel-probes'. No read, a failed read or a non-bool is None: not
+        elevated (fail closed). An impl `local` server (Gavel's own in-process tools) has no target machine: True."""
+        if self.registry.impls.get(server) == "local":
+            return True
+        value = self._host.get(server, self._host.get(PROBES_SERVER_NAME, {})).get("elevated")
+        return value if isinstance(value, bool) else None
+
+    async def resolve_processes(self, target: str, *, step_id: str | None) -> list[dict]:
+        """One proc_snapshot harness read, `name:<n>` or `pid:<p>` (TargetResolve, D7); a failure raises. step_id
+        is unused: the Dispatcher logs a harness read under the call being gated."""
+        return await self._bound()[1].process(target)
+
+    async def _refuse(self, call: ToolCall, step_id: str | None, by: str, reason: str, text: str | None = None) -> None:
+        """A refusal before anything is opened or sent, logged as a decision.made of `by`, then DispatchRefused."""
+        ports, _ = self._bound()
+        await ports.append(kinds.DECISION_MADE, {
+            "interceptor": by, "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,
+            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": call.args_hash, "tool": call.name,
+            "call_id": call.id,
+        }, step_id=step_id)
+        raise DispatchRefused(reason, model_message=text)
 
     def _bound(self) -> tuple[ExecutorPorts, Probes]:
         if self._ports is None or self._probes is None:
@@ -169,6 +198,9 @@ class InProcessChangeExecutor:
         if m.snapshot is None:
             raise TemplateError(f"{call.name} has no snapshot plan")
         target_key, target = await rows.read_target(call, probes, list(m.snapshot.probes), self._row)
+        approved = self.cached_preview(step_id, call.id, call.args_hash)  # identity only (D8, F1): the human's view
+        if rows.identity_change(rows.kind_of(m), approved.facts if approved else None, target) is not None:
+            await self._refuse(call, step_id, "precheck@1", "target_changed", rows.TARGET_CHANGED)
         resources = expand_resources(list(m.snapshot.scope), call.args, target)
         scope: dict[str, dict] = {}
         for res in resources:  # service:<name>, task:<path><name> or process:<pid>@<start_time> (templates.py)
@@ -223,8 +255,13 @@ class InProcessChangeExecutor:
         key = intent_key(ports.origin_run_id, call.name, call.args, token.approval_id if token is not None else None)
         try:
             await self._backstop(call, key, step_id, approved=token is not None)
+            refusal = await rows.run_precheck(call, snap, self._bound()[1], elevated=self.host_elevated(call.server),
+                                              lists=self.registry.lists)  # D8, D25: nothing opened or sent yet
+            if refusal is not None:
+                await self._refuse(call, step_id, "precheck@1", *refusal)
             self._step_of[key] = step_id
-            await ledger.open(key, call, target=rows.resource_target(call, snap))  # F7: the scope key, else name
+            pv = self.cached_preview(step_id, call.id, call.args_hash)
+            await ledger.open(key, call, target=rows.resource_target(call, snap, pv))  # F7: the scope key, else name
             self._keys[slot] = key
             try:
                 tr, seq = await send(ledger.hook(key))
@@ -250,22 +287,14 @@ class InProcessChangeExecutor:
           was opened in this same step (a sibling of this batch, which the gate could not see: a batch gates
           every call before it dispatches any; 9.5), or when the call carries no approval. An enforcing gate
           escalates every cross-step one, so only a call the human approved passes; a shadowed gate does not."""
-        ports, _ = self._bound()
         old = self.ledger.entry(key)
         reason = "unknown_outcome_open" if old is not None and old.state in OPEN else None
-        target = call.args.get("name")
-        if reason is None and isinstance(target, str):
-            others = [e for e in self.ledger.open_on_target(call.server, target) if e.intent_key != key]
-            if others and (not approved or any(self._step_of.get(e.intent_key) == step_id for e in others)):
-                reason = "open_ledger_same_resource"
-        if reason is None:
-            return
-        await ports.append(kinds.DECISION_MADE, {
-            "interceptor": "ledger@1", "hook": Hook.WRAP_TOOL.value, "verdict": "Deny", "reason": reason,
-            "latency_ms": 0, "mode": "enforce", "effective": "Deny", "args_hash": call.args_hash, "tool": call.name,
-            "call_id": call.id,
-        }, step_id=step_id)
-        raise DispatchRefused(reason)
+        others = [e["intent_key"] for e in self.ledger.report()["unknown"] if e["server"] == call.server
+                  and e["intent_key"] != key and rows.same_resource(call, e["target"])]  # P2: by the resource
+        if reason is None and others and (not approved or any(self._step_of.get(k) == step_id for k in others)):
+            reason = "open_ledger_same_resource"
+        if reason is not None:
+            await self._refuse(call, step_id, "ledger@1", reason)
 
     def sent_intent(self, step_id: str | None, call_id: str) -> str | None:
         """The intent key of this call's entry if it is open and its tool.dispatched was begun (it may have run)."""

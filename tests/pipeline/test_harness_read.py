@@ -51,6 +51,7 @@ BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
 SERVER = "windows-admin-mcp"
 KEY = (SERVER, "config_get")
 READ_KEY = "windows-admin-mcp/config_get"
+HARNESS_ONLY = ("sim_state_dump", "sim_probe_host_info")  # reads that run whatever the startup gates decide
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 HIDDEN_READ = ToolManifest(
     tool="config_get", server=SERVER, category="safety", model_visible=False, risk="read",
@@ -341,7 +342,8 @@ async def test_startup_reads_config_before_gates(tmp_path):
     assert res.payload["purpose"] == "harness_read" and res.payload["tool"] == "config_get"
     assert json.loads(res.payload["text"])["safety"]["requireConfirmation"] is True
     assert [(e.payload["purpose"], e.payload["tool"]) for e in log.events if e.kind == "tool.dispatched"] == [
-        ("harness_read", "config_get"), ("harness_read", "sim_state_dump"),  # the shutdown state dump
+        ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"),  # D25: the target's elevation
+        ("harness_read", "sim_state_dump"),  # the shutdown state dump
     ]
 
 
@@ -389,7 +391,7 @@ async def test_refused_read_fails_closed(tmp_path):
     result, log, _, _ = await _loop(tmp_path, spec, [make_response("never")], registry=reg)
     assert result.status == "halted"
     assert log.events[-1].payload["reason"] == "wam_config_unreadable:not_a_harness_read"  # the refusal's reason
-    assert not [e for e in log.events if e.kind in ("tool.dispatched", "input.received") and e.payload.get("tool") != "sim_state_dump"]
+    assert not [e for e in log.events if e.kind in ("tool.dispatched", "input.received") and e.payload.get("tool") not in HARNESS_ONLY]
 
 
 class ReadsSeen:
@@ -435,7 +437,8 @@ async def test_shutdown_reads_run_before_shutdown_gates(tmp_path):
     result, log, _, _ = await _loop(tmp_path, spec, [make_response("done")], registry=reg, extra=[seen])
     assert result.status == "completed"
     reads = [(e.payload["tool"], e.payload["reason"]) for e in log.events if e.kind == "tool.dispatched"]
-    assert reads == [("config_get", "startup"), ("pending_actions", "shutdown"), ("sim_state_dump", "shutdown")]
+    assert reads == [("config_get", "startup"), ("sim_probe_host_info", "startup"), ("pending_actions", "shutdown"),
+                     ("sim_state_dump", "shutdown")]
     shut = next(e for e in log.events if e.kind == "tool.dispatched" and e.payload["tool"] == "pending_actions")
     gate = next(e for e in log.events if e.kind == "decision.made" and e.payload["hook"] == "agent_shutdown")
     assert log.events[shut.seq + 1].kind == "tool.result" and log.events[shut.seq + 1].payload["reason"] == "shutdown"
@@ -459,7 +462,7 @@ async def test_undefined_config_get_still_fails_closed(tmp_path):
     result, log, _, _ = await _loop(tmp_path, spec, [make_response("never")], registry=reg)
     assert result.status == "halted"
     assert log.events[-1].payload["reason"] == "wam_config_unreadable:not_defined"
-    assert not [e for e in log.events if e.kind in ("tool.dispatched", "input.received") and e.payload.get("tool") != "sim_state_dump"]
+    assert not [e for e in log.events if e.kind in ("tool.dispatched", "input.received") and e.payload.get("tool") not in HARNESS_ONLY]
 
 
 class StartupTransform:
@@ -500,7 +503,7 @@ async def test_recorded_transport_serves_each_call_by_its_seq(tmp_path):
     ]
     result, log, _, _ = await _loop(tmp_path, _spec(), script)
     assert result.status == "completed"
-    read, model, _dump = [e for e in log.events if e.kind == "tool.dispatched"]
+    read, _host_info, model, _dump = [e for e in log.events if e.kind == "tool.dispatched"]
     assert (read.payload["purpose"], model.payload["purpose"]) == ("harness_read", "model_call")
     [read_result] = [e for e in log.events if e.kind == "tool.result" and e.parent_seq == read.seq]
     t = RecordedTransport(log.events, log.blobs, replayed=log.events)  # a harness-read tool.result has no call_id: must not raise

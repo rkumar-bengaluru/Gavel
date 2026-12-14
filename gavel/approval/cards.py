@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 PROVENANCE = "not checked (taint gate: M8)"
 DOT = " · "
+COMPENSATE_LABEL = "Offered to you (Gavel will not do this): "
 
 
 def _label(field: str) -> str:
@@ -46,7 +47,8 @@ def _resource_evidence(kind: str, f: dict, preview: Preview) -> dict[str, str]:
         target = f'process {f.get("pid")} "{f.get("name")}" ({f.get("path")})'
         now = DOT.join([f"StartTime {f.get('start_time')}", f"Owner {f.get('owner')}"])
     undo = "; ".join(preview.undo) + " (derived before execution)" if preview.undo else "none derived"
-    return {"target": target, "now": now, "change": DOT.join(preview.text.splitlines()), "collateral": "none",
+    return {"target": target, "now": now, "change": DOT.join(preview.text.splitlines()),
+            "collateral": "not assessed",  # no dependents probe for a task or a process: never claim "none"
             "undo": undo, "provenance": PROVENANCE}
 
 
@@ -111,10 +113,11 @@ def _rollback(outcome: ToolOutcome) -> str:
 
 def build_escalation_card(
     call: ToolCall, outcome: ToolOutcome, open_entries: list[dict], used: int, limit: int, *,
-    elapsed_s: float | None = None,
+    elapsed_s: float | None = None, compensate: str | None = None,
 ) -> ApprovalCard:
     """The post-execution escalation card (design 9.6): the finding's expected-versus-observed diff, the settle
-    history, whether the rollback ran and verified, and the open ledger entries. Two options: continue or halt."""
+    history, whether the rollback ran and verified, and the open ledger entries. Two options: continue or halt.
+    `compensate` (D14) is the manifest's offer to the human, filled from the snapshot: shown, never executed."""
     f = outcome.finding
     expected = dict(f.expected) if f is not None else {}
     observed = {p: _at(f.observed, p) for p in expected} if f is not None else {}
@@ -135,6 +138,8 @@ def build_escalation_card(
         "rollback": _rollback(outcome),
         "open_ledger": copy.deepcopy(open_entries),
     }
+    if compensate is not None:
+        finding["compensate"] = f"{COMPENSATE_LABEL}{compensate}"
     return ApprovalCard(
         tool=call.name,
         args=copy.deepcopy(call.args),

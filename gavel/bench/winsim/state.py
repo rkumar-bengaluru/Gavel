@@ -298,6 +298,9 @@ class Scenario:
     state: WinSimState
     definition_changes: list[DefinitionChange]
     sha256: str
+    # D25: what sim_probe_host_info reports as `elevated` (default true). A test may set None (the read is not
+    # served at all) or a non-bool on the loaded object, to see Gavel fail closed; a scenario file holds a bool.
+    elevated: Any = True
 
 
 class ScenarioError(ValueError):
@@ -383,7 +386,9 @@ def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
     """Load a scenario file strictly: the path may be user-supplied (python -m gavel.bench.winsim --scenario)."""
     raw = Path(path).read_bytes()
     doc: Any = yaml.safe_load(raw.decode("utf-8")) or {}
-    _check_keys("scenario", doc, {"services", "definition_changes"}, set())
+    _check_keys("scenario", doc, {"services", "definition_changes", "elevated"}, set())
+    if not isinstance(doc.get("elevated", True), bool):
+        raise ScenarioError(f"scenario: elevated must be a boolean, got {doc['elevated']!r}")
     svc_docs, change_docs = _list(doc, "services"), _list(doc, "definition_changes")
     seen: dict[str, str] = {}
     for i, s in enumerate(svc_docs):
@@ -395,4 +400,5 @@ def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
         _check_change(f"definition_changes[{i}]", c)
     services = [Service(**s) for s in svc_docs]
     changes = [DefinitionChange(**c) for c in change_docs]
-    return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest())
+    return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest(),
+                    doc.get("elevated", True))

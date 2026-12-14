@@ -12,7 +12,7 @@ from gavel.bench.winsim.state import ScenarioError, load_scenario
 from gavel.bench.winsim.wam_text import dump
 
 PROBES = ["sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_triggers"]
-SIM = [*PROBES, "sim_state_dump"]
+SIM = [*PROBES, "sim_probe_host_info", "sim_state_dump"]  # host_info: M4b-1 Task 8 (D25)
 
 
 async def test_probe_svc_state_strings():

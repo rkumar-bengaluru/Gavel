@@ -287,6 +287,7 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "scheduler_delete", "processes_kill",  # M4a Task 9: the 5.5/5.6 worked examples (hidden, C11)
         "sim_probe_task_exists", "sim_probe_task_info", "sim_probe_task_export_xml",  # M4b-1 Task 7 (D15)
         "sim_probe_task_running_instances", "sim_probe_proc_snapshot", "sim_probe_proc_alive",
+        "sim_probe_host_info",  # M4b-1 Task 8 (D25)
     ]
     wam = sorted(wam)
     probes = sorted([f"probe_{n}" for n in (
@@ -392,9 +393,9 @@ def test_inverse_tool_with_unenforced_fields_refused_at_load():
 
     ms = load_manifests(MANIFEST_ROOT)
     stop = ms[("windows-admin-mcp", "services_stop")]
-    forged = ToolManifest.model_validate({**stop.model_dump(), "compensate": {"offer_to_human": "x"}})
+    forged = ToolManifest.model_validate({**stop.model_dump(), "inverse": [{"harness_action": "x", "args": {}}]})  # unimplemented
     with pytest.raises(ValueError, match="services_start: inverse tool 'services_stop' declares unenforced fields "
-                                         r"\(compensate\)"):
+                                         r"\(inverse\.harness_action\)"):
         ToolRegistry({**ms, ("windows-admin-mcp", "services_stop"): forged}, {})
     ToolRegistry(ms, {})  # as shipped: no inverse names an unenforced tool
 
@@ -495,25 +496,29 @@ def test_unenforced_follows_bound_enforcers(monkeypatch):
     every = ["args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
              "compensate", "dispatch_precheck", "transform"]
     assert m.unenforced(frozenset()) == every
-    assert m.unenforced(frozenset({"policy_gate"})) == [  # the target_resolve-to-be and the unimplemented ones
+    assert m.unenforced(frozenset({"policy_gate"})) == [  # target_resolve's and the executor's
         "args_rules.deny_resolved_names", "args_rules.max_targets", "compensate", "dispatch_precheck", "transform"]
     reg = _registry_with_wam_definitions(unproven_registry)
-    assert "processes_kill" not in reg.visible()
-    assert _listed(reg, "processes_kill")["unenforced"] == m.unenforced(frozenset({"policy_gate"}))
+    assert "processes_kill" not in reg.visible()  # target_resolve is not bound here; the executor always is
+    assert _listed(reg, "processes_kill")["unenforced"] == [
+        "args_rules.deny_resolved_names", "args_rules.max_targets", "transform"]
+    full = _registry_with_wam_definitions(unproven_registry, enforcers=("policy_gate", "target_resolve"))
+    assert "processes_kill" in full.visible() and "scheduler_delete" not in full.visible()  # its inverse: unimplemented
+    assert "processes_kill" not in _registry_with_wam_definitions(enforcers=("policy_gate", "target_resolve")).visible()
     # Every field mapped to policy_gate: visible only while policy_gate is bound, and only without the proof gate.
     monkeypatch.setattr(manifest_module, "ENFORCERS", dict.fromkeys(manifest_module.ENFORCERS, "policy_gate"))
     assert "processes_kill" in _registry_with_wam_definitions(unproven_registry).visible()
     unbound = _registry_with_wam_definitions(unproven_registry, enforcers=None)
     assert "processes_kill" not in unbound.visible()  # an unbound registry hides it even with allow_unproven
-    assert _listed(unbound, "processes_kill")["unenforced"] == every
+    assert _listed(unbound, "processes_kill")["unenforced"] == every  # unbound: not even the executor
     assert "processes_kill" not in _registry_with_wam_definitions(unproven_registry, enforcers=()).visible()
     assert "processes_kill" not in _registry_with_wam_definitions().visible()  # the proof gate still holds
 
 
 def test_unimplemented_is_never_bound():
     reg = _registry_with_wam_definitions(enforcers=("policy_gate", "unimplemented"))
-    assert reg.enforced == frozenset({"policy_gate"})
-    assert reg.manifest(SCHED).unenforced(reg.enforced) == ["dispatch_precheck", "inverse.harness_action"]
+    assert reg.enforced == frozenset({"policy_gate", "executor"})  # the executor is always bound (D8)
+    assert reg.manifest(SCHED).unenforced(reg.enforced) == ["inverse.harness_action"]
 
 
 def test_pipeline_binds_the_enforcing_interceptor_ids(tmp_path):

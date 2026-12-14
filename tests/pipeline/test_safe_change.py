@@ -50,9 +50,10 @@ class Rig:
     """A Pipeline (required bundle, the executor on the shared ManualClock) over an in-process WinSim."""
 
     def __init__(self, tmp_path, *, fault: str | None = None, run_mode: str = "live", shadow: tuple = (),
-                 script=None) -> None:
+                 script=None, elevated: Any = True) -> None:
         self.clock = ManualClock()
         self.scenario = load_scenario(WINSIM_SCENARIO, clock=self.clock, seed=7)
+        self.scenario.elevated = elevated  # D25: what WinSim's sim_probe_host_info reports (None: not served)
         server = build_server(self.scenario, fault=FaultSpec(fault) if fault else None)
         self.spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
                                call_timeout_s=0.5, inproc=server)

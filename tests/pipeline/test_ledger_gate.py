@@ -37,6 +37,7 @@ from gavel.intercept.bundle import REQUIRED_BUNDLE, required_interceptors
 from gavel.intercept.contract import (
     DispatchRefused,
     Hook,
+    InterceptContext,
     Kind,
     Principal,
     ToolCall,
@@ -393,6 +394,7 @@ class _Ports:
 
         ex.bind(ExecutorPorts(read=nope, act=nope, append=self.append, put_blob=sha256_hex,
                               put_bytes=lambda b: sha256_hex(b.decode()), origin_run_id="r"))
+        ex.set_host_facts(WAM, {"elevated": True})  # D25: the startup read a Pipeline would hand over
         return ex
 
 
@@ -731,3 +733,59 @@ async def test_shadowed_gate_cross_step_without_token_refused(tmp_path):
     assert res.text == "error: open_ledger_same_resource"
     assert [e.payload["tool"] for e in r.model_dispatches()] == [STOP]
     assert len(r.approvals.cards) == 1  # services_start (write) was never escalated: it has no token
+
+
+# --- M4b-1 Task 8 (F7, P2): the same-resource rule for tasks and processes ---------------------------------------
+
+
+async def test_same_process_killed_twice_across_steps(tmp_path):
+    """Step 1's kill of 4242 is left unknown; step 2 kills 4242 with DIFFERENT args (force true, then false), so only
+    the target can match: LedgerGate escalates open_ledger_same_resource and the backstop refuses it without a token.
+    A task pair that differs only in an extra argument is caught the same way."""
+    from fakes.taskproc import FakeProc, FakeTask, taskproc_rig
+    from test_task_process_rows import task_xml
+
+    t0 = "2026-12-01T10:00:00.1234567Z"
+    folder = "\\gavel\\"
+    rig = await taskproc_rig(tmp_path, [FakeTask(folder, "t1", task_xml())],
+                             [FakeProc(4242, "notepad.exe", folder + "n.exe", "n.exe", t0, "gavel")])
+    registry, ex = rig.pipeline.registry, rig.executor
+
+    def mk(name: str, call_id: str, **args) -> ToolCall:
+        return ToolCall.from_req(ToolCallReq(id=call_id, name=name, args=args), registry.manifest((WAM, name)))
+
+    async def left_unknown(c: ToolCall) -> None:
+        pv = await ex.preview(c, step_id=STEP)
+        snap = await ex.snapshot(c, pv, step_id=STEP)
+
+        async def send(hook):
+            await hook.advance("dispatched")
+            raise RuntimeError("lost")
+
+        with pytest.raises(RuntimeError):
+            await ex.dispatch(c, None, snap, send, step_id=STEP)
+
+    async def gate(c: ToolCall):
+        ctx = InterceptContext(hook=Hook.PRE_TOOL_CALL, run_id="r", step_id="step-2", seq=0, mode="live",
+                               principal=PRINCIPAL, actor="model", on_behalf_of="tester", tool=c)
+        return await LedgerGate(ex).evaluate(ctx)
+
+    try:
+        await left_unknown(mk("processes_kill", "c1", pid=4242, force=True))
+        await left_unknown(mk("scheduler_delete", "c2", taskPath=folder, taskName="t1"))
+        targets = sorted(e["target"] for e in ex.ledger.report()["unknown"])
+        assert targets == [f"process:4242@{t0}", f"task:{folder}t1"]
+        for c in (mk("processes_kill", "c3", pid=4242, force=False),
+                  mk("scheduler_delete", "c4", taskPath=folder, taskName="t1", extra=1)):
+            verdict = await gate(c)
+            assert verdict is not None and verdict.reason == "open_ledger_same_resource", c.name
+
+            async def never(hook):
+                raise AssertionError("never sent")
+
+            with pytest.raises(DispatchRefused) as e:
+                await ex.dispatch(c, None, None, never, step_id="step-2")
+            assert e.value.reason == "open_ledger_same_resource"
+        assert await gate(mk("processes_kill", "c5", pid=4243)) is None  # another pid: another resource
+    finally:
+        await rig.pipeline.aclose()

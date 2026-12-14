@@ -35,7 +35,8 @@ M4A = {
 }
 # M4b-1 Task 7 (D15): the simulated task and process probes (the test fake now, WinSim in M5).
 TASKPROC = {"sim_probe_task_exists", "sim_probe_task_info", "sim_probe_task_export_xml",
-            "sim_probe_task_running_instances", "sim_probe_proc_snapshot", "sim_probe_proc_alive"}
+            "sim_probe_task_running_instances", "sim_probe_proc_snapshot", "sim_probe_proc_alive",
+            "sim_probe_host_info"}  # M4b-1 Task 8 (D25)
 ALL = {"services_list", "services_get", "services_start", "services_stop"} | HIDDEN | SIM | M4A | TASKPROC
 
 
