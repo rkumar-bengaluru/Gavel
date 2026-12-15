@@ -10,14 +10,14 @@ from __future__ import annotations
 from fakes.inventory import InventoryRig
 from rich.console import Console
 
-from gavel.approval.cards import build_card
+from gavel.approval.cards import build_card, pick_field
 from gavel.approval.cli import CLIApprovalPort
 from gavel.approval.port import ApprovalDecision
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import PICK_PREFIXES, ApprovalCard, Escalate, Hook, Kind
 
-PICK_NAME = "'name' does not name exactly one service: pick the target."  # pick_target:name on a card (R27)
+PICK_NAME = "pick_target:name"  # card.reasons keep the code (R28); the sentence is display only
 ARG = "arg_validate@2"
 REJECT = ApprovalDecision("reject", "human:x")
 APPROVE = ApprovalDecision("approve", "human:x")
@@ -61,11 +61,13 @@ async def test_display_name_with_space_on_write_escalates(tmp_path):
     [card] = r.port.cards
     assert card.reasons == (PICK_NAME,) and card.candidates[0]["name"] == "Spooler"
     assert r.events(kinds.ARGS_TRANSFORMED) == []  # a write's target is never transformed (R27 minor 3)
+    [requested] = r.events(kinds.APPROVAL_REQUESTED)  # the audit record keeps the code, not display text (R28)
+    assert r.log.blobs.get_json(requested.blobs["card"])["reasons"] == ["pick_target:name"]
 
 
 async def test_pick_stops_chain_no_policy_or_approval_gate(tmp_path):
     """F2: no decision.made from policy_gate, target_resolve or approval_gate for the unrepaired args; the card's
-    reasons are only pick_target:name (shown as its plain sentence, R27)."""
+    reasons are only pick_target:name."""
     r = InventoryRig(tmp_path, decisions=[REJECT])
     await r.start()
     await r.batch(("services_stop", {"name": "SpoolerX"}))
@@ -146,17 +148,23 @@ async def test_pick_list_escaped():
     assert "\u202e" not in out and "\x1b" not in out
     assert "1. Spooler (Print \\u202eSpooler, Running)" in out and "2. Spool\\x1b[31mer (Evil, Stopped)" in out
     assert all("[a]pprove" not in p for p in prompts) and len(prompts) == 3
+    # R28: the field comes from the card's pick_target:name code; the sentence is shown, the code is kept
+    assert card.reasons == ("pick_target:name",) and pick_field(card) == "name"
+    assert "Pick the target for 'name':" in out and "'name' does not name exactly one service: pick the target." in out
     assert dec.action == "edit" and dec.edited_args == {"name": "Spool\x1b[31mer"}
 
 
-def test_pick_reason_text_and_field_round_trip():
-    """R27 minor 1: the card shows a pick in plain words, and the CLI reads the field back from them."""
-    from gavel.approval.cards import _reason_text, pick_field
+def test_pick_reason_display_and_field_from_code():
+    """R27 minor 1, R28: a pick code is shown in plain words at display time only; the field comes from the code."""
+    from gavel.approval.cards import pick_field, reason_display
 
-    assert _reason_text("pick_target:name") == PICK_NAME
-    assert _reason_text("clarify:taskPath") == "'taskPath' is ambiguous: clarify the target."
-    card = ApprovalCard("t", {}, "h", ("destructive tool", _reason_text("clarify:taskPath")), "label")
+    assert reason_display("pick_target:name") == "'name' does not name exactly one service: pick the target."
+    assert reason_display("clarify:taskPath") == "'taskPath' is ambiguous: clarify the target."
+    assert reason_display("destructive tool") == "destructive tool"
+    card = ApprovalCard("t", {}, "h", ("destructive tool", "clarify:taskPath"), "label")
     assert pick_field(card) == "taskPath" and pick_field(ApprovalCard("t", {}, "h", ("x",), "label")) is None
+    shown = ApprovalCard("t", {}, "h", (reason_display("pick_target:display"),), "label")
+    assert pick_field(shown) is None  # display text is never parsed back into control data
 
 
 class _EarlyEscalate:
@@ -187,3 +195,38 @@ async def test_pick_mixed_with_other_escalation_fails_closed(tmp_path):
     assert res.is_error and r.port.cards == [] and r.events(kinds.APPROVAL_REQUESTED) == []
     assert r.dispatched("model_call") == [] and r.events(kinds.ARGS_TRANSFORMED) == []
     assert r.scenario.state.get("Spooler").status == "Running"
+
+
+def _pick_card(reasons: tuple[str, ...], args: dict) -> ApprovalCard:
+    rows = ({"name": "Spooler", "display_name": "Print Spooler", "status": "Running"},)
+    return ApprovalCard("services_stop", args, sha256_hex(args), reasons, "label", options=("edit", "reject"),
+                        candidates=rows)
+
+
+async def test_cli_pick_writes_the_coded_field_not_name():
+    """R28: a pick on a field other than name (synthetic pick_target:display) edits that field; name is untouched."""
+    card = _pick_card(("pick_target:display",), {"name": "keep", "display": "Spooler X"})
+    console = Console(record=True, width=200)
+    dec = await CLIApprovalPort(console, input_fn=lambda prompt: "1").request(card)
+    assert "Pick the target for 'display':" in console.export_text()
+    assert dec.action == "edit" and dec.edited_args == {"name": "keep", "display": "Spooler"}
+
+
+async def test_cli_pick_card_without_code_offers_no_edit():
+    """R28: a card offering only edit/reject but carrying no pick code names no field: no silent "name" fallback; the
+    CLI says so and accepts only reject."""
+    card = _pick_card((PICK_TEXT_NAME,), {"name": "SpoolerX"})  # display text, not a code
+    prompts: list[str] = []
+    answers = iter(["1", "e", "r"])
+
+    def answer(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    console = Console(record=True, width=200)
+    dec = await CLIApprovalPort(console, input_fn=answer).request(card)
+    assert dec.action == "reject" and dec.edited_args is None and len(prompts) == 3
+    assert all(p == "[r]eject: " for p in prompts) and "Gavel will not offer an edit" in console.export_text()
+
+
+PICK_TEXT_NAME = "'name' does not name exactly one service: pick the target."

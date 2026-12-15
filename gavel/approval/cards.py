@@ -6,7 +6,6 @@ The model's own text reaches a card only as agent_says, which the CLI prints as 
 from __future__ import annotations
 
 import copy
-import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -85,18 +84,20 @@ def evidence(call: ToolCall, preview: Preview) -> dict[str, str]:
     }
 
 
-# A pick or clarification card says which argument it asks about in plain words (R27); pick_field reads it back.
+# The plain words for a pick or clarification code, for display only (R27, R28): card.reasons keep the codes.
 PICK_TEXT = {"pick_target:": "'{field}' does not name exactly one service: pick the target.",
              "clarify:": "'{field}' is ambiguous: clarify the target."}
-_PICK_RE = re.compile("|".join(re.escape(t).replace(re.escape("{field}"), f"(?P<f{n}>[^']+)")
-                               for n, t in enumerate(PICK_TEXT.values())))
 
 
 def _reason_text(reason: str) -> str:
-    """A host_error:* escalation is ArgValidate's own fault (fail closed by risk, 7.6): say validation did not run. A
-    pick_target:/clarify: reason becomes its plain sentence."""
+    """A host_error:* escalation is ArgValidate's own fault (fail closed by risk, 7.6): say validation did not run."""
     if reason.startswith("host_error:"):
         return f"Validation did not run (Gavel's argument check failed: {reason}). Check the arguments yourself."
+    return reason
+
+
+def reason_display(reason: str) -> str:
+    """How a card reason is shown: a pick_target:/clarify: code becomes its plain sentence; anything else as is."""
     for prefix, text in PICK_TEXT.items():
         if reason.startswith(prefix):
             return text.format(field=reason[len(prefix):])
@@ -104,10 +105,11 @@ def _reason_text(reason: str) -> str:
 
 
 def pick_field(card: ApprovalCard) -> str | None:
-    """The argument a pick card asks about, read back from its plain reason (None: not a pick card)."""
+    """The argument a pick card asks about, from its structured pick_target:<field> or clarify:<field> code (the
+    first colon splits it; never from display text). None: the card carries no pick code."""
     for reason in card.reasons:
-        if m := _PICK_RE.fullmatch(reason):
-            return next(v for v in m.groupdict().values() if v is not None)
+        if reason.startswith(PICK_PREFIXES) and (field := reason.split(":", 1)[1]):
+            return field
     return None
 
 

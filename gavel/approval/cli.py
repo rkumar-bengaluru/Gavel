@@ -16,7 +16,7 @@ from typing import Any
 
 from rich.console import Console
 
-from gavel.approval.cards import pick_field
+from gavel.approval.cards import pick_field, reason_display
 from gavel.approval.port import ApprovalDecision
 from gavel.cli.escape import escape, escape_text
 from gavel.intercept.contract import ApprovalCard
@@ -24,6 +24,7 @@ from gavel.intercept.contract import ApprovalCard
 EVIDENCE_ROWS = (("Target", "target"), ("Now", "now"), ("Change", "change"), ("Collateral", "collateral"),
                  ("Undo", "undo"))
 INPUT_THREAD = "gavel-approval-input"
+NO_PICK_FIELD = "This pick card names no argument (no pick_target: code); Gavel will not offer an edit: reject it."
 
 
 def _json(value: Any) -> str:
@@ -90,13 +91,14 @@ class CLIApprovalPort:
             self._row("Evidence", "none yet (the target is not known: pick it, then the change is shown)")
         else:
             self._row("Evidence", "none (the tool declares no state-derived preview)")
-        self._row("Why asked", "; ".join(card.reasons))
+        self._row("Why asked", "; ".join(reason_display(r) for r in card.reasons))
         if ev is not None:
             self._row("Provenance", ev.get("provenance", ""))
         if card.agent_says:
             self._out(f'Agent says (unverified) "{escape_text(card.agent_says)}"')
         if card.candidates:  # D13: a pick card; every name is the machine's, so each is escaped (F21)
-            self._out(f"Pick the target for '{escape_text(_pick_field(card))}':")
+            field = pick_field(card)
+            self._out(f"Pick the target for '{escape_text(field)}':" if field is not None else NO_PICK_FIELD)
             for n, c in enumerate(card.candidates, 1):
                 self._out(f"  {n}. {escape_text(c.get('name'))} ({escape_text(c.get('display_name'))}, "
                           f"{escape_text(c.get('status'))})")
@@ -178,20 +180,22 @@ class CLIApprovalPort:
 
     async def _pick(self, card: ApprovalCard, approver: str) -> ApprovalDecision:
         """A number edits the argument to that candidate's name (the Pipeline then runs the floor and the whole chain
-        on it, and asks for the change itself on a second card); e edits freely; r rejects."""
-        n = len(card.candidates)
+        on it, and asks for the change itself on a second card); e edits freely; r rejects. A card with no pick code
+        names no argument to edit: only r is offered (fail closed, R28)."""
+        n, field = len(card.candidates), pick_field(card)
+        if field is None:
+            self._out(NO_PICK_FIELD)
+            while (await self._ask("[r]eject: ")).strip().lower() != "r":
+                self._out("Please answer r")
+            return ApprovalDecision("reject", approver)
         while True:
             key = (await self._ask(f"[1-{n}] pick / [e]dit / [r]eject: ")).strip().lower()
             if key.isdecimal() and key.isascii() and 1 <= int(key) <= n:
                 name = card.candidates[int(key) - 1].get("name")
-                return ApprovalDecision("edit", approver, {**card.args, _pick_field(card): name})
+                return ApprovalDecision("edit", approver, {**card.args, field: name})
             if key == "r":
                 return ApprovalDecision("reject", approver)
             if key == "e":
                 return await self._edit(approver)
             self._out(f"Please answer a number from 1 to {n}, e or r")
 
-
-def _pick_field(card: ApprovalCard) -> str:
-    """The argument a pick card asks about (its plain pick reason, cards.pick_field; "name" if none)."""
-    return pick_field(card) or "name"
