@@ -228,7 +228,7 @@ async def test_a_capped_answer_of_a_non_thinking_phase_is_parsed_like_any_other(
 
 
 @pytest.mark.parametrize("bypass", [{"arg_mode": "x"}, {"arg_context": "x"}, {"thinking": None}, {"thinking": "x"},
-                                    {"tool_format": "text_fallback"}])
+                                    {"tool_format": "x"}])
 async def test_step_driver_fails_closed_on_a_profile_validation_never_saw(tmp_path, bypass):
     """Task 9's fail-closed test, restored for the Task 11 settings: the run ends errored before any request."""
     result, log, adapter = await record_arm(tmp_path / "r", "C", [make_response(SELECT_FINISH)], bypass=bypass)

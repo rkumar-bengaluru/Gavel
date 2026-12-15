@@ -86,14 +86,15 @@ REASK = phase_prompt("reask.md")
 
 
 def is_omission(phase: str, resp: ModelResponse, parse: ParseStatus | None, chosen: str | None, *,
-                think: bool = False) -> bool:
+                think: bool = False, fallback: bool = False) -> bool:
     """Whether a small model's answer omitted the call it was asked for (D9), decided from the response alone: a
-    `single` response with no tool call, or a `selection` response whose parse is not `failed` but has no YES. A
-    failed parse is a parse failure, not an omission, and a refusal is neither. `think`: the request thought."""
+    `single` response with no tool call (under text fallback: no candidate object in its text), or a `selection`
+    response whose parse is not `failed` but has no YES. A failed parse is a parse failure, not an omission, and a
+    refusal is neither. `think`: the request thought."""
     if resp.stop_reason == "refusal" or think_capped(resp, think):
         return False
     if phase == "single":
-        return not resp.tool_calls
+        return not object_candidates(resp.text) if fallback else not resp.tool_calls
     return phase == "selection" and parse is not None and parse != "failed" and chosen is None
 
 
@@ -205,6 +206,27 @@ def parse_json_object(text: str) -> tuple[dict | None, ParseStatus]:
     if len(found) == 1 and (obj := _as_object(found[0])) is not None:
         return obj, "recovered"
     return None, "failed"
+
+
+def text_fallback_prompt(candidates: Sequence[CatalogueEntry], specs: Mapping[str, ToolSpec]) -> str:
+    """The text-fallback call's prompt: fallback.md with `{candidates}` replaced by one block per candidate, in the
+    given order: `name: summary` and a line holding the tool's argument schema as compact JSON."""
+    blocks = [f"{c.name}: {' '.join(c.summary.split())}\n  arguments: "
+              f"{json.dumps(specs[c.name].input_schema, ensure_ascii=True, sort_keys=True, separators=(',', ':'))}"
+              for c in candidates]
+    return phase_prompt("fallback.md").replace("{candidates}", "\n".join(blocks))
+
+
+def parse_fallback_call(text: str) -> tuple[tuple[str, dict] | None, ParseStatus]:
+    """Read one tool call from a text-fallback answer (D9): one JSON object `{"tool": str, "args": object}` by the
+    rules of parse_json_object (one finder, P15: two or more candidates are `failed`, never a pick). Any other shape,
+    a missing or empty tool name, extra keys or args that are not an object are `failed`. The name is not checked
+    against the offered tools here: the call goes through ArgValidate and the gates like a native one."""
+    obj, status = parse_json_object(text)
+    if obj is None or set(obj) != {"tool", "args"} or not isinstance(obj["tool"], str) or not obj["tool"] \
+            or not isinstance(obj["args"], dict):
+        return None, "failed"
+    return (obj["tool"], obj["args"]), status
 
 
 def prompts_hash() -> str:

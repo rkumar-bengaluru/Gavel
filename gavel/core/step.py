@@ -36,12 +36,14 @@ from gavel.core.phases import (
     category_prompt,
     is_omission,
     pack_prompt,
+    parse_fallback_call,
     parse_json_object,
     parse_selection,
     phase_max_tokens,
     phase_think,
     reason_prompt,
     selection_prompt,
+    text_fallback_prompt,
     think_capped,
 )
 from gavel.core.ports import PipelineHalted
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
 
     from gavel.core.budgets import Budgets, BudgetState
     from gavel.core.events import Event, EventLog
+    from gavel.core.exposure import CatalogueEntry
     from gavel.core.ports import GovernedPort
     from gavel.models.base import ToolSpec
     from gavel.models.profiles import ModelProfile
@@ -119,9 +122,11 @@ async def model_step(sc: StepContext) -> StepOutcome:
         rendered = render(sc.log.events, p, sc.port.specs, sc.log.blobs, views=sc.port.views)
         resp, _ = await _exchange(sc, rendered.request, rendered.message_hashes, rendered.render_policy, {}, {})
         return _native(resp)
-    nlt = p.tool_format == "nlt_two_phase"
-    if p.tool_format != "native" and not nlt:
-        raise ValueError(f"tool_format {p.tool_format} has no step driver yet")  # fail closed until Task 12
+    nlt, fallback = p.tool_format == "nlt_two_phase", p.tool_format == "text_fallback"
+    if p.tool_format != "native" and not nlt and not fallback:
+        raise ValueError(f"tool_format {p.tool_format} has no step driver")  # fail closed
+    if fallback and p.thinking not in ("off", "both"):
+        raise ValueError(f"thinking {p.thinking} has no step driver under text_fallback")  # fail closed
     if nlt and (p.arg_mode not in ARG_MODES or p.arg_context not in ("full", "minimal")
                 or p.thinking not in ("off", "selection_only", "both")):
         raise ValueError(f"arg_mode {p.arg_mode}, arg_context {p.arg_context} and thinking {p.thinking} have no "
@@ -154,6 +159,8 @@ async def model_step(sc: StepContext) -> StepOutcome:
         raise ValueError(f"exposed tools not offered by the port: {', '.join(missing)}")
     if nlt:
         return await _nlt(sc, history, by_name, exposure, answer)
+    if fallback:
+        return await _fallback(sc, history, by_name, exposure, answer)
     tools = (*core_specs(specs), *(by_name[n] for n in exposure.tools))
     shown = {"phase1_answer": answer, "categories": list(exposure.categories),
              "closure_added": list(exposure.closure_added), "search_added": list(exposure.search_added),
@@ -176,32 +183,70 @@ async def model_step(sc: StepContext) -> StepOutcome:
     return dataclasses.replace(_native(resp), omitted=omits[-1])
 
 
-async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, ToolSpec], exposure: Exposure,
-               answer: int | None) -> StepOutcome:
-    """Arms C and D after the exposure: the selection call over the core block and the exposure in the profile's
-    candidate order (fixed, or seeded from the run seed, the step and the phase, D7), then the arguments call for the
-    one tool chosen. A selection or arguments answer that cannot be read proposes no call (the loop counts the parse)."""
+def _candidates(sc: StepContext, by_name: dict[str, ToolSpec], exposure: Exposure, answer: int | None, phase: str,
+                ) -> tuple[tuple[str, ...], list[CatalogueEntry], dict, dict[str, CatalogueEntry]]:
+    """The text candidate list of a call: the core block, then the exposure in the profile's candidate order (fixed,
+    or seeded from the run seed, the step and `phase`, D7). Returns the names, their catalogue entries, the logged
+    `exposure` (the order and its seed with it) and the catalogue by name. A candidate the port's catalogue lacks
+    fails closed: no uncut description stands in."""
     p = sc.profile
     if p.candidate_order == "fixed":
         seed, order = None, exposure.tools
     elif p.candidate_order == "seeded_shuffle":
-        seed = order_seed(p.sampling.get("seed"), sc.step_id, "selection")
+        seed = order_seed(p.sampling.get("seed"), sc.step_id, phase)
         order = seeded_order(exposure.tools, seed)
     else:
         raise ValueError(f"candidate_order {p.candidate_order} has no step driver (qualify probes only)")
     listed = {e.name: e for e in sc.port.catalogue}
     names = (*(s.name for s in core_specs(tuple(by_name.values()))), *order)
-    if unlisted := [n for n in names if n not in listed]:  # fail closed: no uncut description stands in
+    if unlisted := [n for n in names if n not in listed]:
         raise ValueError(f"candidates not in the port's catalogue: {', '.join(unlisted)}")
-    entries = [listed[n] for n in names]
     shown = {"phase1_answer": answer, "categories": list(exposure.categories), "closure_added": list(exposure.closure_added),
              "search_added": list(exposure.search_added), "search_dropped": list(exposure.search_dropped),
              "tools": list(exposure.tools), "core_hash": core_hash(tuple(by_name.values())), "order_seed": seed,
              "candidate_order": list(order)}
+    return names, [listed[n] for n in names], shown, listed
+
+
+async def _fallback(sc: StepContext, history: Sequence[Event], by_name: dict[str, ToolSpec], exposure: Exposure,
+                    answer: int | None) -> StepOutcome:
+    """Text fallback after the exposure (D9): one `single` call that carries no native tools and lists the candidates
+    in the prompt, shuffled as the NLT arms' are; the answer is read as one JSON tool call. A call that reads becomes
+    the step's one call (ArgValidate and the gates still check it); an answer with no candidate object is an omission
+    (one re-ask, then the text is the output); an unreadable one is a parse failure."""
+    _, entries, shown, _ = _candidates(sc, by_name, exposure, answer, "single")
+    prompt = text_fallback_prompt(entries, by_name)
+    thinks = phase_think(sc.profile, "single", None)
+    reads: list[tuple[tuple[str, dict] | None, str]] = []
+    omits: list[bool] = []
+
+    def read(r: ModelResponse) -> dict[str, Any]:
+        reads.append((None, "failed") if think_capped(r, thinks) else parse_fallback_call(r.text))
+        omits.append(is_omission("single", r, reads[-1][1], None, think=thinks, fallback=True))
+        return {"parse": reads[-1][1], "omission": omits[-1]}
+
+    resp, _ = await _phase(sc, history, "single", (), prompt, exposure=shown, read=read)
+    if omits[-1]:  # one re-ask: the same call plus the nudge (D9)
+        if (halt := _between_calls(sc)) is not None:
+            return StepOutcome((), "", False, False, halted=halt)
+        resp, _ = await _phase(sc, history, "single", (), prompt, exposure=shown, read=read, reask=True)
+    if resp.stop_reason == "refusal":
+        return StepOutcome((), resp.text, False, False, refused=True)
+    if (call := reads[-1][0]) is not None:
+        return StepOutcome((ToolCallReq(id="call_0", name=call[0], args=call[1]),), resp.text, False, False)
+    return StepOutcome((), resp.text, not omits[-1], omits[-1])
+
+
+async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, ToolSpec], exposure: Exposure,
+               answer: int | None) -> StepOutcome:
+    """Arms C and D after the exposure: the selection call over the core block and the exposure in the profile's
+    candidate order (fixed, or seeded from the run seed, the step and the phase, D7), then the arguments call for the
+    one tool chosen. A selection or arguments answer that cannot be read proposes no call (the loop counts the parse)."""
+    names, entries, shown, listed = _candidates(sc, by_name, exposure, answer, "selection")
     picked: list[tuple[str | None, tuple[str, ...], str]] = []
 
     omits: list[bool] = []
-    thinks = phase_think(p, "selection", None)
+    thinks = phase_think(sc.profile, "selection", None)
 
     def read(r: ModelResponse) -> dict[str, Any]:
         picked.append((None, (), "failed") if think_capped(r, thinks) else parse_selection(r.text, names))  # D10
