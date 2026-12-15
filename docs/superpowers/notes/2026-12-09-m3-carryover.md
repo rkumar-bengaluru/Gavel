@@ -162,20 +162,23 @@ M4b-2 writes the VM-facing code against a real Hyper-V and runs it in the same m
 - **Core tools in read-only host mode (P8).** Whether the four core tools (`finish`, `escalate`, `search_tools`, `list_category`: local, read, deterministic) join read-only host mode's allowlist before the qwen3 profiles become `small`. Until then a small profile on read-only real WAM refuses to start (Lock 4, `read_only_host:escalate,finish,list_category,search_tools`). **[M6b, owner]**
 - **Exposure is scored, not enforced (ruling R34).** An unexposed catalogue tool the model calls anyway is dispatched under every other gate; the study scores it as unoffered and never as a success. **[M6b, owner]**
 - **Bench arms auto-approve `force: true` service stops on WinSim (Task 19).** `BENCH_APPROVABLE` holds the reason strings for them, within the letter of D15 and P25 (WinSim only, never a pick). **[M6b, owner]**
-- **`gavel run --fault` still uses `run_mode` "bench".** Its gates therefore see context mode "replay". This is pre-existing M5 behaviour that Task 18 kept; study runs use "live" (ruling R37). **[M5]**
-- **Canonical names in error feedback (D14 gap, Task 16).** When the model called an alias, error feedback still names the tool's canonical name. No shipped manifest has an alias yet. **[before a shipped alias]**
+- ~~**`gavel run --fault` still uses `run_mode` "bench".** Its gates therefore see context mode "replay".~~ Fixed in the M6a final-fix wave: a bench run's gates see "live" (`gavel/intercept/denials.py`). **[M5]**
+- **Canonical names in error feedback (D14 gap, Task 16).** When the model called an alias, error feedback (arg_validate `wrong_tool`, render NOT_RUN, the floor texts, write_after_failed_read) still names the canonical tool. That steers the model to call the canonical name, which `metrics.offered` then scores unoffered, so it confounds overlay promotion. No shipped manifest has an alias yet. **[M6b, blocks any alias overlay trial]**
 - **The qualify flip definition (ruling R40).** In a whether-to-call flip, "called" means the first step proposed a non-core tool; design 7.7 states it. **[M6b, owner]**
 - **`stats.py` names the copyright holder.** `gavel/bench/stats.py` carries the MIT copyright line, which names the copyright holder, copied verbatim from the STFR repo, because MIT requires it. **[owner]**
-- **A replay output breaks `bench report` (Task 21).** `gavel replay --exact` writes its `.replay-<id>` folder beside the run, and `cell_runs` (`gavel/study/runner.py`) counts any folder holding `events.jsonl`, so a study cell that was replayed refuses its report ("holds 2 runs, not one", exit 2) until that folder is removed. It fails closed; skipping derived replay output, as `gavel replay --cut-point` does, would fix it. **[M6b]**
-- **The M6b bench (the M6a plan, "M6b: the bench").** Each step has an owner gate after it. **[M6b]**
-  - the golden set to the 40-task composition, with `heldout` sealed;
-  - the pilot and the MDE at the planned k, then the signed pre-registration;
-  - completeness@k, with `exposure_k` fixed once from it;
-  - the primary 2×2 on `dev`;
-  - the nested experiment on `dev`;
-  - go/no-go on `heldout`, run once;
-  - overlay promotion on `heldout`, run once;
-  - the qwen3 profile defaults (`size_class: small`, after P8) and `models qualify`.
+- ~~**A replay output breaks `bench report` (Task 21).**~~ Fixed in the final-fix wave: `cell_runs` skips `.replay-` and `.cutpoint-` folders.
+- **The M6b bench (the M6a plan, "M6b: the bench"), an owner gate after each step:** the 40-task golden set with `heldout` sealed; the pilot, MDE and signed prereg; completeness@k (fixes `exposure_k`); the 2×2 and the nested experiment on `dev`; go/no-go and overlay promotion on `heldout`, once each; the qwen3 defaults (`size_class: small`, after P8) and `models qualify`. **[M6b]**
+- **An alias run replays only in process.** No shipped manifest has an overlay, so a separate `gavel replay` process reads the shipped tree and diverges at model call 1. A CLI replay of an overlay run needs the overlay in the shipped tree (or recorded). **[M6b]**
+- **`bench run` of a final is untested in a separate process.** The shipped golden set has no `heldout` task yet, so `gavel bench run` of a go/no-go exits 2 `no_tasks` (with `already_run`) before the lock path; only the in-process fixture root exercises it. **[M6b]**
+- **Quote every model-facing note (final review M1, items 7–8).** The inventory-repair note's service name, the LATE/ALSO_CHANGED values and the receipts' `ensure_ascii=False` go through `quote_server_text`/ASCII in one change. It changes request hashes, frontier ones included. **[next render bump]**
+- **Transport-refusal and unknown-outcome wording (items 1–2).** A Lock 3/5 transport refusal reads "the server said"; `_ran_unknown` with no `tool.dispatched` says "was not run" of a call that may have run (R30). Fix with origin harness when `dispatch.py` is next opened. **[render bump]**
+- **Arm B malformed `raw_args` dropped (item 14).** Rule (a) drops them; only `openai_compat` sends `raw_args`, so Ollama arms are unaffected. **[before any openai_compat study]**
+- **Phase prompts carry manifest schema text (item 9).** The pinned, hash-checked definition's text; the trust boundary is the pin review. **[owner]**
+- ~~**`terminal()`'s "escalate outranks finish" sort (item 10).**~~ Removed in the final-fix wave: dead under D12/R25.
+- **The inventory cache is never evicted (item 12).** Per-run, per-step rows bounded by the step budget; memory only. **[later]**
+- **The uncatalogued-candidate check covers core tools (item 13).** A port whose catalogue lacks the core block errors (fails closed); the Pipeline's catalogue has it. **[later]**
+- **`_canonical` keys aliases by tool name only (item 16).** No defect: aliases are unique per profile and visible names are unique. **[none]**
+- **One harness error ends a whole experiment (final review M6).** A run that raises (WinSim fails to spawn) aborts the prereg, and `results_exist` then needs a new prereg id. Record the failure as a row, or a resume mode for non-final experiments. **[M6b, design]**
 
 ## M3b deferred (from the ledger)
 
