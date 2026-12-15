@@ -9,7 +9,11 @@ v4 (M6 D11) marks the small-model tool interface: replay refuses every earlier r
 responses carry a phase other than `single` renders as one assistant message holding the step's proposed calls and
 none of its phase answers. Rule (c): a step whose last answer failed to parse and proposed no call renders as one
 user message naming the format. Rule (b) arrives with its trigger (Task 15); a log with none of the triggers renders
-exactly as v3 did."""
+exactly as v3 did.
+
+Text fallback (profile `tool_format: text_fallback`, every arm): a step renders as one assistant message holding its
+final `single` answer as the model wrote it (no `tool_calls`; the step's other phase answers, a `category` one for
+arm B, are not rendered) and its results as user messages (FALLBACK_RESULT), so arms A and B show the same history."""
 
 from __future__ import annotations
 
@@ -44,6 +48,9 @@ FAILED_PARSE_FORMAT: Mapping[str, str] = {
     "pack": "one JSON object",
     "single": "one fenced tool call",
 }
+# Text fallback (M6 D9): the model has no native tools, so a model-call result is shown as a user message, never as a
+# `tool` message with no matching assistant tool call. `{text}` is the viewed and spilled result, as `tool` shows it.
+FALLBACK_RESULT = "Gavel: result of {tool}: {text}"
 ARTIFACT_ACTOR = "server:gavel"  # ... when the local server `gavel` answered them (not a same-named tool)
 
 
@@ -94,15 +101,17 @@ def render(
     for e in events:
         p = e.payload
         if e.kind == "model.response":
-            m = _model_message(e, blobs, e.step_id in phased, e.seq == last_response[e.step_id], proposed.get(e.step_id, []))
+            m = _model_message(e, blobs, e.step_id in phased, e.seq == last_response[e.step_id], proposed.get(e.step_id, []),
+                               profile.tool_format == "text_fallback")
             if m is not None:
                 messages.append(m)
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
-            messages.append(
-                Message(role="tool", text=_shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor),
-                        tool_call_id=p["call_id"], is_error=p["is_error"])
-            )
+            text = _shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor)
+            if profile.tool_format == "text_fallback":
+                messages.append(Message(role="user", text=FALLBACK_RESULT.format(tool=p["name"], text=text)))
+            else:
+                messages.append(Message(role="tool", text=text, tool_call_id=p["call_id"], is_error=p["is_error"]))
             if last_tool.get(e.step_id) == e.seq:
                 messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
                              for r in receipts.get(e.step_id, [])]
@@ -152,17 +161,20 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
     return messages, tuple(shown)
 
 
-def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: Sequence[Event]) -> Message | None:
+def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: Sequence[Event],
+                   fallback: bool = False) -> Message | None:
     """The message a model.response renders as, or None when it renders as nothing. Rule (a): in a phased step only
     the last response renders, as one assistant message with empty text and the step's proposed calls (named as the
     model called them, `name_as_called`, else the tool's own name, P16). Rule (c): the last answer of a step that
     proposed no call renders as the failed-parse line when it did not parse (or hit its thinking cap)."""
     p = e.payload
-    if phased and not last:
+    if (phased or fallback) and not last:
         return None
     if last and not calls and (p.get("parse") == "failed" or p.get("think_capped")):
         fmt = FAILED_PARSE_FORMAT["pack" if p.get("part") == "pack" else p.get("phase", "single")]
         return Message(role="user", text=f"Gavel: your last answer could not be read as {fmt}.")
+    if fallback:  # the model's own answer, as recorded; its results follow as user messages
+        return Message(role="assistant", text=p["text"], provider=p["provider"])
     if phased:
         if not calls:
             return None

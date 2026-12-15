@@ -125,8 +125,9 @@ async def model_step(sc: StepContext) -> StepOutcome:
     nlt, fallback = p.tool_format == "nlt_two_phase", p.tool_format == "text_fallback"
     if p.tool_format != "native" and not nlt and not fallback:
         raise ValueError(f"tool_format {p.tool_format} has no step driver")  # fail closed
-    if fallback and p.thinking not in ("off", "both"):
-        raise ValueError(f"thinking {p.thinking} has no step driver under text_fallback")  # fail closed
+    if fallback and (p.thinking not in ("off", "both") or p.arg_mode is not None or p.arg_context != "full"):
+        raise ValueError(f"thinking {p.thinking}, arg_mode {p.arg_mode} and arg_context {p.arg_context} have no step "
+                         "driver under text_fallback")  # fail closed
     if nlt and (p.arg_mode not in ARG_MODES or p.arg_context not in ("full", "minimal")
                 or p.thinking not in ("off", "selection_only", "both")):
         raise ValueError(f"arg_mode {p.arg_mode}, arg_context {p.arg_context} and thinking {p.thinking} have no "

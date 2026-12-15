@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 # How a phase answer was read (D7): only the expected tokens (`strict`), found in other text (`recovered`), or not
 # found at all (`failed`).
 ParseStatus = Literal["strict", "recovered", "failed"]
+# One case logs both `parse: failed` and `omission: true`: a text-fallback response with no candidate object at all.
+# It is an omission (re-asked once; a second one completes the run with the text), so unlike any other `failed` parse
+# it does not count toward the 3-in-a-row `parse_failures` streak.
 
 PROMPTS = resources.files("gavel.prompts.phases.v1")
 

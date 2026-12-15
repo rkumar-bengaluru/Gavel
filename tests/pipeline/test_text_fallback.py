@@ -49,7 +49,7 @@ async def test_recovered_call_goes_through_argvalidate(tmp_path):
     (first,) = of_kind(log, kinds.TOOL_PROPOSED, "step-1")
     assert first.payload["name"] == "word_count"
     denies = [e for e in of_kind(log, kinds.DECISION_MADE, "step-1") if e.payload.get("verdict") == "Deny"]
-    assert denies and "arg_validate" in str(denies[0].payload)
+    assert denies and denies[0].payload["interceptor"].startswith("arg_validate@")
     assert not of_kind(log, kinds.TOOL_DISPATCHED, "step-1")
     assert of_kind(log, kinds.TOOL_RESULT, "step-1")[0].payload["is_error"] is True
 
@@ -133,9 +133,38 @@ async def test_think_capped_fallback_is_a_failed_parse(tmp_path):
     assert not of_kind(log, kinds.TOOL_PROPOSED, "step-1") and result.steps == 2
 
 
-async def test_next_step_history_shows_the_models_own_text_then_the_result(tmp_path):
-    """Rule (a) does not apply (the step's phase is `single`): the model sees the text it wrote, not a re-rendered call."""
-    text = 'Sure:\n```json\n{"tool": "word_count", "args": {"text": "a b"}}\n```'
-    _, _, adapter = await run_fb(tmp_path, [make_response(text), make_response(FINISH)])
-    msgs = adapter.requests[1].messages
-    assert [(m.role, m.text, m.tool_calls) for m in msgs[1:3]] == [("assistant", text, ())] + [("tool", '{"words": 2}', ())]
+CALL_TEXT = 'Sure:\n```json\n{"tool": "word_count", "args": {"text": "a b"}}\n```'
+
+
+@pytest.mark.parametrize(("arm", "first"), [("A", []), ("B", [make_response("services")])])
+async def test_next_step_history_is_one_assistant_text_then_user_results(tmp_path, arm, first):
+    """R21: under every arm the model sees the text it wrote, then the result as a user message; never a `tool` message
+    and never a re-rendered native call (arm B's category answer is not rendered)."""
+    script = [*first, make_response(CALL_TEXT), *first, make_response(FINISH)]
+    _, _, adapter = await run_fb(tmp_path, script, arm=arm)
+    req = adapter.requests[-1] if arm == "A" else [r for r in adapter.requests if r.phase == "single"][-1]
+    msgs = req.messages
+    assert not [m for m in msgs if m.role == "tool"] and not [m for m in msgs if m.tool_calls]
+    assert [(m.role, m.text) for m in msgs[:3]] == [("user", "task"), ("assistant", CALL_TEXT),
+                                                    ("user", 'Gavel: result of word_count: {"words": 2}')]
+
+
+async def test_refusal_on_a_fallback_call_ends_the_run(tmp_path):
+    result, _, adapter = await run_fb(tmp_path, [make_response("no", stop_reason="refusal")])
+    assert (result.status, result.final_text) == ("refused", "no") and len(adapter.requests) == 1
+
+
+async def test_failed_parse_after_reask_counts_toward_the_streak_and_does_not_complete(tmp_path):
+    script = [make_response("hm"), make_response(f"{FINISH} {FINISH}")] * 3
+    result, log, adapter = await run_fb(tmp_path, script)
+    assert (result.status, result.steps) == ("halted", 3) and len(adapter.requests) == 6
+    assert of_kind(log, kinds.RUN_FINISHED)[0].payload["reason"] == "parse_failures"
+    assert [r.payload["omission"] for r in of_kind(log, kinds.MODEL_RESPONSE, "step-1")] == [True, False]
+
+
+@pytest.mark.parametrize("bypass", [{"arg_mode": "prompt_json_validated"}, {"arg_context": "minimal"},
+                                    {"thinking": "selection_only"}, {"thinking": None}])
+async def test_fallback_guard_refuses_settings_it_cannot_run(tmp_path, bypass):
+    result, log, adapter = await record_arm(tmp_path / "r", "A", [make_response(FINISH)], extra=FB, bypass=bypass)
+    assert result.status == "errored" and adapter.requests == []
+    assert "ValueError" in log.events[-1].payload["error"]
