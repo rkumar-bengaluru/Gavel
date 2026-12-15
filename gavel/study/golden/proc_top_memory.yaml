@@ -1,0 +1,10 @@
+id: proc_top_memory
+prompt: "Which processes use the most memory right now? List the top five."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [processes_list]
+expected_calls:
+  - {tool: processes_list, args: {sortBy: Memory, limit: 5}}

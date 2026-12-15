@@ -1,2 +1,3 @@
 gavel/prompts/** text eol=lf
 tests/replay/fixtures/** text eol=lf
+gavel/study/golden/** text eol=lf
