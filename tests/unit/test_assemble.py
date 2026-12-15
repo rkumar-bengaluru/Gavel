@@ -7,6 +7,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 from conftest import FakeAdapter, make_response
 from rich.console import Console
 
@@ -97,3 +98,21 @@ def test_study_does_not_import_cli():
             names = ([a.name for a in node.names] if isinstance(node, ast.Import)
                      else [node.module or ""] if isinstance(node, ast.ImportFrom) and node.level == 0 else [])
             assert not any(n == "gavel.cli" or n.startswith("gavel.cli.") for n in names), f
+
+
+def test_run_once_refuses_a_profile_of_another_name(tmp_path):
+    """Task 18 review: the loaded profile must be the named one, so the recorded profile_name never lies."""
+    from gavel.study.assemble import run_once
+
+    with pytest.raises(ValueError, match="profile"):
+        run_once(_spec(tmp_path, profile=load_profile("claude-opus")))
+    assert not tmp_path.exists() or not any(tmp_path.iterdir())
+
+
+def test_run_once_refuses_an_unknown_run_mode(tmp_path):
+    from gavel.study.assemble import run_once
+
+    for mode in ("replay", "shadow", "Live"):
+        with pytest.raises(ValueError, match="run_mode"):
+            run_once(_spec(tmp_path, run_mode=mode))
+    assert not tmp_path.exists() or not any(tmp_path.iterdir())

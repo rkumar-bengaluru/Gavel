@@ -36,11 +36,12 @@ from gavel.windows import host as windows_host
 
 @dataclass
 class RunSpec:
-    """One run's inputs. `toy` is whether the toy server is on. `run_mode` is the caller's choice: `gavel run` passes
-    "bench" exactly when it armed a WinSim fault (`--fault`), else "live"; it only labels the run and arms faults, and
-    the read-only host check is the same for both. `profile` is the already-loaded profile (loaded from `profile_name`
-    and `overrides` when absent), so one load decides the budgets and the recorded profile hash. `registry_factory`
-    is not a constructor argument: only `cmd_run` sets it (as an attribute), so a test that patches
+    """One run's inputs. `toy` is whether the toy server is on. `run_mode` is "live" or "bench", the caller's label:
+    `gavel run` passes "bench" exactly when it armed a WinSim fault (`--fault`), the study runner always; it only labels
+    the run (faults come from the servers' launch facts, `winsim_spec(..., fault=)`), the required interceptors enforce
+    in both, and the read-only host check is the same for both. `profile` is the already-loaded profile (loaded from
+    `profile_name` and `overrides` when absent), so one load decides the budgets and the recorded profile hash.
+    `registry_factory` is not a constructor argument: only `cmd_run` sets it (as an attribute), so a test that patches
     `gavel.cli.run.local_registry` still applies; a static test pins that. The Pipeline and the required interceptors
     are never injectable."""
 
@@ -61,8 +62,13 @@ class RunSpec:
 
 
 def run_once(spec: RunSpec) -> tuple[RunResult, Path]:
-    """Assemble and run one run; return its result and run directory."""
+    """Assemble and run one run; return its result and run directory. ValueError, before anything is written, for a
+    run_mode other than live or bench, or a given profile that is not the one `profile_name` names."""
+    if spec.run_mode not in ("live", "bench"):
+        raise ValueError(f"run_mode must be live or bench, not {spec.run_mode!r}")
     profile = spec.profile or load_profile(spec.profile_name, spec.overrides or None)
+    if profile.name != spec.profile_name:
+        raise ValueError(f"profile {profile.name!r} is not the named profile {spec.profile_name!r}")
     # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10), the core
     # tools for a small profile (M6 D5), passed only when on, so a frontier call is unchanged.
     registry = spec.registry_factory(spec.servers, artifacts=True, profile_name=spec.profile_name,

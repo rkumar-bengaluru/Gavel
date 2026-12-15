@@ -703,32 +703,86 @@ def _gavel_trees():
         yield path.relative_to(ROOT).as_posix(), ast.parse(path.read_text(encoding="utf-8"))
 
 
+def _attr_writes(tree: ast.AST, attr: str) -> list[int]:
+    """Lines that write attribute `attr`: `x.attr = ...` (plain, annotated or augmented), `setattr(x, "attr", ...)`
+    and `<anything>.__setattr__(x, "attr", ...)` (object.__setattr__ included)."""
+    lines = []
+    for node in ast.walk(tree):
+        targets = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Attribute):
+            targets.append(node.target)
+        if any(t.attr == attr for t in targets):
+            lines.append(node.lineno)
+        if isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) \
+                and node.args[1].value == attr and (
+                    (isinstance(node.func, ast.Name) and node.func.id == "setattr")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "__setattr__")):
+            lines.append(node.lineno)
+    return lines
+
+
+def _registry_factory_writes(tree: ast.AST) -> list[int]:
+    """Lines that assign `registry_factory` or pass it as a keyword."""
+    return _attr_writes(tree, "registry_factory") + [
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and any(k.arg == "registry_factory" for k in node.keywords)]
+
+
+def _pipeline_subclasses(tree: ast.AST) -> list[str]:
+    """Classes that subclass Pipeline, by its name, an attribute ending in `.Pipeline`, or a local alias of it
+    (`from ...pipeline import Pipeline as P`, `import ...pipeline as m` then `m.Pipeline`, `P = Pipeline`)."""
+    aliases = {"Pipeline"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            aliases |= {a.asname for a in node.names if a.name == "Pipeline" and a.asname}
+    changed = True
+    while changed:  # `P = Pipeline`, `Q = P`: follow plain name aliases to a fixed point
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+                new = {t.id for t in node.targets if isinstance(t, ast.Name)} - aliases
+                aliases |= new
+                changed = changed or bool(new)
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for b in node.bases:
+                if (isinstance(b, ast.Name) and b.id in aliases) or (isinstance(b, ast.Attribute) and b.attr == "Pipeline"):
+                    bad.append(node.name)
+    return bad
+
+
 def test_registry_factory_is_set_only_by_cmd_run():
     """R36: `RunSpec.registry_factory` is a test patch point, not a production seam: no module under gavel/ but
-    gavel/cli/run.py assigns it or passes it as a keyword."""
+    gavel/cli/run.py assigns it (directly, by setattr or by object.__setattr__) or passes it as a keyword."""
     for rel, tree in _gavel_trees():
-        if rel == "gavel/cli/run.py":
-            continue
-        for node in ast.walk(tree):
-            assigned = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
-            if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Attribute):
-                assigned.append(node.target)
-            assert not any(t.attr == "registry_factory" for t in assigned), rel
-            if isinstance(node, ast.Call):
-                assert not any(k.arg == "registry_factory" for k in node.keywords), rel
+        if rel != "gavel/cli/run.py":
+            assert _registry_factory_writes(tree) == [], rel
+
+
+def test_registry_factory_check_catches_setattr_forms():
+    """Task 18 review: the check itself sees every form of the write."""
+    for src in ("spec.registry_factory = f", "spec.registry_factory: Any = f", "RunSpec(registry_factory=f)",
+                'setattr(spec, "registry_factory", f)', 'object.__setattr__(spec, "registry_factory", f)',
+                'type(spec).__setattr__(spec, "registry_factory", f)'):
+        assert _registry_factory_writes(ast.parse(src)) != [], src
+    assert _registry_factory_writes(ast.parse('setattr(spec, "other", f)\nx = spec.registry_factory')) == []
 
 
 def test_no_pipeline_subclass_and_no_agent_startup_assignment():
-    """R36: nothing under gavel/ subclasses Pipeline or assigns `agent_startup` (the floor's backstop)."""
+    """R36: nothing under gavel/ subclasses Pipeline, under any alias, or assigns `agent_startup` (the floor's
+    backstop), directly, by setattr or by object.__setattr__."""
     for rel, tree in _gavel_trees():
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                bases = [b.id if isinstance(b, ast.Name) else b.attr if isinstance(b, ast.Attribute) else "" for b in node.bases]
-                assert "Pipeline" not in bases, f"{rel}: {node.name} subclasses Pipeline"
-            targets = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
-            if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Attribute):
-                targets.append(node.target)
-            assert not any(t.attr == "agent_startup" for t in targets), f"{rel} assigns agent_startup"
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr"
-                    and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)):
-                assert node.args[1].value != "agent_startup", f"{rel} setattr agent_startup"
+        assert _pipeline_subclasses(tree) == [], f"{rel} subclasses Pipeline"
+        assert _attr_writes(tree, "agent_startup") == [], f"{rel} assigns agent_startup"
+
+
+def test_pipeline_subclass_check_resolves_aliases():
+    """Task 18 review: an import alias, a module alias or a name alias of Pipeline is still caught."""
+    for src in ("from gavel.intercept.pipeline import Pipeline as P\nclass X(P): pass",
+                "import gavel.intercept.pipeline as m\nclass X(m.Pipeline): pass",
+                "from gavel.intercept.pipeline import Pipeline\nP = Pipeline\nQ = P\nclass X(Q): pass",
+                "from gavel.intercept import pipeline\nclass X(pipeline.Pipeline): pass"):
+        assert _pipeline_subclasses(ast.parse(src)) == ["X"], src
+    assert _pipeline_subclasses(ast.parse("from x import Other as P\nclass X(P): pass")) == []
+    assert _attr_writes(ast.parse('object.__setattr__(p, "agent_startup", f)'), "agent_startup") != []
