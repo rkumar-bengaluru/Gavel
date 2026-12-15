@@ -38,7 +38,7 @@ from gavel.windows import host as windows_host
 class RunSpec:
     """One run's inputs. `toy` is whether the toy server is on. `run_mode` is "live" or "bench", the caller's label:
     `gavel run` passes "bench" exactly when it armed a WinSim fault (`--fault`); the study runner always passes "live"
-    (D15), so its gates and policy deciders see a live mutation (under "bench" a gate's context mode is "replay").
+    (D15). Under either, gates and policy deciders see a live context: both mutate WinSim live.
     Faults come from the servers' launch facts (`winsim_spec(..., fault=)`), never from run_mode; the required
     interceptors enforce in both, and the read-only host check is the same for both. `profile` is the already-loaded profile (loaded from
     `profile_name` and `overrides` when absent), so one load decides the budgets and the recorded profile hash.

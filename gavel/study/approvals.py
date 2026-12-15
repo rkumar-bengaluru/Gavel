@@ -5,7 +5,8 @@ approve, and every one of its reasons is in `BENCH_APPROVABLE`: exactly the stri
 for those two tools over the `catalogue_basic` services (PolicyGate builds its strings at run time from the rule ids,
 so tests/unit/test_bench_approvals.py derives the set by evaluating both gates and asserts equality; P25). Every other
 card is rejected: a pick or clarification (`pick_target:`, `clarify:`), which is also counted as a human-pick
-deferral, a `host_error:` or a `semantic_transform:` reason, any other reason, and every post-execution card.
+deferral; a host error (`cards._reason_text` shows it as a sentence, which is in no allow-list) or a
+`semantic_transform:` reason; any other reason; and every post-execution card.
 Approving never edits the arguments. It refuses to exist unless every server is WinSim (F16): it is never the
 approver of a real machine."""
 

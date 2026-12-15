@@ -243,3 +243,21 @@ def test_rotated_order_places_target():
 def test_completeness():
     assert completeness({"a"}, {"a", "b"}) == 0.5 and completeness({}, set()) == 1.0
     assert completeness(["a", "b", "c"], ["a", "b"]) == 1.0 and completeness([], ["a"]) == 0.0
+
+
+def test_errored_terminal_call_ends_nothing():
+    """Deferred item 17: an escalate the tool answered with is_error ends nothing, and the batch's next terminal
+    result counts (batch order: under D12 two terminal calls in one response are both denied, so no order rule)."""
+    from gavel.core.exposure import terminal
+    from gavel.core.ports import ToolResult
+    from gavel.models.base import ToolCallReq
+
+    calls = [ToolCallReq(id="e1", name="escalate", args={"reason": "stuck"}),
+             ToolCallReq(id="f1", name="finish", args={"summary": "done"})]
+
+    def res(call_id, name, is_error):
+        return ToolResult(call_id=call_id, name=name, text="x", is_error=is_error, origin="dispatched", server="gavel")
+
+    assert terminal(calls[:1], [res("e1", "escalate", True)]) is None
+    (r, text) = terminal(calls, [res("e1", "escalate", True), res("f1", "finish", False)])
+    assert (r.name, text) == ("finish", "done")

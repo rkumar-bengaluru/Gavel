@@ -371,6 +371,25 @@ def test_fault_arms_winsim_in_bench_mode(tmp_path, monkeypatch):
     assert (armed["fault"], armed["slot"]) == ("delayed", 2)
 
 
+def test_fault_run_gates_see_a_live_context(tmp_path, monkeypatch):
+    """Deferred item 3: `gavel run --fault` passes run_mode "bench", and its gates still see ctx.mode "live" (a WinSim
+    mutation is live, not a replay), as a study run's do (R37)."""
+    from gavel.intercept.builtin.approval_gate import ApprovalGate
+
+    modes: list[str] = []
+    real_evaluate = ApprovalGate.evaluate
+
+    async def evaluate(self, ctx):
+        modes.append(ctx.mode)
+        return await real_evaluate(self, ctx)
+
+    monkeypatch.setattr(ApprovalGate, "evaluate", evaluate)
+    script = [make_response(tool_calls=[ToolCallReq(id="c1", name="services_list", args={})]), make_response("ok")]
+    code, events = _winsim_run(tmp_path, monkeypatch, script, "--fault", "delayed", "--fault-slot", "2")
+    assert code == 0 and [e for e in events if e.kind == "fault.armed"]
+    assert modes and set(modes) == {"live"}
+
+
 def test_cli_winsim_toy_run_replays_equal(tmp_path, monkeypatch, capsys):
     adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)

@@ -136,6 +136,9 @@ async def test_halt_before_terminal(tmp_path, small, monkeypatch):
     assert log.events[-1].payload["reason"] == "escalated:word_count:mismatch"
     rows = {(r["name"], r["origin"], r["is_error"]) for r in results(log)}
     assert ("finish", "harness", True) in rows and ("word_count", "dispatched", False) in rows
+    finish = [e.payload for e in log.events if e.kind == "decision.made" and e.payload.get("tool") == "finish"
+              and e.payload.get("effective") == "Deny"]
+    assert [d["reason"] for d in finish] == ["terminal_not_alone"]
 
 
 async def test_failed_terminal_call_ends_nothing(tmp_path, small):

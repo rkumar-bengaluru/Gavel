@@ -9,6 +9,7 @@ too, because Ollama reuses `call_0` in every response (plan C6).
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 
 from gavel.core import kinds
@@ -29,18 +30,21 @@ def _ascii(v: object) -> str:
 
 def _repairs(events: Sequence[Event]) -> dict[tuple[str | None, str], list[str]]:
     """(step_id, call_id) -> REPAIRED lines: ArgValidate's inventory_repair decision names the call and the hash of
-    the arguments it repaired; the args.transformed of that step whose `before` has that hash says to what."""
-    decided: dict[tuple[str | None, str], str] = {}
+    the arguments it repaired; the args.transformed of that step whose `before` has that hash says to what. Decisions
+    and transforms of one (step, hash) pair up in log order, so two calls repaired from the same arguments each get
+    their own note (M2)."""
+    decided: dict[tuple[str | None, str], deque[str]] = {}
     for e in events:
         p = e.payload
         if e.kind == kinds.DECISION_MADE and p.get("reason") == REPAIR_REASON and p.get("effective") == "Transform":
-            decided[(e.step_id, p.get("args_hash"))] = p.get("call_id")
+            decided.setdefault((e.step_id, p.get("args_hash")), deque()).append(p.get("call_id"))
     out: dict[tuple[str | None, str], list[str]] = {}
     for e in events:
         p = e.payload
         if e.kind != kinds.ARGS_TRANSFORMED or p.get("reason") != REPAIR_REASON or not isinstance(p.get("before"), dict):
             continue
-        call_id = decided.get((e.step_id, sha256_hex(p["before"])))
+        queue = decided.get((e.step_id, sha256_hex(p["before"])))
+        call_id = queue.popleft() if queue else None
         after = p.get("after") if isinstance(p.get("after"), dict) else {}
         for k, v in after.items():
             if isinstance(call_id, str) and p["before"].get(k) != v:

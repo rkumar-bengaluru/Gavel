@@ -26,6 +26,7 @@ def test_shipped_profiles_stay_frontier():  # answer C; hashes are guarded by te
     ({"thinking": "selection_only"}, "native"),
     ({"tool_format": "text_fallback", "size_class": "small", "thinking": "both"}, "think_budget"),
     ({"tool_format": "nlt_two_phase", "arg_mode": "prompt_json_validated", "thinking": "off"}, "size_class"),
+    ({"tool_format": "text_fallback", "thinking": "off"}, "size_class"),  # a frontier text_fallback (item 15)
     ({"tool_format": "nlt_two_phase", "size_class": "small", "thinking": "off", "arg_mode": "x"}, "arg_mode"),
     ({"tool_format": "nlt_two_phase", "size_class": "small", "arg_mode": "schema_constrained", "thinking": "x"}, "thinking"),
     ({"candidate_order": "rotate:3:services_stop"}, "probes only"),
