@@ -109,7 +109,7 @@ class GateChainMixin:
                     "tool": ctx.tool.name if ctx.tool else None,
                     **({"call_id": ctx.tool.id} if ctx.tool else {}),
                     **({"interceptor_fault": True} if fault else {}),
-                    **({"finding": f} if (f := getattr(verdict, "finding", None)) else {}),
+                    **({"finding": f} if isinstance(verdict, Deny | Escalate) and (f := verdict.finding) else {}),
                 },
                 ctx=ctx,
                 blobs=blobs,

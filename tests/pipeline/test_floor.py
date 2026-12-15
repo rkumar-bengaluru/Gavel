@@ -357,3 +357,16 @@ def test_hidden_destructive_tools_stay_refused():
         assert m.unenforced(frozenset({"policy_gate"})), tool
         reg = registry_of([m])
         assert floor_refusal(ToolCall.from_req(req(tool, **args), m), reg)[0] == "tool_not_available", tool
+
+
+def test_absent_guarded_arg_outside_the_one_of_group_is_named(monkeypatch):
+    """A respelled key of a one_of group the guarded argument is not in does not make it merely respelled."""
+    from gavel.intercept.floor import floor_refusal
+    from gavel.tools.manifest import ArgsRules
+
+    m = visible("services_stop").model_copy(update={"args_rules": ArgsRules(one_of=["pid"])})
+    monkeypatch.setattr(ToolManifest, "unenforced", lambda self, enforced: [])
+    call = ToolCall.from_req(req("services_stop", Pid=9), m)
+    assert floor_refusal(call, registry_of([m])) == (
+        "missing_argument",
+        "Argument 'name' of 'services_stop' is required and was not given; name exactly one service.")

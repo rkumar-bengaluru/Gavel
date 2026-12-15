@@ -100,5 +100,5 @@ class ArgValidate:
             return None
         if (read := failed_read_target(ctx.history, self.registry, call.manifest.category, target)) is None:
             return None
-        return _deny("write_after_failed_read", f"Your {read} of {target} failed; read it again before changing it.",
+        return _deny("write_after_failed_read", f"your {read} of {target} failed; read it again before changing it.",
                      arg)

@@ -182,7 +182,7 @@ async def test_write_after_failed_read_denied(tmp_path):
     _, hist = _log(tmp_path, [_proposed("c1", "svc_get", {"name": "Spooler"}, "s1"), _result("c1", "svc_get", True, "s1")])
     v = await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "SPOOLER"}, history=hist, step_id="s2", call_id="c2"))
     assert isinstance(v, Deny) and v.reason == "write_after_failed_read"
-    assert v.model_message == "Your svc_get of SPOOLER failed; read it again before changing it."
+    assert v.model_message == "your svc_get of SPOOLER failed; read it again before changing it."
     assert v.finding["field"] == "name"
     assert failed_read_target(hist, reg, "svc", "spooler") == "svc_get"
     assert failed_read_target(hist, reg, "svc", "other") is None
@@ -220,3 +220,25 @@ async def test_terminal_not_alone_denied(tmp_path):
     assert await ArgValidate(reg).evaluate(_ctx(reg, "services_get", {}, history=hist, step_id="s1", call_id="c2")) is None
     _, alone = _log(tmp_path / "x", [_proposed("c0", "services_get", {}, "s0"), _proposed("c1", "finish", {"summary": "s"}, "s1")])
     assert await ArgValidate(reg).evaluate(_ctx(reg, "finish", {"summary": "s"}, history=alone, step_id="s1")) is None
+
+
+async def test_duplicate_call_ids_in_one_batch_keep_the_failed_read(tmp_path):
+    """Ollama reuses call_0: two reads of one batch share an id, and the failed Spooler read must not be lost (I1)."""
+    reg = _inventory_registry()
+    _, hist = _log(tmp_path, [
+        _proposed("call_0", "svc_get", {"name": "Spooler"}, "s1"), _proposed("call_0", "svc_get", {"name": "Foo"}, "s1"),
+        _result("call_0", "svc_get", True, "s1"), _result("call_0", "svc_get", False, "s1"),
+    ])
+    v = await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "Spooler"}, history=hist, step_id="s2"))
+    assert isinstance(v, Deny) and v.reason == "write_after_failed_read"
+    assert failed_read_target(hist, reg, "svc", "foo") is None
+
+
+async def test_failed_read_in_another_step_with_same_call_id_is_found(tmp_path):
+    reg = _inventory_registry()
+    _, hist = _log(tmp_path, [
+        _proposed("call_0", "svc_get", {"name": "Spooler"}, "s1"), _result("call_0", "svc_get", True, "s1"),
+        _proposed("call_0", "svc_get", {"name": "Foo"}, "s2"), _result("call_0", "svc_get", False, "s2"),
+    ])
+    v = await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "Spooler"}, history=hist, step_id="s3"))
+    assert isinstance(v, Deny) and v.reason == "write_after_failed_read"

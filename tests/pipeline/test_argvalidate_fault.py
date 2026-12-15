@@ -190,3 +190,12 @@ async def test_missing_guarded_arg_with_other_keys(tmp_path, args):
     p, _log, _ = build(tmp_path, ["services_stop"], ScriptedApprovalPort([]))
     [res] = await p.tool_batch([req("services_stop", **args)], step_id="st")
     assert "is required and was not given" in res.text
+
+
+async def test_read_never_gets_write_suggestion_on_real_manifests(tmp_path):
+    """F7, P20: services_get{name, force} is not steered to services_stop, which declares both keys (a write)."""
+    p, log, _t = build(tmp_path, ["services_get", "services_stop"], ScriptedApprovalPort([]))
+    await p.tool_batch([req("services_get", name="Spooler", force=True)], step_id="st")
+    ds = arg_decisions(log)
+    assert [d["reason"] for d in ds] == [""] and ds[0]["effective"] == "Abstain"
+    assert not [e for e in log.events if e.kind == "decision.made" and e.payload["reason"] == "wrong_tool"]

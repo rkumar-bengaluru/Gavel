@@ -101,21 +101,25 @@ async def test_escalate_halts_escalated_model(tmp_path, small):
     assert log.events[-1].payload["status"] == "halted" and log.events[-1].payload["reason"] == "escalated:model"
 
 
-async def test_escalate_wins_over_finish_in_one_batch(tmp_path, small):
-    """Ruling R6: a batch that dispatches both finish and escalate ends escalated, whatever the order (fail closed)."""
+async def test_finish_and_escalate_in_one_batch_are_both_denied(tmp_path, small):
+    """D12 (Ruling R25, superseding R6's ordering): a terminal call that shares its response with another call is
+    denied by ArgValidate (terminal_not_alone) and never ends the run; the next step may finish alone."""
     script = [make_response(tool_calls=[call(1, "finish", {"summary": "all done"}),
-                                        call(2, "escalate", {"reason": "not sure it worked"})])]
+                                        call(2, "escalate", {"reason": "not sure it worked"})]),
+              make_response(tool_calls=[call(3, "finish", {"summary": "ok"})])]
     result, log = await go(tmp_path, small, script)
-    assert [(r["name"], r["origin"], r["is_error"]) for r in results(log)] == [
-        ("finish", "dispatched", False), ("escalate", "dispatched", False)]
-    assert result.status == "halted" and result.final_text is None
-    assert log.events[-1].payload["reason"] == "escalated:model"
-    (esc,) = [e.payload for e in log.events if e.kind == kinds.ESCALATION_RAISED]
-    assert esc == {"source": "model", "reason": "not sure it worked", "call_id": "c2"}
+    first = results(log)[:2]
+    assert [(r["name"], r["origin"], r["is_error"]) for r in first] == [
+        ("finish", "harness", True), ("escalate", "harness", True)]
+    denied = [e.payload for e in log.events if e.kind == kinds.DECISION_MADE and e.payload["reason"] == "terminal_not_alone"]
+    assert [d["tool"] for d in denied] == ["finish", "escalate"] and all(d["finding"] for d in denied)
+    assert not [e for e in log.events if e.kind == kinds.ESCALATION_RAISED]
+    assert result.status == "completed" and result.final_text == "ok" and result.steps == 2
 
 
 async def test_halt_before_terminal(tmp_path, small, monkeypatch):
-    """F30: a post_tool_call halt in the same batch as a dispatched finish wins: halted, with the halt's reason. The
+    """F30: a post_tool_call halt set during a batch ends the run halted with the halt's reason, whatever else the
+    batch held. Under D12 the batched finish is denied (terminal_not_alone) and never ends the run itself; the
     halt is set as the post-execution escalation sets it (`Pipeline.halted`, approvals.escalate_after), once the
     batch's calls ran: a test-only stand-in for a rejected post-execution card."""
     original = Pipeline.run_batch
@@ -130,7 +134,8 @@ async def test_halt_before_terminal(tmp_path, small, monkeypatch):
     result, log = await go(tmp_path, small, script)
     assert result.status == "halted" and result.final_text is None
     assert log.events[-1].payload["reason"] == "escalated:word_count:mismatch"
-    assert ("finish", "dispatched", False) in {(r["name"], r["origin"], r["is_error"]) for r in results(log)}
+    rows = {(r["name"], r["origin"], r["is_error"]) for r in results(log)}
+    assert ("finish", "harness", True) in rows and ("word_count", "dispatched", False) in rows
 
 
 async def test_failed_terminal_call_ends_nothing(tmp_path, small):

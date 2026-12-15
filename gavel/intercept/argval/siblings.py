@@ -47,16 +47,22 @@ def _target(manifest: ToolManifest, args: Any) -> str | None:
 
 def failed_read_target(history: Sequence[Event], registry: ToolRegistry, category: str, target: str) -> str | None:
     """The name of the same-category read whose latest model-call result for `target` (casefolded) was an error,
-    else None: a later read of the target that succeeded clears it. Joined from tool.proposed by call_id."""
+    else None: a later read of the target that succeeded clears it. A result joins its tool.proposed by (step_id,
+    call_id), never call_id alone (Ollama reuses call_0); calls of one step that share an id are matched in order,
+    as a batch's results come back in call order."""
     want = target.casefold()
-    proposed: dict[str, tuple[str, Any]] = {}
+    proposed: dict[tuple[str | None, str], list[tuple[str, Any]]] = {}
+    served: dict[tuple[str | None, str], int] = {}
     failed: str | None = None
     for e in history:
         p = e.payload
+        key = (e.step_id, p.get("call_id"))
         if e.kind == kinds.TOOL_PROPOSED and isinstance(p.get("call_id"), str):
-            proposed[p["call_id"]] = (p.get("name"), p.get("args"))
+            proposed.setdefault(key, []).append((p.get("name"), p.get("args")))
         elif e.kind == kinds.TOOL_RESULT and p.get("purpose", "model_call") == "model_call":
-            name, args = proposed.get(p.get("call_id"), (None, None))
+            n = served[key] = served.get(key, -1) + 1
+            rows = proposed.get(key, [])
+            name, args = rows[n] if n < len(rows) else (None, None)
             resolved = registry.resolve(name) if isinstance(name, str) else None
             if resolved is None or resolved[1].risk != "read" or resolved[1].category != category:
                 continue

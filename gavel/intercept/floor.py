@@ -124,7 +124,7 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
             if any(k.casefold() == arg.casefold() for k in call.args):
                 return _wildcard(arg, name)  # a respelled key is not "absent"
             continue  # D6: an absent one_of member is skipped only while another member is present
-        if arg not in call.args and not {k.casefold() for k in call.args} & {o.casefold() for o in (arg, *one_of)}:
+        if arg not in call.args and not {k.casefold() for k in call.args} & {o.casefold() for o in (one_of if arg in one_of else [arg])}:
             return _missing(arg, name, one_of)  # absent, and not merely respelled
         if (
             arg not in call.args
