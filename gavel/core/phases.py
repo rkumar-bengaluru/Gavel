@@ -19,6 +19,7 @@ from gavel.core.canon import sha256_bytes, sha256_hex
 if TYPE_CHECKING:
     from gavel.core.exposure import CatalogueEntry
     from gavel.models.base import ModelResponse, ToolSpec
+    from gavel.models.profiles import ModelProfile
 
 # How a phase answer was read (D7): only the expected tokens (`strict`), found in other text (`recovered`), or not
 # found at all (`failed`).
@@ -43,6 +44,42 @@ def phase_prompt(name: str) -> str:
     return PROMPTS.joinpath(name).read_bytes().decode("utf-8")
 
 
+# Token room (D10, F22): the `pack` call of think_then_constrain writes a short JSON object, and a thinking phase has
+# `think_budget.<phase> + ANSWER_ROOM` tokens, so a capped phase can still answer.
+PACK_MAX_TOKENS = 512
+ANSWER_ROOM = 512
+
+
+def phase_think(profile: ModelProfile, phase: str, part: str | None) -> bool | None:
+    """Whether a phase request thinks (D10): `off` never, `selection_only` the `selection` and `single` phases, `both`
+    every phase but `category` and the `pack` part. A boolean on Ollama, always (it thinks, uncapped, when `think` is
+    omitted); None on a provider that has no `think` control (the adapters refuse any other value)."""
+    if profile.provider != "ollama":
+        return None
+    if phase == "category" or part == "pack":
+        return False
+    return profile.thinking == "both" or (profile.thinking == "selection_only" and phase in ("selection", "single"))
+
+
+def phase_max_tokens(profile: ModelProfile, phase: str, part: str | None) -> int:
+    """The request's token limit (D10, F22): PACK_MAX_TOKENS for `pack`; `think_budget.<phase> + ANSWER_ROOM` for a
+    thinking phase (`single` uses the `selection` budget), so a capped phase can still answer; else the profile's."""
+    if part == "pack":
+        return PACK_MAX_TOKENS
+    if not phase_think(profile, phase, part):
+        return profile.max_tokens
+    budget = getattr(profile.think_budget, "selection" if phase == "single" else phase, None)
+    if budget is None:
+        raise ValueError(f"thinking {profile.thinking} has no think_budget for phase {phase}")  # fail closed
+    return budget + ANSWER_ROOM
+
+
+def think_capped(resp: ModelResponse) -> bool:
+    """A thinking phase that ran out of tokens (D10): the stop reason is max_tokens and it thought. Such an answer is a
+    failed parse, never continued and never an omission."""
+    return resp.stop_reason == "max_tokens" and bool(resp.thinking.strip())
+
+
 # The fixed nudge appended as one trailing user message to the re-ask of an omission (D9); hashed with the other prompts.
 REASK = phase_prompt("reask.md")
 
@@ -51,7 +88,7 @@ def is_omission(phase: str, resp: ModelResponse, parse: ParseStatus | None, chos
     """Whether a small model's answer omitted the call it was asked for (D9), decided from the response alone: a
     `single` response with no tool call, or a `selection` response whose parse is not `failed` but has no YES. A
     failed parse is a parse failure, not an omission, and a refusal is neither."""
-    if resp.stop_reason == "refusal":
+    if resp.stop_reason == "refusal" or think_capped(resp):
         return False
     if phase == "single":
         return not resp.tool_calls
@@ -81,6 +118,21 @@ def arguments_prompt(spec: ToolSpec) -> str:
     fields = {"name": spec.name, "description": spec.description,
               "schema": json.dumps(spec.input_schema, ensure_ascii=True, indent=2, sort_keys=True)}
     return _FIELD.sub(lambda m: fields[m.group(1)], phase_prompt(PHASE_LAYOUT["arguments"]["prompt"]))
+
+
+def reason_prompt(spec: ToolSpec) -> str:
+    """The `reason` part's prompt (think_then_constrain): reason.md with the chosen tool's name, description and input
+    schema, filled in one pass."""
+    fields = {"name": spec.name, "description": spec.description,
+              "schema": json.dumps(spec.input_schema, ensure_ascii=True, indent=2, sort_keys=True)}
+    return _FIELD.sub(lambda m: fields[m.group(1)], phase_prompt("reason.md"))
+
+
+def pack_prompt(spec: ToolSpec, reasoning: str) -> str:
+    """The `pack` part's prompt: pack.md with the chosen tool's name and the `reason` part's answer, in one pass so
+    reasoning that holds a placeholder stays text. The schema travels as the request's response_schema."""
+    fields = {"name": spec.name, "reasoning": reasoning}
+    return re.sub(r"\{(name|reasoning)\}", lambda m: fields[m.group(1)], phase_prompt("pack.md"))
 
 
 _YESNO = re.compile(r"\s*([A-Za-z0-9_\-]+)\s*:\s*(YES|NO)\b", re.IGNORECASE)

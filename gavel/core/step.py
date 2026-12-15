@@ -35,12 +35,17 @@ from gavel.core.phases import (
     arguments_prompt,
     category_prompt,
     is_omission,
+    pack_prompt,
     parse_json_object,
     parse_selection,
+    phase_max_tokens,
+    phase_think,
+    reason_prompt,
     selection_prompt,
+    think_capped,
 )
 from gavel.core.ports import PipelineHalted
-from gavel.core.render import render
+from gavel.core.render import minimal_args_view, render
 from gavel.models.base import Message, ModelRequest, ModelResponse, ToolCallReq, request_hash
 
 if TYPE_CHECKING:
@@ -51,6 +56,9 @@ if TYPE_CHECKING:
     from gavel.core.ports import GovernedPort
     from gavel.models.base import ToolSpec
     from gavel.models.profiles import ModelProfile
+
+
+ARG_MODES = ("schema_constrained", "prompt_json_validated", "think_then_constrain")
 
 
 @dataclass(frozen=True)
@@ -114,9 +122,9 @@ async def model_step(sc: StepContext) -> StepOutcome:
     nlt = p.tool_format == "nlt_two_phase"
     if p.tool_format != "native" and not nlt:
         raise ValueError(f"tool_format {p.tool_format} has no step driver yet")  # fail closed until Task 12
-    if nlt and (p.arg_mode, p.arg_context, p.thinking) != ("prompt_json_validated", "full", "off"):
+    if nlt and (p.arg_mode not in ARG_MODES or p.arg_context not in ("full", "minimal") or p.thinking is None):
         raise ValueError(f"arg_mode {p.arg_mode}, arg_context {p.arg_context} and thinking {p.thinking} have no "
-                         "step driver yet (only prompt_json_validated, full, off)")  # fail closed until Task 11
+                         "step driver")  # fail closed
     history = [e for e in sc.log.events if e.step_id != sc.step_id]  # the steps before this one (PHASE_LAYOUT)
     specs = sc.port.specs
     answer: int | None = None
@@ -161,6 +169,8 @@ async def model_step(sc: StepContext) -> StepOutcome:
         if (halt := _between_calls(sc)) is not None:
             return StepOutcome((), "", False, False, halted=halt)
         resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single, reask=True)
+    if think_capped(resp):  # D10: a capped answer is a failed parse; whatever calls it holds are not used
+        return StepOutcome((), resp.text, True, False)
     return dataclasses.replace(_native(resp), omitted=omits[-1])
 
 
@@ -191,7 +201,7 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
     omits: list[bool] = []
 
     def read(r: ModelResponse) -> dict[str, Any]:
-        picked.append(parse_selection(r.text, names))
+        picked.append((None, (), "failed") if think_capped(r) else parse_selection(r.text, names))  # D10: capped = failed
         omits.append(is_omission("selection", r, picked[-1][2], picked[-1][0]))
         return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1]), "omission": omits[-1]}
 
@@ -208,19 +218,42 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
         return StepOutcome((), resp.text, status == "failed", omits[-1])
     if (halt := _between_calls(sc)) is not None:
         return StepOutcome((), "", False, False, halted=halt)
+    return await _arguments(sc, history, by_name[chosen], listed[chosen].closure)
+
+
+async def _arguments(sc: StepContext, history: Sequence[Event], spec: ToolSpec, closure: Sequence[str]) -> StepOutcome:
+    """The arguments call(s) for the chosen tool in the profile's `arg_mode` (D10): `prompt_json_validated` one free
+    call, `schema_constrained` one call with the tool's schema as `response_schema`, `think_then_constrain` a free
+    `reason` part and then a short `pack` part under the schema (think False, PACK_MAX_TOKENS). The answer is read as
+    one JSON object (D9) and becomes the step's one call, which ArgValidate and the gates still check."""
+    p = sc.profile
+    view = minimal_args_view(sc.log.events, sc.step_id, closure, profile=p, views=sc.port.views) \
+        if p.arg_context == "minimal" else None
+    request = {"arg_mode": p.arg_mode, "arg_context": p.arg_context}
+    schema = {k: v for k, v in spec.input_schema.items() if k != "$schema"}
+    prompt, part, constrain = arguments_prompt(spec), None, p.arg_mode == "schema_constrained"
+    if p.arg_mode == "think_then_constrain":
+        resp, _ = await _phase(sc, history, "arguments", (), reason_prompt(spec), part="reason", view=view, request=request)
+        if resp.stop_reason == "refusal":
+            return StepOutcome((), resp.text, False, False, refused=True)
+        if think_capped(resp):
+            return StepOutcome((), resp.text, True, False)
+        if (halt := _between_calls(sc)) is not None:
+            return StepOutcome((), "", False, False, halted=halt)
+        prompt, part, constrain = pack_prompt(spec, resp.text), "pack", True
     args: list[tuple[dict | None, str]] = []
 
     def read_args(r: ModelResponse) -> dict[str, Any]:
-        args.append(parse_json_object(r.text))
+        args.append((None, "failed") if think_capped(r) else parse_json_object(r.text))
         return {"parse": args[-1][1]}
 
-    resp, _ = await _phase(sc, history, "arguments", (), arguments_prompt(by_name[chosen]), read=read_args,
-                           request={"arg_mode": p.arg_mode, "arg_context": p.arg_context})
+    resp, _ = await _phase(sc, history, "arguments", (), prompt, read=read_args, part=part, view=view, request=request,
+                           schema=schema if constrain else None)
     if resp.stop_reason == "refusal":
         return StepOutcome((), resp.text, False, False, refused=True)
     if args[-1][0] is None:
         return StepOutcome((), resp.text, True, False)
-    return StepOutcome((ToolCallReq(id="call_0", name=chosen, args=args[-1][0]),), resp.text, False, False)
+    return StepOutcome((ToolCallReq(id="call_0", name=spec.name, args=args[-1][0]),), resp.text, False, False)
 
 
 def _native(resp: ModelResponse) -> StepOutcome:
@@ -238,23 +271,42 @@ def _between_calls(sc: StepContext) -> str | None:
 async def _phase(sc: StepContext, history: Sequence[Event], phase: str, tools: Sequence[ToolSpec],
                  prompt: str | None, *, exposure: dict | None = None,
                  read: Callable[[ModelResponse], dict[str, Any]] = lambda r: {},
-                 request: dict[str, Any] | None = None, reask: bool = False) -> tuple[ModelResponse, Event]:
-    """One phase call (PHASE_LAYOUT): the history rendered with `tools`, plus `prompt` as a trailing user message.
-    `reask` (D9) repeats the call of an omission: the nudge follows as one more trailing user message, and the context
-    and the request record `reask: "omission"`."""
-    rendered = render(history, sc.profile, tools, sc.log.blobs, views=sc.port.views)
+                 request: dict[str, Any] | None = None, reask: bool = False, part: str | None = None,
+                 schema: dict | None = None, view: tuple[list[Message], tuple[int, ...]] | None = None,
+                 ) -> tuple[ModelResponse, Event]:
+    """One phase call (PHASE_LAYOUT): the history rendered with `tools` (or `view`, the minimal argument view, D10),
+    plus `prompt` as a trailing user message. `reask` (D9) repeats the call of an omission: the nudge follows as one
+    more trailing user message, and the context and the request record `reask: "omission"`. `part` is `reason` or
+    `pack`, `schema` the request's response_schema. `think` and `max_tokens` follow the profile's thinking arm and
+    are logged with it (D10, F22)."""
+    p = sc.profile
+    rendered = render(history, p, tools, sc.log.blobs, views=sc.port.views)
     req, hashes = rendered.request, rendered.message_hashes
-    if prompt is not None:
-        msg = Message(role="user", text=prompt)
-        req, hashes = req.model_copy(update={"messages": (*req.messages, msg)}), (*hashes, sha256_hex(msg.model_dump(mode="json")))
-    if reask:
-        msg = Message(role="user", text=REASK)
-        req, hashes = req.model_copy(update={"messages": (*req.messages, msg)}), (*hashes, sha256_hex(msg.model_dump(mode="json")))
-    req = req.model_copy(update={"phase": phase})
+    if view is not None:
+        req = req.model_copy(update={"messages": tuple(view[0])})
+        hashes = tuple(sha256_hex(m.model_dump(mode="json")) for m in view[0])
+    for text in (prompt, REASK if reask else None):
+        if text is not None:
+            msg = Message(role="user", text=text)
+            req, hashes = req.model_copy(update={"messages": (*req.messages, msg)}), (*hashes, sha256_hex(msg.model_dump(mode="json")))
+    think = phase_think(p, phase, part)
+    req = req.model_copy(update={"phase": phase, "part": part, "think": think, "response_schema": schema,
+                                 "max_tokens": phase_max_tokens(p, phase, part)})
     mark = {"reask": "omission"} if reask else {}
+    named = {"phase": phase, **({"part": part} if part else {})}
+    shown = {"view": "full"} if view is None else {"view": "minimal_args", "included": list(view[1])}
+
+    def answered(r: ModelResponse) -> dict[str, Any]:
+        out = {**named, **read(r)}
+        if think:  # F22: thinking and answer tokens apart (Ollama's thinking count is an estimate, never added to output)
+            used = r.usage.thinking
+            out |= {"think_capped": think_capped(r), "thinking_tokens": used or 0,
+                    "thinking_tokens_estimated": used is not None, "answer_tokens": max(0, r.usage.output - (used or 0))}
+        return out
+
     return await _exchange(sc, req, hashes, rendered.render_policy,
-                           {"phase": phase, **({"exposure": exposure} if exposure is not None else {}), **mark},
-                           {"phase": phase, **(request or {}), **mark}, lambda r: {"phase": phase, **read(r)})
+                           {**named, **shown, **({"exposure": exposure} if exposure is not None else {}), **mark},
+                           {**named, "thinking": p.thinking, **(request or {}), **mark}, answered)
 
 
 async def _exchange(sc: StepContext, req: ModelRequest, hashes: Sequence[str], policy: str, rendered_extra: dict,

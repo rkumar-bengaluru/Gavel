@@ -264,15 +264,6 @@ async def test_selection_without_a_yes_ends_the_run_with_the_text(tmp_path):
     assert (result.status, result.final_text) == ("completed", "word_count: NO") and len(adapter.requests) == 2
 
 
-@pytest.mark.parametrize("extra", [{"arg_mode": "schema_constrained"}, {"arg_mode": "think_then_constrain"},
-                                   {"arg_context": "minimal"},
-                                   {"thinking": "selection_only", "think_budget": {"selection": 100}}])
-async def test_unsupported_nlt_settings_fail_closed(tmp_path, extra):
-    result, log, adapter = await record_arm(tmp_path / "r", "C", [], extra=extra)
-    assert result.status == "errored" and not adapter.requests
-    assert "have no step driver yet" in of_kind(log, kinds.RUN_FINISHED)[0].payload["error"]
-
-
 async def test_nlt_refusal_ends_the_run_refused(tmp_path):
     result, _, _ = await record_arm(tmp_path / "r", "C", [make_response(SELECT_COUNT), make_response("no", stop_reason="refusal")])
     assert result.status == "refused"

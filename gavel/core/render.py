@@ -121,6 +121,37 @@ def render(
     return RenderedRequest(request=request, message_hashes=hashes)
 
 
+MINIMAL_RESULTS = 4  # D10: at most this many results in a minimal argument view
+
+
+def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Sequence[str], *,
+                      profile: ModelProfile | None = None,
+                      views: Mapping[str, ResultView] | None = None) -> tuple[list[Message], tuple[int, ...]]:
+    """The minimal argument view (D10, IFFC style): the first input.received text, then as user messages the
+    model-call results of the step before `step_id` and the latest result of each tool in `closure`, the latest
+    MINIMAL_RESULTS of them in log order. Returns the messages and the seqs of the results shown. Results are shown
+    as a full view shows them (viewed and spilled) when `profile` is given, else as logged."""
+    first = next((e for e in events if e.kind == "input.received"), None)
+    if first is None:
+        raise ValueError("no input.received event")
+    earlier = [e for e in events if e.step_id is not None and e.step_id != step_id]
+    previous = earlier[-1].step_id if earlier else None
+    results = [e for e in events if e.kind == "tool.result" and e.payload.get("purpose", "model_call") == "model_call"
+               and e.step_id != step_id]
+    keep = {e.seq for e in results if e.step_id == previous}
+    for name in closure:
+        latest = [e.seq for e in results if e.payload["name"] == name]
+        keep.update(latest[-1:])
+    shown = sorted(keep)[-MINIMAL_RESULTS:]
+    messages = [Message(role="user", text=first.payload["text"])]
+    for e in results:
+        if e.seq in shown:
+            text = (_shown(e.payload, views or {}, artifact_handle(e.step_id, e.payload["call_id"]), profile, e.actor)
+                    if profile is not None else e.payload["text"])
+            messages.append(Message(role="user", text=f"Result of {e.payload['name']}:\n{text}"))
+    return messages, tuple(shown)
+
+
 def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: Sequence[Event]) -> Message | None:
     """The message a model.response renders as, or None when it renders as nothing. Rule (a): in a phased step only
     the last response renders, as one assistant message with empty text and the step's proposed calls (named as the
