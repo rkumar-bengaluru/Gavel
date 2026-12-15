@@ -168,7 +168,7 @@ def test_required_member_version_differs_refused(tmp_path):
         return dicts
 
     _rechain(tmp_path / "RUN1", edit)
-    with pytest.raises(ReplayRefused, match=r"^recorded with arg_validate@0; replay builds arg_validate@1$"):
+    with pytest.raises(ReplayRefused, match=r"^recorded with arg_validate@0; replay builds arg_validate@2$"):
         replay_exact(tmp_path / "RUN1", tmp_path / "out")
 
 
@@ -306,7 +306,7 @@ def test_cut_point_counts_served_timeouts(tmp_path, monkeypatch):
         m.setattr(ArgValidate, "timeout_s", 0.05)
         m.setattr(ArgValidate, "evaluate", slow_first)
         run_dir = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
-    assert len(_timeouts(read_events(run_dir / "events.jsonl")[0], "arg_validate@1")) == 1
+    assert len(_timeouts(read_events(run_dir / "events.jsonl")[0], "arg_validate@2")) == 1
     report = replay_cut_point(run_dir, tmp_path / "cp", _policy(tmp_path))
     assert report.divergence is None, report.divergence
     assert report.served_timeouts == 1

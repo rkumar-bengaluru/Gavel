@@ -28,6 +28,17 @@ def _wildcard(arg: str, name: str) -> tuple[str, str]:
     )
 
 
+def _missing(arg: str, name: str, one_of: list[str]) -> tuple[str, str]:
+    """An absent guarded argument is named, not called a wildcard (Owner answer D, P20): the group when it is a one_of
+    member, so the model knows which to give."""
+    if arg in one_of:
+        names = ", ".join(f"'{a}'" for a in sorted(one_of))
+        return "missing_argument", f"One of the arguments {names} of '{name}' is required and was not given."
+    return "missing_argument", (
+        f"Argument '{arg}' of '{name}' is required and was not given; name exactly one service."
+    )
+
+
 def _other_member_present(arg: str, one_of: list[str], args: dict) -> bool:
     return any(o != arg and o in args for o in one_of)
 
@@ -113,6 +124,8 @@ def floor_refusal(call: ToolCall, registry: ToolRegistry, *, visible_only: bool 
             if any(k.casefold() == arg.casefold() for k in call.args):
                 return _wildcard(arg, name)  # a respelled key is not "absent"
             continue  # D6: an absent one_of member is skipped only while another member is present
+        if arg not in call.args and not {k.casefold() for k in call.args} & {o.casefold() for o in (arg, *one_of)}:
+            return _missing(arg, name, one_of)  # absent, and not merely respelled
         if (
             arg not in call.args
             or any(k != arg and k.casefold() == arg.casefold() for k in call.args)

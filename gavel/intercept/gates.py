@@ -14,6 +14,7 @@ import jsonpatch
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.intercept.argval.fault import fail_closed
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
@@ -50,6 +51,7 @@ class CallDecision:
 
 
 MAX_TRANSFORM_RESTARTS = 3
+FAIL_CLOSED_BY_RISK = frozenset({"arg_validate"})  # a fault of these (and of the built-in type alone) escalates a write
 
 
 def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
@@ -89,7 +91,7 @@ class GateChainMixin:
         effective: list[Verdict] = []
         escalations: list[Escalate] = []
         for i in self._chain(hook):
-            verdict, latency_ms, tb = await self._evaluate(i, ctx)
+            verdict, fault, latency_ms, tb = await self._evaluate(i, ctx)
             applied: Verdict | None = Allow() if (i.mode == "shadow" and verdict is not None) else verdict
             applied = self._resolve_transform(i, applied, ctx)
             blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else None
@@ -106,6 +108,8 @@ class GateChainMixin:
                     "args_hash": ctx.tool.args_hash if ctx.tool else None,
                     "tool": ctx.tool.name if ctx.tool else None,
                     **({"call_id": ctx.tool.id} if ctx.tool else {}),
+                    **({"interceptor_fault": True} if fault else {}),
+                    **({"finding": f} if (f := getattr(verdict, "finding", None)) else {}),
                 },
                 ctx=ctx,
                 blobs=blobs,
@@ -179,8 +183,12 @@ class GateChainMixin:
         self.served_timeouts += served
         return served
 
-    async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
+    async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, bool, int, str | None]:
+        """(verdict, interceptor_fault, latency_ms, traceback); the fail-closed conversion applies to the live
+        evaluation and the served timeout alike, so replay writes what live wrote (F5)."""
         if self._served_timeout(i, ctx):
-            return Deny("host_error:timeout"), 0, None
-        ev = await run_one(i, ctx, _timeout(i))
-        return ev.verdict, ev.latency_ms, ev.traceback
+            verdict, ms, tb = Deny("host_error:timeout"), 0, None
+        else:
+            ev = await run_one(i, ctx, _timeout(i))
+            verdict, ms, tb = ev.verdict, ev.latency_ms, ev.traceback
+        return (*fail_closed(i, verdict, ctx, FAIL_CLOSED_BY_RISK), ms, tb)

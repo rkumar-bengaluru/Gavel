@@ -128,6 +128,7 @@ class Warn:
 class Deny:
     reason: str
     model_message: str = ""
+    finding: dict | None = None  # ArgValidate's {field, reason, candidates}; logged on decision.made (7.6)
 
     def __post_init__(self) -> None:
         if not self.model_message:
@@ -139,6 +140,7 @@ class Escalate:
     # card is optional: gates return Escalate(reason) and the pipeline builds the card in resolve_escalation.
     reason: str
     card: ApprovalCard | None = None
+    finding: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)

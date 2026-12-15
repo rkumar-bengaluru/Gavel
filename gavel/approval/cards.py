@@ -77,6 +77,13 @@ def evidence(call: ToolCall, preview: Preview) -> dict[str, str]:
     }
 
 
+def _reason_text(reason: str) -> str:
+    """A host_error:* escalation is ArgValidate's own fault (fail closed by risk, 7.6): say validation did not run."""
+    if reason.startswith("host_error:"):
+        return f"Validation did not run (Gavel's argument check failed: {reason}). Check the arguments yourself."
+    return reason
+
+
 def build_card(
     call: ToolCall, escalations: Sequence[Escalate], *, preview: Preview | None = None,
     agent_says: str | None = None, used: int = 0, limit: int = 0,
@@ -86,7 +93,7 @@ def build_card(
         tool=call.name,
         args=copy.deepcopy(call.args),
         args_hash=call.args_hash,
-        reasons=tuple(e.reason for e in escalations),
+        reasons=tuple(_reason_text(e.reason) for e in escalations),
         label=APPROVAL_LABEL,
         preview=copy.deepcopy(sem) if sem else None,
         risk=call.manifest.risk,

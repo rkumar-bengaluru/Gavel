@@ -133,7 +133,7 @@ async def test_pinned_tools_allowed(tmp_path):
     assert result.status == "completed"
     assert {"services_list", "services_get", "word_count"} <= set(_offered(log, "step-1"))
     d = _decisions(log, "services_list")
-    assert {d[g]["effective"] for g in ("manifest_gate@1", "tool_pin@1", "arg_validate@1")} == {"Abstain"}
+    assert {d[g]["effective"] for g in ("manifest_gate@1", "tool_pin@1", "arg_validate@2")} == {"Abstain"}
     assert _model_calls(log) == ["services_list"]
     res = next(e for e in log.events if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose") == "model_call")
     assert res.actor == f"server:{SERVER}" and res.payload["is_error"] is False

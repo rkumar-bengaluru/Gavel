@@ -86,14 +86,16 @@ async def test_non_ascii_target_denied_by_floor(tmp_path, name):
     assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
 
 
-@pytest.mark.parametrize("args", [{"Name": "lsass"}, {"NAME": "Spooler"}, {}, {"force": True},
-                                  {"name": "Spooler", "Name": "lsass"}])
-async def test_missing_or_recased_protected_arg_denied_by_floor(tmp_path, args):
+@pytest.mark.parametrize("args, reason", [
+    ({"Name": "lsass"}, "wildcard_target"), ({"NAME": "Spooler"}, "wildcard_target"),
+    ({}, "missing_argument"), ({"force": True}, "missing_argument"),  # absent: named, not called a wildcard (P20)
+    ({"name": "Spooler", "Name": "lsass"}, "wildcard_target")])
+async def test_missing_or_recased_protected_arg_denied_by_floor(tmp_path, args, reason):
     port = ScriptedApprovalPort([])
     p, log, t = shadowed(registry_of([visible("services_stop")]), tmp_path, port)
     [res] = await p.tool_batch([req("services_stop", **args)], step_id="st")
     assert t.calls == [] and port.cards == [] and res.is_error
-    assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
+    assert [f["reason"] for f in floor_events(log)] == [reason]
 
 
 class Rewrite:
@@ -341,7 +343,7 @@ def test_guarded_present_arg_still_guarded(monkeypatch):
 
 def test_absent_one_of_member_needs_another_present(monkeypatch):
     got = _kill_floor(monkeypatch)
-    assert got is not None and got[0] == "wildcard_target"
+    assert got is not None and got[0] == "missing_argument"
     got = _kill_floor(monkeypatch, pid=9, Name="x")  # a respelled key is not an absent one
     assert got is not None and got[0] == "wildcard_target"
 
