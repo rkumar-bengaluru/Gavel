@@ -59,11 +59,12 @@ def test_overlay_replay_without_the_recorded_profile_diverges(tmp_path, monkeypa
     run_dir, _ = record(tmp_path, capsys, monkeypatch, overlay=True)
     edit_fingerprint(run_dir, lambda fp: fp["config"]["port"].pop("overlay_profile"))
     assert prepare(run_dir).overlay_profile is None
-    try:
-        report = replay_exact(run_dir, tmp_path / "out")
-    except ReplayDivergence:
-        return
-    assert not report.equal and report.first_diff is not None
+    with pytest.raises(ReplayDivergence) as info:
+        replay_exact(run_dir, tmp_path / "out")
+    first = read_events(run_dir / "events.jsonl")[0]
+    recorded = next(e.payload["request_hash"] for e in first if e.kind == kinds.MODEL_REQUEST)
+    # model call 1: the request differs (plain tool names), so its hash does not match the recorded one
+    assert "model call 1" in str(info.value) and info.value.step == 1 and info.value.expected == recorded
 
 
 def test_no_overlay_no_overlay_profile_key(tmp_path, monkeypatch, capsys):

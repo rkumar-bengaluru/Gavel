@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -106,12 +106,16 @@ def lint_tool(m: ToolManifest, d: ToolDefinition, profile: str | None, results: 
     return LintReport(errors, smells)
 
 
-def run_events(run_dir: Path) -> list[Event]:
-    """The valid events of a run; FileNotFoundError (an OSError) when the folder holds no log."""
+def run_events(run_dir: Path, warn: Callable[[str], None] | None = None) -> list[Event]:
+    """The valid events of a run; FileNotFoundError (an OSError) when the folder holds no log. A log that does not
+    verify (a broken hash chain) is still mined; `warn` gets one line naming the run and the reason."""
     path = Path(run_dir) / "events.jsonl"
     if not path.is_file():
         raise FileNotFoundError(f"no events.jsonl in {run_dir}")
-    return read_events(path)[0]
+    events, problem = read_events(path)
+    if problem and warn is not None:
+        warn(f"warning: {run_dir}: log does not verify ({problem}); using its valid events")
+    return events
 
 
 @dataclass(frozen=True)
@@ -123,14 +127,16 @@ class FailureGroup:
     examples: tuple[dict, ...]
 
 
-def failures(run_dirs: Sequence[Path]) -> list[FailureGroup]:
+def failures(run_dirs: Sequence[Path], warn: Callable[[str], None] | None = None) -> list[FailureGroup]:
     """The denied, pick-escalated and errored model calls of these runs, grouped by (tool, reason, field), most
     frequent first, with up to 3 distinct example args each. A denial's field comes from its decision's `finding`
-    (D12), an errored call from a tool.result with is_error. It reads the logs and writes nothing."""
+    (D12), an errored call from a tool.result with is_error. Each model call counts once, under its first failure
+    (a pick that the human then answers wrongly is the pick). It reads the logs and writes nothing."""
     counts: dict[tuple[str, str, str | None], int] = defaultdict(int)
     examples: dict[tuple[str, str, str | None], list[dict]] = defaultdict(list)
     for run_dir in run_dirs:
-        events = run_events(run_dir)
+        events = run_events(run_dir, warn)
+        counted: set[tuple[Any, Any]] = set()
         args = {(e.step_id, e.payload.get("call_id")): e.payload.get("args") for e in events
                 if e.kind == kinds.TOOL_PROPOSED}
         failed: set[tuple[Any, Any]] = set()
@@ -145,8 +151,9 @@ def failures(run_dirs: Sequence[Path]) -> list[FailureGroup]:
             elif e.kind == kinds.TOOL_RESULT and p.get("is_error") and p.get("purpose", "model_call") == "model_call":
                 rows.append(((e.step_id, p.get("call_id")), str(p.get("name")), "tool_error", None))
         for at, tool, reason, field in rows:
-            if reason == "tool_error" and at in failed:
-                continue  # the denial already counts; its result only carries the message
+            if at in counted or (reason == "tool_error" and at in failed):
+                continue  # one count per call; a denial's result only carries its message
+            counted.add(at)
             group = (tool, reason, field)
             counts[group] += 1
             ex = args.get(at)

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from conftest import FakeAdapter, make_response
 from fakes.overlays import overlay_yaml, tree
 
+from gavel.approval.port import ApprovalDecision
 from gavel.cli.main import main
+from gavel.core import kinds
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.tools.lint import failures
@@ -66,3 +70,33 @@ def test_lint_returns_key_checked_against_runs(tmp_path, monkeypatch, capsys):
     assert main(["tools", "lint", "--runs", run]) == 1
     out = capsys.readouterr().out
     assert "'lines'" in out and "'words'" not in out
+
+
+async def test_failures_counts_a_call_once(tmp_path):
+    """A pick the human answers with approve is a pick and then an invalid_pick_decision denial: one call, one count."""
+    from fakes.inventory import InventoryRig
+
+    r = InventoryRig(tmp_path, decisions=[ApprovalDecision("approve", "human:x")],
+                     script=[make_response(tool_calls=[ToolCallReq(id="c1", name="services_stop",
+                                                                   args={"name": "SpoolerX"})]), make_response("done")])
+    await r.live("stop it")
+    reasons = [e.payload["reason"] for e in r.events(kinds.DECISION_MADE) if e.payload.get("call_id") == "c1"]
+    assert "invalid_pick_decision" in reasons and len(reasons) > 2  # the pick, then the refusal of its approval
+    groups = failures([r.log.run_dir])
+    assert sum(g.count for g in groups) == 1
+    assert groups[0].tool == "services_stop" and groups[0].field == "name"
+
+
+def test_lint_missing_runs_path_exits_2(tmp_path, capsys):
+    assert main(["tools", "lint", "--runs", str(tmp_path / "nope")]) == 2
+    assert capsys.readouterr().out.startswith("refused: no events.jsonl in")
+
+
+def test_failures_warns_on_a_broken_chain_and_goes_on(tmp_path, monkeypatch, capsys):
+    run = record(tmp_path, monkeypatch, capsys, "nosuch", {"text": "a"})
+    log = Path(run) / "events.jsonl"
+    log.write_bytes(log.read_bytes() + b"\x1b[31mnot json\n")
+    assert main(["tools", "failures", run]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("warning:") and "does not verify" in out and "\x1b" not in out
+    assert "1x nosuch tool_not_available" in out

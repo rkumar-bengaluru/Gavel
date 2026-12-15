@@ -31,6 +31,10 @@ def _definitions() -> dict[tuple[str, str], ToolDefinition]:
     return out
 
 
+def _warn(line: str) -> None:
+    print(escape_text(line))
+
+
 def _results(runs: Sequence[str], tool: str) -> list:
     """The parsed JSON of every non-error model-call result of `tool` in these runs."""
     out = []
@@ -47,6 +51,10 @@ def _results(runs: Sequence[str], tool: str) -> list:
 
 
 def cmd_lint(profile: str | None, runs: Sequence[str]) -> int:
+    for run in runs:  # up front, whatever the manifests declare
+        if not (Path(run) / "events.jsonl").is_file():
+            print(escape_text(f"refused: no events.jsonl in {run}"))
+            return 2
     registry, defs = local_registry(artifacts=True, core=True), _definitions()
     errors = smells = 0
     for key in sorted(registry.manifests):
@@ -73,7 +81,7 @@ def cmd_lint(profile: str | None, runs: Sequence[str]) -> int:
 
 def cmd_failures(runs: Sequence[str]) -> int:
     try:
-        groups = failures([Path(r) for r in runs])
+        groups = failures([Path(r) for r in runs], _warn)
     except OSError as exc:
         print(escape_text(f"refused: {exc}"))
         return 2

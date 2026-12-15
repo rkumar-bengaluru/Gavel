@@ -3,13 +3,26 @@ both, and an unknown name is never guessed at. A generic in-process WinSim; the 
 
 from __future__ import annotations
 
-from conftest import make_response
+from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 from fakes.inventory import InventoryRig
+from mcp.server import Server
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from gavel.approval.port import ApprovalDecision
+from gavel.change.executor import InProcessChangeExecutor
 from gavel.core import kinds
+from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.events import EventLog
+from gavel.core.loop import run
+from gavel.intercept.bundle import required_interceptors
+from gavel.intercept.contract import Principal
+from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
+from gavel.models.profiles import load_profile
+from gavel.tools import local_registry
 from gavel.tools.manifest import Overlay
+from gavel.tools.pins import load_pinned_definitions
+from gavel.tools.servers import ServerSpec
 
 REJECT = ApprovalDecision("reject", "human:x")
 WAM = "windows-admin-mcp"
@@ -80,3 +93,52 @@ async def test_a_canonical_name_still_works_and_an_alias_is_not_resolved(tmp_pat
     assert direct.is_error and "not available" in direct.text
     [canonical] = await r.batch(("services_get", {"name": "Spooler"}), step="step-2")
     assert not canonical.is_error
+
+
+class Defines(Server):
+    """An in-process server whose listing holds services_list and `machine_summary`, which no manifest names."""
+
+    def __init__(self) -> None:
+        tools = [Tool(name=d.name, description=d.description, input_schema=d.input_schema)
+                 for d in load_pinned_definitions(WAM, "winsim").values() if d.name == "services_list"]
+        tools.append(Tool(name="machine_summary", description="x", input_schema={"type": "object"}))
+        self.calls: list[str] = []
+
+        async def on_list_tools(ctx, params):
+            return ListToolsResult(tools=tools)
+
+        async def on_call_tool(ctx, params):
+            self.calls.append(params.name)
+            return CallToolResult(content=[TextContent(type="text", text="{}")])
+
+        super().__init__(WAM, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+
+async def test_alias_equal_to_a_listed_definition_refuses_the_run_cleanly(tmp_path):
+    """F28 end to end: the definitions arrive when the Pipeline opens the server; an alias equal to a name they hold is
+    a ManifestError there, which ends the run as errored (no traceback), with nothing dispatched."""
+    server = Defines()
+    spec = ServerSpec(name=WAM, impl="winsim", executable="", argv=(), package="p", commit=None, launch=(),
+                      call_timeout_s=5, inproc=server)
+    registry = local_registry([spec])
+    registry.set_definitions("toy", [], impl="local")
+    key = (WAM, "services_list")
+    registry.manifests[key] = registry.manifests[key].model_copy(update={"description_overlays": {
+        "p": Overlay(description="List.\nPrivilege: read.", alias="machine_summary")}})
+    registry.overlay_profile = "p"
+    log = EventLog.create(tmp_path / "run")
+    budgets, state = Budgets(tokens=10**6), BudgetState()
+    ex = InProcessChangeExecutor(registry, servers=[spec])
+    profile = load_profile("qwen3-8b")
+    adapter = FakeAdapter(profile, [make_response("hello")])
+    p = Pipeline(required_interceptors(registry, budgets, state, ex), log,
+                 Principal(user="u", host="h", elevation="standard", session_id="s"), ScriptedApprovalPort([]),
+                 registry=registry, servers=[spec], adapter=adapter, executor=ex)
+    try:
+        result = await run("t", profile=profile, port=p, log=log, principal="u", budgets=budgets, budget_state=state)
+    finally:
+        log.close()
+    assert result.status == "errored" and adapter.requests == [] and server.calls == []
+    [finished] = [e.payload for e in log.events if e.kind == kinds.RUN_FINISHED]
+    assert "ManifestError" in finished["error"] and "machine_summary" in finished["error"]
+    assert not [e for e in log.events if e.kind == kinds.TOOL_DISPATCHED]

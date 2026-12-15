@@ -82,8 +82,8 @@ class ReplayApprovalPort:
 @dataclass(frozen=True)
 class Source:
     """A recorded run that passed every refusal. The caller builds
-    `local_registry(servers, policy=..., artifacts=artifacts, core=core_tools)` and, when toy_on is False, removes
-    the toy definitions."""
+    `local_registry(servers, policy=..., artifacts=artifacts, core=core_tools, profile_name=overlay_profile)` and,
+    when toy_on is False, removes the toy definitions."""
 
     run_dir: Path
     recorded: list[Event]
