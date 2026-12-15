@@ -100,3 +100,16 @@ def test_failures_warns_on_a_broken_chain_and_goes_on(tmp_path, monkeypatch, cap
     out = capsys.readouterr().out
     assert out.startswith("warning:") and "does not verify" in out and "\x1b" not in out
     assert "1x nosuch tool_not_available" in out
+
+
+def test_lint_runs_warns_once_on_a_broken_chain_and_completes(tmp_path, monkeypatch, capsys):
+    yaml = ("\ndescription_overlays:\n  qwen3-8b:\n    description: \"Count words.\\nPrivilege: read.\"\n"
+            "    returns: {words: a number}\n")
+    monkeypatch.setattr("gavel.tools.MANIFEST_ROOT", tree(tmp_path, a=("toy", "word_count", yaml)))
+    run = record(tmp_path, monkeypatch, capsys, "word_count", {"text": "a b"})
+    log = Path(run) / "events.jsonl"
+    log.write_bytes(log.read_bytes() + b"\x1b[31mnot json\n")
+    assert main(["tools", "lint", "--runs", run]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("warning:") and "does not verify" in out and "\x1b" not in out
+    assert out.count("warning:") == 1 and out.endswith("smells\n") and "lint: 0 errors" in out

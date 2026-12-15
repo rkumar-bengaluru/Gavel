@@ -52,7 +52,9 @@ def _results(runs: Sequence[str], tool: str) -> list:
 
 def cmd_lint(profile: str | None, runs: Sequence[str]) -> int:
     for run in runs:  # up front, whatever the manifests declare
-        if not (Path(run) / "events.jsonl").is_file():
+        try:
+            run_events(Path(run), _warn)  # once per run: a broken chain warns here, then is mined as far as it reads
+        except OSError:
             print(escape_text(f"refused: no events.jsonl in {run}"))
             return 2
     registry, defs = local_registry(artifacts=True, core=True), _definitions()
