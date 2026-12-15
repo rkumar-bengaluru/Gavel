@@ -30,6 +30,9 @@ def test_is_omission(phase, resp, parse, chosen, expect):
     assert phases.is_omission(phase, resp, parse, chosen) is expect
 
 
-def test_reask_is_a_fixed_nudge_hashed_into_the_prompts():
+def test_reask_is_a_fixed_nudge_that_feeds_the_prompts_hash(monkeypatch):
     assert phases.REASK.strip() and phases.REASK == phases.phase_prompt("reask.md")
-    assert "reask.md" in {t.name for t in phases.PROMPTS.iterdir()}
+    before = phases.prompts_hash()
+    real = phases.sha256_bytes
+    monkeypatch.setattr(phases, "sha256_bytes", lambda b: real(b + b"x") if b.decode().startswith(phases.REASK[:20]) else real(b))
+    assert phases.prompts_hash() != before

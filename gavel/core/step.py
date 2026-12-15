@@ -150,15 +150,18 @@ async def model_step(sc: StepContext) -> StepOutcome:
              "closure_added": list(exposure.closure_added), "search_added": list(exposure.search_added),
              "search_dropped": list(exposure.search_dropped), "tools": list(exposure.tools), "core_hash": core_hash(specs),
              "order_seed": None, "candidate_order": "fixed"}  # a native tools list is never shuffled (D7)
+    omits: list[bool] = []
+
     def read_single(r: ModelResponse) -> dict[str, Any]:
-        return {"omission": is_omission("single", r, None, None)}
+        omits.append(is_omission("single", r, None, None))
+        return {"omission": omits[-1]}
 
     resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single)
-    if is_omission("single", resp, None, None):  # one re-ask: the same call plus the nudge (D9)
+    if omits[-1]:  # one re-ask: the same call plus the nudge (D9)
         if (halt := _between_calls(sc)) is not None:
             return StepOutcome((), "", False, False, halted=halt)
         resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single, reask=True)
-    return dataclasses.replace(_native(resp), omitted=is_omission("single", resp, None, None))
+    return dataclasses.replace(_native(resp), omitted=omits[-1])
 
 
 async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, ToolSpec], exposure: Exposure,
@@ -185,13 +188,15 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
              "candidate_order": list(order)}
     picked: list[tuple[str | None, tuple[str, ...], str]] = []
 
+    omits: list[bool] = []
+
     def read(r: ModelResponse) -> dict[str, Any]:
         picked.append(parse_selection(r.text, names))
-        return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1]),
-                "omission": is_omission("selection", r, picked[-1][2], picked[-1][0])}
+        omits.append(is_omission("selection", r, picked[-1][2], picked[-1][0]))
+        return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1]), "omission": omits[-1]}
 
     resp, _ = await _phase(sc, history, "selection", (), selection_prompt(entries), exposure=shown, read=read)
-    if resp.stop_reason != "refusal" and is_omission("selection", resp, picked[-1][2], picked[-1][0]):
+    if omits[-1]:
         if (halt := _between_calls(sc)) is not None:  # one re-ask: the arm's own selection call plus the nudge (D9)
             return StepOutcome((), "", False, False, halted=halt)
         resp, _ = await _phase(sc, history, "selection", (), selection_prompt(entries), exposure=shown, read=read,
@@ -200,7 +205,7 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
     if resp.stop_reason == "refusal":
         return StepOutcome((), resp.text, False, False, refused=True)
     if chosen is None:
-        return StepOutcome((), resp.text, status == "failed", is_omission("selection", resp, status, chosen))
+        return StepOutcome((), resp.text, status == "failed", omits[-1])
     if (halt := _between_calls(sc)) is not None:
         return StepOutcome((), "", False, False, halted=halt)
     args: list[tuple[dict | None, str]] = []

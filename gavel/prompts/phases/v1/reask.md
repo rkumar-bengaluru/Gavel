@@ -1,1 +1,1 @@
-Your last answer did not call a tool. Answer again in the same form as before and call the tool the next step needs. If the task is complete, call finish with a summary. If you cannot go on, call escalate.
+Your last answer did not choose a tool for the next step. Answer again in the same form as before and choose the tool the next step needs. If the task is complete, that tool is finish. If you cannot go on, it is escalate.

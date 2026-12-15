@@ -92,8 +92,26 @@ async def test_failed_selection_is_not_reasked(tmp_path):
 
 
 async def test_budget_stop_before_the_reask_ends_budget_exhausted(tmp_path):
-    result, _, adapter = await record_arm(tmp_path / "r", "A", [make_response("hm")], budgets=Budgets(tokens=10))
+    result, log, adapter = await record_arm(tmp_path / "r", "A", [make_response("hm")], budgets=Budgets(tokens=10))
     assert result.status == "budget_exhausted" and len(adapter.requests) == 1
+    assert of_kind(log, kinds.RUN_FINISHED)[0].payload["reason"] == "budget:tokens"
+    # The driver's between-calls check stopped it, not a gate: no decision follows the response, none denied.
+    last = of_kind(log, kinds.MODEL_RESPONSE)[-1].seq
+    assert not [e for e in of_kind(log, kinds.DECISION_MADE) if e.seq > last or e.payload["verdict"] != "Abstain"]
+
+
+async def test_refusal_on_the_reask_ends_refused_without_a_third_call(tmp_path):
+    script = [make_response("hm"), make_response("no", stop_reason="refusal")]
+    result, _, adapter = await record_arm(tmp_path / "r", "A", script)
+    assert (result.status, result.final_text, len(adapter.requests)) == ("refused", "no", 2)
+
+
+async def test_arm_c_reask_run_replays_equal(tmp_path):
+    script = [make_response("word_count: NO"), make_response("finish: YES"), make_response('{"summary": "Done."}')]
+    result, log, _ = await record_arm(tmp_path / "01JREC0000000000000000000P", "C", script)
+    assert result.status == "completed"
+    report = await asyncio.to_thread(replay_exact, log.run_dir, tmp_path / "replay")
+    assert report.equal, report.first_diff
 
 
 def test_frontier_never_reasked(tmp_path, monkeypatch, capsys):
