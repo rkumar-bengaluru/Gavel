@@ -122,7 +122,8 @@ async def model_step(sc: StepContext) -> StepOutcome:
     nlt = p.tool_format == "nlt_two_phase"
     if p.tool_format != "native" and not nlt:
         raise ValueError(f"tool_format {p.tool_format} has no step driver yet")  # fail closed until Task 12
-    if nlt and (p.arg_mode not in ARG_MODES or p.arg_context not in ("full", "minimal") or p.thinking is None):
+    if nlt and (p.arg_mode not in ARG_MODES or p.arg_context not in ("full", "minimal")
+                or p.thinking not in ("off", "selection_only", "both")):
         raise ValueError(f"arg_mode {p.arg_mode}, arg_context {p.arg_context} and thinking {p.thinking} have no "
                          "step driver")  # fail closed
     history = [e for e in sc.log.events if e.step_id != sc.step_id]  # the steps before this one (PHASE_LAYOUT)
@@ -159,9 +160,10 @@ async def model_step(sc: StepContext) -> StepOutcome:
              "search_dropped": list(exposure.search_dropped), "tools": list(exposure.tools), "core_hash": core_hash(specs),
              "order_seed": None, "candidate_order": "fixed"}  # a native tools list is never shuffled (D7)
     omits: list[bool] = []
+    thinks = phase_think(sc.profile, "single", None)
 
     def read_single(r: ModelResponse) -> dict[str, Any]:
-        omits.append(is_omission("single", r, None, None))
+        omits.append(is_omission("single", r, None, None, think=thinks))
         return {"omission": omits[-1]}
 
     resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single)
@@ -169,7 +171,7 @@ async def model_step(sc: StepContext) -> StepOutcome:
         if (halt := _between_calls(sc)) is not None:
             return StepOutcome((), "", False, False, halted=halt)
         resp, _ = await _phase(sc, history, "single", tools, None, exposure=shown, read=read_single, reask=True)
-    if think_capped(resp):  # D10: a capped answer is a failed parse; whatever calls it holds are not used
+    if think_capped(resp, thinks):  # D10: a capped answer is a failed parse; whatever calls it holds are not used
         return StepOutcome((), resp.text, True, False)
     return dataclasses.replace(_native(resp), omitted=omits[-1])
 
@@ -199,10 +201,11 @@ async def _nlt(sc: StepContext, history: Sequence[Event], by_name: dict[str, Too
     picked: list[tuple[str | None, tuple[str, ...], str]] = []
 
     omits: list[bool] = []
+    thinks = phase_think(p, "selection", None)
 
     def read(r: ModelResponse) -> dict[str, Any]:
-        picked.append((None, (), "failed") if think_capped(r) else parse_selection(r.text, names))  # D10: capped = failed
-        omits.append(is_omission("selection", r, picked[-1][2], picked[-1][0]))
+        picked.append((None, (), "failed") if think_capped(r, thinks) else parse_selection(r.text, names))  # D10
+        omits.append(is_omission("selection", r, picked[-1][2], picked[-1][0], think=thinks))
         return {"parse": picked[-1][2], "chosen": picked[-1][0], "yes": list(picked[-1][1]), "omission": omits[-1]}
 
     resp, _ = await _phase(sc, history, "selection", (), selection_prompt(entries), exposure=shown, read=read)
@@ -236,7 +239,7 @@ async def _arguments(sc: StepContext, history: Sequence[Event], spec: ToolSpec, 
         resp, _ = await _phase(sc, history, "arguments", (), reason_prompt(spec), part="reason", view=view, request=request)
         if resp.stop_reason == "refusal":
             return StepOutcome((), resp.text, False, False, refused=True)
-        if think_capped(resp):
+        if think_capped(resp, phase_think(p, "arguments", "reason")):
             return StepOutcome((), resp.text, True, False)
         if (halt := _between_calls(sc)) is not None:
             return StepOutcome((), "", False, False, halted=halt)
@@ -244,7 +247,7 @@ async def _arguments(sc: StepContext, history: Sequence[Event], spec: ToolSpec, 
     args: list[tuple[dict | None, str]] = []
 
     def read_args(r: ModelResponse) -> dict[str, Any]:
-        args.append((None, "failed") if think_capped(r) else parse_json_object(r.text))
+        args.append((None, "failed") if think_capped(r, phase_think(p, "arguments", part)) else parse_json_object(r.text))
         return {"parse": args[-1][1]}
 
     resp, _ = await _phase(sc, history, "arguments", (), prompt, read=read_args, part=part, view=view, request=request,
@@ -300,7 +303,7 @@ async def _phase(sc: StepContext, history: Sequence[Event], phase: str, tools: S
         out = {**named, **read(r)}
         if think:  # F22: thinking and answer tokens apart (Ollama's thinking count is an estimate, never added to output)
             used = r.usage.thinking
-            out |= {"think_capped": think_capped(r), "thinking_tokens": used or 0,
+            out |= {"think_capped": think_capped(r, True), "thinking_tokens": used or 0,
                     "thinking_tokens_estimated": used is not None, "answer_tokens": max(0, r.usage.output - (used or 0))}
         return out
 

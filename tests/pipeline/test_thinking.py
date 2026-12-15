@@ -10,9 +10,11 @@ from fakes.arm_run import call, of_kind, record_arm
 from gavel.core import kinds, phases
 from gavel.core.budgets import Budgets
 from gavel.models.base import Usage
+from gavel.models.profiles import load_profile
 
 SELECT_COUNT, SELECT_FINISH = "word_count: YES", "finish: YES"
 ARGS_COUNT, ARGS_FINISH = '{"text": "a b"}', '{"summary": "Two words."}'
+PROFILE_NAME = "qwen3-8b"
 BUDGET = {"selection": 1024, "arguments": 256}
 
 
@@ -97,7 +99,7 @@ async def test_thinking_phase_has_answer_room(tmp_path):
     _, _, adapter = await record_arm(tmp_path / "r", "C", script, extra={
         "thinking": "selection_only", "think_budget": {"selection": 1024}})
     sel, args = adapter.requests
-    assert sel.max_tokens == 1536 and args.max_tokens == args.max_tokens != 1536
+    assert sel.max_tokens == 1536 and args.max_tokens == load_profile(PROFILE_NAME).max_tokens != 1536
 
 
 async def test_thinking_fields_on_the_response(tmp_path):
@@ -111,10 +113,12 @@ async def test_thinking_fields_on_the_response(tmp_path):
 
 
 async def test_thinking_not_double_counted_in_the_budget(tmp_path):
+    """The selection call spends 10 + 300 tokens (250 of its output was thinking), so the 400 budget holds; counting
+    the thinking again (560) would exhaust it before the arguments call."""
     script = [thought(SELECT_FINISH, output=300, think_tokens=250), make_response(ARGS_FINISH)]
-    result, _, _ = await record_arm(tmp_path / "r", "C", script, extra={
+    result, _, adapter = await record_arm(tmp_path / "r", "C", script, budgets=Budgets(tokens=400), extra={
         "thinking": "selection_only", "think_budget": {"selection": 1024}})
-    assert result.status == "completed"
+    assert result.status == "completed" and len(adapter.requests) == 2
 
 
 async def test_think_capped_is_failed_parse_never_continued(tmp_path):
@@ -160,8 +164,8 @@ async def test_capped_single_calls_are_not_used(tmp_path):
 
 
 async def test_phase_tokens_count_toward_budget(tmp_path):
-    """tokens_used sums every phase's input + output once: the budget of 40 stops after 3 calls of 15 (selection,
-    reason, then the pack call is refused)."""
+    """tokens_used sums every phase's input + output once: with a budget of 25, two calls of 15 (selection, reason)
+    reach it, so the pack call is refused."""
     script = [make_response(SELECT_FINISH), make_response("reason"), make_response(ARGS_FINISH)]
     result, log, adapter = await record_arm(tmp_path / "r", "C", script, budgets=Budgets(tokens=25), extra={
         "arg_mode": "think_then_constrain", "thinking": "off"})
@@ -201,3 +205,32 @@ async def test_full_context_view_is_written_on_small_profiles_only(tmp_path):
     _, log, _ = await record_arm(tmp_path / "r", "C", script)
     assert {e.payload["view"] for e in of_kind(log, kinds.CONTEXT_RENDERED)} == {"full"}
     assert {e.payload["thinking"] for e in of_kind(log, kinds.MODEL_REQUEST)} == {"off"}
+
+
+async def test_a_capped_answer_of_a_non_thinking_phase_is_parsed_like_any_other(tmp_path):
+    """think_capped needs a request that thought: under selection_only the arguments phase does not think, so a
+    max_tokens answer there with thinking text is parsed normally (its complete JSON is used) and not logged capped."""
+    truncated = make_response(ARGS_FINISH, stop_reason="max_tokens").model_copy(update={"thinking": "hmm"})
+    script = [make_response(SELECT_FINISH), truncated]
+    result, log, adapter = await record_arm(tmp_path / "r", "C", script, extra={
+        "thinking": "selection_only", "think_budget": {"selection": 100}})
+    assert result.status == "completed" and [r.think for r in adapter.requests] == [True, False]
+    args = next(e for e in requests(log, kinds.MODEL_RESPONSE) if e.payload["phase"] == "arguments")
+    assert args.payload["parse"] == "strict" and "think_capped" not in args.payload
+    (proposed,) = of_kind(log, kinds.TOOL_PROPOSED, "step-1")
+    assert proposed.payload["args"] == {"summary": "Two words."}
+    # and a truncated answer that does not parse is logged as the failed parse it is
+    cut = make_response('{"summary": "Tw', stop_reason="max_tokens")
+    _, log2, _ = await record_arm(tmp_path / "r2", "C", [make_response(SELECT_FINISH), cut] * 3, extra={
+        "thinking": "selection_only", "think_budget": {"selection": 100}})
+    first = next(e for e in requests(log2, kinds.MODEL_RESPONSE) if e.payload["phase"] == "arguments")
+    assert first.payload["parse"] == "failed" and "think_capped" not in first.payload
+
+
+@pytest.mark.parametrize("bypass", [{"arg_mode": "x"}, {"arg_context": "x"}, {"thinking": None}, {"thinking": "x"},
+                                    {"tool_format": "text_fallback"}])
+async def test_step_driver_fails_closed_on_a_profile_validation_never_saw(tmp_path, bypass):
+    """Task 9's fail-closed test, restored for the Task 11 settings: the run ends errored before any request."""
+    result, log, adapter = await record_arm(tmp_path / "r", "C", [make_response(SELECT_FINISH)], bypass=bypass)
+    assert result.status == "errored" and adapter.requests == []
+    assert "ValueError" in log.events[-1].payload["error"]

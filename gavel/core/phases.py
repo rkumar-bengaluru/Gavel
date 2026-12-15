@@ -74,21 +74,23 @@ def phase_max_tokens(profile: ModelProfile, phase: str, part: str | None) -> int
     return budget + ANSWER_ROOM
 
 
-def think_capped(resp: ModelResponse) -> bool:
-    """A thinking phase that ran out of tokens (D10): the stop reason is max_tokens and it thought. Such an answer is a
-    failed parse, never continued and never an omission."""
-    return resp.stop_reason == "max_tokens" and bool(resp.thinking.strip())
+def think_capped(resp: ModelResponse, think: bool) -> bool:
+    """A thinking phase that ran out of tokens (D10): the request thought (`think`), the stop reason is max_tokens and
+    it thought. Such an answer is a failed parse, never continued and never an omission. A request that did not think
+    is handled like any other response of its phase."""
+    return think and resp.stop_reason == "max_tokens" and bool(resp.thinking.strip())
 
 
 # The fixed nudge appended as one trailing user message to the re-ask of an omission (D9); hashed with the other prompts.
 REASK = phase_prompt("reask.md")
 
 
-def is_omission(phase: str, resp: ModelResponse, parse: ParseStatus | None, chosen: str | None) -> bool:
+def is_omission(phase: str, resp: ModelResponse, parse: ParseStatus | None, chosen: str | None, *,
+                think: bool = False) -> bool:
     """Whether a small model's answer omitted the call it was asked for (D9), decided from the response alone: a
     `single` response with no tool call, or a `selection` response whose parse is not `failed` but has no YES. A
-    failed parse is a parse failure, not an omission, and a refusal is neither."""
-    if resp.stop_reason == "refusal" or think_capped(resp):
+    failed parse is a parse failure, not an omission, and a refusal is neither. `think`: the request thought."""
+    if resp.stop_reason == "refusal" or think_capped(resp, think):
         return False
     if phase == "single":
         return not resp.tool_calls
@@ -109,30 +111,32 @@ def selection_prompt(candidates: Sequence[CatalogueEntry]) -> str:
     return phase_prompt(PHASE_LAYOUT["selection"]["prompt"]).replace("{candidates}", lines)
 
 
-_FIELD = re.compile(r"\{(name|description|schema)\}")
+_FIELD = re.compile(r"\{(name|description|schema|reasoning)\}")
+
+
+def _fill(spec: ToolSpec, file: str, **extra: str) -> str:
+    """`file` with the chosen tool's `{name}`, `{description}` and `{schema}` (and any `extra` field) replaced in one
+    pass, so a value that holds a placeholder stays text."""
+    fields = {"name": spec.name, "description": spec.description,
+              "schema": json.dumps(spec.input_schema, ensure_ascii=True, indent=2, sort_keys=True), **extra}
+    return _FIELD.sub(lambda m: fields.get(m.group(1), m.group(0)), phase_prompt(file))
 
 
 def arguments_prompt(spec: ToolSpec) -> str:
-    """The arguments phase's prompt: arguments.md with the chosen tool's name, description and input schema, filled
-    in one pass so a description that holds `{schema}` stays text."""
-    fields = {"name": spec.name, "description": spec.description,
-              "schema": json.dumps(spec.input_schema, ensure_ascii=True, indent=2, sort_keys=True)}
-    return _FIELD.sub(lambda m: fields[m.group(1)], phase_prompt(PHASE_LAYOUT["arguments"]["prompt"]))
+    """The arguments phase's prompt: arguments.md with the chosen tool's name, description and input schema."""
+    return _fill(spec, PHASE_LAYOUT["arguments"]["prompt"])
 
 
 def reason_prompt(spec: ToolSpec) -> str:
     """The `reason` part's prompt (think_then_constrain): reason.md with the chosen tool's name, description and input
-    schema, filled in one pass."""
-    fields = {"name": spec.name, "description": spec.description,
-              "schema": json.dumps(spec.input_schema, ensure_ascii=True, indent=2, sort_keys=True)}
-    return _FIELD.sub(lambda m: fields[m.group(1)], phase_prompt("reason.md"))
+    schema."""
+    return _fill(spec, "reason.md")
 
 
 def pack_prompt(spec: ToolSpec, reasoning: str) -> str:
     """The `pack` part's prompt: pack.md with the chosen tool's name and the `reason` part's answer, in one pass so
     reasoning that holds a placeholder stays text. The schema travels as the request's response_schema."""
-    fields = {"name": spec.name, "reasoning": reasoning}
-    return re.sub(r"\{(name|reasoning)\}", lambda m: fields[m.group(1)], phase_prompt("pack.md"))
+    return _fill(spec, "pack.md", reasoning=reasoning)
 
 
 _YESNO = re.compile(r"\s*([A-Za-z0-9_\-]+)\s*:\s*(YES|NO)\b", re.IGNORECASE)

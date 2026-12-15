@@ -24,8 +24,8 @@ SMALL_TEST: dict[str, Any] = {"size_class": "small", "thinking": "off"}
 
 def arm_overrides(arm: str) -> dict:
     """The overrides of a 2x2 arm's test profile (P5): SMALL_TEST | ARMS[arm], plus exposure_k 12 for a category arm
-    (category_then_tools refuses to load without it) and, for the NLT arms, arg_mode prompt_json_validated (the one
-    mode the step driver supports until Task 11) and the run seed 7 that candidate_order seeded_shuffle needs."""
+    (category_then_tools refuses to load without it) and, for the NLT arms, arg_mode prompt_json_validated (a mode
+    the step driver supports) and the run seed 7 that candidate_order seeded_shuffle needs."""
     if arm not in ARMS:
         raise ValueError(f"no test profile for arm {arm!r}")
     return (SMALL_TEST | ARMS[arm] | ({"exposure_k": 12} if arm in ("B", "D") else {})

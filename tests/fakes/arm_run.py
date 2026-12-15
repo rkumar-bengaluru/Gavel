@@ -32,10 +32,12 @@ def call(name: str, args: dict, id: str = "c1") -> ToolCallReq:
 
 async def record_arm(
     run_dir: Path, arm: str, script: list, *, server: ServerSpec | None = None, budgets: Budgets | None = None,
-    extra: dict | None = None,
+    extra: dict | None = None, bypass: dict | None = None,
 ) -> tuple[RunResult, EventLog, FakeAdapter]:
     overrides = arm_overrides(arm) | (extra or {})
     profile = load_profile(PROFILE, overrides)
+    if bypass:  # a profile validation would refuse: the step driver must still fail closed on it
+        profile = profile.model_copy(update=bypass)
     servers = [server] if server is not None else []
     reg = local_registry(servers, artifacts=True, core=True)
     state, budgets = BudgetState(), budgets or Budgets(tokens=profile.token_budget)

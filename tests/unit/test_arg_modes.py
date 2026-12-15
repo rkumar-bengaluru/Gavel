@@ -28,16 +28,28 @@ def test_reason_prompt_has_schema_and_asks_for_no_json():
 
 
 def test_pack_and_reason_files_feed_the_prompts_hash(monkeypatch):
-    names = {t.name for t in phases.PROMPTS.iterdir()}
-    assert {"pack.md", "reason.md"} <= names
+    base = phases.prompts_hash()
+    for name in ("pack.md", "reason.md"):
+        real = phases.sha256_bytes
+        seen = []
+
+        def changed(data: bytes, real=real, name=name, seen=seen) -> str:
+            seen.append(data)
+            return real(data + b" ") if data == (phases.PROMPTS / name).read_bytes() else real(data)
+
+        monkeypatch.setattr(phases, "sha256_bytes", changed)
+        assert phases.prompts_hash() != base and (phases.PROMPTS / name).read_bytes() in seen
+        monkeypatch.undo()
+    assert phases.prompts_hash() == base
 
 
 def test_think_capped_needs_max_tokens_and_thinking():
     capped = make_response("", stop_reason="max_tokens").model_copy(update={"thinking": "hmm"})
-    assert phases.think_capped(capped)
-    assert not phases.think_capped(make_response("", stop_reason="max_tokens"))
-    assert not phases.think_capped(make_response("x").model_copy(update={"thinking": "hmm"}))
-    assert not phases.is_omission("single", capped, None, None)  # a capped answer is a failed parse, not an omission
+    assert phases.think_capped(capped, True)
+    assert not phases.think_capped(capped, False)  # a request that did not think is never capped
+    assert not phases.think_capped(make_response("", stop_reason="max_tokens"), True)
+    assert not phases.think_capped(make_response("x").model_copy(update={"thinking": "hmm"}), True)
+    assert not phases.is_omission("single", capped, None, None, think=True)  # a capped answer is a failed parse, not an omission
 
 
 def _ev(seq: int, kind: str, step: str | None, **payload) -> Event:
