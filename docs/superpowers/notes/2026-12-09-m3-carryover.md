@@ -12,6 +12,8 @@ M4a (`docs/superpowers/plans/2026-12-12-gavel-m4a.md`, "Carryover mapping"): M4 
 
 M4b-1 (`docs/superpowers/plans/2026-12-13-gavel-m4b1.md`, "Carryover mapping"): M4b was split into M4b-1 (everything that needs no VM) and M4b-2 (the VM; it starts when the owner confirms the Windows 11 Pro host). **[M4b-1 Tn]** means task n of the M4b-1 plan closed the item; Task 14 struck them. **[M4b-2]** means the item moves to M4b-2, and **[M5]** to M5. No **[M4b]** item remains open. See "Added by M4b-1" for what M4b-1 found and moved on, and for the requirements R1–R6 it carries to M4b-2.
 
+M6a (`docs/superpowers/plans/2026-12-14-gavel-m6.md`, "Carryover mapping"): M6 was split into M6a (the machinery, tested on WinSim with scripted or fake models, nothing billed) and M6b (the live local bench, a separate plan). The note had no **[M6]** item, so M6a strikes nothing. **[M6b]** means the item moves to M6b, **[M6b, owner]** that the owner decides it in M6b, and **[M4b-2+]** that it waits for M4b-2 or later. The **[M5]** items stay **[M5]**: M6's `gavel bench run` refuses `--cache`, and its study runs use `run_mode="live"`, so budgets enforce there. See "Added by M6a" for what M6a found and moved on.
+
 ## Must land before a named point
 
 | Item | Must land before |
@@ -153,6 +155,27 @@ M4b-2 writes the VM-facing code against a real Hyper-V and runs it in the same m
 - **Inheritance allowlist.** `servers.persists` is a denylist (`test`, and `winsim` without a state file); any other impl persists by default. Before a VM impl lands, make it an allowlist (`wam`, `probes`, `actions`, `winsim` with a state file) and classify the VM impl explicitly. **[M4b-2]**
 - **Revert with no machine id.** `WinSimEnv.revert` skips invalidation silently when `machine_id` is None (unreachable today). `HyperVEnv.revert` must raise instead; and a `store.invalidate` failure after a successful revert must surface as an `EnvError`, not leave entries live. **[M4b-2]**
 - **Ledger rows from before the M4b-1 final fixes.** Rows with a cwd-relative `run_dir` or a NULL `machine_id` are judged dead by liveness and missed by revert. Only local stores written during M4b-1 development can hold them; delete `runs/ledger.sqlite` before M4b-2. **[M4b-2]**
+
+## Added by M6a (2026-12-15)
+
+- **`processes_kill` fan-out with re-resolution (M4b-1 Owner question 1, which moved it to M6).** A name that matches several processes is denied, and the model is shown each PID. Fan-out needs a multi-target ticket in `dispatch.py` and has nothing to do with the small-model interface, so it is not in M6 (M6 Owner question 8); the tool stays hidden until the VM proof (`AWAITING_VM_PROOF`). **[M4b-2+]**
+- **Core tools in read-only host mode (P8).** Whether the four core tools (`finish`, `escalate`, `search_tools`, `list_category`: local, read, deterministic) join read-only host mode's allowlist before the qwen3 profiles become `small`. Until then a small profile on read-only real WAM refuses to start (Lock 4, `read_only_host:escalate,finish,list_category,search_tools`). **[M6b, owner]**
+- **Exposure is scored, not enforced (ruling R34).** An unexposed catalogue tool the model calls anyway is dispatched under every other gate; the study scores it as unoffered and never as a success. **[M6b, owner]**
+- **Bench arms auto-approve `force: true` service stops on WinSim (Task 19).** `BENCH_APPROVABLE` holds the reason strings for them, within the letter of D15 and P25 (WinSim only, never a pick). **[M6b, owner]**
+- **`gavel run --fault` still uses `run_mode` "bench".** Its gates therefore see context mode "replay". This is pre-existing M5 behaviour that Task 18 kept; study runs use "live" (ruling R37). **[M5]**
+- **Canonical names in error feedback (D14 gap, Task 16).** When the model called an alias, error feedback still names the tool's canonical name. No shipped manifest has an alias yet. **[before a shipped alias]**
+- **The qualify flip definition (ruling R40).** In a whether-to-call flip, "called" means the first step proposed a non-core tool; design 7.7 states it. **[M6b, owner]**
+- **`stats.py` names the copyright holder.** `gavel/bench/stats.py` carries the MIT copyright line, which names the copyright holder, copied verbatim from the STFR repo, because MIT requires it. **[owner]**
+- **A replay output breaks `bench report` (Task 21).** `gavel replay --exact` writes its `.replay-<id>` folder beside the run, and `cell_runs` (`gavel/study/runner.py`) counts any folder holding `events.jsonl`, so a study cell that was replayed refuses its report ("holds 2 runs, not one", exit 2) until that folder is removed. It fails closed; skipping derived replay output, as `gavel replay --cut-point` does, would fix it. **[M6b]**
+- **The M6b bench (the M6a plan, "M6b: the bench").** Each step has an owner gate after it. **[M6b]**
+  - the golden set to the 40-task composition, with `heldout` sealed;
+  - the pilot and the MDE at the planned k, then the signed pre-registration;
+  - completeness@k, with `exposure_k` fixed once from it;
+  - the primary 2×2 on `dev`;
+  - the nested experiment on `dev`;
+  - go/no-go on `heldout`, run once;
+  - overlay promotion on `heldout`, run once;
+  - the qwen3 profile defaults (`size_class: small`, after P8) and `models qualify`.
 
 ## M3b deferred (from the ledger)
 
