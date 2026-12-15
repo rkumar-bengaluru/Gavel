@@ -56,12 +56,16 @@ FAILED_PARSE_FORMAT: Mapping[str, str] = {
 FALLBACK_RESULT = "Gavel: result of {tool}: {quoted}"
 # Rule (b), D11b: a failed call is described, not echoed. `finding` -> NOT_RUN (Gavel's words), else by the result's origin.
 NOT_RUN = "Gavel: your {tool} call was not run: {field_part}{reason_text}.{cands}"
+REJECTED = "was rejected by a person"  # a pick the human rejected (recorded approval outcome), said of the call
 FAILED_DISPATCHED = "Gavel: your {tool} call failed; the server said: {quoted}"
 FAILED_HARNESS = "Gavel: your {tool} call was not run; Gavel said: {quoted}"
+FAILED_GAVEL = "Gavel: your {tool} call failed; Gavel said: {quoted}"  # dispatched, then a wrap or the harness answered
+# Candidates read as argument values, except a wrong tool's, which are other tools (never a value to type).
+DID_YOU_MEAN = {"wrong_tool"}
 # Said after "argument 'x' " (the finding names a field) or "the call " (it does not), keyed by the decision's reason.
 REASON_TEXT: Mapping[str, str] = {
     "unknown_target": "is not a service on this machine",
-    "invalid_args": "does not match the tool's schema",
+    "invalid_args": "is missing or has the wrong type for this tool",
     "wrong_tool": "does not fit this tool; another tool does",
     "write_after_failed_read": "cannot be changed until its read succeeds; read it again first",
     "terminal_not_alone": "must be the only call in its response; make the other calls first",
@@ -110,7 +114,9 @@ def render(
             if e.payload.get("phase", "single") != "single":
                 phased.add(e.step_id)
     fallback = profile.tool_format == "text_fallback"
-    failed, findings = failed_calls(events) if fallback or profile.context_policy.failed_call_render == "describe" else ({}, {})
+    describe = profile.context_policy.failed_call_render == "describe"
+    failed, findings = failed_calls(events) if fallback or describe else ({}, {})
+    later: dict[str | None, list[Message]] = {}  # described lines wait for their step's last tool message (I4)
     limit = (profile.spill_tokens if profile.spill_tokens is not None else SPILL_TOKENS) * 4
     for e in events:
         if e.kind == "receipt.emitted":
@@ -127,14 +133,17 @@ def render(
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             text = _shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor)
-            if (e.step_id, p["call_id"]) in failed:  # rule (b), and every failed fallback result (a user message)
-                messages.append(Message(role="user", text=_described(p, text, findings.get((e.step_id, p["call_id"])), limit)))
+            key = (e.step_id, p["call_id"])
+            if key in failed:  # rule (b), and every failed fallback result (a user message)
+                line = Message(role="user", text=_described(p, text, failed[key], findings.get(key), limit))
+                (messages if fallback else later.setdefault(e.step_id, [])).append(line)
             elif fallback:
                 messages.append(Message(role="user", text=FALLBACK_RESULT.format(
                     tool=p["name"], quoted=quote_server_text(text, limit))))
             else:
                 messages.append(Message(role="tool", text=text, tool_call_id=p["call_id"], is_error=p["is_error"]))
             if last_tool.get(e.step_id) == e.seq:
+                messages += later.pop(e.step_id, [])  # after every tool message of the assistant's calls
                 messages += [Message(role="user", text=json.dumps(r.payload["receipt"], ensure_ascii=False))
                              for r in receipts.get(e.step_id, [])]
                 if e.step_id in notes:
@@ -161,7 +170,7 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
     """The minimal argument view (D10, IFFC style): the first input.received text, then as user messages the
     model-call results of the step before `step_id` and the latest result of each tool in `closure`, the latest
     MINIMAL_RESULTS of them in log order. Returns the messages and the seqs of the results shown. Results are shown
-    as a full view shows them (viewed and spilled) when `profile` is given, else as logged."""
+    as a full view shows them (viewed and spilled) when `profile` is given, else as logged, and always quoted as data (F15)."""
     first = next((e for e in events if e.kind == "input.received"), None)
     if first is None:
         raise ValueError("no input.received event")
@@ -175,40 +184,65 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
         keep.update(latest[-1:])
     shown = sorted(keep)[-MINIMAL_RESULTS:]
     messages = [Message(role="user", text=first.payload["text"])]
+    failed, findings = failed_calls(events)
+    spill_tokens = profile.spill_tokens if profile is not None and profile.spill_tokens is not None else SPILL_TOKENS
     for e in results:
         if e.seq in shown:
-            text = (_shown(e.payload, views or {}, artifact_handle(e.step_id, e.payload["call_id"]), profile, e.actor)
-                    if profile is not None else e.payload["text"])
-            messages.append(Message(role="user", text=f"Result of {e.payload['name']}:\n{text}"))
+            p, key = e.payload, (e.step_id, e.payload["call_id"])
+            text = (_shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor)
+                    if profile is not None else p["text"])
+            if key in failed:  # F15: server words reach the model quoted, a failure through rule (b)'s lines
+                messages.append(Message(role="user", text=_described(p, text, failed[key], findings.get(key), spill_tokens * 4)))
+            else:
+                messages.append(Message(role="user", text=f"Result of {p['name']}:\n{quote_server_text(text, spill_tokens * 4)}"))
     return messages, tuple(shown)
 
 
 def failed_calls(events: Sequence[Event]) -> tuple[dict, dict]:
-    """The model calls that failed, as {(step_id, call_id): True}, and the finding of each one a Deny or Escalate from
-    ArgValidate recorded, as {(step_id, call_id): (decision reason, finding)}. Keyed by step as well as call: Ollama
-    reuses call_0 (carryover note)."""
-    failed = {(e.step_id, e.payload["call_id"]): True for e in events if e.kind == "tool.result"
+    """The model calls that failed, as {(step_id, call_id): dispatched}, `dispatched` being whether a server call
+    was made for them (the result hangs off a tool.dispatched, 3.2), and the finding that stopped each one, as
+    {(step_id, call_id): (decision reason, finding, rejected)}: the last Deny or Escalate that carried one, dropped
+    when a later Deny without one stopped the call; `rejected` when a person rejected its approval. Keyed by step as
+    well as call: Ollama reuses call_0 (carryover note)."""
+    sent = {e.seq for e in events if e.kind == "tool.dispatched"}
+    failed = {(e.step_id, e.payload["call_id"]): e.parent_seq in sent for e in events if e.kind == "tool.result"
               and e.payload.get("purpose", "model_call") == "model_call" and e.payload["is_error"]}
-    found = {(e.step_id, e.payload["call_id"]): (e.payload["reason"], e.payload["finding"]) for e in events
-             if e.kind == "decision.made" and e.payload.get("finding") and e.payload.get("call_id")}
+    asked = {(e.step_id, e.payload["args_hash"]): e.payload["approval_id"] for e in events if e.kind == "approval.requested"}
+    answers = {e.payload["approval_id"]: e.payload.get("action") for e in events if e.kind == "approval.resolved"}
+    found: dict = {}
+    for e in events:
+        d = e.payload
+        if e.kind != "decision.made" or not d.get("call_id") or d.get("effective") not in ("Deny", "Escalate"):
+            continue
+        key = (e.step_id, d["call_id"])
+        if d.get("finding"):
+            rejected = answers.get(asked.get((e.step_id, d.get("args_hash")))) == "reject"
+            found[key] = (d["reason"], d["finding"], rejected)
+        elif d["effective"] == "Deny":
+            found.pop(key, None)
     return failed, found
 
 
-def _described(p: dict, text: str, found: tuple[str, dict] | None, limit: int) -> str:
-    """The user message that stands for a failed call (rule b, D11b). A finding becomes Gavel's own sentence (field,
-    reason text, candidates quoted); without one the result's text arrives quoted, as the server's when it was
-    dispatched and as Gavel's otherwise (a floor or gate refusal ran no server, P22)."""
+def _described(p: dict, text: str, dispatched: bool, found: tuple[str, dict, bool] | None, limit: int) -> str:
+    """The user message that stands for a failed call (rule b, D11b, R30). A call that ran is never "not run": it
+    failed, the server's words quoted when the server answered and Gavel's when a wrap or the harness did, and a
+    finding is ignored. A call that never ran is Gavel's sentence from its finding (field, reason text, candidates
+    quoted), else the result's text quoted as Gavel's (a floor or gate refusal ran no server, P22)."""
     tool = p["name"]
-    if found is not None:
-        code, f = found
+    if dispatched:
+        line = FAILED_DISPATCHED if p.get("origin") == "dispatched" else FAILED_GAVEL
+    elif found is None:
+        line = FAILED_HARNESS
+    else:
+        code, f, rejected = found
+        code = code.split(":")[0]
         field = f.get("field")
-        shown = isinstance(field, str) and 0 < len(field) <= 64 and field.isascii() and field.isprintable()
-        cands = ", ".join(quote_server_text(c, limit) for c in f.get("candidates") or ())
+        shown = isinstance(field, str) and 0 < len(field) <= 64 and field.isascii() and field.isprintable() and not rejected
+        cands = "" if rejected else ", ".join(quote_server_text(c, limit) for c in f.get("candidates") or ())
+        listed = (f" Did you mean: {cands}?" if code in DID_YOU_MEAN else f" Valid values: {cands}.") if cands else ""
         return NOT_RUN.format(
             tool=tool, field_part=f"argument '{field}' " if shown else "the call ",
-            reason_text=REASON_TEXT.get(code.split(":")[0], REASON_TEXT["default"]),
-            cands=f" Valid values: {cands}." if cands else "")
-    line = FAILED_DISPATCHED if p.get("origin") == "dispatched" else FAILED_HARNESS  # fail closed: not the server's
+            reason_text=REJECTED if rejected else REASON_TEXT.get(code, REASON_TEXT["default"]), cands=listed)
     return line.format(tool=tool, quoted=quote_server_text(text, limit))
 
 

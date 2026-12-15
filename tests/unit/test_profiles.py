@@ -99,3 +99,11 @@ def test_seeded_shuffle_needs_sampling_seed():
     with pytest.raises(ProfileError, match="sampling.seed"):
         check_profile(no_seed)
     check_profile(ModelProfile(**{**no_seed.model_dump(), "sampling": {"seed": 1}}))
+
+
+def test_describe_needs_a_small_profile():
+    """R31: the option is logged on context.rendered of small profiles only, so a frontier profile cannot set it."""
+    with pytest.raises(ProfileError, match="describe needs size_class small"):
+        load_profile("qwen3-8b", {"context_policy": {"failed_call_render": "describe"}, "size_class": "frontier"})
+    assert load_profile("qwen3-8b", {"context_policy": {"failed_call_render": "describe"},
+                                     "size_class": "small", "thinking": "off"}).context_policy.failed_call_render == "describe"

@@ -14,7 +14,7 @@ from gavel.replay.exact import replay_exact
 
 DESCRIBE = {"context_policy": {"failed_call_render": "describe"}}
 BAD = call("word_count", {"text": 5})
-LINE = "Gavel: your word_count call was not run: argument 'text' does not match the tool's schema."
+LINE = "Gavel: your word_count call was not run: argument 'text' is missing or has the wrong type for this tool."
 
 
 @pytest.mark.parametrize("option", ["echo", "describe"])

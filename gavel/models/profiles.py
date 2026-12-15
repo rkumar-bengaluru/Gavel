@@ -115,6 +115,8 @@ def check_profile(p: ModelProfile, *, allow_probe: bool = False) -> None:
         phases = ["selection"] + (["arguments"] if p.tool_format == "nlt_two_phase" and p.thinking == "both" else [])
         _need(tb is not None and all(getattr(tb, ph) is not None for ph in phases), n,
               f"thinking {p.thinking} needs think_budget with {' and '.join(phases)}")
+    _need(p.size_class == "small" or p.context_policy.failed_call_render == "echo", n,
+          "failed_call_render describe needs size_class small")  # R31: the option is logged on small profiles only
     if p.provider == "anthropic":
         _need(p.tool_format == "native" and p.thinking is None and p.context_policy.failed_call_render == "echo",
               n, "anthropic is native, thinking null, failed_call_render echo only")
