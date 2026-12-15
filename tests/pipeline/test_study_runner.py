@@ -1,0 +1,180 @@
+"""Task 19: the study runner (M6 D15; F10, F16; Owner answer B). Every run goes through `run_once` against WinSim
+in catalogue mode, with a FakeAdapter: no model is called. The runner is synchronous (run_once owns its event loop),
+so these tests are plain functions."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fakes.study import committed_prereg, fake_factory, heldout_root, prereg_doc
+
+from gavel.cli.main import main
+from gavel.core import kinds
+from gavel.core.canon import canonical, sha256_hex
+from gavel.core.events import read_events
+from gavel.core.ledger import LedgerEntry, intent_key
+from gavel.core.ledger_store import LedgerStore
+from gavel.replay.exact import replay_exact
+from gavel.study import golden
+from gavel.study.prereg import PreregRefused, load_prereg
+from gavel.study.runner import build_results, run_prereg
+from gavel.tools import local_registry
+from gavel.tools.servers import server_fp, winsim_spec
+
+WAM = "windows-admin-mcp"
+
+
+def _run_dirs(results: Path) -> list[Path]:
+    return sorted(p.parent for p in results.rglob("events.jsonl"))
+
+
+def _fingerprint(run_dir: Path) -> dict:
+    return read_events(run_dir / "events.jsonl")[0][0].payload["fingerprint"]
+
+
+def test_runner_runs_cells_with_fake_adapter(tmp_path):
+    """2 dev tasks x arms A, D x k 2: 8 run dirs at <arm>/<task>/<seed>/<run_id>, seeds seed_base + repeat, the arm's
+    overrides and the seed recorded, every run replays equal, and results.json is JCS."""
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc()))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    assert results == tmp_path / "runs" / "study" / "t19-screen"
+    runs = _run_dirs(results)
+    assert len(runs) == 8
+    cells = sorted(tuple(r.relative_to(results).parts[:3]) for r in runs)
+    assert cells == sorted((a, t, s) for a in ("A", "D") for t in ("abstain_starttype", "events_recent_errors")
+                           for s in ("100", "101"))
+    for run in runs:
+        arm, _task, seed = run.relative_to(results).parts[:3]
+        fp = _fingerprint(run)
+        assert fp["config"]["profile_overrides"] == dict(sorted({**p.arms[arm], "seed": int(seed)}.items()))
+        assert fp["config"]["budgets"]["steps"] == 1  # call tasks run one step (D15)
+        (server,) = fp["config"]["port"]["servers"]
+        launch = dict(server["launch"]) if isinstance(server["launch"], list) else server["launch"]
+        assert launch["seed"] == int(seed) and launch["catalogue"] == "full" and server["impl"] == "winsim"
+        report = replay_exact(run, tmp_path / "replay" / run.name)
+        assert report.equal, report.first_diff
+    data = (results / "results.json").read_bytes()
+    assert data == canonical(json.loads(data))
+    doc = json.loads(data)
+    assert len(doc["rows"]) == 8 and set(doc["aggregate"]["arms"]) == {"A", "D"}
+    assert {r["status"] for r in doc["rows"]} == {"completed"}
+    assert all(r["success"] for r in doc["rows"] if r["task_id"] == "abstain_starttype")
+
+
+def _seed_open_entry(ledger: Path, run_dir: Path, scenario: Path, seed: int) -> str:
+    """What a crashed run of this task and seed leaves: one open services_stop entry on its WinSim server."""
+    args = {"name": "Spooler", "force": True}
+    run_id = "01DEADRUN0000000000000000"
+    key = intent_key(run_id, "services_stop", args, "appr-dead")
+    manifest_hash = local_registry().manifest((WAM, "services_stop")).hash()
+    fp = server_fp(winsim_spec(scenario, seed, catalogue="full"))
+    LedgerStore(ledger).upsert(
+        LedgerEntry(key, "c1", WAM, "services_stop", sha256_hex(args), "Spooler", "unknown", None),  # type: ignore[arg-type]
+        run_id=run_id, run_dir=run_dir / run_id, step_id="step-1", args=args, server_fp=fp,
+        manifest_hash=manifest_hash, snapshot_ref=None, machine_id=None)
+    assert LedgerStore(ledger).open_entries(exclude_run="other", server_fps=frozenset({fp}))  # inheritable there
+    return key
+
+
+def test_each_run_has_own_ledger(tmp_path):
+    """F16: every run's runs dir holds its own ledger.sqlite, so an open entry a crashed run of the same task and
+    seed left (seeded into arm A's ledger before arm D's run) is never inherited: no ledger.opened, no escalation."""
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = tmp_path / "runs" / "study" / "t19-screen"
+    task = golden.load_golden("dev")
+    scenario = next(t.scenario for t in task if t.id == "abstain_starttype")
+    seeded: list[str] = []
+    base = fake_factory()
+
+    def factory(profile):
+        if profile.tool_format == "nlt_two_phase" and not seeded:  # arm D, after arm A's run
+            seeded.append(_seed_open_entry(results / "A" / "abstain_starttype" / "100" / "ledger.sqlite",
+                                           results / "A" / "abstain_starttype" / "100", scenario, 100))
+        return base(profile)
+
+    run_prereg(p, adapter_factory=factory, runs_root=tmp_path / "runs")
+    assert seeded
+    runs = _run_dirs(results)
+    assert len(runs) == 2
+    for run in runs:
+        assert (run.parent / "ledger.sqlite").is_file()
+    assert len({run.parent / "ledger.sqlite" for run in runs}) == 2
+    (arm_d,) = [r for r in runs if r.relative_to(results).parts[0] == "D"]
+    events = read_events(arm_d / "events.jsonl")[0]
+    assert not [e for e in events if e.kind == kinds.LEDGER_OPENED]
+    assert not [e for e in events if e.kind in (kinds.APPROVAL_REQUESTED, kinds.ESCALATION_RAISED)]
+    assert events[-1].payload["status"] == "completed"
+
+
+def test_runner_refuses_heldout_task_in_screening(tmp_path, monkeypatch):
+    """F10: a primary_2x2 prereg on split dev whose task list was hand-edited to name a heldout task is refused
+    before any run: no run dir, no results."""
+    monkeypatch.setattr(golden, "GOLDEN_DIR", heldout_root(tmp_path))
+    doc = prereg_doc(tasks=["abstain_starttype", "ho_abstain"])
+    p = load_prereg(committed_prereg(tmp_path / "repo", doc))
+    seen: list = []
+    with pytest.raises(PreregRefused, match="task_split") as ei:
+        run_prereg(p, adapter_factory=fake_factory(seen), runs_root=tmp_path / "runs")
+    assert "ho_abstain" in str(ei.value)
+    assert seen == [] and not (tmp_path / "runs").exists()
+
+
+def test_final_run_takes_lock_once(tmp_path, monkeypatch, capsys):
+    """go_no_go: FINAL.lock is created exclusively before run 1; a second `gavel bench run` of the same prereg exits 2
+    already_run, and run_prereg itself refuses too."""
+    monkeypatch.setattr(golden, "GOLDEN_DIR", heldout_root(tmp_path))
+    repo, runs = tmp_path / "repo", tmp_path / "runs"
+    doc = prereg_doc(id="t19-final", experiment="go_no_go", split="heldout", tasks=None, seed_base=1_000_000, k=1)
+    path = committed_prereg(repo, doc)
+    lock = runs / "study" / "t19-final" / "FINAL.lock"
+    locked_at_first_call: list[bool] = []
+    base = fake_factory()
+
+    def factory(profile):
+        locked_at_first_call.append(lock.is_file())
+        return base(profile)
+
+    monkeypatch.setattr("gavel.cli.bench.make_adapter", factory)
+    argv = ["bench", "run", str(path), "--runs-dir", str(runs), "--repo", str(repo)]
+    assert main(argv) == 0, capsys.readouterr()
+    assert locked_at_first_call == [True, True] and lock.is_file()
+    assert len(_run_dirs(lock.parent)) == 2  # one heldout task x arms A, D x k 1
+    capsys.readouterr()
+    assert main(argv) == 2
+    assert "already_run" in capsys.readouterr().out
+    with pytest.raises(PreregRefused, match="already_run"):
+        run_prereg(load_prereg(path), adapter_factory=factory, runs_root=runs)
+    assert len(locked_at_first_call) == 2  # nothing ran again
+
+
+def test_report_reaggregates_byte_for_byte(tmp_path, capsys):
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    stored = (results / "results.json").read_bytes()
+    assert build_results(results) == stored
+    assert main(["bench", "report", str(results)]) == 0
+    out = capsys.readouterr().out
+    assert "byte for byte" in out and "A" in out
+    (results / "results.json").write_bytes(stored.replace(b'"success":true', b'"success":false', 1))
+    assert main(["bench", "report", str(results)]) == 1
+    assert "differs" in capsys.readouterr().out
+
+
+def test_bench_completeness_prints_each_k(tmp_path, capsys):
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    assert main(["bench", "completeness", str(results), "--k", "3", "12"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split()[0] for line in out] == ["k=3", "k=12"]
+
+
+@pytest.mark.parametrize(("change", "code"), [({"profile": "claude-opus"}, "not_ollama"), ({"impl": "wam"}, "not_winsim")])
+def test_runner_refuses_billed_or_real_without_check_runnable(tmp_path, change, code):
+    """Defence in depth: run_prereg itself refuses a non-ollama profile or a non-WinSim impl before any run."""
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(**change)))
+    seen: list = []
+    with pytest.raises(PreregRefused, match=code):
+        run_prereg(p, adapter_factory=fake_factory(seen), runs_root=tmp_path / "runs")
+    assert seen == [] and not (tmp_path / "runs").exists()

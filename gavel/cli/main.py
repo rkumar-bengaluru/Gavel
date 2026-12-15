@@ -75,6 +75,20 @@ def build_parser() -> argparse.ArgumentParser:
     lc = lg_sub.add_parser("close", help="close one open entry by hand (the owner, at a terminal)")
     lc.add_argument("intent_key", metavar="INTENT_KEY")
     lc.add_argument("--runs-dir", default="runs")
+    bn = sub.add_parser("bench", help="the M6 study: pre-registered runs on WinSim")
+    bn_sub = bn.add_subparsers(dest="bench_command", metavar="<subcommand>", required=True)
+    bn_sub.add_parser("mde", help="the MDEs at the prereg's k").add_argument("prereg")
+    bs = bn_sub.add_parser("seal", help="write SEALED.json for the heldout golden tasks")
+    bs.add_argument("--root", default=None, help="golden task dir (default: the shipped set)")
+    br = bn_sub.add_parser("run", help="run a committed, approved prereg (WinSim, ollama only)")
+    br.add_argument("prereg")
+    br.add_argument("--runs-dir", default="runs")
+    br.add_argument("--cache", action="store_true", help="refused: cached runs look live")
+    br.add_argument("--repo", default=None, help="the checkout that must be clean (default: Gavel's)")
+    bn_sub.add_parser("report", help="re-aggregate results.json from the logs").add_argument("results")
+    bc = bn_sub.add_parser("completeness", help="completeness@k over a results dir's runs")
+    bc.add_argument("results")
+    bc.add_argument("--k", type=int, nargs="+", required=True)
     return parser
 
 
@@ -173,6 +187,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.ledger_command == "list":
             return cli_ledger.cmd_list(args.runs_dir)
         return cli_ledger.cmd_close(args.intent_key, args.runs_dir)
+    if args.command == "bench":
+        from gavel.cli import bench as cli_bench
+
+        return cli_bench.dispatch(args)
     parser.print_help()
     return 0
 
