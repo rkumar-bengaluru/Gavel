@@ -17,7 +17,8 @@ from gavel.core.blobs import BlobStore
 from gavel.core.events import EventLog, read_events
 from gavel.study.golden import ExpectedCall, GoldenTask, load_golden
 from gavel.study.metrics import StudyError, completeness_sweep, metrics_for, offered
-from gavel.tools import local_registry
+from gavel.tools import MANIFEST_ROOT, local_registry
+from gavel.tools.manifest import load_manifests
 from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 
 GOLDEN = {t.id: t for t in load_golden()}
@@ -270,3 +271,79 @@ async def test_completeness_sweep_refuses_other_bundle(tmp_path):
     with pytest.raises(StudyError, match="one task per run"):
         completeness_sweep([run], [], range(2, 4), bundle_hash="0" * 64)
 
+
+
+# --- fix round 1
+
+def test_invalid_match_is_not_exec_accurate(tmp_path):
+    s = Synth(tmp_path / "r")
+    s.step("step-1", exposure=["services_stop"], proposals=[
+        {"name": "services_stop", "args": {"name": "Spooler"}, "deny": "invalid_args"}])
+    m = metrics_for(close(s), SYN)
+    assert (m.arg_validity, m.exec_accuracy, m.success) == (0.0, 0.0, False)
+
+
+def test_proposal_without_args_hash_never_repeats(tmp_path):
+    path = tmp_path / "r2"
+    s2 = Synth(path)
+    s2.emit(kinds.CONTEXT_RENDERED, {"phase": "single", "exposure": {"tools": ["services_stop"]}}, "step-1")
+    for step in ("step-1", "step-2"):
+        s2.emit(kinds.TOOL_PROPOSED, {"call_id": "call_0", "name": "services_stop", "args": None, "args_hash": None}, step)
+        s2.emit(kinds.TOOL_RESULT, {"purpose": "model_call", "call_id": "call_0", "name": "services_stop",
+                                    "is_error": True, "origin": "harness"}, step)
+    assert metrics_for(close(s2), SYN).repeat_after_failure == 0
+
+
+async def test_state_task_with_an_unoffered_dispatch_is_not_a_success(tmp_path):
+    """I1, arm B: only processes exposed, yet services_start runs and reaches the goal. Scored unoffered, not success."""
+    from gavel.approval.port import ApprovalDecision
+
+    fax = GOLDEN["svc_start_fax"]
+    sp = winsim_spec(fax.scenario, 7, time_scale=0, catalogue="full")
+    script = [make_response("processes"), make_response(tool_calls=[call("services_start", {"name": "Fax"})]),
+              make_response("processes"), make_response(tool_calls=[call("finish", {"summary": "done"})])]
+    result, log, _ = await record_arm(tmp_path / "r", "B", script, server=sp,
+                                      approvals=[ApprovalDecision("approve", "human:test")])
+    assert result.status == "completed"
+    assert any(e.kind == kinds.TOOL_DISPATCHED and e.payload.get("tool") == "services_start"
+               and e.payload["purpose"] == "model_call" for e in log.events)
+    m = metrics_for(tmp_path / "r", fax)
+    assert (m.unoffered, m.success) == (1, False)
+    assert _state_ok(tmp_path / "r", fax)  # the goal state itself was reached
+
+
+def _state_ok(run, task):
+    from gavel.study.metrics import _load, _state_success
+
+    return _state_success(_load(run)[0], task)
+
+
+def test_aliased_required_tool_counts_as_complete(tmp_path, monkeypatch):
+    """Exposure lists the alias the model saw; required_tools names the canonical tool."""
+    from gavel.tools.manifest import Overlay
+
+    real = load_manifests(MANIFEST_ROOT)
+    patched = {k: (m.model_copy(update={"description_overlays": {"qwen-test": Overlay(description="d", alias="svc_halt")}})
+                   if k[1] == "services_stop" else m) for k, m in real.items()}
+    monkeypatch.setattr("gavel.study.metrics.load_manifests", lambda _root: patched)
+    s = Synth(tmp_path / "r")
+    s.emit(kinds.RUN_STARTED, {"fingerprint": {"config": {"port": {"overlay_profile": "qwen-test"}}}}, None)
+    s.step("step-1", exposure=["svc_halt"], proposals=[{"name": "services_stop", "as_called": "svc_halt",
+                                                        "args": {"name": "Spooler"}}])
+    m = metrics_for(close(s), SYN)
+    assert m.completeness_at_k == 1.0 and m.success is True
+    s = Synth(tmp_path / "plain")  # no recorded overlay profile: the alias is just an unknown name
+    s.step("step-1", exposure=["svc_halt"])
+    assert metrics_for(close(s), SYN).completeness_at_k == 0.0
+
+
+async def test_offered_on_a_real_frontier_recording(tmp_path):
+    """A frontier profile logs no exposure: offered reads the single request's tool names from its blob (P17)."""
+    script = [make_response(tool_calls=[call("word_count", {"text": "a b"})]),
+              make_response(tool_calls=[call("finish", {"summary": "done"})])]
+    result, _, _ = await record_arm(tmp_path / "r", "A", script, extra={"size_class": "frontier", "thinking": None})
+    assert result.status == "completed"
+    events, _ = read_events(tmp_path / "r" / "events.jsonl")
+    assert not any(e.kind == kinds.CONTEXT_RENDERED and "exposure" in e.payload for e in events)
+    names = offered(events, "step-1", BlobStore(tmp_path / "r" / "blobs"))
+    assert "word_count" in names and "finish" in names and "services_stop" not in names

@@ -32,7 +32,7 @@ def call(name: str, args: dict, id: str = "c1") -> ToolCallReq:
 
 async def record_arm(
     run_dir: Path, arm: str, script: list, *, server: ServerSpec | None = None, budgets: Budgets | None = None,
-    extra: dict | None = None, bypass: dict | None = None,
+    extra: dict | None = None, bypass: dict | None = None, approvals: list | None = None,
 ) -> tuple[RunResult, EventLog, FakeAdapter]:
     overrides = arm_overrides(arm) | (extra or {})
     profile = load_profile(PROFILE, overrides)
@@ -44,7 +44,7 @@ async def record_arm(
     log = EventLog.create(run_dir, run_dir.name)
     adapter = FakeAdapter(profile, script)
     ex = InProcessChangeExecutor(reg)
-    port = Pipeline(required_interceptors(reg, budgets, state, ex), log, PRINCIPAL, ScriptedApprovalPort([]),
+    port = Pipeline(required_interceptors(reg, budgets, state, ex), log, PRINCIPAL, ScriptedApprovalPort(approvals or []),
                     tools={n: fn for n, (_, fn) in TOOLS.items()}, artifacts=True, registry=reg, servers=servers,
                     adapter=adapter, executor=ex)
     try:

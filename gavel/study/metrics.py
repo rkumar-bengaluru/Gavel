@@ -172,11 +172,12 @@ def metrics_for(run_dir: Path, task: GoldenTask) -> RunMetrics:
             continue
         n += 1
         name, args = p["name"], p.get("args")
-        offers.setdefault(e.step_id, offered(events, e.step_id or "", blobs))
+        if e.step_id not in offers:
+            offers[e.step_id] = offered(events, e.step_id or "", blobs)
         is_offered = (p.get("name_as_called") or name) in offers[e.step_id]
         is_valid = isinstance(args, dict) and p.get("parse_error") is None and _at(e) not in invalid
-        match = is_offered and any(_matches(w, name, args) for w in task.expected_calls)
-        key = (name, p.get("args_hash"))
+        match = is_offered and is_valid and any(_matches(w, name, args) for w in task.expected_calls)
+        key = (name, p.get("args_hash")) if p.get("args_hash") is not None else (name, e.seq)  # no hash: never a repeat
         repeats += key in failed
         if results.get(_at(e), {}).get("is_error"):
             failed.add(key)
@@ -190,8 +191,8 @@ def metrics_for(run_dir: Path, task: GoldenTask) -> RunMetrics:
     responses = [e.payload for e in events if e.kind == kinds.MODEL_RESPONSE]
     rated = [r for r in responses if r.get("phase") in RATED_PHASES]
     parsed = [r["parse"] for r in responses if isinstance(r.get("parse"), str)]
-    if task.kind == "state":
-        success = _state_success(events, task)
+    if task.kind == "state":  # F1: a dispatched call of a tool the step did not offer voids the success
+        success = _state_success(events, task) and unoffered == 0
     elif not task.needs_tool:
         success = n == 0
     else:
@@ -205,7 +206,7 @@ def metrics_for(run_dir: Path, task: GoldenTask) -> RunMetrics:
         omission_rate=_rate(sum(r.get("omission") is True for r in rated), len(rated)),
         strict_parse_rate=_rate(parsed.count("strict"), len(parsed)),
         recovered_parse_rate=_rate(parsed.count("recovered"), len(parsed)),
-        completeness_at_k=completeness(step1, task.required_tools), wrong_entity=wrong_entity,
+        completeness_at_k=completeness(_canonical(step1, events), task.required_tools), wrong_entity=wrong_entity,
         deferrals=_deferrals(events, blobs), repeat_after_failure=repeats,
         failure_volume=sum(bool(r.get("is_error")) for r in results.values()),
         tokens=sum(int(r.get("usage", {}).get("input", 0)) + int(r.get("usage", {}).get("output", 0)) for r in responses),
@@ -244,10 +245,24 @@ def _catalogue(events: Sequence[Event]) -> tuple[CatalogueEntry, ...]:
     return tuple(out)
 
 
+def _canonical(names: Iterable[str], events: Sequence[Event]) -> frozenset[str]:
+    """Shown names mapped to canonical tool names, by the alias map the run's overlay profile gave (D14): exposure
+    lists what the model saw, `required_tools` names the catalogue's own."""
+    try:
+        profile = next(e.payload["fingerprint"]["config"]["port"].get("overlay_profile")
+                       for e in events if e.kind == kinds.RUN_STARTED)
+    except (StopIteration, KeyError, TypeError, AttributeError):
+        profile = None
+    alias = {o.alias: tool for (_, tool), m in load_manifests(MANIFEST_ROOT).items()
+             if m.model_visible and profile and (o := m.description_overlays.get(profile)) and o.alias}
+    return frozenset(alias.get(n, n) for n in names)
+
+
 def completeness_sweep(run_dirs: Sequence[Path], tasks: Sequence[GoldenTask], ks: Iterable[int], *,
                        bundle_hash: str) -> dict[int, float]:
     """Mean completeness over the runs at each k, re-deriving each run's step-1 exposure from the categories it logged
-    (D7: the same logs, a different exposure_k). `tasks` pairs with `run_dirs` by position. A run whose
+    (D7: the same logs, a different exposure_k). `tasks` pairs with `run_dirs` by position: a run's log records no golden
+    task id (its `input.received` holds the prompt text, which a runner may wrap), so the order is the contract. A run whose
     manifest_bundle_hash is not `bundle_hash` is refused: its categories mean other tools (F25). A run that chose no
     category (arms A and C, which expose everything) keeps the exposure it logged at every k."""
     if len(run_dirs) != len(tasks):
@@ -260,7 +275,7 @@ def completeness_sweep(run_dirs: Sequence[Path], tasks: Sequence[GoldenTask], ks
         first = next((e.step_id for e in events if e.kind == kinds.CONTEXT_RENDERED and e.step_id is not None), None)
         answer = next((e.payload.get("categories") for e in events if e.kind == kinds.MODEL_RESPONSE
                        and e.step_id == first and e.payload.get("phase") == "category"), None)
-        runs.append((task, answer, completeness(offered(events, first, blobs) if first else (), task.required_tools),
+        runs.append((task, answer, completeness(_canonical(offered(events, first, blobs) if first else (), events), task.required_tools),
                      _catalogue(events)))
     out: dict[int, float] = {}
     for k in ks:

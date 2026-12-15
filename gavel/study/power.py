@@ -2,8 +2,8 @@
 
 The pilot records the between-task and within-task standard deviation of the per-run difference of two cells. A task's
 mean difference over k repeats then has variance sd_between^2 + sd_within^2 / k, so the MDE is taken at the prereg's k,
-not the pilot's. The interaction (D - C) - (B - A) is a difference of two such differences over four independent cells:
-its variance is twice as large, so its MDE is the primary's times sqrt(2)."""
+not the pilot's. The interaction (D - C) - (B - A) has its own pair, estimated the same way from the four-cell per-task
+difference (F11), so its MDE comes from that pair, not from a shortcut on the primary's."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ class Pilot:
     sd_between: float  # sd across tasks of a task's mean per-run difference
     sd_within: float  # sd across repeats of one task's per-run difference
     k: int  # the repeats per cell the pilot ran (recorded; the MDE is taken at the prereg's k)
+    sd_between_int: float  # the same two, of the interaction's four-cell per-run difference (D - C) - (B - A)
+    sd_within_int: float
 
 
 def sd_at_k(sd_between: float, sd_within: float, k: int) -> float:
@@ -35,4 +37,4 @@ def prereg_mdes(n_tasks: int, pilot: Pilot, k: int, alpha: float, power: float) 
     if type(n_tasks) is not int or n_tasks < 1:
         raise ValueError(f"n_tasks must be a positive integer, not {n_tasks!r}")
     sd = sd_at_k(pilot.sd_between, pilot.sd_within, k)
-    return mde_tasks(n_tasks, sd, alpha, power), mde_tasks(n_tasks, sd * sqrt(2), alpha, power)
+    return mde_tasks(n_tasks, sd, alpha, power), mde_tasks(n_tasks, sd_at_k(pilot.sd_between_int, pilot.sd_within_int, k), alpha, power)

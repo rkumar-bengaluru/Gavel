@@ -16,7 +16,9 @@ BENCH = ROOT / "gavel" / "bench"
 SCANNED = [
     *sorted((BENCH / "winsim" / "fixtures").rglob("*.json")),
     *sorted((BENCH / "winsim" / "scenarios").glob("*.yaml")),
-    *sorted((BENCH / "tasks").rglob("*.yaml")),  # the golden tasks
+    *sorted((BENCH / "tasks").rglob("*.yaml")),  # the bench tasks
+    *sorted((ROOT / "gavel" / "study" / "golden").glob("*.yaml")),  # the golden tasks (D15)
+    ROOT / "gavel" / "study" / "golden" / "SEALED.json",
     BENCH / "winsim" / "wam_catalogue.json",
 ]
 DOCUMENTATION_NET = ipaddress.ip_network("192.0.2.0/24")  # RFC 5737 TEST-NET-1
