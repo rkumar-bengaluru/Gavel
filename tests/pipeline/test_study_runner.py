@@ -5,6 +5,7 @@ so these tests are plain functions."""
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from gavel.core.ledger_store import LedgerStore
 from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.models.base import ToolCallReq
 from gavel.replay.exact import replay_exact
+from gavel.replay.source import prepare
 from gavel.study import golden
 from gavel.study.approvals import BENCH_APPROVABLE, BenchApprovalPort
 from gavel.study.prereg import PreregRefused, check_runnable, load_prereg
@@ -253,3 +255,94 @@ def test_state_task_auto_approved_end_to_end(tmp_path, monkeypatch):
     assert row["success"] is True and row["task_id"] == "svc_stop_spooler"
     report = replay_exact(run, tmp_path / "replay")
     assert report.equal, report.first_diff
+
+
+def _record(results: Path) -> dict:
+    return json.loads((results / "prereg.json").read_text(encoding="utf-8"))
+
+
+def test_wall_budget_recorded_and_replays(tmp_path):
+    """I2: the prereg's wall_s reaches every run's budgets and fingerprint, and the run replays equal; absent, the
+    wall budget is unbounded (recorded as null), the same for every arm."""
+    p = load_prereg(committed_prereg(tmp_path / "a", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    for run in _run_dirs(results):
+        assert _fingerprint(run)["config"]["budgets"]["wall_s"] is None
+        assert prepare(run).budgets.wall_s == float("inf")
+    doc = prereg_doc(id="t19-wall", tasks=["abstain_starttype"], k=1, budgets={"tokens": 100000, "wall_s": 3600})
+    p = load_prereg(committed_prereg(tmp_path / "b", doc))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    runs = _run_dirs(results)
+    assert len(runs) == 2
+    for run in runs:
+        assert _fingerprint(run)["config"]["budgets"]["wall_s"] == 3600
+        assert prepare(run).budgets.wall_s == 3600
+        report = replay_exact(run, tmp_path / "replay" / run.name)
+        assert report.equal, report.first_diff
+
+
+def test_report_refuses_when_live_files_changed(tmp_path, monkeypatch, capsys):
+    """I1: prereg.json records the manifest bundle hash, each scenario's sha256 and the WinSim catalogue fixtures'.
+    Unchanged, the report re-aggregates byte for byte; after a scenario is edited, report and completeness exit 2
+    live_files_changed."""
+    scenarios = tmp_path / "scenarios"
+    shutil.copytree(golden.SCENARIOS_DIR, scenarios)
+    monkeypatch.setattr(golden, "SCENARIOS_DIR", scenarios)
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    inputs = _record(results)["inputs"]
+    scenario = golden.load_golden("dev")[0].scenario.name
+    assert inputs["bundle_hash"] == local_registry(core=True).bundle_hash()
+    assert all(_fingerprint(r)["config"]["port"]["manifest_bundle_hash"] == inputs["bundle_hash"]
+               for r in _run_dirs(results))
+    assert set(inputs["winsim"]) == {"wam_catalogue.json", "wam_tools.json", "sim_tools.json"}
+    (name,) = inputs["scenarios"]
+    assert inputs["scenarios"][name] == golden.digest(scenarios / name) and scenario
+    assert main(["bench", "report", str(results)]) == 0
+    assert "byte for byte" in capsys.readouterr().out
+    assert main(["bench", "completeness", str(results), "--k", "3"]) == 0
+    capsys.readouterr()
+    (scenarios / name).write_text((scenarios / name).read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    for argv in (["bench", "report", str(results)], ["bench", "completeness", str(results), "--k", "3"]):
+        assert main(argv) == 2
+        out = capsys.readouterr().out
+        assert out.startswith("refused: live_files_changed") and name in out and "Traceback" not in out
+
+
+def test_completeness_refuses_runs_of_other_manifests(tmp_path, monkeypatch, capsys):
+    """I1: completeness checks the runs' manifest_bundle_hash against the live manifests it reads (here the live
+    bundle and the recorded input both claim another hash, so only the runs' own hash differs)."""
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    record = _record(results)
+    record["inputs"]["bundle_hash"] = "0" * 64
+    (results / "prereg.json").write_bytes(canonical(record))
+    monkeypatch.setattr("gavel.study.runner.live_bundle_hash", lambda core: "0" * 64)
+    assert main(["bench", "completeness", str(results), "--k", "3"]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("refused: live_files_changed") and "manifest" in out
+
+
+def test_report_after_replaying_a_study_run(tmp_path, capsys):
+    """Deferred item 5: `gavel replay --exact` of a study run writes a `.replay-` sibling dir; the report skips it."""
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    run = _run_dirs(results)[0]
+    assert main(["replay", "--exact", str(run)]) == 0
+    assert [d for d in run.parent.iterdir() if ".replay-" in d.name]
+    capsys.readouterr()
+    assert main(["bench", "report", str(results)]) == 0
+    assert "byte for byte" in capsys.readouterr().out
+    assert main(["bench", "completeness", str(results), "--k", "3"]) == 0
+
+
+@pytest.mark.parametrize("command", ["report", "completeness"])
+def test_bench_malformed_log_is_one_escaped_line(tmp_path, monkeypatch, capsys, command):
+    """M3: any error reading a malformed log is printed escaped on one line, exit 2, never a traceback."""
+    def boom(*_a, **_k):
+        raise KeyError("name\x1b[31m")
+
+    monkeypatch.setattr(f"gavel.cli.bench.{'build_results' if command == 'report' else 'completeness'}", boom)
+    assert main(["bench", command, str(tmp_path), *(["--k", "3"] if command == "completeness" else [])]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("refused: ") and "KeyError" in out and "\x1b" not in out and len(out.splitlines()) == 1

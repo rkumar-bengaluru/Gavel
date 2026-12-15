@@ -24,12 +24,13 @@ FINAL_EXPERIMENTS = frozenset({"go_no_go", "overlay_promotion"})
 SPLITS = ("dev", "heldout", "all")
 SEED_RANGES = {"dev": (0, 1_000_000), "heldout": (1_000_000, 2_000_000)}
 LOCK = "FINAL.lock"
+READ_PATHS = ("gavel", "docs/prereg")  # what a study run loads from the checkout: untracked files there are refused
 MDE_TOLERANCE = 1e-9
 _REQUIRED = {"id", "experiment", "profile", "arms", "split", "k", "seed_base", "budgets", "primary_metric",
              "primary_contrast", "alpha", "power", "pilot", "max_mde", "owner_approved"}
 _OPTIONAL = {"mde", "mde_interaction", "tasks", "impl"}
 _PILOT = {"sd_between", "sd_within", "k", "sd_between_int", "sd_within_int"}
-_BUDGETS = {"tokens", "steps", "parse_failures"}  # the recorded ones (D3); wall_s is not recorded, so not settable
+_BUDGETS = {"tokens", "steps", "parse_failures", "wall_s"}  # every one is recorded (D3); wall_s absent: unbounded (I2)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _ARM = re.compile(r"[A-Za-z0-9_]+")
 
@@ -58,7 +59,7 @@ class Prereg:
     split: str
     k: int
     seed_base: int
-    budgets: dict[str, int]
+    budgets: dict[str, int | float]  # wall_s, when set, in seconds; absent, a bench run has no wall budget
     primary_metric: str
     primary_contrast: str
     alpha: float
@@ -113,7 +114,8 @@ def load_prereg(path: Path) -> Prereg:
     _need(_int(doc["seed_base"]), "seed_base must be an integer")
     budgets = doc["budgets"]
     _need(isinstance(budgets, dict) and "tokens" in budgets and set(budgets) <= _BUDGETS
-          and all(_int(v) and v > 0 for v in budgets.values()), f"budgets must set tokens and may set {sorted(_BUDGETS)}")
+          and all((_num(v) if k == "wall_s" else _int(v)) and v > 0 for k, v in budgets.items()),
+          f"budgets must set tokens and may set {sorted(_BUDGETS)}: positive integers (wall_s: positive seconds)")
     pilot = doc["pilot"]
     _need(isinstance(pilot, dict) and set(pilot) == _PILOT and all(_num(v) for v in pilot.values())
           and _int(pilot["k"]), f"pilot must hold exactly {sorted(_PILOT)}, numbers (k an integer)")
@@ -200,13 +202,18 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _tree_refusals(p: Prereg, repo: Path) -> list[str]:
-    """The prereg file and the tracked code must be committed (`git status --porcelain`)."""
+    """The prereg file and the tracked code must be committed (`git status --porcelain`), and no untracked file may
+    sit where a run reads (I3: gavel/, which holds the golden tasks, manifests, profiles and scenarios, and
+    docs/prereg/; .gitignore'd files such as __pycache__ stay out)."""
     status = _git(repo, "status", "--porcelain", "--untracked-files=no")
     if status.returncode != 0:
         return [f"dirty_tree: {repo.name or repo} is not a git checkout"]
     out = []
     if status.stdout.strip():
         out.append(f"dirty_tree: tracked files have uncommitted changes ({len(status.stdout.splitlines())})")
+    read = _git(repo, "status", "--porcelain", "--untracked-files=all", "--", *READ_PATHS)
+    if untracked := [line for line in read.stdout.splitlines() if line.startswith("??")]:
+        out.append(f"dirty_tree: untracked files where a run reads ({len(untracked)}; {', '.join(READ_PATHS)})")
     path = p.path.resolve()
     tracked = _git(repo, "ls-files", "--error-unmatch", "--", str(path))
     if tracked.returncode != 0 or _git(repo, "status", "--porcelain", "--", str(path)).stdout.strip():

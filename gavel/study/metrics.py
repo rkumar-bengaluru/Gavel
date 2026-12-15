@@ -209,7 +209,8 @@ def metrics_for(run_dir: Path, task: GoldenTask) -> RunMetrics:
         completeness_at_k=completeness(_canonical(step1, events), task.required_tools), wrong_entity=wrong_entity,
         deferrals=_deferrals(events, blobs), repeat_after_failure=repeats,
         failure_volume=sum(bool(r.get("is_error")) for r in results.values()),
-        tokens=sum(int(r.get("usage", {}).get("input", 0)) + int(r.get("usage", {}).get("output", 0)) for r in responses),
+        tokens=sum(int((r.get("usage") or {}).get("input", 0)) + int((r.get("usage") or {}).get("output", 0))
+                   for r in responses),
         thinking_tokens=sum(int(r.get("thinking_tokens") or 0) for r in responses),
         answer_tokens=sum(int(r.get("answer_tokens") or 0) for r in responses))
 

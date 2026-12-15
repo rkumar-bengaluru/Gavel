@@ -1,5 +1,7 @@
 """`gavel bench mde | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused (a run failure included);
-`report` exits 1 when the stored results.json is not what the logs re-aggregate to, a verification result (R38). Every printed line passes through escape_text."""
+`report` exits 1 when the stored results.json is not what the logs re-aggregate to, a verification result (R38);
+`report` and `completeness` exit 2 `live_files_changed` when a live file the metrics read is not the run's (M6 I1).
+Every printed line passes through escape_text."""
 
 from __future__ import annotations
 
@@ -98,6 +100,9 @@ def cmd_report(results: str) -> int:
     except (StudyError, GoldenError, OSError, ValueError) as exc:
         _say(f"refused: {exc}")
         return 2
+    except Exception as exc:  # noqa: BLE001 - a malformed log: one escaped line, never a raw traceback (M3)
+        _say(f"refused: {type(exc).__name__}: {exc}")
+        return 2
     doc = json.loads(data)
     for arm, stat in doc["aggregate"]["arms"].items():
         _say(f"arm {arm}: n={stat['n']} success={stat.get('success')}")
@@ -114,8 +119,11 @@ def cmd_report(results: str) -> int:
 def cmd_completeness(results: str, ks: list[int]) -> int:
     try:
         sweep = completeness(Path(results), ks)
-    except (StudyError, GoldenError, OSError, ValueError, KeyError) as exc:
+    except (StudyError, GoldenError, OSError, ValueError) as exc:
         _say(f"refused: {exc}")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - a malformed log: one escaped line, never a raw traceback (M3)
+        _say(f"refused: {type(exc).__name__}: {exc}")
         return 2
     _say(*(f"k={k} completeness {v!r}" for k, v in sweep.items()))
     return 0

@@ -84,3 +84,28 @@ def test_malformed_prereg_raises(change, tmp_path):
     path.write_text(yaml.safe_dump({**prereg_doc(), **change}), encoding="utf-8")
     with pytest.raises(PreregError):
         load_prereg(path)
+
+
+def test_untracked_file_the_run_reads_is_dirty(tmp_path):
+    """I3: an untracked golden YAML under gavel/ (which a dev experiment would load) refuses dirty_tree; an untracked
+    file outside gavel/ and docs/prereg/ does not."""
+    repo = tmp_path / "repo"
+    path = committed_prereg(repo, prereg_doc())
+    (repo / "scratch.txt").write_text("x", encoding="utf-8")
+    assert check_runnable(load_prereg(path), repo=repo, cache=False, runs_root=tmp_path / "runs") == []
+    extra = repo / "gavel" / "study" / "golden" / "dev_extra.yaml"
+    extra.parent.mkdir(parents=True)
+    extra.write_text("id: dev_extra\n", encoding="utf-8")
+    refusals = check_runnable(load_prereg(path), repo=repo, cache=False, runs_root=tmp_path / "runs")
+    assert [r.split(":", 1)[0] for r in refusals] == ["dirty_tree"] and "untracked" in refusals[0]
+
+
+def test_wall_s_is_an_optional_budget(tmp_path):
+    """I2: budgets may set wall_s (a positive number of seconds); absent, the bench's wall budget is unbounded."""
+    path = tmp_path / "p.yaml"
+    path.write_text(yaml.safe_dump(prereg_doc(budgets={"tokens": 100000, "wall_s": 3600})), encoding="utf-8")
+    assert load_prereg(path).budgets == {"tokens": 100000, "wall_s": 3600}
+    for bad in (0, -1, "x", True):
+        path.write_text(yaml.safe_dump(prereg_doc(budgets={"tokens": 100000, "wall_s": bad})), encoding="utf-8")
+        with pytest.raises(PreregError, match="budgets"):
+            load_prereg(path)

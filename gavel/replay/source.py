@@ -96,7 +96,7 @@ class Source:
     servers: list[ServerSpec]
     toy_on: bool
     artifacts: bool  # config.port.artifacts (C10): the artifact tools were on, so replay turns them on
-    budgets: Budgets  # config.budgets over the defaults (D3); wall_s is infinite in replay
+    budgets: Budgets  # config.budgets over the defaults (D3); replay never enforces wall_s (BudgetState.wall_clock)
     profile_overrides: dict  # config.profile_overrides: the run's overrides, re-recorded by run_replay
     core_tools: bool = False  # config.port.core_tools (M6 D5, F3b): written only when on, so absent means off
     overlay_profile: str | None = None  # config.port.overlay_profile (M6 D14, F3b): absent means no overlay
@@ -173,12 +173,16 @@ def _field(payload: Any, key: str, where: str, typ: type = str) -> Any:
 
 
 def _budgets(config: dict, profile: ModelProfile) -> Budgets:
-    """The run's Budgets: the profile's defaults, over config.budgets when the run recorded non-default ones (D3)."""
+    """The run's Budgets: the profile's defaults, over config.budgets when the run recorded non-default ones (D3).
+    A recorded wall_s (null: unbounded) is rebuilt so the fingerprint agrees; replay's BudgetState never enforces it."""
     rec = config.get("budgets", {})
-    if not isinstance(rec, dict) or any(type(rec.get(k)) is not int for k in rec) \
-            or not set(rec) <= {"steps", "tokens", "parse_failures"}:
-        raise ReplayRefused("malformed run: config.budgets needs integer steps, tokens, parse_failures")
-    return Budgets(**{"tokens": profile.token_budget, **rec}, wall_s=float("inf"))
+    if not isinstance(rec, dict) or any(type(rec.get(k)) is not int for k in rec if k != "wall_s") \
+            or not set(rec) <= {"steps", "tokens", "parse_failures", "wall_s"} \
+            or ("wall_s" in rec and rec["wall_s"] is not None and type(rec["wall_s"]) not in (int, float)):
+        raise ReplayRefused("malformed run: config.budgets needs integer steps, tokens, parse_failures (and a "
+                            "number or null wall_s)")
+    rec = {**rec, **({"wall_s": float("inf")} if "wall_s" in rec and rec["wall_s"] is None else {})}
+    return Budgets(**{"tokens": profile.token_budget, **rec})
 
 
 def _servers(config: dict) -> list[ServerSpec]:
@@ -360,7 +364,7 @@ def run_replay(
     # The probe server live used (Task 3); inherited ledger entries and their snapshots come from the recording (D19).
     executor = executor_factory(registry, recorded, servers=src.servers, recorded_blobs=recorded_blobs)
     budgets = src.budgets
-    state = BudgetState()
+    state = BudgetState(wall_clock=False)  # the wall budget is the live run's, not the replay's
     members = required_interceptors(registry, budgets, state, executor)
     _apply_recorded_modes(src.config, members, extra_interceptors, src.servers)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
