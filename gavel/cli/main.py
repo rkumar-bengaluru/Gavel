@@ -63,6 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
     tp.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
     tp.set_defaults(subparser=tp)
+    tn = tl_sub.add_parser("lint", help="check description overlays against the definitions and recorded results")
+    tn.add_argument("--profile", default=None, help="lint only this profile's overlays")
+    tn.add_argument("--runs", nargs="+", default=[], metavar="RUN", help="runs whose results `returns` keys must appear in")
+    tf = tl_sub.add_parser("failures", help="group the denied or errored model calls of runs (overlay candidates)")
+    tf.add_argument("runs", nargs="+", metavar="RUN")
     lg = sub.add_parser("ledger", help="the persisted ledger of open entries (<runs-dir>/ledger.sqlite)")
     lg_sub = lg.add_subparsers(dest="ledger_command", metavar="<subcommand>", required=True)
     ll = lg_sub.add_parser("list", help="print the open entries")
@@ -147,6 +152,14 @@ def main(argv: list[str] | None = None) -> int:
 
         return cli_replay.cmd_replay_cut_point(args.run_dirs, args.policies)
     if args.command == "tools":
+        if args.tools_command == "lint":
+            from gavel.cli import lint as cli_lint
+
+            return cli_lint.cmd_lint(args.profile, args.runs)
+        if args.tools_command == "failures":
+            from gavel.cli import lint as cli_lint
+
+            return cli_lint.cmd_failures(args.runs)
         from gavel.cli import tools as cli_tools
 
         if (args.impl == "wam") != (args.wam_root is not None):

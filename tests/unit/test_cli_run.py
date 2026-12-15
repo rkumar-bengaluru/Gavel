@@ -261,8 +261,8 @@ def test_cli_run_refuses_when_config_unreadable(tmp_path, monkeypatch, capsys):
 
     real = cli_run.local_registry
 
-    def changed_pin(servers=(), artifacts=False):
-        reg = real(servers, artifacts=artifacts)
+    def changed_pin(servers=(), artifacts=False, **kw):
+        reg = real(servers, artifacts=artifacts, **kw)
         reg.pins = {**reg.pins, (SERVER, "config_get"): "0" * 64}
         return reg
 
@@ -584,8 +584,8 @@ def test_impl_wam_relabelled_manifest_refused_before_log(tmp_path, monkeypatch, 
 
     stubs, _ = _wam_stubs()
 
-    def relabelled(servers, artifacts=False):
-        reg = local_registry(servers, artifacts=artifacts)
+    def relabelled(servers, artifacts=False, **kw):
+        reg = local_registry(servers, artifacts=artifacts, **kw)
         reg.manifests[(SERVER, "services_stop")] = reg.manifests[(SERVER, "services_stop")].model_copy(
             update={"risk": "read"})
         return reg

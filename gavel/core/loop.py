@@ -157,13 +157,16 @@ async def _run(
                 return await done("completed", final)
 
             proposals: dict[str, int] = {}
-            for c in out.calls:
+            aliases = port.aliases  # D14: the canonical name before any gate; tool.proposed keeps the name as called
+            calls = [c.model_copy(update={"name": aliases[c.name]}) if c.name in aliases else c for c in out.calls]
+            for c, called in zip(calls, out.calls, strict=True):
                 args_hash = sha256_hex(c.args) if c.args is not None else None
                 ev = emit(
                     kinds.TOOL_PROPOSED,
                     {
                         "call_id": c.id,
                         "name": c.name,
+                        **({"name_as_called": called.name} if called.name != c.name else {}),
                         "args": c.args,
                         "args_hash": args_hash,
                         "parse_error": c.parse_error,
@@ -171,7 +174,7 @@ async def _run(
                     step_id=step_id,
                 )
                 proposals[c.id] = ev.seq
-            results = await port.run_batch(out.calls, step_id=step_id) if out.calls else []
+            results = await port.run_batch(calls, step_id=step_id) if calls else []
             for r in results:
                 emit(
                     kinds.TOOL_RESULT,
@@ -200,7 +203,7 @@ async def _run(
                 return await done("halted", reason=port.halted)
             if state.parse_streak >= budgets.parse_failures:
                 return await done("halted", reason="parse_failures")
-            if (end := terminal(out.calls, results)) is not None:  # D5: after the halt checks (F30)
+            if (end := terminal(calls, results)) is not None:  # D5: after the halt checks (F30)
                 r, text = end
                 if r.name == "finish":  # through the output hook, which compares the claim with the ledger
                     return await done("completed", await port.output(text))

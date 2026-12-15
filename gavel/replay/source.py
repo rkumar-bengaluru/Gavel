@@ -99,6 +99,7 @@ class Source:
     budgets: Budgets  # config.budgets over the defaults (D3); wall_s is infinite in replay
     profile_overrides: dict  # config.profile_overrides: the run's overrides, re-recorded by run_replay
     core_tools: bool = False  # config.port.core_tools (M6 D5, F3b): written only when on, so absent means off
+    overlay_profile: str | None = None  # config.port.overlay_profile (M6 D14, F3b): absent means no overlay
 
 
 @dataclass(frozen=True)
@@ -269,8 +270,11 @@ def prepare(run_dir: Path) -> Source:
         raise ReplayRefused("malformed run: config.port.approval_port is not a boolean")
     if "core_tools" in port and port["core_tools"] is not True:  # written only as true (P2)
         raise ReplayRefused("malformed run: config.port.core_tools is not true")
+    overlay = port.get("overlay_profile")  # written only when a manifest declares an overlay for the profile (P2)
+    if "overlay_profile" in port and not (isinstance(overlay, str) and overlay):
+        raise ReplayRefused("malformed run: config.port.overlay_profile is not a profile name")
     return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts,
-                  _budgets(config, profile), overrides, "core_tools" in port)
+                  _budgets(config, profile), overrides, "core_tools" in port, overlay)
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:

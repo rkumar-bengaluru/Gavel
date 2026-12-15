@@ -60,16 +60,17 @@ class RunReportMixin:
         """The visible tools, by the name the model sees, re-read on every call (D6). The core tools search only
         this, so they never name a hidden, unpinned, unavailable, unenforced or awaiting-proof tool (D26)."""
         visible, out = self.registry.visible(), []
-        for name, key in sorted(visible.items()):
-            m, text = self.registry.manifests[key], self.registry.definitions[key].description
-            closure = tuple(c for c in m.exposure_closure if visible.get(c) == (key[0], c))  # only what is visible now
-            out.append(CatalogueEntry(name, m.category, m.risk, closure, summary_of(text), text))
-        return tuple(out)
+        shown = {name: a for a, name in self.registry.aliases().items()}  # canonical -> alias (D14)
+        for name, key in visible.items():
+            m, text = self.registry.manifests[key], self.registry.shown_description(key)
+            closure = tuple(shown.get(c, c) for c in m.exposure_closure if visible.get(c) == (key[0], c))  # visible now
+            out.append(CatalogueEntry(shown.get(name, name), m.category, m.risk, closure, summary_of(text), text))
+        return tuple(sorted(out, key=lambda e: e.name))
 
     @property
     def aliases(self) -> Mapping[str, str]:
-        """Alias -> canonical tool name (D14); empty until the overlay aliases arrive (Task 16)."""
-        return {}
+        """Alias -> canonical tool name (D14): the loop maps a called alias before any gate runs."""
+        return self.registry.aliases()
 
     @property
     def core_offered(self) -> list[tuple[str, ToolKey]]:
@@ -98,6 +99,7 @@ class RunReportMixin:
             "artifacts": self.artifacts,  # C10: replay builds the Pipeline and registry with the same value
             "approval_port": self.approval_port is not None,  # M4a T12: replay builds no port when false
             **({"core_tools": True} if self.core_tools else {}),  # M6 D5: only when on, so frontier runs keep theirs
+            **({"overlay_profile": self.registry.overlay_profile} if self.registry.overlay_declared else {}),  # D14
         }
 
     def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:

@@ -176,7 +176,8 @@ def cmd_run(
         return 2
     # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10), the core
     # tools for a small profile (M6 D5), passed only when on, so a frontier call is unchanged.
-    registry = local_registry(servers, artifacts=True, **({"core": True} if profile.size_class == "small" else {}))
+    registry = local_registry(servers, artifacts=True, profile_name=profile_name,
+                              **({"core": True} if profile.size_class == "small" else {}))
     try:
         check_pipeline(registry, servers, "live")  # the Pipeline checks again; here it refuses before a log exists
     except ReadOnlyHostViolation as exc:
@@ -276,7 +277,7 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
             )
             # The tools `gavel run` offers with no server: the toy and the artifact tools (C10), and the core tools
             # for a small profile (M6 D5).
-            specs = local_registry(artifacts=True, core=profile.size_class == "small").specs()
+            specs = local_registry(artifacts=True, core=profile.size_class == "small", profile_name=profile_name).specs()
             rendered = render(log.events, profile, specs, log.blobs)
         finally:
             log.close()

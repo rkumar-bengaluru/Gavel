@@ -25,7 +25,7 @@ MANIFEST_ROOT = Path(__file__).parent / "manifests"
 
 def local_registry(
     servers: Sequence[ServerSpec] = (), *, policy: PolicyBundle | None = None, artifacts: bool = False,
-    core: bool = False,
+    core: bool = False, profile_name: str | None = None,
 ) -> ToolRegistry:
     """A fresh registry over the shipped manifests, with the pins of the toy server and of every configured
     server read from their pin files (gavel/pins/<server>.<impl>.json). A policy bundle (replay only) replaces
@@ -35,7 +35,8 @@ def local_registry(
     are defined and pinned too (gavel.local.json; C10); the Pipeline must be built with the same artifacts. With
     core (a small profile, and its replay; M6 D5) the four core tools of server `gavel` are defined and pinned too.
     Only the pins of the `gavel` tools defined are loaded, and the core manifests only with core, so a frontier
-    run's pins_hash, manifest.loaded and manifest_bundle_hash are unchanged."""
+    run's pins_hash, manifest.loaded and manifest_bundle_hash are unchanged. profile_name (the run's profile, or the
+    one a recording carries) selects the manifests' description overlays and aliases the model sees (D14)."""
     local = [*(ARTIFACT_SPECS if artifacts else ()), *(CORE_SPECS if core else ())]
     pins = load_pins("toy", "local")
     if local:
@@ -51,6 +52,7 @@ def local_registry(
     registry = ToolRegistry(
         manifests, pins, policy.lists if policy is not None else None, policy.rules if policy is not None else None
     )
+    registry.overlay_profile = profile_name
     registry.missing_pin_files = {s.name for s in servers if not has_pins(s.name, s.impl)}  # logged in tools.listed
     if any(s.read_only for s in servers):
         registry.mark_read_only_host()  # M4a C1: before any definition arrives

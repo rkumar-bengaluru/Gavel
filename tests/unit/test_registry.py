@@ -191,7 +191,7 @@ def test_cli_duplicate_visible_names_refuse_to_start(tmp_path, monkeypatch, caps
 
     from gavel.cli.main import main
 
-    def dup(servers=(), artifacts=False):
+    def dup(servers=(), artifacts=False, **_):
         m = man("word_count", "other")
         reg = build([man("word_count", "toy"), m], [defn("word_count", "toy"), defn("word_count", "other")])
         reg.set_definitions("gavel", [], impl="local")  # gavel run's artifact flag must match the registry (C10)

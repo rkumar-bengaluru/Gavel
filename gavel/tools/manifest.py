@@ -10,7 +10,14 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from gavel.core.canon import sha256_hex
 from gavel.policies import StrictLoader as _StrictLoader  # shared with rules.yaml and lists.yaml
@@ -325,6 +332,29 @@ class Display(BaseModel):
     as_list: bool = False
 
 
+ALIAS = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+
+
+class Overlay(BaseModel):
+    """What one model profile sees of a tool (M6 D14, design 7.5): a reworded description, the result shape in words
+    (`returns`: a key to its enum names or a sentence), the schema defaults it mentions, and a friendlier name.
+    Gates never see the alias: the loop maps it to the canonical name before any gate runs."""
+
+    model_config = _STRICT
+
+    description: str
+    returns: dict[str, list[str] | str] = {}
+    defaults: dict[str, Any] = {}
+    alias: str | None = None
+
+    @field_validator("alias")
+    @classmethod
+    def _alias_shape(cls, v: str | None) -> str | None:
+        if v is not None and not ALIAS.fullmatch(v):
+            raise ValueError(f"alias {v!r} must match {ALIAS.pattern}")
+        return v
+
+
 class ToolManifest(BaseModel):
     """Pinned definition hashes live only in pin files (design 10.3), never here."""
 
@@ -359,6 +389,22 @@ class ToolManifest(BaseModel):
     harness_read: HarnessRead | None = None
     display: Display | None = None
     implements: str | None = None  # M4b-1 D12: the harness action this hidden write tool serves (F4: validated)
+    description_overlays: dict[str, Overlay] = {}  # M6 D14: by profile name; none shipped active in M6a
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_overlays(self, handler: Any) -> dict:
+        """No overlay, no key: a manifest without one dumps (and so hashes) as it did before M6 (P2)."""
+        out = handler(self)
+        if not out.get("description_overlays"):
+            out.pop("description_overlays", None)
+        return out
+
+    @model_validator(mode="after")
+    def _alias_only_on_a_visible_tool(self) -> ToolManifest:
+        for profile, o in self.description_overlays.items():
+            if o.alias is not None and not self.model_visible:
+                raise ValueError(f"{self.tool}: overlay {profile!r} gives an alias to a tool that is not model_visible")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -491,6 +537,27 @@ def on_outcome_disagreements(risk: str, reversibility: str | None, on_outcome: M
     return problems
 
 
+def check_aliases(manifests: Mapping[ToolKey, ToolManifest]) -> None:
+    """The load-time alias refusals that need every manifest (D14, F28): an alias equal to any manifest's tool name or
+    to a core tool, an alias on a core tool, or two tools sharing an alias in one profile. (Server definitions with no
+    manifest are checked when the registry receives them: ToolRegistry.set_definitions.)"""
+    from gavel.tools.core_tools import CORE_SPECS  # lazily: it is only needed here
+
+    core = {s.name for s in CORE_SPECS}
+    taken = {m.tool for m in manifests.values()} | core
+    seen: dict[tuple[str, str], ToolKey] = {}
+    for key, m in sorted(manifests.items()):
+        for profile, o in sorted(m.description_overlays.items()):
+            if o.alias is None:
+                continue
+            if m.server == "gavel" and m.tool in core:
+                raise ManifestError(f"{key[0]}/{key[1]}: a core tool is never aliased (profile {profile!r})")
+            if o.alias in taken:
+                raise ManifestError(f"{key[0]}/{key[1]}: alias {o.alias!r} (profile {profile!r}) is already a tool name")
+            if (other := seen.setdefault((profile, o.alias), key)) != key:
+                raise ManifestError(f"{key[0]}/{key[1]}: alias {o.alias!r} (profile {profile!r}) is also {other[1]}'s")
+
+
 def load_manifests(root: Path) -> dict[ToolKey, ToolManifest]:
     """Load `<root>/<server-dir>/<tool>.yaml` files, keyed (server, tool)."""
     out: dict[ToolKey, ToolManifest] = {}
@@ -506,4 +573,5 @@ def load_manifests(root: Path) -> dict[ToolKey, ToolManifest]:
         if key in out:
             raise ManifestError(f"{path}: duplicate manifest for {key}")
         out[key] = manifest
+    check_aliases(out)
     return out
