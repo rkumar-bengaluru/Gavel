@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conftest import FakeAdapter, make_response
 from fakes.study import committed_prereg, fake_factory, heldout_root, prereg_doc
 
 from gavel.cli.main import main
@@ -16,9 +17,12 @@ from gavel.core.canon import canonical, sha256_hex
 from gavel.core.events import read_events
 from gavel.core.ledger import LedgerEntry, intent_key
 from gavel.core.ledger_store import LedgerStore
+from gavel.intercept.builtin.approval_gate import ApprovalGate
+from gavel.models.base import ToolCallReq
 from gavel.replay.exact import replay_exact
 from gavel.study import golden
-from gavel.study.prereg import PreregRefused, load_prereg
+from gavel.study.approvals import BENCH_APPROVABLE, BenchApprovalPort
+from gavel.study.prereg import PreregRefused, check_runnable, load_prereg
 from gavel.study.runner import build_results, run_prereg
 from gavel.tools import local_registry
 from gavel.tools.servers import server_fp, winsim_spec
@@ -149,10 +153,18 @@ def test_final_run_takes_lock_once(tmp_path, monkeypatch, capsys):
     assert len(locked_at_first_call) == 2  # nothing ran again
 
 
-def test_report_reaggregates_byte_for_byte(tmp_path, capsys):
+def test_report_reaggregates_byte_for_byte(tmp_path, monkeypatch, capsys):
+    """The report reads only the results dir: after the run, the golden file is edited and then removed, and the
+    report still reproduces results.json byte for byte (minor 2); a tampered results.json exits 1 (R38)."""
+    root = heldout_root(tmp_path)
+    monkeypatch.setattr(golden, "GOLDEN_DIR", root)
     p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
     results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
     stored = (results / "results.json").read_bytes()
+    gold = root / "abstain_starttype.yaml"
+    gold.write_text(gold.read_text(encoding="utf-8").replace("needs_tool: false", "needs_tool: true"), encoding="utf-8")
+    assert build_results(results) == stored
+    gold.unlink()
     assert build_results(results) == stored
     assert main(["bench", "report", str(results)]) == 0
     out = capsys.readouterr().out
@@ -178,3 +190,66 @@ def test_runner_refuses_billed_or_real_without_check_runnable(tmp_path, change, 
     with pytest.raises(PreregRefused, match=code):
         run_prereg(p, adapter_factory=fake_factory(seen), runs_root=tmp_path / "runs")
     assert seen == [] and not (tmp_path / "runs").exists()
+
+
+def test_runner_rechecks_seed_range_and_existing_results(tmp_path, monkeypatch):
+    """Minors 3 and 4: run_prereg itself refuses seeds outside the split's range, and a final whose results dir
+    holds something but no FINAL.lock (results_exist), before it takes the lock."""
+    p = load_prereg(committed_prereg(tmp_path / "a", prereg_doc(seed_base=999_999)))
+    with pytest.raises(PreregRefused, match="seed_range"):
+        run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    monkeypatch.setattr(golden, "GOLDEN_DIR", heldout_root(tmp_path))
+    doc = prereg_doc(id="t19-final", experiment="go_no_go", split="heldout", tasks=None, seed_base=1_000_000, k=1)
+    p = load_prereg(committed_prereg(tmp_path / "b", doc))
+    results = tmp_path / "runs" / "study" / "t19-final"
+    results.mkdir(parents=True)
+    (results / "stray.txt").write_text("x", encoding="utf-8")
+    seen: list = []
+    with pytest.raises(PreregRefused, match="results_exist"):
+        run_prereg(p, adapter_factory=fake_factory(seen), runs_root=tmp_path / "runs")
+    assert seen == [] and not (results / "FINAL.lock").exists()
+    assert [r.split(":")[0] for r in check_runnable(p, repo=tmp_path / "b", cache=False, runs_root=tmp_path / "runs")] \
+        == ["results_exist"]
+
+
+def test_state_task_auto_approved_end_to_end(tmp_path, monkeypatch):
+    """R37 and minor 7: svc_stop_spooler under a FakeAdapter that calls services_stop. The gates see a live
+    context, the card reaches BenchApprovalPort and is approved as is, WinSim reaches the goal, the run replays."""
+    modes: list[str] = []
+    real_evaluate = ApprovalGate.evaluate
+
+    async def evaluate(self, ctx):
+        modes.append(ctx.mode)
+        return await real_evaluate(self, ctx)
+
+    monkeypatch.setattr(ApprovalGate, "evaluate", evaluate)
+    answered: list = []
+    real_request = BenchApprovalPort.request
+
+    async def request(self, card):
+        decision = await real_request(self, card)
+        answered.append((card, decision))
+        return decision
+
+    monkeypatch.setattr(BenchApprovalPort, "request", request)
+    stop = ToolCallReq(id="c1", name="services_stop", args={"name": "Spooler", "force": True}, raw_args=None,
+                       parse_error=None)
+    done = ToolCallReq(id="c2", name="finish", args={"summary": "Stopped."}, raw_args=None, parse_error=None)
+
+    def factory(profile):
+        return FakeAdapter(profile, [make_response(tool_calls=[stop]), make_response(tool_calls=[done])])
+
+    doc = prereg_doc(arms={"A": prereg_doc()["arms"]["A"]}, primary_contrast="A-A", tasks=["svc_stop_spooler"], k=1)
+    p = load_prereg(committed_prereg(tmp_path / "repo", doc))
+    results = run_prereg(p, adapter_factory=factory, runs_root=tmp_path / "runs")
+    assert modes and set(modes) == {"live"}
+    ((card, decision),) = answered
+    assert card.tool == "services_stop" and set(card.reasons) <= BENCH_APPROVABLE
+    assert (decision.action, decision.edited_args) == ("approve", None)
+    (run,) = _run_dirs(results)
+    events = read_events(run / "events.jsonl")[0]
+    assert events[-1].payload["status"] == "completed"
+    (row,) = json.loads((results / "results.json").read_bytes())["rows"]
+    assert row["success"] is True and row["task_id"] == "svc_stop_spooler"
+    report = replay_exact(run, tmp_path / "replay")
+    assert report.equal, report.first_diff

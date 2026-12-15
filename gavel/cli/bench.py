@@ -1,5 +1,5 @@
-"""`gavel bench mde | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused; `report` exits 1 when the
-stored results.json is not what the logs re-aggregate to. Every printed line passes through escape_text."""
+"""`gavel bench mde | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused (a run failure included);
+`report` exits 1 when the stored results.json is not what the logs re-aggregate to, a verification result (R38). Every printed line passes through escape_text."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from gavel.study.golden import GoldenError
 from gavel.study.metrics import StudyError
 from gavel.study.power import prereg_mdes
 from gavel.study.prereg import (
+    LOCK,
     PreregError,
     PreregRefused,
     check_runnable,
@@ -80,6 +81,11 @@ def cmd_run(prereg: str, runs_dir: str, cache: bool, repo: str | None) -> int:
         results = run_prereg(p, adapter_factory=make_adapter, runs_root=Path(runs_dir))
     except PreregRefused as exc:
         _say(f"refused: {exc}")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - any run failure: one escaped line, never a raw traceback
+        _say(f"refused: the run failed ({type(exc).__name__}: {exc})")
+        if p.final:
+            _say(f"{LOCK} is kept: this final does not run again (a re-run needs a new prereg id)")
         return 2
     _say(f"results: {results / RESULTS}")
     return 0

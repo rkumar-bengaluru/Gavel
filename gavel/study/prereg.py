@@ -263,12 +263,27 @@ def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> li
         out.append(f"heldout_not_final: split {p.split} needs a final experiment ({', '.join(sorted(FINAL_EXPERIMENTS))})")
     if p.final and p.split != "heldout":
         out.append(f"final_not_heldout: a {p.experiment} experiment runs on split heldout, not {p.split}")
+    if (seeds := seed_refusal(p)) is not None:
+        out.append(seeds)
+    if (rerun := rerun_refusal(p, runs_root)) is not None:
+        out.append(rerun)
+    return out
+
+
+def seed_refusal(p: Prereg) -> str | None:
+    """Seed separation: every seed seed_base .. seed_base + k - 1 lies in its split's range (all: the dev range)."""
     lo, hi = SEED_RANGES["heldout" if p.split == "heldout" else "dev"]
-    if not (lo <= p.seed_base and p.seed_base + p.k <= hi):
-        out.append(f"seed_range: seeds {p.seed_base}..{p.seed_base + p.k - 1} leave [{lo}, {hi}) of split {p.split}")
+    if lo <= p.seed_base and p.seed_base + p.k <= hi:
+        return None
+    return f"seed_range: seeds {p.seed_base}..{p.seed_base + p.k - 1} leave [{lo}, {hi}) of split {p.split}"
+
+
+def rerun_refusal(p: Prereg, runs_root: Path) -> str | None:
+    """A final whose FINAL.lock exists ran already; any prereg whose results dir holds anything else is not re-run
+    into it (a re-run needs a new prereg id the owner signs)."""
     results = results_dir(p, runs_root)
     if p.final and (results / LOCK).exists():
-        out.append(f"already_run: {LOCK} exists; a final runs once (a re-run needs a new prereg id)")
-    elif not p.final and results.is_dir() and any(results.iterdir()):
-        out.append("results_exist: this prereg's results dir is not empty (a re-run needs a new prereg id)")
-    return out
+        return f"already_run: {LOCK} exists; a final runs once (a re-run needs a new prereg id)"
+    if results.is_dir() and any(results.iterdir()):
+        return "results_exist: this prereg's results dir is not empty (a re-run needs a new prereg id)"
+    return None

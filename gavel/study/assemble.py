@@ -37,9 +37,10 @@ from gavel.windows import host as windows_host
 @dataclass
 class RunSpec:
     """One run's inputs. `toy` is whether the toy server is on. `run_mode` is "live" or "bench", the caller's label:
-    `gavel run` passes "bench" exactly when it armed a WinSim fault (`--fault`), the study runner always; it only labels
-    the run (faults come from the servers' launch facts, `winsim_spec(..., fault=)`), the required interceptors enforce
-    in both, and the read-only host check is the same for both. `profile` is the already-loaded profile (loaded from
+    `gavel run` passes "bench" exactly when it armed a WinSim fault (`--fault`); the study runner always passes "live"
+    (D15), so its gates and policy deciders see a live mutation (under "bench" a gate's context mode is "replay").
+    Faults come from the servers' launch facts (`winsim_spec(..., fault=)`), never from run_mode; the required
+    interceptors enforce in both, and the read-only host check is the same for both. `profile` is the already-loaded profile (loaded from
     `profile_name` and `overrides` when absent), so one load decides the budgets and the recorded profile hash.
     `registry_factory` is not a constructor argument: only `cmd_run` sets it (as an attribute), so a test that patches
     `gavel.cli.run.local_registry` still applies; a static test pins that. The Pipeline and the required interceptors

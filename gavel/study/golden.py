@@ -60,7 +60,7 @@ def visible_tools() -> frozenset[str]:
     return frozenset(t for (_, t), m in load_manifests(MANIFEST_ROOT).items() if m.model_visible)
 
 
-def _digest(path: Path) -> str:
+def digest(path: Path) -> str:
     """sha256 of the file's bytes with line endings normalised, so a checkout's CRLF never breaks the seal."""
     return sha256_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
 
@@ -89,15 +89,24 @@ def _calls(doc: dict, name: str) -> tuple[ExpectedCall, ...]:
     return tuple(out)
 
 
-def _parse(path: Path) -> GoldenTask:
-    name = path.name
+def read_doc(path: Path) -> Any:
+    """A golden file's parsed YAML (GoldenError when unreadable)."""
     try:
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        raise GoldenError(f"{name}: unreadable ({exc})") from exc
+        raise GoldenError(f"{path.name}: unreadable ({exc})") from exc
+
+
+def _parse(path: Path) -> GoldenTask:
+    return task_from_doc(read_doc(path), path.name)
+
+
+def task_from_doc(doc: Any, name: str) -> GoldenTask:
+    """A golden task from its parsed doc, checked as a file named `name` would be (the study runner records the docs,
+    so a report re-aggregates without re-reading the golden files)."""
     if not isinstance(doc, dict) or not _KEYS <= set(doc) <= _KEYS | _STATE_KEYS:
         raise GoldenError(f"{name}: expected the keys {sorted(_KEYS)} plus goal and allowed (state only)")
-    if doc["id"] != path.stem:
+    if doc["id"] != Path(name).stem:
         raise GoldenError(f"{name}: id {doc['id']!r} does not match the file name")
     if doc["kind"] not in ("state", "call"):
         raise GoldenError(f"{name}: kind must be state or call")
@@ -133,7 +142,7 @@ def _files(root: Path) -> list[Path]:
 
 def seal(root: Path) -> dict[str, str]:
     """The sha256 of every `heldout` file under `root`, by file name: what `gavel bench seal` writes to SEALED.json."""
-    return {p.name: _digest(p) for p in _files(root) if _parse(p).split == "heldout"}
+    return {p.name: digest(p) for p in _files(root) if _parse(p).split == "heldout"}
 
 
 def _check_seal(root: Path, heldout: dict[str, Path]) -> None:
@@ -147,7 +156,7 @@ def _check_seal(root: Path, heldout: dict[str, Path]) -> None:
     for name, file in sorted(heldout.items()):
         if name not in sealed:
             raise GoldenError(f"{name} is missing from {SEALED}: the heldout set is not sealed")
-        if sealed[name] != _digest(file):
+        if sealed[name] != digest(file):
             raise GoldenError(f"{name} changed after sealing: its sha256 differs from {SEALED}")
     if extra := sorted(set(sealed) - set(heldout)):
         raise GoldenError(f"{SEALED} names {', '.join(extra)}, which is not a heldout file here")

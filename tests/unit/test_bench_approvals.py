@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from gavel.approval.cards import _reason_text
 from gavel.bench.task_load import SCENARIOS_DIR
 from gavel.intercept.builtin.approval_gate import ApprovalGate
 from gavel.intercept.builtin.policy_gate import PolicyGate
@@ -60,6 +61,12 @@ async def _gate_reasons() -> set[str]:
     return reasons
 
 
+def test_real_host_error_card_reason_is_not_approvable():
+    """Minor 6: build_card rewrites a host_error: reason to the sentence a human reads; that form is not approvable."""
+    text = _reason_text("host_error:arg_validate")
+    assert text.startswith("Validation did not run (") and text not in BENCH_APPROVABLE
+
+
 async def test_bench_port_allowlist_exact():
     """F16, P25: the allow-list is exactly what the two gates emit for the services tools; anything else rejects."""
     assert await _gate_reasons() == set(BENCH_APPROVABLE)
@@ -71,13 +78,14 @@ async def test_bench_port_allowlist_exact():
     assert approved.action == "approve" and approved.edited_args is None  # approve never edits args
     for bad in (["policy:R-critical-target"], ["host_error:timeout"], ["semantic_transform:name"], ["other"],
                 ["destructive tool", "host_error:x"], ["destructive tool", "semantic_transform:name"], [],
-                ["destructive tool", "policy:R-destructive-requires-human "]):
+                ["destructive tool", "policy:R-destructive-requires-human "],
+                [_reason_text("host_error:arg_validate"), "destructive tool"]):  # the card's real host-error form
         assert (await port.request(_card(bad))).action == "reject", bad
     # Only the services tools, only before execution, and only when approve is offered.
     assert (await port.request(_card(["destructive tool"], tool="scheduler_delete"))).action == "reject"
     assert (await port.request(_card(["destructive tool"], kind="post_execution"))).action == "reject"
     assert (await port.request(_card(["destructive tool"], options=("edit", "reject")))).action == "reject"
-    assert len(port.rejected) == 11
+    assert len(port.rejected) == 12
 
 
 async def test_bench_port_rejects_pick_and_counts_deferral():

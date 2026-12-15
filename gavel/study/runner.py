@@ -4,7 +4,9 @@ Runs go arm by arm, task by task, repeat by repeat; repeat r has seed `seed_base
 override and as the WinSim seed. Each run gets its own runs dir, `<results>/<arm>/<task>/<seed>/`, and so its own
 ledger.sqlite: a crashed run's open entries can never be inherited by the next run of the same task and seed (D19).
 A final experiment takes `FINAL.lock` with an exclusive create before its first run. `results.json` is written as JCS
-by `build_results`, from the logs alone, so `gavel bench report` re-aggregates it byte for byte."""
+by `build_results` from the results dir alone (the logs, plus the prereg and each golden task's doc recorded in
+prereg.json at run time), so `gavel bench report` re-aggregates it byte for byte even after a golden file changes.
+Runs are `run_once` with run_mode "live" (D15), so every gate and policy decider sees a live mutation."""
 
 from __future__ import annotations
 
@@ -25,7 +27,15 @@ from gavel.study.approvals import BenchApprovalPort
 from gavel.study.assemble import RunSpec, run_once
 from gavel.study.golden import GoldenTask
 from gavel.study.metrics import StudyError, completeness_sweep, metrics_for
-from gavel.study.prereg import LOCK, Prereg, PreregRefused, resolve_tasks, results_dir
+from gavel.study.prereg import (
+    LOCK,
+    Prereg,
+    PreregRefused,
+    rerun_refusal,
+    resolve_tasks,
+    results_dir,
+    seed_refusal,
+)
 from gavel.study.report import ARMS, aggregate, factorial_2x2, paired_wins
 from gavel.tools.servers import winsim_spec
 
@@ -52,28 +62,29 @@ def _run_one(p: Prereg, arm: str, task: GoldenTask, seed: int, results: Path,
     run_once(RunSpec(
         profile_name=p.profile, overrides=overrides, task_text=task.prompt, servers=servers, runs_dir=str(runs_dir),
         approval_port=BenchApprovalPort(servers, []), adapter_factory=adapter_factory, budgets=budgets,
-        run_mode="bench", profile=load_profile(p.profile, overrides),
+        run_mode="live", profile=load_profile(p.profile, overrides),
     ))
 
 
 def run_prereg(p: Prereg, *, adapter_factory: Callable[[Any], Any] = make_adapter, runs_root: Path) -> Path:
     """Run every cell; return the results dir. PreregRefused before any run for a task the experiment may not read,
     no task at all, a provider other than ollama or an impl other than winsim (checked here too, so a caller that
-    skips check_runnable still makes no billed call and touches no real machine), a final that already ran, or a
-    non-final whose results dir is not empty."""
+    skips check_runnable still makes no billed call and touches no real machine), seeds outside the split's range,
+    a final that already ran, or a results dir that is not empty."""
     tasks = resolve_tasks(p)
     if (provider := load_profile(p.profile).provider) != "ollama" or p.impl != "winsim":
         raise PreregRefused("not_ollama" if provider != "ollama" else "not_winsim",
                             f"bench runs use ollama on WinSim only, not {provider} on {p.impl}")
     if not tasks:
         raise PreregRefused("no_tasks", f"split {p.split} holds no golden task")
+    for refusal in (seed_refusal(p), rerun_refusal(p, runs_root)):
+        if refusal is not None:
+            raise PreregRefused(*refusal.split(": ", 1))
     results = results_dir(p, runs_root)
     if p.final:
-        _take_lock(results, p)
-    elif results.is_dir() and any(results.iterdir()):
-        raise PreregRefused("results_exist", "this prereg's results dir is not empty (a re-run needs a new prereg id)")
+        _take_lock(results, p)  # exclusive create: two racing runs cannot both pass
     results.mkdir(parents=True, exist_ok=True)
-    (results / PREREG_RECORD).write_bytes(canonical({"sha256": p.sha256, "doc": p.doc}))
+    (results / PREREG_RECORD).write_bytes(canonical({"sha256": p.sha256, "doc": p.doc, "tasks": _task_docs(tasks)}))
     for arm in p.arms:
         for task in tasks:
             for r in range(p.k):
@@ -97,21 +108,31 @@ def cell_runs(results: Path) -> list[tuple[str, str, int, Path]]:
     return sorted(out, key=lambda c: (c[0], c[1], c[2]))
 
 
-def _tasks(ids: Iterable[str]) -> dict[str, GoldenTask]:
-    root = golden.GOLDEN_DIR
-    known = {t.id: t for t in golden.load_golden("dev", root=root)}
-    if set(ids) - set(known):
-        known = {t.id: t for t in golden.load_golden(None, root=root)}
-    if missing := sorted(set(ids) - set(known)):
-        raise StudyError(f"no golden task {', '.join(missing)}")
-    return known
+def _task_docs(tasks: Iterable[GoldenTask]) -> dict[str, dict[str, Any]]:
+    """Each task's golden doc and file digest, recorded in prereg.json so re-aggregation reads no golden file."""
+    out = {}
+    for t in tasks:
+        path = golden.GOLDEN_DIR / f"{t.id}.yaml"
+        out[t.id] = {"doc": golden.read_doc(path), "sha256": golden.digest(path)}
+    return out
+
+
+def _tasks(results: Path) -> dict[str, GoldenTask]:
+    """The golden tasks as recorded at run time (StudyError for a record that is missing or does not parse)."""
+    try:
+        record = json.loads((Path(results) / PREREG_RECORD).read_text(encoding="utf-8"))
+        return {tid: golden.task_from_doc(r["doc"], f"{tid}.yaml") for tid, r in record["tasks"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise StudyError(f"{PREREG_RECORD} holds no usable task record ({exc})") from exc
 
 
 def build_results(results: Path) -> bytes:
     """results.json, from the logs and the prereg record alone: one row per run, the per-arm aggregate with McNemar
     against arm A, paired wins against A, and the 2x2 when arms A to D are all there. JCS bytes."""
     cells = cell_runs(results)
-    tasks = _tasks({c[1] for c in cells})
+    tasks = _tasks(results)
+    if missing := sorted({c[1] for c in cells} - set(tasks)):
+        raise StudyError(f"{PREREG_RECORD} records no task {', '.join(missing)}")
     rows = []
     for arm, task_id, seed, run_dir in cells:
         events, _ = read_events(run_dir / "events.jsonl")
@@ -134,7 +155,7 @@ def completeness(results: Path, ks: Iterable[int]) -> dict[int, float]:
     cells = cell_runs(results)
     if not cells:
         raise StudyError("no run under the results dir")
-    tasks = _tasks({c[1] for c in cells})
+    tasks = _tasks(results)
     first, _ = read_events(cells[0][3] / "events.jsonl")
     bundle = first[0].payload["fingerprint"]["config"]["port"]["manifest_bundle_hash"]
     return completeness_sweep([c[3] for c in cells], [tasks[c[1]] for c in cells], ks, bundle_hash=bundle)

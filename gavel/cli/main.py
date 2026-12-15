@@ -75,7 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     lc = lg_sub.add_parser("close", help="close one open entry by hand (the owner, at a terminal)")
     lc.add_argument("intent_key", metavar="INTENT_KEY")
     lc.add_argument("--runs-dir", default="runs")
-    bn = sub.add_parser("bench", help="the M6 study: pre-registered runs on WinSim")
+    bn = sub.add_parser("bench", help="the M6 study: pre-registered runs on WinSim",
+                        epilog="exit codes: 0 ok; 2 refused (or a run failed); report only: 1 when the stored "
+                               "results.json differs from what the logs re-aggregate to")
     bn_sub = bn.add_subparsers(dest="bench_command", metavar="<subcommand>", required=True)
     bn_sub.add_parser("mde", help="the MDEs at the prereg's k").add_argument("prereg")
     bs = bn_sub.add_parser("seal", help="write SEALED.json for the heldout golden tasks")
@@ -85,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--runs-dir", default="runs")
     br.add_argument("--cache", action="store_true", help="refused: cached runs look live")
     br.add_argument("--repo", default=None, help="the checkout that must be clean (default: Gavel's)")
-    bn_sub.add_parser("report", help="re-aggregate results.json from the logs").add_argument("results")
+    bn_sub.add_parser("report", help="re-aggregate results.json from the logs (exit 1 when it differs)").add_argument("results")
     bc = bn_sub.add_parser("completeness", help="completeness@k over a results dir's runs")
     bc.add_argument("results")
     bc.add_argument("--k", type=int, nargs="+", required=True)
