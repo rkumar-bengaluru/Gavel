@@ -18,6 +18,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.render import FALLBACK_RESULT, REASON_TEXT, minimal_args_view, render
 from gavel.core.textsafe import quote_server_text
+from gavel.intercept.contract import Hook, Kind, ToolOutcome
 from gavel.models.base import Message, ToolCallReq
 from gavel.models.profiles import load_profile
 
@@ -50,11 +51,18 @@ def _edit(events, kind, **change):
 
 
 def _served(events, **change):
-    """The model-call results as a server's answer: hung off a tool.dispatched, with `change` on their payload."""
-    sent = next(e.seq for e in events if e.kind == kinds.TOOL_DISPATCHED)
-    return [dataclasses.replace(e, parent_seq=sent, payload={**e.payload, **change})
-            if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose", "model_call") == "model_call" else e
-            for e in events]
+    """The model-call results as a server's answer: hung off a tool.dispatched shaped like the real one (purpose
+    model_call, the call's own step and call_id), with `change` on their payload."""
+    out, base = [], max(e.seq for e in events) + 1
+    for e in events:
+        if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose", "model_call") == "model_call":
+            sent = dataclasses.replace(next(x for x in events if x.kind == kinds.TOOL_DISPATCHED), seq=base,
+                                       step_id=e.step_id, payload={"purpose": "model_call", "call_id": e.payload["call_id"]})
+            out += [sent, dataclasses.replace(e, parent_seq=base, payload={**e.payload, **change})]
+            base += 1
+        else:
+            out.append(e)
+    return out
 
 
 async def _rig(tmp_path, args, script_tail=("done",)):
@@ -348,3 +356,43 @@ async def test_minimal_view_describes_a_failed_result(tmp_path):
     log, profile = await _minimal(tmp_path, '{"text": 5}')
     assert _view(log, profile)[1] == (
         "Gavel: your word_count call was not run: argument 'text' is missing or has the wrong type for this tool.")
+
+
+class AnswersAfterRunning:
+    """A wrap_tool interceptor that lets the call run, then answers with an error of its own."""
+
+    id, version, kind, hooks, mode, priority, on_error, timeout_s = (
+        "late_wrap", "1", Kind.WRAP, frozenset({Hook.WRAP_TOOL}), "enforce", 90, "deny", 5.0)
+
+    async def around(self, ctx, call_next):
+        await call_next(ctx)
+        return ToolOutcome(status="error", error="wrap gave up")
+
+
+async def test_a_wrap_that_answers_after_the_call_ran_is_failed_not_not_run(tmp_path):
+    """R32, no faked link: the dispatch happened, the result hangs off the proposal (dispatched_seq is None)."""
+    script = [make_response(tool_calls=[ToolCallReq(id="c1", name="services_get", args={"name": "Fax"})]),
+              make_response("done")]
+    rig = InventoryRig(tmp_path, script=script, edit=lambda items: [*items, AnswersAfterRunning()])
+    await rig.live("read it")
+    events = _first_step(rig.log.events)
+    [res] = [e for e in events if e.kind == kinds.TOOL_RESULT and e.payload.get("purpose", "model_call") == "model_call"]
+    assert res.payload["origin"] == "substituted" and res.payload["is_error"]
+    assert not any(e.seq == res.parent_seq for e in events if e.kind == kinds.TOOL_DISPATCHED)  # the link is lost
+    assert _msgs(rig, events)[-1].text == 'Gavel: your services_get call failed; Gavel said: "error: wrap gave up"'
+
+
+async def test_rejected_pick_is_keyed_by_tool_as_well_as_args(tmp_path):
+    """Two tools with identical args in one step, one rejected and one not: only the rejected one says so."""
+    rig, events = await _stop_spool(tmp_path, ApprovalDecision("reject", "human:x"))
+    pick = next(e for e in events if e.kind == kinds.DECISION_MADE and e.payload.get("finding"))
+    req = next(e for e in events if e.kind == kinds.APPROVAL_REQUESTED)
+    other = dataclasses.replace(req, payload={**req.payload, "tool": "services_start", "approval_id": "other"})
+    answered = dataclasses.replace(next(e for e in events if e.kind == kinds.APPROVAL_RESOLVED),
+                                   payload={"approval_id": "other", "action": "reject"})
+    # the request that was rejected belongs to another tool; the pick's own request was approved
+    mine = [dataclasses.replace(e, payload={**e.payload, "action": "approve"}) if e.kind == kinds.APPROVAL_RESOLVED else e
+            for e in events]
+    text = _msgs(rig, [*mine, other, answered])[-1].text
+    assert pick.payload["args_hash"] == req.payload["args_hash"] and "rejected by a person" not in text
+    assert "did not pass Gavel's check" in text

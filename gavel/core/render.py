@@ -205,9 +205,16 @@ def failed_calls(events: Sequence[Event]) -> tuple[dict, dict]:
     when a later Deny without one stopped the call; `rejected` when a person rejected its approval. Keyed by step as
     well as call: Ollama reuses call_0 (carryover note)."""
     sent = {e.seq for e in events if e.kind == "tool.dispatched"}
-    failed = {(e.step_id, e.payload["call_id"]): e.parent_seq in sent for e in events if e.kind == "tool.result"
+    # The record-before-send fact (3.2): a model-call dispatch of this (step, call). A wrap that ran call_next and then
+    # answered itself leaves a result off its proposal, but the dispatch is in the log. Ambiguity (a repeated call id
+    # in one step) counts as dispatched: "failed" for a call that did not run is safe, "not run" for one that did is not.
+    ran = {(e.step_id, e.payload.get("call_id")) for e in events
+           if e.kind == "tool.dispatched" and e.payload.get("purpose", "model_call") == "model_call"}
+    failed = {(e.step_id, e.payload["call_id"]): e.parent_seq in sent or (e.step_id, e.payload["call_id"]) in ran
+              for e in events if e.kind == "tool.result"
               and e.payload.get("purpose", "model_call") == "model_call" and e.payload["is_error"]}
-    asked = {(e.step_id, e.payload["args_hash"]): e.payload["approval_id"] for e in events if e.kind == "approval.requested"}
+    asked = {(e.step_id, e.payload["tool"], e.payload["args_hash"]): e.payload["approval_id"] for e in events
+             if e.kind == "approval.requested" and e.payload.get("kind") != "post_execution"}
     answers = {e.payload["approval_id"]: e.payload.get("action") for e in events if e.kind == "approval.resolved"}
     found: dict = {}
     for e in events:
@@ -216,7 +223,7 @@ def failed_calls(events: Sequence[Event]) -> tuple[dict, dict]:
             continue
         key = (e.step_id, d["call_id"])
         if d.get("finding"):
-            rejected = answers.get(asked.get((e.step_id, d.get("args_hash")))) == "reject"
+            rejected = answers.get(asked.get((e.step_id, d.get("tool"), d.get("args_hash")))) == "reject"
             found[key] = (d["reason"], d["finding"], rejected)
         elif d["effective"] == "Deny":
             found.pop(key, None)
