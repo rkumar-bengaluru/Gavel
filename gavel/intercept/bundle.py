@@ -84,7 +84,7 @@ def required_interceptors(
     return [
         ManifestGate(registry),
         ToolPin(registry),
-        ArgValidate(registry),
+        ArgValidate(registry, executor=executor),  # D13: it reads the inventory the batch prefetched
         TargetResolve(executor, registry),
         # D25: the elevation decider is third; a PolicyGate built elsewhere without it has the precheck's backstop.
         PolicyGate(registry, [ManifestArgsDecider(registry), YamlRulesDecider(registry.rules, registry.lists),

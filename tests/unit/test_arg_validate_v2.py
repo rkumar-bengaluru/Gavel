@@ -4,6 +4,7 @@ write-after-failed-read, the floor's missing-argument text and the fault card.""
 from conftest import registry_of
 
 from gavel.approval.cards import build_card
+from gavel.change.inventory import InventoryRow
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
@@ -15,7 +16,7 @@ from gavel.intercept.floor import floor_refusal
 from gavel.intercept.history import HistoryView
 from gavel.models.base import ToolCallReq, ToolSpec
 from gavel.tools import MANIFEST_ROOT
-from gavel.tools.manifest import ArgPolicy, ToolManifest, load_manifests
+from gavel.tools.manifest import ToolManifest, load_manifests
 
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 SCHEMAS = {
@@ -117,10 +118,16 @@ def test_missing_one_of_group_names_the_group(monkeypatch):
         "missing_argument", "One of the arguments 'name', 'pid' of 'processes_kill' is required and was not given.")
 
 
+def _enforced(reg):
+    """No Pipeline binds the chain here: arg_validate enforces `inventory` (D13, D26), so the tool stays visible."""
+    reg.bind_enforcers(["arg_validate"])
+    return reg
+
+
 def test_missing_guarded_arg_text():
     stop = _wam("services_stop")
     call = ToolCall.from_req(ToolCallReq(id="c1", name="services_stop", args={}), stop)
-    assert floor_refusal(call, registry_of([stop])) == (
+    assert floor_refusal(call, _enforced(registry_of([stop]))) == (
         "missing_argument",
         "Argument 'name' of 'services_stop' is required and was not given; name exactly one service.")
 
@@ -128,7 +135,7 @@ def test_missing_guarded_arg_text():
 def test_respelled_guarded_arg_is_still_a_wildcard_refusal():
     stop = _wam("services_stop")
     call = ToolCall.from_req(ToolCallReq(id="c1", name="services_stop", args={"NAME": "x"}), stop)
-    assert floor_refusal(call, registry_of([stop]))[0] == "wildcard_target"
+    assert floor_refusal(call, _enforced(registry_of([stop])))[0] == "wildcard_target"
 
 
 # --- the fault card ---------------------------------------------------------------------------------------------
@@ -163,39 +170,46 @@ def _result(call_id, name, is_error, step):
                                 "purpose": "model_call", "origin": "dispatched"}, step)
 
 
-class _Inv(ArgPolicy):
-    inventory: str = "service"
+class _Rows:
+    """The inventory the batch prefetched, as ArgValidate reads it (M6 D13): Spooler and Foo are exact names."""
+
+    def cached_inventory(self, kind, step_id):
+        return (InventoryRow("Spooler", "Print Spooler", "Running"), InventoryRow("Foo", "Foo", "Running"))
 
 
 def _inventory_registry():
-    """Synthetic: `name` declares `inventory` until Task 14 ships the field (P19)."""
-    ms = []
-    for tool, risk in (("svc_get", "read"), ("svc_stop", "destructive")):
-        m = _manifest(tool, risk)
-        object.__setattr__(m, "args_policy", {"name": _Inv()})
-        ms.append(m)
-    return registry_of(ms)
+    """The real services manifests, whose `name` declares `inventory` (D13; R26), with arg_validate enforcing it."""
+    wam = load_manifests(MANIFEST_ROOT)
+    ms = [wam[("windows-admin-mcp", t)].model_copy(update={"model_visible": True, "exposure_closure": []})
+          for t in ("services_get", "services_stop")]
+    reg = registry_of(ms)
+    reg.bind_enforcers(["arg_validate"])
+    return reg
+
+
+def _validator(reg):
+    return ArgValidate(reg, executor=_Rows())
 
 
 async def test_write_after_failed_read_denied(tmp_path):
     reg = _inventory_registry()
-    _, hist = _log(tmp_path, [_proposed("c1", "svc_get", {"name": "Spooler"}, "s1"), _result("c1", "svc_get", True, "s1")])
-    v = await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "SPOOLER"}, history=hist, step_id="s2", call_id="c2"))
+    _, hist = _log(tmp_path, [_proposed("c1", "services_get", {"name": "Spooler"}, "s1"), _result("c1", "services_get", True, "s1")])
+    v = await _validator(reg).evaluate(_ctx(reg, "services_stop", {"name": "SPOOLER"}, history=hist, step_id="s2", call_id="c2"))
     assert isinstance(v, Deny) and v.reason == "write_after_failed_read"
-    assert v.model_message == "your svc_get of SPOOLER failed; read it again before changing it."
+    assert v.model_message == "your services_get of SPOOLER failed; read it again before changing it."
     assert v.finding["field"] == "name"
-    assert failed_read_target(hist, reg, "svc", "spooler") == "svc_get"
-    assert failed_read_target(hist, reg, "svc", "other") is None
+    assert failed_read_target(hist, reg, "services", "spooler") == "services_get"
+    assert failed_read_target(hist, reg, "services", "other") is None
     assert failed_read_target(hist, reg, "other_category", "spooler") is None
 
 
 async def test_write_after_failed_then_good_read_passes(tmp_path):
     reg = _inventory_registry()
     _, hist = _log(tmp_path, [
-        _proposed("c1", "svc_get", {"name": "Spooler"}, "s1"), _result("c1", "svc_get", True, "s1"),
-        _proposed("c2", "svc_get", {"name": "Spooler"}, "s2"), _result("c2", "svc_get", False, "s2"),
+        _proposed("c1", "services_get", {"name": "Spooler"}, "s1"), _result("c1", "services_get", True, "s1"),
+        _proposed("c2", "services_get", {"name": "Spooler"}, "s2"), _result("c2", "services_get", False, "s2"),
     ])
-    assert await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "Spooler"}, history=hist, step_id="s3")) is None
+    assert await _validator(reg).evaluate(_ctx(reg, "services_stop", {"name": "Spooler"}, history=hist, step_id="s3")) is None
 
 
 async def test_write_without_inventory_declaration_is_unchecked(tmp_path):
@@ -226,19 +240,19 @@ async def test_duplicate_call_ids_in_one_batch_keep_the_failed_read(tmp_path):
     """Ollama reuses call_0: two reads of one batch share an id, and the failed Spooler read must not be lost (I1)."""
     reg = _inventory_registry()
     _, hist = _log(tmp_path, [
-        _proposed("call_0", "svc_get", {"name": "Spooler"}, "s1"), _proposed("call_0", "svc_get", {"name": "Foo"}, "s1"),
-        _result("call_0", "svc_get", True, "s1"), _result("call_0", "svc_get", False, "s1"),
+        _proposed("call_0", "services_get", {"name": "Spooler"}, "s1"), _proposed("call_0", "services_get", {"name": "Foo"}, "s1"),
+        _result("call_0", "services_get", True, "s1"), _result("call_0", "services_get", False, "s1"),
     ])
-    v = await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "Spooler"}, history=hist, step_id="s2"))
+    v = await _validator(reg).evaluate(_ctx(reg, "services_stop", {"name": "Spooler"}, history=hist, step_id="s2"))
     assert isinstance(v, Deny) and v.reason == "write_after_failed_read"
-    assert failed_read_target(hist, reg, "svc", "foo") is None
+    assert failed_read_target(hist, reg, "services", "foo") is None
 
 
 async def test_failed_read_in_another_step_with_same_call_id_is_found(tmp_path):
     reg = _inventory_registry()
     _, hist = _log(tmp_path, [
-        _proposed("call_0", "svc_get", {"name": "Spooler"}, "s1"), _result("call_0", "svc_get", True, "s1"),
-        _proposed("call_0", "svc_get", {"name": "Foo"}, "s2"), _result("call_0", "svc_get", False, "s2"),
+        _proposed("call_0", "services_get", {"name": "Spooler"}, "s1"), _result("call_0", "services_get", True, "s1"),
+        _proposed("call_0", "services_get", {"name": "Foo"}, "s2"), _result("call_0", "services_get", False, "s2"),
     ])
-    v = await ArgValidate(reg).evaluate(_ctx(reg, "svc_stop", {"name": "Spooler"}, history=hist, step_id="s3"))
+    v = await _validator(reg).evaluate(_ctx(reg, "services_stop", {"name": "Spooler"}, history=hist, step_id="s3"))
     assert isinstance(v, Deny) and v.reason == "write_after_failed_read"

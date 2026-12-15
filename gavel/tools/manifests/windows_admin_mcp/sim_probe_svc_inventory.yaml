@@ -1,0 +1,7 @@
+tool: sim_probe_svc_inventory
+server: windows-admin-mcp
+category: services
+model_visible: false  # WinSim-only probe, read by the harness (owner decision 2); the live service inventory (M6 D13)
+risk: read
+server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}
+harness_read: {at: probe}  # no arguments: it lists every service

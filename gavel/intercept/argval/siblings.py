@@ -34,8 +34,8 @@ def wrong_tool(args: dict, tool: str, risk: str, schemas: Mapping[str, tuple[str
 
 
 def inventory_arg(manifest: ToolManifest) -> str | None:
-    """The argument whose policy declares `inventory` (D13; the field itself ships in Task 14, so a manifest
-    without it, every shipped one today, has none)."""
+    """The argument whose policy declares `inventory` (D13): `name` of the services tools that declare it; None for a
+    manifest that declares none."""
     return next((a for a, p in sorted(manifest.args_policy.items()) if getattr(p, "inventory", None)), None)
 
 

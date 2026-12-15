@@ -46,6 +46,7 @@ def _catalogue() -> tuple[CatalogueEntry, ...]:
     registry = local_registry([spec], artifacts=True, core=True)
     registry.set_definitions("toy", [], impl="local")
     registry.set_definitions(WAM, list(load_pinned_definitions(WAM, spec.impl).values()), impl=spec.impl)
+    registry.bind_enforcers(["arg_validate"])  # no Pipeline: the enforcer of `inventory` (M6 D13; R26 a)
     return RunReportMixin.catalogue.fget(SimpleNamespace(registry=registry))
 
 

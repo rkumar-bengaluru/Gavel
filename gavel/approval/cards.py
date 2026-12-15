@@ -10,7 +10,14 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.change.rows import kind_of
-from gavel.intercept.contract import APPROVAL_LABEL, ApprovalCard, Escalate, ToolCall, ToolOutcome
+from gavel.intercept.contract import (
+    APPROVAL_LABEL,
+    PICK_PREFIXES,
+    ApprovalCard,
+    Escalate,
+    ToolCall,
+    ToolOutcome,
+)
 
 if TYPE_CHECKING:
     from gavel.change.types import Preview
@@ -89,6 +96,10 @@ def build_card(
     agent_says: str | None = None, used: int = 0, limit: int = 0,
 ) -> ApprovalCard:
     sem = next((e.card.preview for e in escalations if e.card is not None and e.card.preview), None)
+    # D13 (P21): a pick's candidates come from its Escalate's card stub, as a semantic transform's preview does; a card
+    # that asks which target offers only edit and reject (F2).
+    picked = next((e.card.candidates for e in escalations if e.card is not None and e.card.candidates), ())
+    pick = any(e.reason.startswith(PICK_PREFIXES) for e in escalations)
     return ApprovalCard(
         tool=call.name,
         args=copy.deepcopy(call.args),
@@ -101,6 +112,8 @@ def build_card(
         evidence=evidence(call, preview) if preview is not None else None,
         agent_says=agent_says,
         escalations=(used, limit),
+        options=("edit", "reject") if pick else ("approve", "edit", "reject"),
+        candidates=copy.deepcopy(picked),
     )
 
 

@@ -14,7 +14,14 @@ import json
 from typing import Any
 
 import pytest
-from conftest import FakeAdapter, RecordingTransport, ScriptedApprovalPort, make_response, registry_of
+from conftest import (
+    INVENTORY_ROWS,
+    FakeAdapter,
+    RecordingTransport,
+    ScriptedApprovalPort,
+    make_response,
+    registry_of,
+)
 
 from gavel.approval.port import ApprovalDecision
 from gavel.bench.winsim import server as winsim_server
@@ -30,6 +37,7 @@ from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.ledger import OPEN
 from gavel.core.loop import run
+from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.builtin.ledger_gate import LedgerGate
 from gavel.intercept.builtin.settle_verify import SettleVerifyWrap
 from gavel.intercept.builtin.snapshot import SnapshotWrap
@@ -324,8 +332,10 @@ async def test_refusal_inside_send_cancels_entry(tmp_path):
     reg = registry_of([m])
     log = EventLog.create(tmp_path / "run")
     ex = InProcessChangeExecutor(reg)
-    t = RecordingTransport()
-    p = Pipeline([_ToWildcard(), LedgerGate(ex)], log, PRINCIPAL, None, "bench", transport=t, registry=reg,
+    # arg_validate enforces services_stop's `inventory` (M6 D13; else D26 hides the tool; P21). The chain restarts
+    # after a Transform, so ArgValidate sees '*' too: an inventory that (wrongly) lists '*' lets it reach send
+    t = RecordingTransport(inventory=[*INVENTORY_ROWS, {"name": "*", "display_name": "*", "status": "Running"}])
+    p = Pipeline([ArgValidate(reg, executor=ex), _ToWildcard(), LedgerGate(ex)], log, PRINCIPAL, None, "bench", transport=t, registry=reg,
                  executor=ex)
     [res] = await p.tool_batch([ToolCallReq(id="c1", name=STOP, args={"name": "Spooler"})], step_id=STEP)
     assert t.calls == [] and res.text == "error: wildcard_target"

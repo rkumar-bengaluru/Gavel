@@ -278,6 +278,7 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
         "services_get", "services_list", "services_start", "services_stop",
         "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_state",
         "sim_probe_svc_triggers", "sim_state_dump",
+        "sim_probe_svc_inventory",  # M6 D13
         # M4a Task 8: the other visible WAM reads and the hidden tools of 5.7.
         "diagnose_service", "system_health", "events_query", "events_logs_list", "events_sources_list",
         "events_explain", "events_summary", "network_connections", "events_watch", "services_watch", "system_changes",
@@ -293,7 +294,8 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     wam = sorted(wam)
     probes = sorted([f"probe_{n}" for n in (
         "host_info", "proc_alive", "proc_snapshot", "svc_config", "svc_dependents", "svc_events_since", "svc_recovery",
-        "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info", "task_running_instances")])
+        "svc_inventory", "svc_state", "svc_triggers", "task_exists", "task_export_xml", "task_info",  # svc_inventory: M6 D13
+        "task_running_instances")])
     assert loaded["tools"] == [["gavel", "grep_artifact"], ["gavel", "read_artifact"],  # M4a Task 11 (C10)
                                ["gavel-actions", "action_task_restore_xml"],  # M4b-1 Task 9 (D12)
                                *(["gavel-probes", t] for t in probes), ["toy", "word_count"],
@@ -363,6 +365,10 @@ def test_unenforced_fields_hide_the_tool():
         "dispatch_precheck", "transform"]
     assert "inverse.harness_action" in reg.manifest(("windows-admin-mcp", "scheduler_delete")).unenforced(frozenset())
     assert "processes_kill" not in reg.visible() and "scheduler_delete" not in reg.visible()
+    # M6 D13 (R26 a, a D26 assertion): services_get declares `inventory`, which arg_validate enforces, so unbound it
+    # is hidden too; with arg_validate bound it is the only visible tool, as before
+    assert reg.visible() == {} and reg.specs() == []
+    reg.bind_enforcers(["arg_validate"])
     assert reg.visible() == {"services_get": ("windows-admin-mcp", "services_get")}
     # Hidden as a model_visible: false tool is: never resolved, so the gates refuse a call to it.
     assert reg.resolve("processes_kill") is None and reg.resolve("scheduler_delete") is None
@@ -376,6 +382,10 @@ def test_tools_listed_names_the_unenforced_fields():
     assert rows["scheduler_delete"]["unenforced"] == [
         "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
     assert rows["processes_kill"]["unenforced"][0] == "args_policy.pid.min"
+    assert rows["services_get"]["unenforced"] == ["args_policy.name.inventory"]  # unbound (M6 D13; R26 a)
+    reg.bind_enforcers(["arg_validate"])
+    payload, _ = reg.listed_server("windows-admin-mcp")
+    rows = {r["name"]: r for r in payload["tools"]}
     assert "unenforced" not in rows["services_get"]  # only a tool that has some
 
 

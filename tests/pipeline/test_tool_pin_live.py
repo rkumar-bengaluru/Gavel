@@ -13,13 +13,14 @@ from gavel.core import kinds
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog, read_events
 from gavel.core.loop import run
+from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
 from gavel.tools import MANIFEST_ROOT, TOOLS, local_registry
-from gavel.tools.manifest import ServerPin, load_manifests
+from gavel.tools.manifest import ArgPolicy, ServerPin, load_manifests
 from gavel.tools.pins import load_pinned_definitions, load_pins
 from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
 from gavel.tools.servers import ServerSpec, winsim_spec
@@ -97,7 +98,8 @@ def test_services_read_manifests_shipped():
     for tool in ("services_list", "services_get"):
         m = ms[(SERVER, tool)]
         assert (m.server, m.category, m.risk, m.model_visible) == (SERVER, "services", "read", True)
-        assert (m.idempotent, m.retry_safe, m.args_policy) == (True, "idempotent", {})
+        policy = {"name": ArgPolicy(inventory="service")} if tool == "services_get" else {}  # D13 (P19)
+        assert (m.idempotent, m.retry_safe, m.args_policy) == (True, "idempotent", policy)
         assert m.server_pin == ServerPin(package="windows-admin-mcp@1.1.0", commit=WAM_PIN.commit[:7])
 
 
@@ -106,9 +108,10 @@ async def test_committed_pins_match_winsim():
     winsim` lists the full catalogue (M6 D18, P10), a superset of the services-mode listing."""
     live = await Pipeline.list_definitions(winsim_spec(BASIC, 7, time_scale=0, catalogue="full"))
     assert load_pins(SERVER, "winsim") == pins_from_definitions(live)
-    assert len(live) == 36  # the 16 of services mode (sim_probe_host_info: M4b-1 D25) and 20 catalogue tools
+    # the 17 of services mode (sim_probe_host_info: M4b-1 D25; sim_probe_svc_inventory: M6 D13) and 20 catalogue tools
+    assert len(live) == 37 and (SERVER, "sim_probe_svc_inventory") in {(d.server, d.name) for d in live}
     services = await Pipeline.list_definitions(_spec())
-    assert len(services) == 16 and all(d in live for d in services)
+    assert len(services) == 17 and all(d in live for d in services)
     toy = [ToolDefinition.from_spec("toy", spec) for spec, _ in TOOLS.values()]
     assert load_pins("toy", "local") == pins_from_definitions(toy)
     assert load_pinned_definitions(SERVER, "winsim") == {(d.server, d.name): d for d in live}  # the stored definitions too
@@ -205,7 +208,8 @@ async def test_replay_applies_recorded_tools_listed_without_transport(tmp_path):
     reg = local_registry([spec])
     reg.set_definitions(SERVER, [ToolDefinition(**d) for d in _startup_defs(rec)], impl="winsim")
     log = EventLog.create(tmp_path / "replay")
-    p = Pipeline([], log, PRINCIPAL, None, "replay", registry=reg, servers=[spec], recorded=rec.events,
+    # arg_validate enforces services_get's `inventory`, as in the recorded run (M6 D13; else D26 lists it unenforced)
+    p = Pipeline([ArgValidate(reg)], log, PRINCIPAL, None, "replay", registry=reg, servers=[spec], recorded=rec.events,
                  recorded_blobs=rec.blobs)
     assert await p.tool_batch([], step_id="step-1") == []
     assert log.events == []  # no recorded change for step-1

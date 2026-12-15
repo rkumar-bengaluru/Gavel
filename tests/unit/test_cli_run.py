@@ -120,7 +120,9 @@ def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
     dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
         ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"),  # D25: the target's elevation
-        ("model_call", "services_list"), ("model_call", "services_get"),
+        ("model_call", "services_list"),
+        ("harness_read", "sim_probe_svc_inventory"),  # M6 D13: services_get's batch reads the inventory first (P21)
+        ("model_call", "services_get"),
         ("harness_read", "sim_state_dump"),
     ]
     results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
@@ -496,6 +498,10 @@ def _wam_stubs(extra=(), audit_path="C:/wam-state/wam-audit.jsonl"):
             calls.append((server, params.name))
             config = {"safety": {"requireConfirmation": True}, "audit": {"path": audit_path}}
             text = json.dumps(config) if params.name == "config_get" else "ok"
+            if params.name == "probe_svc_inventory":  # the batch's live-inventory read (M6 D13; R26 e)
+                from fakes import svc_inventory_text
+
+                text = svc_inventory_text([{"name": "Spooler"}])
             return CallToolResult(content=[TextContent(type="text", text=text)])
 
         return ServerSpec(name=server, impl=impl, executable="", argv=(), package="p", commit=None, launch=(),

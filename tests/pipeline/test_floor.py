@@ -1,13 +1,14 @@
 """The structural floor (Task 5): pin status, wildcard and critical targets, in every mode."""
 
 import pytest
-from conftest import RecordingTransport, ScriptedApprovalPort, registry_of
+from conftest import INVENTORY_ROWS, RecordingTransport, ScriptedApprovalPort, registry_of
 
 from gavel.approval.port import ApprovalDecision
 from gavel.change.executor import InProcessChangeExecutor
 from gavel.change.types import Preview
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.events import EventLog
+from gavel.intercept.builtin.arg_validate import ArgValidate
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import DispatchRefused, Hook, Kind, Principal, ToolCall, Transform
 from gavel.intercept.pipeline import Pipeline
@@ -42,11 +43,18 @@ def shadowed(reg, tmp_path, port=None, mode="bench"):
     log = EventLog.create(tmp_path / "run")
     ex = InProcessChangeExecutor(reg)
     items = required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex)
-    for i in items:
-        i.mode = "shadow"
+    for i in items:  # every gate shadowed but arg_validate, which enforces `inventory` (M6 D13; else D26 hides the tool)
+        i.mode = "enforce" if i.id == "arg_validate" else "shadow"
     t = RecordingTransport()
     p = Pipeline(items, log, PRINCIPAL, port, mode, transport=t, registry=reg, executor=ex)
     return p, log, t
+
+
+def enforced(reg):
+    """No Pipeline binds the chain here: bind arg_validate, the enforcer of `inventory` (M6 D13), so D26 hides what
+    it hid before (R26 a)."""
+    reg.bind_enforcers(["arg_validate"])
+    return reg
 
 
 def floor_events(log):
@@ -117,8 +125,12 @@ class Rewrite:
 async def test_gate_transform_to_wildcard_refused_at_dispatch(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
-    t = RecordingTransport()
-    p = Pipeline([Rewrite()], log, PRINCIPAL, None, "bench", transport=t, registry=reg)
+    # arg_validate enforces services_stop's `inventory` (M6 D13, D26; P21). The chain restarts after a Transform, so
+    # ArgValidate sees '*' too: an inventory that (wrongly) lists '*' lets the rewrite reach the dispatch floor
+    t = RecordingTransport(inventory=[*INVENTORY_ROWS, {"name": "*", "display_name": "*", "status": "Running"}])
+    ex = InProcessChangeExecutor(reg)
+    p = Pipeline([ArgValidate(reg, executor=ex), Rewrite()], log, PRINCIPAL, None, "bench", transport=t, registry=reg,
+                 executor=ex)
     [res] = await p.tool_batch([req("services_stop", name="Spooler")], step_id="st")
     assert t.calls == [] and res.text == "error: wildcard_target"
     assert [f["reason"] for f in floor_events(log)] == ["wildcard_target"]
@@ -128,7 +140,8 @@ async def test_human_edit_to_critical_refused_before_asking_again(tmp_path):
     reg = registry_of([visible("services_stop")])
     log = EventLog.create(tmp_path / "run")
     ex = stub_preview(InProcessChangeExecutor(reg))
-    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex) if i.id == "approval_gate"]
+    items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex)
+             if i.id in ("arg_validate", "approval_gate")]  # arg_validate enforces `inventory` (M6 D13; P21)
     port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "lsass"})])
     t = RecordingTransport()
     p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg, executor=ex)
@@ -143,7 +156,7 @@ async def test_human_edit_to_wildcard_refused_at_dispatch(tmp_path):
     log = EventLog.create(tmp_path / "run")
     ex = stub_preview(InProcessChangeExecutor(reg))
     items = [i for i in required_interceptors(reg, Budgets(tokens=1000), BudgetState(), ex)
-             if i.id in ("approval_gate",)]
+             if i.id in ("arg_validate", "approval_gate")]  # arg_validate enforces `inventory` (M6 D13; P21)
     port = ScriptedApprovalPort([ApprovalDecision(action="edit", approver="a", edited_args={"name": "*"})])
     t = RecordingTransport()
     p = Pipeline(items, log, PRINCIPAL, port, "bench", transport=t, registry=reg, executor=ex)
@@ -201,7 +214,7 @@ def test_floor_denies_from_registry_lists():
     from gavel.tools import local_registry
     from gavel.tools.policy import PolicyBundle
 
-    reg = registry_of([visible("services_stop")])
+    reg = enforced(registry_of([visible("services_stop")]))
     m = visible("services_stop")
     call = ToolCall(id="c", server=m.server, name=m.tool, args={"name": "Spooler"}, args_hash="h", manifest=m)
     assert floor_refusal(call, reg) is None  # Spooler is not on the shipped list
@@ -231,7 +244,7 @@ def test_floor_read_only_host_messages():
     from gavel.intercept.floor import floor_refusal
 
     get, stop = WAM[("windows-admin-mcp", "services_get")], visible("services_stop")
-    reg = registry_of([get, stop])
+    reg = enforced(registry_of([get, stop]))
     assert floor_refusal(_ro_call(get, {"name": "a\u2019b"}), reg) is None  # not read-only: Lock 5 is off
     reg.mark_read_only_host()
     assert floor_refusal(_ro_call(stop, {"name": "Spooler"}), reg) == ("read_only_host", (
@@ -301,13 +314,13 @@ def test_harness_action_on_unenforced_tool_refused_by_floor():
     stop = WAM[("windows-admin-mcp", "services_stop")]
     # model_construct: since Task 8 the load check refuses transform on a service (D26); the floor must still hold
     forged = stop.model_construct(**{**dict(stop), "transform": ManifestTransform(name_to_pids=True)})
-    assert forged.unenforced(frozenset({"policy_gate"})) == ["transform"]
-    reg = registry_of([forged])
+    assert forged.unenforced(frozenset({"policy_gate", "arg_validate"})) == ["transform"]
+    reg = enforced(registry_of([forged]))
     call = ToolCall.from_req(req("services_stop", name="Spooler"), forged)
     for visible_only in (False, True):
         refusal = floor_refusal(call, reg, visible_only=visible_only)
         assert refusal is not None and refusal[0] == "tool_not_available", visible_only
-    plain = registry_of([WAM[("windows-admin-mcp", "services_stop")]])
+    plain = enforced(registry_of([WAM[("windows-admin-mcp", "services_stop")]]))
     assert floor_refusal(call, plain, visible_only=False) is None  # the same call, enforced manifest: dispatchable
 
 

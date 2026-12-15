@@ -1,5 +1,6 @@
-"""ArgValidate v2 (design 4.6, 7.6; M6 D12): terminal-alone, syntactic coercion, schema validation with the
-wrong-tool check, and write-after-failed-read. Fuzzy repair of a write target is never done here (the human picks)."""
+"""ArgValidate v2 (design 4.6, 7.6; M6 D12, D13): terminal-alone, syntactic coercion, schema validation with the
+wrong-tool check, write-after-failed-read, then the live-inventory check of the target. A read's target may be
+repaired from the inventory; a write's never is (the human picks, argval/inventory.py)."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ from typing import Any
 
 from gavel.core import kinds
 from gavel.core.exposure import TERMINAL
+from gavel.intercept.argval import inventory as inv
 from gavel.intercept.argval import schema as sch
 from gavel.intercept.argval.finding import ArgFinding
 from gavel.intercept.argval.siblings import failed_read_target, inventory_arg, wrong_tool
@@ -40,7 +42,7 @@ class ArgValidate:
 
     def __init__(self, registry: ToolRegistry, *, executor: Any = None, mode: Mode = "enforce") -> None:
         self.registry = registry
-        if executor is not None:  # used from Task 14 (the live-inventory repair); the Pipeline checks it is its own
+        if executor is not None:  # the batch-prefetched inventory (D13); the Pipeline checks it is its own
             self.executor = executor
         self.mode: Mode = mode
 
@@ -67,7 +69,24 @@ class ArgValidate:
             field = sch.error_field(error, call.args)
             detail = f"missing required argument '{field}'" if error.validator == "required" else error.message
             return _deny("invalid_args", f"Invalid arguments for '{call.name}': {detail}", field)
-        return self._write_after_failed_read(ctx, call)
+        if (denied := self._write_after_failed_read(ctx, call)) is not None:
+            return denied
+        return self._inventory(ctx, call)
+
+    def _inventory(self, ctx: InterceptContext, call: ToolCall) -> Verdict | None:
+        """D13: the target against the inventory the batch prefetched for this step. No executor, or no rows for the
+        step (not prefetched, or the read failed), raises: host_error, then fail closed by risk (F20); never skipped."""
+        arg = inventory_arg(call.manifest)
+        value = call.args.get(arg) if arg is not None else None
+        if arg is None or value is None:
+            return None  # no target to check (a required one missing is the schema's or the floor's refusal)
+        executor = getattr(self, "executor", None)
+        if executor is None:
+            raise LookupError("no inventory source: ArgValidate was built without the executor")
+        rows = executor.cached_inventory(call.manifest.args_policy[arg].inventory, ctx.step_id)
+        if not isinstance(value, str):
+            return _deny("invalid_args", f"Invalid arguments for '{call.name}': '{arg}' must name one service", arg)
+        return inv.check(call, arg, value, rows)
 
     def _terminal_alone(self, ctx: InterceptContext, call: ToolCall) -> Deny | None:
         """finish or escalate batched with another call is denied and never ends the run (D5, D12)."""

@@ -23,6 +23,7 @@ HIDDEN = {"confirm_action", "cancel_action", "config_get", "pending_actions", "a
 SIM = {
     "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery",
     "sim_probe_svc_triggers", "sim_state_dump",
+    "sim_probe_svc_inventory",  # M6 D13
 }
 # M4a Task 8: the other visible WAM reads and the hidden tools of 5.7 (tests/unit/test_wam_manifests.py).
 M4A = {
@@ -69,6 +70,7 @@ async def test_visible_services_tools_exactly_list_and_get():
     assert {d.name for d in live} >= ALL - M4A - TASKPROC - {"audit_query"}  # every pre-M4a manifest
     reg = local_registry([spec])
     reg.set_definitions(SERVER, live, impl="winsim")
+    reg.bind_enforcers(["arg_validate"])  # no Pipeline: the enforcer of `inventory` (M6 D13; R26 a)
     four = {"services_list", "services_get", "services_start", "services_stop"}
     assert set(reg.visible()) == four | {"word_count"}  # the toy server is on
     reg.set_definitions("toy", [], impl="local")

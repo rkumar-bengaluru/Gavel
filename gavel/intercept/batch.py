@@ -7,6 +7,7 @@ through self.run_wrap_tool and self._ticket_mint.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ports import ToolResult
 from gavel.intercept import eventbuf
+from gavel.intercept.argval.siblings import inventory_arg
 from gavel.intercept.contract import (
     Allow,
     ApprovalToken,
@@ -239,6 +241,9 @@ class BatchMixin:
             seen[key] = n
             work.append((n, call))
 
+        if any(inventory_arg(c.manifest) for _, c in work):  # D13, F4: one read before any decision; a failure
+            with contextlib.suppress(Exception):  # caches no rows, so ArgValidate fails closed by risk (P21)
+                await self.executor.inventory("service", step_id)
         all_read = all(r is None for r in results) and all(c.manifest.risk == "read" for _, c in work)
         if all_read:
             decided = list(await asyncio.gather(*(self._decide(c, ctx) for _, c in work)))

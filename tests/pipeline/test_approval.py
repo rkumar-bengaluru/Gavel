@@ -335,11 +335,12 @@ async def test_card_built_from_canonical_call_not_prose(tmp_path):
 
 async def test_preview_failure_denies_without_card(tmp_path):
     r = Rig(tmp_path)
-    # PolicyGate (M4b-1) denies this name by the manifest pattern before any preview: drop the pattern here so
-    # the preview probe's own refusal is what denies
+    # PolicyGate (M4b-1) denies this name by the manifest pattern before any preview, and ArgValidate's live
+    # inventory (M6 D13) makes a display name a pick: drop the pattern and `inventory` here so the preview probe's
+    # own refusal is what denies (R26, old behaviour)
     key = ("windows-admin-mcp", STOP)
     m = r.registry.manifests[key]
-    name = m.args_policy["name"].model_copy(update={"pattern": None})
+    name = m.args_policy["name"].model_copy(update={"pattern": None, "inventory": None})
     r.registry.manifests[key] = m.model_copy(update={"args_policy": {**m.args_policy, "name": name}})
     r = await _start(r)
     try:

@@ -31,8 +31,9 @@ SIMULATED = {"services_list", "services_get", "services_start", "services_stop"}
 TODAY = [  # the services-mode listing, unchanged by M6
     "services_list", "services_get", "services_start", "services_stop", "config_get", "config_reload",
     "confirm_action", "pending_actions", "cancel_action", "sim_probe_svc_state", "sim_probe_svc_config",
-    "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_triggers", "sim_probe_host_info",
-    "sim_state_dump",
+    "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_triggers",
+    "sim_probe_svc_inventory",  # M6 D13
+    "sim_probe_host_info", "sim_state_dump",
 ]
 # Minimal valid arguments for the reads that need one.
 REQUIRED = {"diagnose_service": {"name": "W32Time"}, "events_explain": {"eventId": 7031},
@@ -80,7 +81,7 @@ def test_catalogue_lists_every_model_visible_wam_definition():  # F1
     assert catalogue.wam_definitions() == [WAM_PINNED_DEFINITION[n] for n in MODEL_VISIBLE_WAM]
     names = [d["name"] for d in catalogue.definitions()]
     added = sorted(set(MODEL_VISIBLE_WAM) - SIMULATED)
-    assert names == [*TODAY, *added] and len(names) == 36  # services tools first as today, then the added ones by name
+    assert names == [*TODAY, *added] and len(names) == 37  # services tools first as today, then the added ones by name
     assert catalogue.fixture_reads() == set(added) - catalogue.REFUSED and len(catalogue.fixture_reads()) == 18
 
 

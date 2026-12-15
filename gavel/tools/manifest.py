@@ -52,6 +52,7 @@ ENFORCERS: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
     "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
     "compensate": ("rollback", "settle_verify", "snapshot"),
     "inverse.harness_action": ("rollback", "settle_verify", "snapshot"),
+    "args_policy.inventory": "arg_validate",  # M6 D13: the live-inventory repair and the human pick
 })
 
 
@@ -97,6 +98,7 @@ class ArgPolicy(BaseModel):
     enum: list | None = None  # as max
     allow: str | None = None  # a list ref; as max
     escalate_if_matches: str | None = None  # unenforced in M4a (C11); matched with re.IGNORECASE
+    inventory: Literal["service"] | None = None  # M6 D13: the target is checked against the live inventory
 
     @field_validator("deny")
     @classmethod
@@ -450,7 +452,7 @@ class ToolManifest(BaseModel):
     def declared(self) -> list[tuple[str, str | tuple[str, ...]]]:
         """(field, enforcer id or ids) for each C11 field this manifest declares, sorted by field (D26)."""
         out = [f"args_policy.{arg}.{f}" for arg, pol in self.args_policy.items()
-               for f in ("min", "max", "enum", "allow", "escalate_if_matches") if getattr(pol, f) is not None]
+               for f in ("min", "max", "enum", "allow", "escalate_if_matches", "inventory") if getattr(pol, f) is not None]
         if (rules := self.args_rules) is not None:
             out += ["args_rules.one_of"] * bool(rules.one_of)
             out += [f"args_rules.{f}" for f in ("deny_resolved_names", "max_targets") if getattr(rules, f) is not None]

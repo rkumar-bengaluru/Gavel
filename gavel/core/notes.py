@@ -1,4 +1,5 @@
-"""Gavel notes (render policy v2, design 8.1): facts a verified change leaves for the model's next turn.
+"""Gavel notes (render policy v2, design 8.1): facts a verified change leaves for the model's next turn, and (M6 D13,
+F21) the target a read was repaired to from the live inventory, so the model does not carry its typo into a write.
 
 A pure function of the event log. A note is written only for the model's own call (a `tool.result` with purpose
 model_call) whose own verification is "verified", from the last `verification.completed` of the same
@@ -11,11 +12,41 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from gavel.core import kinds
+from gavel.core.canon import sha256_hex
 from gavel.core.events import Event
 
 LATE = ("Gavel note: your {tool} call ({call_id}) returned an error, but Gavel checked the machine afterwards and "
         "the change took effect: {effects}. It does not need to be repeated.")
 ALSO_CHANGED = "Gavel note: your {tool} call ({call_id}) also changed: {items}."
+REPAIRED = "Gavel read '{name}' for '{value}'."
+REPAIR_REASON = "inventory_repair"
+
+
+def _ascii(v: object) -> str:
+    """As the floor's shown_ascii (core cannot import gavel.intercept): printable ASCII, anything else "?"."""
+    return "".join(c if 0x20 <= ord(c) <= 0x7E else "?" for c in str(v))
+
+
+def _repairs(events: Sequence[Event]) -> dict[tuple[str | None, str], list[str]]:
+    """(step_id, call_id) -> REPAIRED lines: ArgValidate's inventory_repair decision names the call and the hash of
+    the arguments it repaired; the args.transformed of that step whose `before` has that hash says to what."""
+    decided: dict[tuple[str | None, str], str] = {}
+    for e in events:
+        p = e.payload
+        if e.kind == kinds.DECISION_MADE and p.get("reason") == REPAIR_REASON and p.get("effective") == "Transform":
+            decided[(e.step_id, p.get("args_hash"))] = p.get("call_id")
+    out: dict[tuple[str | None, str], list[str]] = {}
+    for e in events:
+        p = e.payload
+        if e.kind != kinds.ARGS_TRANSFORMED or p.get("reason") != REPAIR_REASON or not isinstance(p.get("before"), dict):
+            continue
+        call_id = decided.get((e.step_id, sha256_hex(p["before"])))
+        after = p.get("after") if isinstance(p.get("after"), dict) else {}
+        for k, v in after.items():
+            if isinstance(call_id, str) and p["before"].get(k) != v:
+                out.setdefault((e.step_id, call_id), []).append(REPAIRED.format(name=_ascii(v),
+                                                                                value=_ascii(p["before"].get(k))))
+    return out
 
 
 def _equals(value: object) -> str:
@@ -30,8 +61,11 @@ def gavel_notes(events: Sequence[Event]) -> dict[str | None, list[str]]:
         if e.kind == kinds.VERIFICATION_COMPLETED and not p.get("shadow") and not p.get("rollback"):
             verified[(e.step_id, p.get("call_id"))] = p  # the last one wins
     notes: dict[str | None, list[str]] = {}
+    repairs = _repairs(events)
     for e in events:
         p = e.payload
+        if e.kind == kinds.TOOL_RESULT and p.get("purpose", "model_call") == "model_call":
+            notes.setdefault(e.step_id, []).extend(repairs.pop((e.step_id, p.get("call_id")), []))
         if (e.kind != kinds.TOOL_RESULT or p.get("purpose", "model_call") != "model_call"
                 or p.get("verification") != "verified"):
             continue
@@ -47,4 +81,4 @@ def gavel_notes(events: Sequence[Event]) -> dict[str | None, list[str]]:
             lines.append(ALSO_CHANGED.format(tool=p["name"], call_id=p["call_id"], items=items))
         if lines:
             notes.setdefault(e.step_id, []).extend(lines)
-    return notes
+    return {k: v for k, v in notes.items() if v}

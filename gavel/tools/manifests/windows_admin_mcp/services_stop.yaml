@@ -10,7 +10,8 @@ idempotent: true                      # stopping a Stopped service changes nothi
 retry_safe: verify_first
 args_policy:
   name:  {required: true, pattern: '^[A-Za-z0-9_.\-]{1,256}$', no_wildcards: true,
-          deny: "@lists/critical_services"}      # Gavel enforces; WAM's blocklist is a second lock only
+          deny: "@lists/critical_services",      # Gavel enforces; WAM's blocklist is a second lock only
+          inventory: service}                    # M6 D13: a target not exactly a service is picked by the human
   force: {type: boolean, default: false, escalate_if_true: "stops dependents"}
 native_gate: confirm_id               # Gavel calls confirm_action itself, only with a valid ticket
 preview:

@@ -186,6 +186,7 @@ class _WinSim:
             "sim_probe_svc_dependents": self.probe_dependents,
             "sim_probe_svc_recovery": self.probe_recovery,
             "sim_probe_svc_triggers": self.probe_triggers,
+            "sim_probe_svc_inventory": self.probe_inventory,
             "sim_state_dump": self.state_dump,
         }
         if self.elevated is not None:
@@ -536,6 +537,13 @@ class _WinSim:
 
     async def probe_triggers(self, args: dict[str, Any]) -> CallToolResult:
         return await self._probe("svc_triggers", args)
+
+    async def probe_inventory(self, args: dict[str, Any]) -> CallToolResult:
+        """M6 D13: every service's name, display name and status, by name, for Gavel's live-inventory repair. The
+        status is the true one: the delayed fault masks the model's reads of a service, and the harness's inventory
+        never uses one of them up. fidelity: unconfirmed (M4 traces): real Get-Service could report a stale status."""
+        return _text(dump([{"name": s.name, "display_name": s.display_name, "status": s.status}
+                           for s in self.state.match("*")]))
 
     async def probe_host_info(self, args: dict[str, Any]) -> CallToolResult:
         """D25: the scenario's `elevated`, as gavel-probes' probe_host_info reports the real token's."""

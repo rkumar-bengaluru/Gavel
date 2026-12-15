@@ -18,6 +18,7 @@ from gavel.change.types import ProbeError, TemplateError
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.intercept.contract import (
+    PICK_PREFIXES,
     Allow,
     ApprovalCard,
     ApprovalToken,
@@ -81,8 +82,10 @@ class ApprovalMixin:
             await self._append_deny("escalation_budget@1", "escalation_budget", call.args_hash, ctx, call.name, call.id)
             return Deny("escalation_budget"), None, call
         # Second review C13: the preview comes before the approval id is drawn. A failed preview draws none: replay
-        # serves the ids from the recorded approval.requested events, in order.
-        preview, failed = await self._preview_for(call, sem_args, ctx)
+        # serves the ids from the recorded approval.requested events, in order. A pick asks which target, not whether
+        # to change it: no preview (D13, F2).
+        picks = [e.reason.startswith(PICK_PREFIXES) for e in escalations]
+        preview, failed = (None, None) if picks and all(picks) else await self._preview_for(call, sem_args, ctx)
         if failed is not None:
             return failed, None, call
         self.escalations_requested += 1
@@ -99,6 +102,10 @@ class ApprovalMixin:
         decision, payload = await self._ask_port(card, approval_id, ctx)
         if decision is None:
             return Deny("host_error:approval_port"), None, call
+        if any(picks) and decision.action not in ("edit", "reject"):  # D13, F2: never approve the unrepaired args
+            await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
+            await self._append_deny("approval_pick@1", "invalid_pick_decision", call.args_hash, ctx, call.name, call.id)
+            return Deny("invalid_pick_decision"), None, call
         if decision.action not in ("approve", "edit", "reject"):
             await self.append(kinds.APPROVAL_RESOLVED, payload, ctx=ctx, approval_id=approval_id)
             return Deny("invalid_approval_decision"), None, call

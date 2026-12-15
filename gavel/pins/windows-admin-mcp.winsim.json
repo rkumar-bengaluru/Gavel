@@ -706,6 +706,19 @@
       },
       "hash": "dcc05eb6493dcd4162d6359f76142ad472d2727437950ff7b8c3d8dc2858d01f"
     },
+    "sim_probe_svc_inventory": {
+      "definition": {
+        "annotations": null,
+        "description": "WinSim only: every service's name, display name and status, as strings.",
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {},
+          "type": "object"
+        },
+        "name": "sim_probe_svc_inventory"
+      },
+      "hash": "a1f5d28bb4295eec1fe47fd65e256a72d40fea1d3a142b346f552239bf308551"
+    },
     "sim_probe_svc_recovery": {
       "definition": {
         "annotations": null,

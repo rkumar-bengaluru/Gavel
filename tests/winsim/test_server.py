@@ -630,7 +630,8 @@ async def test_main_serves_over_stdio():
                 "services_list", "services_get", "services_start", "services_stop",
                 "config_get", "config_reload", "confirm_action", "pending_actions", "cancel_action",
                 "sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents",
-                "sim_probe_svc_recovery", "sim_probe_svc_triggers", "sim_probe_host_info", "sim_state_dump",
+                "sim_probe_svc_recovery", "sim_probe_svc_triggers", "sim_probe_svc_inventory", "sim_probe_host_info",
+                "sim_state_dump",
             ]  # fmt: skip
             text, _ = await _call(s, "services_get", {"name": "Spooler"})
             assert json.loads(text)["DisplayName"] == "Druckwarteschlange für café"

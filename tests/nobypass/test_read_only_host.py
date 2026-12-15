@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from conftest import ScriptedApprovalPort, registry_of
+from fakes import svc_inventory_text
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from mcp.server import Server
@@ -79,7 +80,8 @@ def not_elevated(monkeypatch):
 
 
 class Stub(Server):
-    """A server that lists the given pinned definitions and answers every call (config_get with confirmation on)."""
+    """A server that lists the given pinned definitions and answers every call (config_get with confirmation on,
+    probe_svc_inventory with two generic services)."""
 
     def __init__(self, name: str, defs) -> None:
         tools = [Tool(name=d.name, description=d.description, input_schema=d.input_schema, annotations=d.annotations)
@@ -90,6 +92,8 @@ class Stub(Server):
 
         async def on_call_tool(ctx, params):
             text = CONFIG if params.name == "config_get" else "ok"
+            if params.name == "probe_svc_inventory":  # the batch's live-inventory read (M6 D13; R26 e)
+                text = svc_inventory_text([{"name": "Spooler"}, {"name": "W32Time"}])
             return CallToolResult(content=[TextContent(type="text", text=text)])
 
         super().__init__(name, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
@@ -189,7 +193,8 @@ async def test_safe_reads_still_dispatched(tmp_path):
              ("services_get", {"name": "Spooler’; Stop-Service W32Time; ’"})]
     sent, log, _ = await _batch(calls, tmp_path / "run")
     startup = [(PROBES, "probe_host_info", {}), (WAM, "config_get", {})]  # the startup harness reads
-    assert sorted(sent) == sorted([*startup, (WAM, "services_get", {"name": "Spooler"})])
+    inventory = [(PROBES, "probe_svc_inventory", {})]  # the batch's live-inventory read (M6 D13; R26 e)
+    assert sorted(sent) == sorted([*startup, *inventory, (WAM, "services_get", {"name": "Spooler"})])
     assert {(d["call_id"], d["reason"]) for d in _floor(log)} == {("c1", "read_only_host"), ("c2", "read_only_host_arg")}
 
 
@@ -414,6 +419,7 @@ def test_unknown_wam_tool_refused():
     """A WAM upgrade lists services_nuke and someone gives it a read manifest: hidden, and the floor refuses it."""
     nuke = SHIPPED[(WAM, "services_get")].model_copy(update={"tool": "services_nuke"})
     reg = registry_of([nuke, SHIPPED[(WAM, "services_get")]])
+    reg.bind_enforcers(["arg_validate"])  # no Pipeline here: arg_validate enforces `inventory` (M6 D13, D26; R26 a)
     assert set(reg.visible()) == {"services_get", "services_nuke"}
     reg.mark_read_only_host()
     assert set(reg.visible()) == {"services_get"}

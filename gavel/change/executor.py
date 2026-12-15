@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from gavel.change import actions as harness  # not `actions`: that names a rollback's own list below
 from gavel.change import rows
+from gavel.change.inventory import (
+    InventoryMixin,  # M6 D13: inventory (the batch's prefetch), cached_inventory
+)
 from gavel.change.probes import McpProbes, Probes
 from gavel.change.reconcile import ReconcileMixin  # D18, D19: the store context, inherit, reconcile_open
 from gavel.change.rows import ROW_PROBES as _ROW_PROBES
@@ -53,7 +56,7 @@ if TYPE_CHECKING:
 YOU_MAY = "stop and call escalate(reason) if you cannot make progress"
 
 
-class InProcessChangeExecutor(ReconcileMixin):
+class InProcessChangeExecutor(ReconcileMixin, InventoryMixin):
     authority: Literal["gavel", "broker"] = "gavel"
 
     def __init__(

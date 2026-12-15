@@ -122,7 +122,9 @@ def test_replay_equal_over_mcp(recorded, tmp_path):
     events, _ = read_events(tmp_path / "replay" / "events.jsonl")
     assert [(e.payload["purpose"], e.payload["tool"]) for e in events if e.kind == kinds.TOOL_DISPATCHED] == [
         ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"),  # D25: the target's elevation
-        ("model_call", "services_list"), ("model_call", "services_get"),
+        ("model_call", "services_list"),
+        ("harness_read", "sim_probe_svc_inventory"),  # M6 D13: services_get's batch reads the inventory first (P21)
+        ("model_call", "services_get"),
         ("harness_read", "sim_state_dump"),  # agent_shutdown's state dump
     ]
     assert events[-1].payload["status"] == "completed"

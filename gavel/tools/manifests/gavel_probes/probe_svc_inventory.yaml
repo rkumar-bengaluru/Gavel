@@ -1,0 +1,6 @@
+tool: probe_svc_inventory
+server: gavel-probes
+category: diagnostics
+model_visible: false  # a real probe, read by the harness only (M4a C4); the live service inventory (M6 D13)
+risk: read
+harness_read: {at: probe}  # no arguments: it lists every service

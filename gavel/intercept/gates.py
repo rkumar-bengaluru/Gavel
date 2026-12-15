@@ -18,6 +18,7 @@ from gavel.intercept.argval.fault import fail_closed
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
+    PICK_PREFIXES,
     Allow,
     ApprovalCard,
     Deny,
@@ -122,6 +123,8 @@ class GateChainMixin:
                 return GateResult(applied, tuple(escalations), f"{i.id}@{i.version}")
             if isinstance(applied, Escalate):
                 escalations.append(applied)
+                if applied.reason.startswith(PICK_PREFIXES):  # D13, F2: no later gate judges the unrepaired args
+                    return GateResult(applied, tuple(escalations))
             effective.append(applied)
         return GateResult(merge(effective), tuple(escalations))
 

@@ -365,7 +365,9 @@ def test_verifier_requires_settle():
 def test_unenforced_names_each_field_present():
     none = frozenset()  # nothing bound: every declared C11 field is unenforced (D26)
     assert ToolManifest(**BASE).unenforced(none) == []
-    assert _shipped("services_stop").unenforced(none) == [] and _shipped("services_start").unenforced(none) == []
+    inv = ["args_policy.name.inventory"]  # M6 D13: arg_validate's field (R26 c)
+    assert _shipped("services_stop").unenforced(none) == inv and _shipped("services_start").unenforced(none) == inv
+    assert _shipped("services_stop").unenforced(frozenset({"arg_validate"})) == []
     assert _shipped("processes_kill").unenforced(none) == [
         "args_policy.pid.min", "args_rules.deny_resolved_names", "args_rules.max_targets", "args_rules.one_of",
         "compensate", "dispatch_precheck", "transform"]
@@ -373,8 +375,10 @@ def test_unenforced_names_each_field_present():
         "args_policy.taskPath.escalate_if_matches", "dispatch_precheck", "inverse.harness_action"]
     m = ToolManifest(**PROC, args_policy={"n": {"min": 0}}, transform={})  # present, even at a falsy value
     assert m.unenforced(none) == ["args_policy.n.min", "transform"]
-    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced(none)]
+    shipped = [m for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced(frozenset({"arg_validate"}))]
     assert sorted(m.tool for m in shipped) == ["processes_kill", "scheduler_delete"]
+    declares = sorted(m.tool for m in load_manifests(MANIFEST_ROOT).values() if m.unenforced(none) == inv)
+    assert declares == ["diagnose_service", "services_get", "services_start", "services_stop"]
 
 
 def test_empty_enforcer_tuple_is_refused(monkeypatch):
@@ -406,6 +410,7 @@ def test_unenforced_follows_the_enforcer_table():
         "args_rules.one_of": "policy_gate", "args_rules.deny_resolved_names": "target_resolve",
         "args_rules.max_targets": "target_resolve", "transform": "target_resolve", "dispatch_precheck": EXECUTOR,
         "compensate": ("rollback", "settle_verify", "snapshot"), "inverse.harness_action": ("rollback", "settle_verify", "snapshot"),
+        "args_policy.inventory": "arg_validate",  # M6 D13 (R26 c)
     }
     assert not hasattr(manifest, "UNIMPLEMENTED") and not hasattr(ToolManifest, "unimplemented")
     m = ToolManifest(**BASE, args_policy={"n": {"type": "integer", "min": 0, "max": 9, "enum": [1]},

@@ -28,6 +28,11 @@ DEFAULT_TIMEOUT_S = 5.0
 # Label on every CLI approval card before the broker exists (design 4.7).
 APPROVAL_LABEL = "local approval (development mode, VM only)"
 
+# An Escalate whose reason starts with one of these asks the human which target, not whether to make a change
+# (M6 D13, F2): it ends the gate chain, its card has no preview, and only edit or reject may answer it. ArgValidate
+# emits pick_target:<field>; clarify:<field> is reserved for the clarification of an ambiguous target (7.6).
+PICK_PREFIXES = ("pick_target:", "clarify:")
+
 
 class ReplayDivergence(Exception):
     """Replay could not follow the recording (re-exported by gavel.replay.exact)."""
@@ -96,6 +101,7 @@ class ApprovalCard:
     escalations: tuple[int, int] = (0, 0)  # (this card's number, the run's budget)
     finding: dict | None = None  # post_execution: expected, observed, diff, settle, rollback, open_ledger, ...
     options: tuple[str, ...] = ("approve", "edit", "reject")
+    candidates: tuple[dict, ...] = ()  # a pick card's targets (M6 D13): each {name, display_name, status}
 
 
 @dataclass(frozen=True, slots=True)

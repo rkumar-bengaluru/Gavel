@@ -403,7 +403,7 @@ def test_batch_has_no_dispatcher_or_key():
     ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py",
      "gavel/intercept/outcomes.py", "gavel/intercept/denials.py", "gavel/intercept/run_report.py",
      "gavel/intercept/evaluate.py", "gavel/intercept/argval/fault.py", "gavel/intercept/argval/schema.py",
-     "gavel/intercept/argval/siblings.py", "gavel/intercept/argval/finding.py"],
+     "gavel/intercept/argval/siblings.py", "gavel/intercept/argval/finding.py", "gavel/intercept/argval/inventory.py"],
 )
 def test_mixins_have_no_dispatcher_or_key(rel):
     _assert_no_dispatcher_or_key(rel)

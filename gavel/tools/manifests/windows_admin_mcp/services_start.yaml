@@ -8,7 +8,8 @@ risk: write
 reversibility: inverse_op
 idempotent: true                      # starting a Running service changes nothing
 retry_safe: verify_first
-args_policy: {name: {required: true, pattern: '^[A-Za-z0-9_.\-]{1,256}$', no_wildcards: true}}
+args_policy: {name: {required: true, pattern: '^[A-Za-z0-9_.\-]{1,256}$', no_wildcards: true,
+                     inventory: service}}  # M6 D13: a target not exactly a service is picked by the human
 snapshot:
   probes: [svc_state, svc_config, svc_dependents]
   scope: ["service:{name}", "service:{d} for d in depends_on"]
