@@ -146,7 +146,7 @@ async def test_next_step_history_is_one_assistant_text_then_user_results(tmp_pat
     msgs = req.messages
     assert not [m for m in msgs if m.role == "tool"] and not [m for m in msgs if m.tool_calls]
     assert [(m.role, m.text) for m in msgs[:3]] == [("user", "task"), ("assistant", CALL_TEXT),
-                                                    ("user", 'Gavel: result of word_count: {"words": 2}')]
+                                                    ("user", 'Gavel: result of word_count: "{\\"words\\": 2}"')]  # quoted (R23)
 
 
 async def test_refusal_on_a_fallback_call_ends_the_run(tmp_path):

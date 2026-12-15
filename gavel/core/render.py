@@ -8,12 +8,14 @@ is shown as a line- and character-bounded preview plus a handle the artifact too
 v4 (M6 D11) marks the small-model tool interface: replay refuses every earlier recording. Rule (a): a step whose
 responses carry a phase other than `single` renders as one assistant message holding the step's proposed calls and
 none of its phase answers. Rule (c): a step whose last answer failed to parse and proposed no call renders as one
-user message naming the format. Rule (b) arrives with its trigger (Task 15); a log with none of the triggers renders
-exactly as v3 did.
+user message naming the format. Rule (b), under `failed_call_render: describe`: a failed model call leaves its
+assistant message and its `tool` message, and one user message describes the failure (Gavel's own line, the server's
+words only as one quoted JSON string, F15). A log with none of the triggers renders exactly as v3 did.
 
 Text fallback (profile `tool_format: text_fallback`, every arm): a step renders as one assistant message holding its
 final `single` answer as the model wrote it (no `tool_calls`; the step's other phase answers, a `category` one for
-arm B, are not rendered) and its results as user messages (FALLBACK_RESULT), so arms A and B show the same history."""
+arm B, are not rendered) and its results as user messages (FALLBACK_RESULT), so arms A and B show the same history. A fallback result is always a user message, so its text is quoted
+(quote_server_text) and a failed one uses rule (b)'s lines, whatever `failed_call_render` is."""
 
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from gavel.core.blobs import BlobStore
 from gavel.core.canon import sha256_bytes, sha256_hex
 from gavel.core.events import Event
 from gavel.core.notes import gavel_notes
+from gavel.core.textsafe import quote_server_text
 from gavel.core.views import MOJIBAKE_LINE, ResultView, bounded_lines, looks_mojibake, viewed_text
 from gavel.models.base import Message, ModelRequest, ToolCallReq, ToolSpec
 from gavel.models.profiles import ModelProfile
@@ -49,8 +52,21 @@ FAILED_PARSE_FORMAT: Mapping[str, str] = {
     "single": "one fenced tool call",
 }
 # Text fallback (M6 D9): the model has no native tools, so a model-call result is shown as a user message, never as a
-# `tool` message with no matching assistant tool call. `{text}` is the viewed and spilled result, as `tool` shows it.
-FALLBACK_RESULT = "Gavel: result of {tool}: {text}"
+# `tool` message with no matching assistant tool call. `{quoted}` is the viewed and spilled result, as `tool` shows it, quoted as data (F15).
+FALLBACK_RESULT = "Gavel: result of {tool}: {quoted}"
+# Rule (b), D11b: a failed call is described, not echoed. `finding` -> NOT_RUN (Gavel's words), else by the result's origin.
+NOT_RUN = "Gavel: your {tool} call was not run: {field_part}{reason_text}.{cands}"
+FAILED_DISPATCHED = "Gavel: your {tool} call failed; the server said: {quoted}"
+FAILED_HARNESS = "Gavel: your {tool} call was not run; Gavel said: {quoted}"
+# Said after "argument 'x' " (the finding names a field) or "the call " (it does not), keyed by the decision's reason.
+REASON_TEXT: Mapping[str, str] = {
+    "unknown_target": "is not a service on this machine",
+    "invalid_args": "does not match the tool's schema",
+    "wrong_tool": "does not fit this tool; another tool does",
+    "write_after_failed_read": "cannot be changed until its read succeeds; read it again first",
+    "terminal_not_alone": "must be the only call in its response; make the other calls first",
+    "default": "did not pass Gavel's check",
+}
 ARTIFACT_ACTOR = "server:gavel"  # ... when the local server `gavel` answered them (not a same-named tool)
 
 
@@ -93,6 +109,9 @@ def render(
             last_response[e.step_id] = e.seq
             if e.payload.get("phase", "single") != "single":
                 phased.add(e.step_id)
+    fallback = profile.tool_format == "text_fallback"
+    failed, findings = failed_calls(events) if fallback or profile.context_policy.failed_call_render == "describe" else ({}, {})
+    limit = (profile.spill_tokens if profile.spill_tokens is not None else SPILL_TOKENS) * 4
     for e in events:
         if e.kind == "receipt.emitted":
             receipts.setdefault(e.step_id, []).append(e)
@@ -102,14 +121,17 @@ def render(
         p = e.payload
         if e.kind == "model.response":
             m = _model_message(e, blobs, e.step_id in phased, e.seq == last_response[e.step_id], proposed.get(e.step_id, []),
-                               profile.tool_format == "text_fallback")
+                               fallback, failed)
             if m is not None:
                 messages.append(m)
         # Only the model's own calls: harness reads and confirm-flow sub-calls are the harness's (no call_id).
         elif e.kind == "tool.result" and p.get("purpose", "model_call") == "model_call":
             text = _shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor)
-            if profile.tool_format == "text_fallback":
-                messages.append(Message(role="user", text=FALLBACK_RESULT.format(tool=p["name"], text=text)))
+            if (e.step_id, p["call_id"]) in failed:  # rule (b), and every failed fallback result (a user message)
+                messages.append(Message(role="user", text=_described(p, text, findings.get((e.step_id, p["call_id"])), limit)))
+            elif fallback:
+                messages.append(Message(role="user", text=FALLBACK_RESULT.format(
+                    tool=p["name"], quoted=quote_server_text(text, limit))))
             else:
                 messages.append(Message(role="tool", text=text, tool_call_id=p["call_id"], is_error=p["is_error"]))
             if last_tool.get(e.step_id) == e.seq:
@@ -161,8 +183,37 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
     return messages, tuple(shown)
 
 
+def failed_calls(events: Sequence[Event]) -> tuple[dict, dict]:
+    """The model calls that failed, as {(step_id, call_id): True}, and the finding of each one a Deny or Escalate from
+    ArgValidate recorded, as {(step_id, call_id): (decision reason, finding)}. Keyed by step as well as call: Ollama
+    reuses call_0 (carryover note)."""
+    failed = {(e.step_id, e.payload["call_id"]): True for e in events if e.kind == "tool.result"
+              and e.payload.get("purpose", "model_call") == "model_call" and e.payload["is_error"]}
+    found = {(e.step_id, e.payload["call_id"]): (e.payload["reason"], e.payload["finding"]) for e in events
+             if e.kind == "decision.made" and e.payload.get("finding") and e.payload.get("call_id")}
+    return failed, found
+
+
+def _described(p: dict, text: str, found: tuple[str, dict] | None, limit: int) -> str:
+    """The user message that stands for a failed call (rule b, D11b). A finding becomes Gavel's own sentence (field,
+    reason text, candidates quoted); without one the result's text arrives quoted, as the server's when it was
+    dispatched and as Gavel's otherwise (a floor or gate refusal ran no server, P22)."""
+    tool = p["name"]
+    if found is not None:
+        code, f = found
+        field = f.get("field")
+        shown = isinstance(field, str) and 0 < len(field) <= 64 and field.isascii() and field.isprintable()
+        cands = ", ".join(quote_server_text(c, limit) for c in f.get("candidates") or ())
+        return NOT_RUN.format(
+            tool=tool, field_part=f"argument '{field}' " if shown else "the call ",
+            reason_text=REASON_TEXT.get(code.split(":")[0], REASON_TEXT["default"]),
+            cands=f" Valid values: {cands}." if cands else "")
+    line = FAILED_DISPATCHED if p.get("origin") == "dispatched" else FAILED_HARNESS  # fail closed: not the server's
+    return line.format(tool=tool, quoted=quote_server_text(text, limit))
+
+
 def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: Sequence[Event],
-                   fallback: bool = False) -> Message | None:
+                   fallback: bool = False, failed: Mapping | None = None) -> Message | None:
     """The message a model.response renders as, or None when it renders as nothing. Rule (a): in a phased step only
     the last response renders, as one assistant message with empty text and the step's proposed calls (named as the
     model called them, `name_as_called`, else the tool's own name, P16). Rule (c): the last answer of a step that
@@ -175,13 +226,18 @@ def _model_message(e: Event, blobs: BlobStore, phased: bool, last: bool, calls: 
         return Message(role="user", text=f"Gavel: your last answer could not be read as {fmt}.")
     if fallback:  # the model's own answer, as recorded; its results follow as user messages
         return Message(role="assistant", text=p["text"], provider=p["provider"])
+    failed = failed or {}
     if phased:
-        if not calls:
+        kept = [c for c in calls if (e.step_id, c.payload["call_id"]) not in failed]
+        if not kept:
             return None
         return Message(role="assistant", text="", provider=p["provider"], tool_calls=tuple(
             ToolCallReq(id=c.payload["call_id"], name=c.payload.get("name_as_called") or c.payload["name"],
-                        args=c.payload["args"], parse_error=c.payload.get("parse_error")) for c in calls))
-    return Message(role="assistant", text=p["text"], tool_calls=tuple(ToolCallReq(**c) for c in p["tool_calls"]),
+                        args=c.payload["args"], parse_error=c.payload.get("parse_error")) for c in kept))
+    shown = [c for c in p["tool_calls"] if (e.step_id, c["id"]) not in failed]  # rule (b): a failed call leaves
+    if len(shown) < len(p["tool_calls"]) and not shown and not p["text"]:
+        return None  # nothing left of the message
+    return Message(role="assistant", text=p["text"], tool_calls=tuple(ToolCallReq(**c) for c in shown),
                    provider=p["provider"], provider_blocks=blobs.get_json(e.blobs["response"]).get("provider_blocks"))
 
 

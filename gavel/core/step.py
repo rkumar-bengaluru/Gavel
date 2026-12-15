@@ -354,7 +354,8 @@ async def _phase(sc: StepContext, history: Sequence[Event], phase: str, tools: S
         return out
 
     return await _exchange(sc, req, hashes, rendered.render_policy,
-                           {**named, **shown, **({"exposure": exposure} if exposure is not None else {}), **mark},
+                           {**named, **shown, **({"exposure": exposure} if exposure is not None else {}), **mark,
+                            "failed_call_render": p.context_policy.failed_call_render},  # D11b, small profiles only
                            {**named, "thinking": p.thinking, **(request or {}), **mark}, answered)
 
 
