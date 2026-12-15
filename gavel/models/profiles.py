@@ -63,7 +63,8 @@ _DEFAULTS: dict[str, Any] = {
     "context_policy": {"failed_call_render": "echo"},
 }
 _OVERRIDE_KEYS = frozenset(_DEFAULTS) - {"spill_tokens", "preview_lines"} | {"tool_format", "seed"}
-_ROTATE = re.compile(r"rotate:[0-9]+")
+# rotate:<n>:<tool> (qualify's position probe, D16): the target tool (its canonical name) at 0-based position n
+ROTATE = re.compile(r"rotate:([0-9]+):([A-Za-z0-9_]+)")
 _SCHEMA_MODES = ("schema_constrained", "think_then_constrain")
 
 # The 2x2 cells' format and exposure (design 7.3). Never sets `thinking`: every bench arm must (Task 19).
@@ -101,9 +102,9 @@ def check_profile(p: ModelProfile, *, allow_probe: bool = False) -> None:
     """Refuse a profile whose fields its format, provider or exposure cannot run with (D3). Raises ProfileError."""
     n = p.name
     co = p.candidate_order
-    _need(co in ("fixed", "seeded_shuffle") or _ROTATE.fullmatch(co) is not None, n,
-          f"candidate_order {co!r} is not fixed, seeded_shuffle or rotate:<n>")
-    _need(allow_probe or not co.startswith("rotate"), n, "candidate_order rotate:<n> is for probes only")
+    _need(co in ("fixed", "seeded_shuffle") or ROTATE.fullmatch(co) is not None, n,
+          f"candidate_order {co!r} is not fixed, seeded_shuffle or rotate:<n>:<tool>")
+    _need(allow_probe or not co.startswith("rotate"), n, "candidate_order rotate:<n>:<tool> is for probes only")
     _need(co != "seeded_shuffle" or "seed" in p.sampling, n, "candidate_order seeded_shuffle needs sampling.seed")
     _check_format(p)
     _need(p.provider != "ollama" or p.size_class != "small" or p.thinking is not None, n,

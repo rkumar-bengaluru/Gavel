@@ -28,7 +28,7 @@ def test_shipped_profiles_stay_frontier():  # answer C; hashes are guarded by te
     ({"tool_format": "nlt_two_phase", "arg_mode": "prompt_json_validated", "thinking": "off"}, "size_class"),
     ({"tool_format": "nlt_two_phase", "size_class": "small", "thinking": "off", "arg_mode": "x"}, "arg_mode"),
     ({"tool_format": "nlt_two_phase", "size_class": "small", "arg_mode": "schema_constrained", "thinking": "x"}, "thinking"),
-    ({"candidate_order": "rotate:3"}, "rotate"),
+    ({"candidate_order": "rotate:3:services_stop"}, "probes only"),
     ({"sampling": {}}, "unknown override key"),
     ({"bogus": 1}, "bogus")])
 def test_null_needed_field_refuses_load(ov, msg):
@@ -43,9 +43,12 @@ def test_small_ollama_needs_thinking():  # F8
 
 
 def test_rotate_only_with_allow_probe():
-    assert load_profile("qwen3-8b", {"candidate_order": "rotate:3"}, allow_probe=True).candidate_order == "rotate:3"
-    with pytest.raises(ProfileError, match="candidate_order"):
-        load_profile("qwen3-8b", {"candidate_order": "rotate:x"}, allow_probe=True)
+    """rotate:<n>:<tool> (Task 20, D16: the probe names its target, so the step driver can place it)."""
+    co = "rotate:3:services_stop"
+    assert load_profile("qwen3-8b", {"candidate_order": co}, allow_probe=True).candidate_order == co
+    for bad in ("rotate:x", "rotate:3", "rotate:3:", "rotate::services_stop", "rotate:3:a b"):
+        with pytest.raises(ProfileError, match="candidate_order"):
+            load_profile("qwen3-8b", {"candidate_order": bad}, allow_probe=True)
 
 
 def test_anthropic_rejects_schema_modes_thinking_and_describe():

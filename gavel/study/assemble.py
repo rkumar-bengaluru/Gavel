@@ -44,7 +44,8 @@ class RunSpec:
     `profile_name` and `overrides` when absent), so one load decides the budgets and the recorded profile hash.
     `registry_factory` is not a constructor argument: only `cmd_run` sets it (as an attribute), so a test that patches
     `gavel.cli.run.local_registry` still applies; a static test pins that. The Pipeline and the required interceptors
-    are never injectable."""
+    are never injectable. `qualify` (M6 D16; only gavel/study/qualify.py sets it, a static test pins that) defines
+    the canary tools and lets the profile load a `rotate:<n>:<tool>` candidate order; the floor is the same."""
 
     profile_name: str
     overrides: dict[str, Any]
@@ -59,6 +60,7 @@ class RunSpec:
     toy: bool = False
     run_id: str | None = None
     profile: ModelProfile | None = None
+    qualify: bool = False
     registry_factory: Callable[..., Any] = field(init=False, default_factory=lambda: local_registry, repr=False)
 
 
@@ -67,13 +69,15 @@ def run_once(spec: RunSpec) -> tuple[RunResult, Path]:
     run_mode other than live or bench, or a given profile that is not the one `profile_name` names."""
     if spec.run_mode not in ("live", "bench"):
         raise ValueError(f"run_mode must be live or bench, not {spec.run_mode!r}")
-    profile = spec.profile or load_profile(spec.profile_name, spec.overrides or None)
+    profile = spec.profile or load_profile(spec.profile_name, spec.overrides or None, allow_probe=spec.qualify)
     if profile.name != spec.profile_name:
         raise ValueError(f"profile {profile.name!r} is not the named profile {spec.profile_name!r}")
     # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10), the core
-    # tools for a small profile (M6 D5), passed only when on, so a frontier call is unchanged.
+    # tools for a small profile (M6 D5) and the canaries for a qualify run (D16), each passed only when on, so a
+    # frontier call is unchanged.
     registry = spec.registry_factory(spec.servers, artifacts=True, profile_name=spec.profile_name,
-                                     **({"core": True} if profile.size_class == "small" else {}))
+                                     **({"core": True} if profile.size_class == "small" else {}),
+                                     **({"qualify": spec.qualify} if spec.qualify else {}))
     check_pipeline(registry, spec.servers, "live")  # the Pipeline checks again; here it refuses before a log exists
     if not spec.toy:
         registry.set_definitions("toy", [], impl="local")

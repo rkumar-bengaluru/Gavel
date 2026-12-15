@@ -82,8 +82,8 @@ class ReplayApprovalPort:
 @dataclass(frozen=True)
 class Source:
     """A recorded run that passed every refusal. The caller builds
-    `local_registry(servers, policy=..., artifacts=artifacts, core=core_tools, profile_name=overlay_profile)` and,
-    when toy_on is False, removes the toy definitions."""
+    `local_registry(servers, policy=..., artifacts=artifacts, core=core_tools, profile_name=overlay_profile,
+    qualify=qualify)` and, when toy_on is False, removes the toy definitions."""
 
     run_dir: Path
     recorded: list[Event]
@@ -100,6 +100,7 @@ class Source:
     profile_overrides: dict  # config.profile_overrides: the run's overrides, re-recorded by run_replay
     core_tools: bool = False  # config.port.core_tools (M6 D5, F3b): written only when on, so absent means off
     overlay_profile: str | None = None  # config.port.overlay_profile (M6 D14, F3b): absent means no overlay
+    qualify: bool = False  # config.port.qualify (M6 D16, F3c): written only when on; the canaries and allow_probe
 
 
 @dataclass(frozen=True)
@@ -246,8 +247,11 @@ def prepare(run_dir: Path) -> Source:
     overrides = config.get("profile_overrides", {})
     if not isinstance(overrides, dict):
         raise ReplayRefused("malformed run: config.profile_overrides is not a mapping")
+    qualify = isinstance(port, dict) and "qualify" in port  # D16, F3c: a qualify run's profile may rotate (probe)
+    if qualify and port["qualify"] is not True:  # written only as true (P2)
+        raise ReplayRefused("malformed run: config.port.qualify is not true")
     try:
-        profile = load_profile(profile_name, overrides)
+        profile = load_profile(profile_name, overrides, allow_probe=qualify)
     except Exception as exc:  # any unreadable profile refuses the replay
         raise ReplayRefused(f"cannot load profile {profile_name!r}: {type(exc).__name__}: {exc}") from exc
     recorded_hash = _field(config, "profile_hash", "the fingerprint")
@@ -274,7 +278,7 @@ def prepare(run_dir: Path) -> Source:
     if "overlay_profile" in port and not (isinstance(overlay, str) and overlay):
         raise ReplayRefused("malformed run: config.port.overlay_profile is not a profile name")
     return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts,
-                  _budgets(config, profile), overrides, "core_tools" in port, overlay)
+                  _budgets(config, profile), overrides, "core_tools" in port, overlay, qualify)
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from gavel.tools import toy
 from gavel.tools.artifacts import ARTIFACT_SPECS
+from gavel.tools.canary import CANARY_SPECS
 from gavel.tools.core_tools import CORE_SPECS
 from gavel.tools.host_mode import ARTIFACT_SERVER
 from gavel.tools.manifest import load_manifests
@@ -25,7 +26,7 @@ MANIFEST_ROOT = Path(__file__).parent / "manifests"
 
 def local_registry(
     servers: Sequence[ServerSpec] = (), *, policy: PolicyBundle | None = None, artifacts: bool = False,
-    core: bool = False, profile_name: str | None = None,
+    core: bool = False, profile_name: str | None = None, qualify: bool = False,
 ) -> ToolRegistry:
     """A fresh registry over the shipped manifests, with the pins of the toy server and of every configured
     server read from their pin files (gavel/pins/<server>.<impl>.json). A policy bundle (replay only) replaces
@@ -36,8 +37,10 @@ def local_registry(
     core (a small profile, and its replay; M6 D5) the four core tools of server `gavel` are defined and pinned too.
     Only the pins of the `gavel` tools defined are loaded, and the core manifests only with core, so a frontier
     run's pins_hash, manifest.loaded and manifest_bundle_hash are unchanged. profile_name (the run's profile, or the
-    one a recording carries) selects the manifests' description overlays and aliases the model sees (D14)."""
-    local = [*(ARTIFACT_SPECS if artifacts else ()), *(CORE_SPECS if core else ())]
+    one a recording carries) selects the manifests' description overlays and aliases the model sees (D14). With
+    qualify (a `gavel models qualify` run, and its replay; M6 D16) the three canary tools of server `gavel` are
+    defined, pinned and their manifests loaded, the same way; nothing else ever defines them."""
+    local = [*(ARTIFACT_SPECS if artifacts else ()), *(CORE_SPECS if core else ()), *(CANARY_SPECS if qualify else ())]
     pins = load_pins("toy", "local")
     if local:
         names = {s.name for s in local}
@@ -47,8 +50,9 @@ def local_registry(
     manifests = load_manifests(MANIFEST_ROOT)
     if policy is not None:
         manifests = {**manifests, **policy.manifests}
-    if not core:  # a manifest that governs no tool in the run stays out of its trust hash (F9, P2)
-        manifests = {k: m for k, m in manifests.items() if k not in {(ARTIFACT_SERVER, s.name) for s in CORE_SPECS}}
+    # a manifest that governs no tool in the run stays out of its trust hash (F9, P2)
+    absent = {(ARTIFACT_SERVER, s.name) for s in (*(() if core else CORE_SPECS), *(() if qualify else CANARY_SPECS))}
+    manifests = {k: m for k, m in manifests.items() if k not in absent}
     registry = ToolRegistry(
         manifests, pins, policy.lists if policy is not None else None, policy.rules if policy is not None else None
     )

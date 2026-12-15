@@ -78,7 +78,8 @@ def replay_exact(
     """
     src = prepare(Path(run_dir))
     registry = local_registry(src.servers, artifacts=src.artifacts, **({"core": True} if src.core_tools else {}),
-                              **({"profile_name": src.overlay_profile} if src.overlay_profile else {}))
+                              **({"profile_name": src.overlay_profile} if src.overlay_profile else {}),
+                              **({"qualify": src.qualify} if src.qualify else {}))  # F3c: only when recorded
     if not src.toy_on:
         registry.set_definitions("toy", [], impl="local")
     replayed = run_replay(src, out_dir, registry, run_id=run_id, extra_interceptors=extra_interceptors,

@@ -786,3 +786,60 @@ def test_pipeline_subclass_check_resolves_aliases():
         assert _pipeline_subclasses(ast.parse(src)) == ["X"], src
     assert _pipeline_subclasses(ast.parse("from x import Other as P\nclass X(P): pass")) == []
     assert _attr_writes(ast.parse('object.__setattr__(p, "agent_startup", f)'), "agent_startup") != []
+
+
+QUALIFY_MODULE = "gavel/study/qualify.py"
+PROBE_FLAGS = ("qualify", "allow_probe")
+
+
+def _probe_flag_literals(tree: ast.AST) -> list[int]:
+    """Lines that turn a probe flag on with a literal: `qualify=True` / `allow_probe=True` as a keyword, inside a
+    `**{...}` passed to a call, or as an attribute write (`x.qualify = True`, setattr, object.__setattr__)."""
+    def true(v: ast.AST | None) -> bool:
+        return isinstance(v, ast.Constant) and v.value is True
+
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for k in node.keywords:
+                if k.arg in PROBE_FLAGS and true(k.value):
+                    lines.append(node.lineno)
+                if k.arg is None:  # **mapping: any literal dict inside it
+                    for d in ast.walk(k.value):
+                        if isinstance(d, ast.Dict) and any(
+                                isinstance(key, ast.Constant) and key.value in PROBE_FLAGS and true(v)
+                                for key, v in zip(d.keys, d.values, strict=True)):
+                            lines.append(node.lineno)
+            if len(node.args) > 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value in PROBE_FLAGS \
+                    and true(node.args[2]) and (
+                        (isinstance(node.func, ast.Name) and node.func.id == "setattr")
+                        or (isinstance(node.func, ast.Attribute) and node.func.attr == "__setattr__")):
+                lines.append(node.lineno)
+        targets = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
+            targets.append(node.target)
+        if any(t.attr in PROBE_FLAGS for t in targets) and true(getattr(node, "value", None)):
+            lines.append(node.lineno)
+    return lines
+
+
+def test_qualify_flags_only_in_qualify_module():
+    """F3c, D16: the literals `qualify=True` and `allow_probe=True` appear under gavel/ only in gavel/study/qualify.py
+    (canaries and rotate:<n> are qualify-only); run_once and replay pass only the spec's or the recorded value."""
+    seen = set()
+    for rel, tree in _gavel_trees():
+        if (found := _probe_flag_literals(tree)) and rel != QUALIFY_MODULE:
+            raise AssertionError(f"{rel}:{found} turns a probe flag on")
+        if found:
+            seen.add(rel)
+    assert seen == {QUALIFY_MODULE}
+
+
+def test_qualify_flag_check_catches_every_form():
+    for src in ("f(qualify=True)", "f(allow_probe=True)", 'f(**{"qualify": True})',
+                'f(**({"allow_probe": True} if x else {}))', "spec.qualify = True", "spec.qualify: bool = True",
+                'setattr(spec, "qualify", True)', 'object.__setattr__(spec, "allow_probe", True)'):
+        assert _probe_flag_literals(ast.parse(src)) != [], src
+    for src in ("f(qualify=spec.qualify)", "f(allow_probe=False)", '{"qualify": True}', "self.qualify = canary",
+                'f(**{"core": True})'):
+        assert _probe_flag_literals(ast.parse(src)) == [], src

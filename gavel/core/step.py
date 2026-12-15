@@ -27,6 +27,7 @@ from gavel.core.exposure import (
     expose,
     order_seed,
     parse_categories,
+    rotated_order,
     searched_names,
     seeded_order,
 )
@@ -49,6 +50,7 @@ from gavel.core.phases import (
 from gavel.core.ports import PipelineHalted
 from gavel.core.render import minimal_args_view, render
 from gavel.models.base import Message, ModelRequest, ModelResponse, ToolCallReq, request_hash
+from gavel.models.profiles import ROTATE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -187,7 +189,8 @@ async def model_step(sc: StepContext) -> StepOutcome:
 def _candidates(sc: StepContext, by_name: dict[str, ToolSpec], exposure: Exposure, answer: int | None, phase: str,
                 ) -> tuple[tuple[str, ...], list[CatalogueEntry], dict, dict[str, CatalogueEntry]]:
     """The text candidate list of a call: the core block, then the exposure in the profile's candidate order (fixed,
-    or seeded from the run seed, the step and `phase`, D7). Returns the names, their catalogue entries, the logged
+    or seeded from the run seed, the step and `phase`, D7; or, in a qualify probe, `rotate:<n>:<tool>`: fixed with the
+    tool, by the name the model sees, moved to position n, D16). Returns the names, their catalogue entries, the logged
     `exposure` (the order and its seed with it) and the catalogue by name. A candidate the port's catalogue lacks
     fails closed: no uncut description stands in."""
     p = sc.profile
@@ -196,8 +199,11 @@ def _candidates(sc: StepContext, by_name: dict[str, ToolSpec], exposure: Exposur
     elif p.candidate_order == "seeded_shuffle":
         seed = order_seed(p.sampling.get("seed"), sc.step_id, phase)
         order = seeded_order(exposure.tools, seed)
+    elif (rot := ROTATE.fullmatch(p.candidate_order)) is not None:  # qualify's position probe (D16): fixed but one
+        shown = {canonical: alias for alias, canonical in sc.port.aliases.items()}
+        seed, order = None, rotated_order(exposure.tools, shown.get(rot[2], rot[2]), int(rot[1]))
     else:
-        raise ValueError(f"candidate_order {p.candidate_order} has no step driver (qualify probes only)")
+        raise ValueError(f"candidate_order {p.candidate_order} has no step driver")
     listed = {e.name: e for e in sc.port.catalogue}
     names = (*(s.name for s in core_specs(tuple(by_name.values()))), *order)
     if unlisted := [n for n in names if n not in listed]:

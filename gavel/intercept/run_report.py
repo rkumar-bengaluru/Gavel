@@ -11,6 +11,7 @@ from gavel.core.exposure import CatalogueEntry
 from gavel.intercept.contract import TransportResult
 from gavel.intercept.wraps import POLICY_NEUTRAL
 from gavel.tools.artifacts import artifact_tools
+from gavel.tools.canary import CANARY_TOOLS, canary_handlers
 from gavel.tools.core_tools import CORE_SPECS, core_handlers, summary_of
 from gavel.tools.display import views_for
 from gavel.tools.host_mode import ARTIFACT_SERVER, ARTIFACT_TOOLS
@@ -35,6 +36,7 @@ class RunReportMixin:
     artifacts: bool
     core_tools: bool
     approval_port: Any
+    qualify: bool = False  # set by _with_artifacts: the registry defines the canaries (M6 D16)
 
     def final_report(self) -> dict:
         """The ledger's verified / unverified / unknown lists for run.finished (6.9, B9); {} with no entry.
@@ -100,30 +102,36 @@ class RunReportMixin:
             "approval_port": self.approval_port is not None,  # M4a T12: replay builds no port when false
             **({"core_tools": True} if self.core_tools else {}),  # M6 D5: only when on, so frontier runs keep theirs
             **({"overlay_profile": self.registry.overlay_profile} if self.registry.overlay_declared else {}),  # D14
+            **({"qualify": True} if self.qualify else {}),  # M6 D16, F3c: only when on, so other runs keep theirs
         }
 
     def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:
         """The local tools: `tools`, plus every local tool of server `gavel` the registry defines: the two artifact
-        tools when `on` (`gavel run`; C10) and the four core tools when the registry defines them (a small profile;
-        M6 D5). They read this Pipeline's log or catalogue when called and run on its local route, so the Dispatcher
-        logs them (replay serves them). ValueError when `on` but the registry has no local server `gavel`, when it
-        defines a `gavel` tool not served, or only some core tools (`local_registry(..., artifacts=, core=)` sets
-        them the same), or when a custom transport would replace the local route."""
+        tools when `on` (`gavel run`; C10), the four core tools when the registry defines them (a small profile;
+        M6 D5) and the three canaries when it defines them (a qualify run; M6 D16, which also sets `qualify`). They
+        read this Pipeline's log or catalogue when called, or answer fixed text, and run on its local route, so the
+        Dispatcher logs them (replay serves them). ValueError when `on` but the registry has no local server `gavel`,
+        when it defines a `gavel` tool not served, or only some core tools or canaries (`local_registry(...,
+        artifacts=, core=, qualify=)` sets them the same), or when a custom transport would replace the local route."""
         local = self.registry.impls.get(ARTIFACT_SERVER) == "local"
         defined = {n for s, n in self.registry.definitions if s == ARTIFACT_SERVER} if local else set()
-        core = bool(defined & CORE_TOOLS)
-        served = (ARTIFACT_TOOLS if on else frozenset()) | (CORE_TOOLS if core else frozenset())
-        if (on and not local) or defined - served or (core and CORE_TOOLS - defined):
+        core, canary = bool(defined & CORE_TOOLS), bool(defined & CANARY_TOOLS)
+        served = (ARTIFACT_TOOLS if on else frozenset()) | (CORE_TOOLS if core else frozenset()) \
+            | (CANARY_TOOLS if canary else frozenset())
+        if (on and not local) or defined - served or (core and CORE_TOOLS - defined) \
+                or (canary and CANARY_TOOLS - defined):
             raise ValueError(f"artifacts={on} but the registry defines gavel tools {sorted(defined)}, not the artifact "
-                             f"tools and core tools served {sorted(served)}: build it with local_registry(..., "
-                             "artifacts=, core=) set the same")
+                             f"tools, core tools and canaries served {sorted(served)}: build it with "
+                             "local_registry(..., artifacts=, core=, qualify=) set the same")
         if served and transport is not None:
             raise ValueError("the gavel tools need the local route: pass tools=, not transport=")
-        self.artifacts, self.core_tools = on, core
+        self.artifacts, self.core_tools, self.qualify = on, core, canary
         out = dict(tools or {})
         if on:
             out |= artifact_tools(lambda: self.log.events, self.views)
         if core:  # a core handler returns its text: sent as written, never JSON-encoded again
             out |= {n: (lambda args, f=f: TransportResult(f(args), False, {}))
                     for n, f in core_handlers(lambda: self.catalogue).items()}
+        if canary:  # fixed text from a local handler: a canary never reaches a server (D16)
+            out |= {n: (lambda args, f=f: TransportResult(f(args), False, {})) for n, f in canary_handlers().items()}
         return out

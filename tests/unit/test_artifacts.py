@@ -10,6 +10,7 @@ from gavel.intercept.contract import TransportResult
 from gavel.models.profiles import load_profile
 from gavel.tools import local_registry
 from gavel.tools.artifacts import ARTIFACT_SPECS, artifact_tools, resolve_handle
+from gavel.tools.canary import CANARY_SPECS
 from gavel.tools.core_tools import CORE_SPECS
 from gavel.tools.host_mode import ARTIFACT_SERVER, ARTIFACT_TOOLS, host_allows
 from gavel.tools.pins import load_pinned_definitions, load_pins
@@ -139,7 +140,8 @@ def test_artifact_tools_read_the_log_when_called(tmp_path):
 
 def test_specs_names_and_pins():
     assert {s.name for s in ARTIFACT_SPECS} == ARTIFACT_TOOLS
-    defs = [ToolDefinition.from_spec(ARTIFACT_SERVER, s) for s in (*ARTIFACT_SPECS, *CORE_SPECS)]  # M6 D5 (P7)
+    # the artifact, core (M6 D5, P7) and canary (M6 D16, P24) specs: the whole gavel.local.json, no more, no less
+    defs = [ToolDefinition.from_spec(ARTIFACT_SERVER, s) for s in (*ARTIFACT_SPECS, *CORE_SPECS, *CANARY_SPECS)]
     assert load_pins(ARTIFACT_SERVER, "local") == pins_from_definitions(defs)
     assert load_pinned_definitions(ARTIFACT_SERVER, "local") == {(d.server, d.name): d for d in defs}
 

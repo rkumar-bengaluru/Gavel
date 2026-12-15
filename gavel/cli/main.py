@@ -91,7 +91,32 @@ def build_parser() -> argparse.ArgumentParser:
     bc = bn_sub.add_parser("completeness", help="completeness@k over a results dir's runs")
     bc.add_argument("results")
     bc.add_argument("--k", type=int, nargs="+", required=True)
+    md = sub.add_parser("models", help="screen a model profile")
+    md_sub = md.add_subparsers(dest="models_command", metavar="<subcommand>", required=True)
+    mq = md_sub.add_parser("qualify", help="per-format rates, whether-to-call flips, position probe, canaries (7.7)",
+                           epilog="WinSim and ollama only. exit codes: 0 ok; 2 refused")
+    mq.add_argument("profile")
+    mq.add_argument("--reference", default=None, help="the reference profile for whether-to-call flips")
+    mq.add_argument("--k", type=int, default=3, help="seeds per task (default 3)")
+    mq.add_argument("--runs-dir", default="runs")
     return parser
+
+
+def cmd_qualify(profile: str, reference: str | None, k: int, runs_dir: str) -> int:
+    """Print the qualify report as JSON, every line escaped; 2 (and nothing run) when qualify refuses."""
+    import json
+
+    from gavel.cli.escape import escape_text
+    from gavel.study import qualify as q
+
+    try:
+        report = q.qualify(profile, reference=reference, k=k, adapter_factory=q.make_adapter, runs_dir=Path(runs_dir))
+    except q.QualifyRefused as exc:
+        print(escape_text(f"refused: {exc}"))
+        return 2
+    for line in json.dumps(report.as_json(), indent=2, sort_keys=True, ensure_ascii=False).splitlines():
+        print(escape_text(line))
+    return 0
 
 
 def _check_scenario(prog: str, scenario: str | None) -> int | None:
@@ -193,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         from gavel.cli import bench as cli_bench
 
         return cli_bench.dispatch(args)
+    if args.command == "models":
+        return cmd_qualify(args.profile, args.reference, args.k, args.runs_dir)
     parser.print_help()
     return 0
 
