@@ -103,7 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_qualify(profile: str, reference: str | None, k: int, runs_dir: str) -> int:
-    """Print the qualify report as JSON, every line escaped; 2 (and nothing run) when qualify refuses."""
+    """Print the qualify report as JSON, every line escaped; 2 when qualify refuses (nothing run) or a run fails
+    (BundleMissing, DuplicateVisibleTool, ValueError or any other error: one escaped line, no traceback)."""
     import json
 
     from gavel.cli.escape import escape_text
@@ -113,6 +114,9 @@ def cmd_qualify(profile: str, reference: str | None, k: int, runs_dir: str) -> i
         report = q.qualify(profile, reference=reference, k=k, adapter_factory=q.make_adapter, runs_dir=Path(runs_dir))
     except q.QualifyRefused as exc:
         print(escape_text(f"refused: {exc}"))
+        return 2
+    except Exception as exc:  # noqa: BLE001 - BundleMissing, DuplicateVisibleTool, ValueError, a failed run: no traceback
+        print(escape_text(f"qualify failed: {type(exc).__name__}: {exc}"))
         return 2
     for line in json.dumps(report.as_json(), indent=2, sort_keys=True, ensure_ascii=False).splitlines():
         print(escape_text(line))

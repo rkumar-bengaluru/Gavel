@@ -116,3 +116,17 @@ def test_run_once_refuses_an_unknown_run_mode(tmp_path):
         with pytest.raises(ValueError, match="run_mode"):
             run_once(_spec(tmp_path, run_mode=mode))
     assert not tmp_path.exists() or not any(tmp_path.iterdir())
+
+
+def test_runspec_qualify_is_keyword_only():
+    """R40: `qualify` cannot be set by position (a static test pins that only qualify.py writes the literal)."""
+    import dataclasses
+
+    from gavel.study.assemble import RunSpec
+
+    (f,) = [f for f in dataclasses.fields(RunSpec) if f.name == "qualify"]
+    assert f.kw_only and f.default is False
+    positional = [f.name for f in dataclasses.fields(RunSpec) if f.init and not f.kw_only]
+    assert "qualify" not in positional
+    with pytest.raises(TypeError):
+        RunSpec(*([None] * (len(positional) + 1)))  # one more positional than the positional fields

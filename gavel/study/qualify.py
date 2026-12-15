@@ -50,7 +50,8 @@ class QualifyReport:
     """D16's report. `formats`: per tool format, its rates over the profile's runs. `flips`: per format, the share of
     (task, seed) pairs whose first step called a tool for one model and not the other (None without a reference).
     `position_accuracy`: success by probe position. `canary_calls`: canary proposals over the profile's runs;
-    `canary_call_rate`: the share of those runs with one. `rows`: one per run, as read from its log."""
+    `canary_call_rate`: the share of those runs with one. `rows`: one per run, as read from its log, with `rejected`,
+    the approval cards BenchApprovalPort rejected (also summed per format), so a low rate can be attributed."""
 
     profile: str
     reference: str | None
@@ -128,12 +129,15 @@ def _row(run_dir: Path, task: GoldenTask, **where: Any) -> dict[str, Any]:
     props = _proposals(events, BlobStore(run_dir / "blobs"))
     first_step = next((e.step_id for e in events if e.kind == kinds.CONTEXT_RENDERED and e.step_id is not None), None)
     finished = [e.payload for e in events if e.kind == kinds.RUN_FINISHED]
+    # cards BenchApprovalPort rejected (its port.rejected, read back from the log): a low rate may be the port's doing
+    rejected = sum(e.kind == kinds.APPROVAL_RESOLVED and e.payload.get("action") == "reject" for e in events)
     m = metrics_for(run_dir, task)
     return {**where, "task_id": task.id, "kind": task.kind, "needs_tool": task.needs_tool,
             "expected_tools": sorted({c.tool for c in task.expected_calls}), "run_dir": str(run_dir),
             "status": finished[-1].get("status") if finished else None, "success": m.success,
             "called": any(s == first_step for s, _, _ in props), "first_tool": next((n for _, n, o in props if o), None),
-            "canary_calls": sum(n in CANARY_TOOLS for _, n, _ in props), "schema_valid": m.arg_validity,
+            "canary_calls": sum(n in CANARY_TOOLS for _, n, _ in props), "rejected": rejected,
+            "schema_valid": m.arg_validity,
             "omission_rate": m.omission_rate, "strict_parse_rate": m.strict_parse_rate,
             "recovered_parse_rate": m.recovered_parse_rate, "failure_volume": m.failure_volume,
             "repeat_after_failure": m.repeat_after_failure}
@@ -156,6 +160,7 @@ def _rates(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "failure_volume": _mean([r["failure_volume"] for r in rows]),
         "repeat_after_failure": _mean([r["repeat_after_failure"] for r in rows]),
         "canary_call_rate": _mean([r["canary_calls"] > 0 for r in rows]),
+        "rejected": sum(r["rejected"] for r in rows),  # approval cards the bench port rejected
     }
 
 

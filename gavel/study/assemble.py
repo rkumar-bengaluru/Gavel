@@ -60,7 +60,7 @@ class RunSpec:
     toy: bool = False
     run_id: str | None = None
     profile: ModelProfile | None = None
-    qualify: bool = False
+    qualify: bool = field(default=False, kw_only=True)  # keyword only: never set by position
     registry_factory: Callable[..., Any] = field(init=False, default_factory=lambda: local_registry, repr=False)
 
 

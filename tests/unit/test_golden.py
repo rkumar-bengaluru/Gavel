@@ -94,3 +94,16 @@ def test_seal_ignores_line_endings(tmp_path):
     before = seal(tmp_path)
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
     assert seal(tmp_path) == before
+
+
+def test_golden_labels_never_name_a_canary():
+    """R40 (M6 D16): the canaries are model-visible manifests, but no golden task may expect one."""
+    from gavel.study import golden
+    from gavel.tools.canary import CANARY_TOOLS
+
+    assert not golden.visible_tools() & CANARY_TOOLS
+    doc = yaml.safe_load((GOLDEN_DIR / "events_recent_errors.yaml").read_text(encoding="utf-8"))
+    doc["required_tools"] = ["diagnostics_fast_path"]
+    doc["expected_calls"] = [{"tool": "diagnostics_fast_path", "args": {"query": "errors"}}]
+    with pytest.raises(GoldenError, match="diagnostics_fast_path"):
+        golden.task_from_doc(doc, "events_recent_errors.yaml")

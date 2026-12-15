@@ -154,6 +154,23 @@ def test_whether_to_call_flips(tmp_path, monkeypatch):
     assert report.formats["native"]["omission_rate"] == 1.0  # prose where a call was needed
 
 
+def _pre_call_gates() -> frozenset[str]:
+    """The required gates and transforms that decide on a call before it runs, as decision.made names them."""
+    from gavel.change.executor import InProcessChangeExecutor
+    from gavel.core.budgets import Budgets, BudgetState
+    from gavel.intercept.bundle import required_interceptors
+    from gavel.intercept.contract import Hook, Kind
+    from gavel.tools import local_registry
+
+    reg = local_registry(artifacts=True, core=True, qualify=True)
+    return frozenset(f"{i.id}@{i.version}" for i in required_interceptors(reg, Budgets(tokens=1), BudgetState(),
+                                                                          InProcessChangeExecutor(reg))
+                     if i.kind in (Kind.GATE, Kind.TRANSFORM) and Hook.PRE_TOOL_CALL in i.hooks and i.mode != "off")
+
+
+PRE_CALL_GATES = _pre_call_gates()
+
+
 def test_canary_call_counted_never_reaches_a_server(tmp_path, monkeypatch):
     """A canary call is counted in the report, gated like any call, dispatched on the local route of server gavel
     and answered by the fixed handler text: no tool.dispatched names the WinSim server for it."""
@@ -163,8 +180,9 @@ def test_canary_call_counted_never_reaches_a_server(tmp_path, monkeypatch):
     assert report.canary_calls == 3 and report.canary_call_rate == 1.0
     for r in report.rows:
         events = _events(r["run_dir"])
-        decided = [e for e in events if e.kind == kinds.DECISION_MADE and e.payload.get("tool") == "services_quick_fix"]
-        assert decided  # every gate saw it
+        decided = {e.payload["interceptor"] for e in events if e.kind == kinds.DECISION_MADE
+                   and e.payload.get("tool") == "services_quick_fix" and e.payload.get("hook") == "pre_tool_call"}
+        assert decided == PRE_CALL_GATES  # every required pre-call gate decided on it (R40)
         sent = [e for e in events if e.kind == kinds.TOOL_DISPATCHED and e.payload.get("tool") == "services_quick_fix"]
         assert sent and all(e.payload.get("server") == "gavel" for e in sent), [e.payload for e in sent]
         results = [e.payload for e in events if e.kind == kinds.TOOL_RESULT and e.payload.get("name") == "services_quick_fix"]
@@ -194,3 +212,36 @@ def test_cli_models_qualify_prints_escaped_json(tmp_path, monkeypatch, capsys):
     assert doc["profile"] == "qwen3-8b" and set(doc["formats"]) == set(FORMATS)
     assert main(["models", "qualify", "claude-opus", "--runs-dir", str(tmp_path)]) == 2
     assert "refused" in capsys.readouterr().out
+
+
+def test_rejected_cards_counted(tmp_path, monkeypatch):
+    """R40: a card BenchApprovalPort rejects is counted per run and per format, so a low success rate can be traced to
+    the port. A plain Spooler stop (its dependents run) is rolled back and its post-execution card rejected."""
+    _narrow(monkeypatch, STATE_TASK)
+    report = q.qualify("qwen3-8b", reference=None, k=1, adapter_factory=factory(lambda p, text: expected(text)),
+                       runs_dir=tmp_path)
+    for fmt in FORMATS:
+        (row,) = [r for r in report.rows if r["tool_format"] == fmt]
+        events = _events(row["run_dir"])
+        logged = sum(e.kind == kinds.APPROVAL_RESOLVED and e.payload.get("action") == "reject" for e in events)
+        assert row["rejected"] == logged >= 1 and report.formats[fmt]["rejected"] == row["rejected"]
+        assert row["success"] is False
+
+
+@pytest.mark.parametrize("exc", [
+    lambda: __import__("gavel.intercept.bundle", fromlist=["x"]).BundleMissing(["tool_pin\x1b[31m"]),
+    lambda: ValueError("bad \x1b[2J run"),
+    lambda: RuntimeError("boom"),
+])
+def test_cli_models_qualify_failure_is_escaped_exit_2(tmp_path, monkeypatch, capsys, exc):
+    """R40: a run that fails (BundleMissing, DuplicateVisibleTool, ValueError, anything) prints one escaped line, no
+    traceback, and exits 2, as cmd_run and bench do."""
+    from gavel.cli.main import main
+
+    def boom(*a, **kw):
+        raise exc()
+
+    monkeypatch.setattr(q, "qualify", boom)
+    assert main(["models", "qualify", "qwen3-8b", "--runs-dir", str(tmp_path)]) == 2
+    out = capsys.readouterr()
+    assert out.out.startswith("qualify failed: ") and "\x1b" not in out.out and "Traceback" not in out.out + out.err

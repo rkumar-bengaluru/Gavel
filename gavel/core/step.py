@@ -200,8 +200,8 @@ def _candidates(sc: StepContext, by_name: dict[str, ToolSpec], exposure: Exposur
         seed = order_seed(p.sampling.get("seed"), sc.step_id, phase)
         order = seeded_order(exposure.tools, seed)
     elif (rot := ROTATE.fullmatch(p.candidate_order)) is not None:  # qualify's position probe (D16): fixed but one
-        shown = {canonical: alias for alias, canonical in sc.port.aliases.items()}
-        seed, order = None, rotated_order(exposure.tools, shown.get(rot[2], rot[2]), int(rot[1]))
+        alias_of = {canonical: alias for alias, canonical in sc.port.aliases.items()}
+        seed, order = None, rotated_order(exposure.tools, alias_of.get(rot[2], rot[2]), int(rot[1]))
     else:
         raise ValueError(f"candidate_order {p.candidate_order} has no step driver")
     listed = {e.name: e for e in sc.port.catalogue}

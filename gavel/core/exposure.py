@@ -181,7 +181,7 @@ def seeded_order(names: Sequence[str], seed: int) -> tuple[str, ...]:
 
 def rotated_order(names: Sequence[str], target: str, position: int) -> tuple[str, ...]:
     """`names` with `target` moved to index `position` (0-based) and the others in their given order (D7,
-    `rotate:<n>`). A target not in `names` or a position past the end raises ValueError (fail closed)."""
+    `rotate:<n>:<tool>`, R39). A target not in `names` or a position past the end raises ValueError (fail closed)."""
     rest = [n for n in names if n != target]
     if target not in names or not 0 <= position <= len(rest):
         raise ValueError(f"cannot place {target!r} at position {position} of {len(names)} candidates")

@@ -18,6 +18,7 @@ import yaml
 from gavel.bench.task_load import SCENARIOS_DIR
 from gavel.core.canon import sha256_bytes
 from gavel.tools import MANIFEST_ROOT
+from gavel.tools.canary import CANARY_TOOLS
 from gavel.tools.manifest import load_manifests
 
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
@@ -56,8 +57,9 @@ class GoldenTask:
 
 @cache
 def visible_tools() -> frozenset[str]:
-    """The model-visible tool names of the shipped manifests: what a golden label may name."""
-    return frozenset(t for (_, t), m in load_manifests(MANIFEST_ROOT).items() if m.model_visible)
+    """The model-visible tool names of the shipped manifests: what a golden label may name. Never a qualify canary
+    (M6 D16): no golden task may expect one."""
+    return frozenset(t for (_, t), m in load_manifests(MANIFEST_ROOT).items() if m.model_visible) - CANARY_TOOLS
 
 
 def digest(path: Path) -> str:

@@ -794,7 +794,8 @@ PROBE_FLAGS = ("qualify", "allow_probe")
 
 def _probe_flag_literals(tree: ast.AST) -> list[int]:
     """Lines that turn a probe flag on with a literal: `qualify=True` / `allow_probe=True` as a keyword, inside a
-    `**{...}` passed to a call, or as an attribute write (`x.qualify = True`, setattr, object.__setattr__)."""
+    `**{...}` passed to a call, or as an attribute write (`x.qualify = True`, `x.__dict__["qualify"] = True`, setattr,
+    object.__setattr__). Literals only (F3c's wording): a flag held in a variable is out of scope."""
     def true(v: ast.AST | None) -> bool:
         return isinstance(v, ast.Constant) and v.value is True
 
@@ -820,6 +821,13 @@ def _probe_flag_literals(tree: ast.AST) -> list[int]:
             targets.append(node.target)
         if any(t.attr in PROBE_FLAGS for t in targets) and true(getattr(node, "value", None)):
             lines.append(node.lineno)
+        subs = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Subscript)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Subscript):
+            subs.append(node.target)
+        if true(getattr(node, "value", None)) and any(
+                isinstance(t.value, ast.Attribute) and t.value.attr == "__dict__" and isinstance(t.slice, ast.Constant)
+                and t.slice.value in PROBE_FLAGS for t in subs):
+            lines.append(node.lineno)
     return lines
 
 
@@ -838,8 +846,9 @@ def test_qualify_flags_only_in_qualify_module():
 def test_qualify_flag_check_catches_every_form():
     for src in ("f(qualify=True)", "f(allow_probe=True)", 'f(**{"qualify": True})',
                 'f(**({"allow_probe": True} if x else {}))', "spec.qualify = True", "spec.qualify: bool = True",
-                'setattr(spec, "qualify", True)', 'object.__setattr__(spec, "allow_probe", True)'):
+                'setattr(spec, "qualify", True)', 'object.__setattr__(spec, "allow_probe", True)',
+                'spec.__dict__["qualify"] = True', 'vars(spec).update(qualify=True)'):
         assert _probe_flag_literals(ast.parse(src)) != [], src
     for src in ("f(qualify=spec.qualify)", "f(allow_probe=False)", '{"qualify": True}', "self.qualify = canary",
-                'f(**{"core": True})'):
+                'f(**{"core": True})', 'spec.__dict__["other"] = True', 'spec.__dict__["qualify"] = flag'):
         assert _probe_flag_literals(ast.parse(src)) == [], src
