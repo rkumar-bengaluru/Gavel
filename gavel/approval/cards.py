@@ -6,6 +6,7 @@ The model's own text reaches a card only as agent_says, which the CLI prints as 
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -84,11 +85,30 @@ def evidence(call: ToolCall, preview: Preview) -> dict[str, str]:
     }
 
 
+# A pick or clarification card says which argument it asks about in plain words (R27); pick_field reads it back.
+PICK_TEXT = {"pick_target:": "'{field}' does not name exactly one service: pick the target.",
+             "clarify:": "'{field}' is ambiguous: clarify the target."}
+_PICK_RE = re.compile("|".join(re.escape(t).replace(re.escape("{field}"), f"(?P<f{n}>[^']+)")
+                               for n, t in enumerate(PICK_TEXT.values())))
+
+
 def _reason_text(reason: str) -> str:
-    """A host_error:* escalation is ArgValidate's own fault (fail closed by risk, 7.6): say validation did not run."""
+    """A host_error:* escalation is ArgValidate's own fault (fail closed by risk, 7.6): say validation did not run. A
+    pick_target:/clarify: reason becomes its plain sentence."""
     if reason.startswith("host_error:"):
         return f"Validation did not run (Gavel's argument check failed: {reason}). Check the arguments yourself."
+    for prefix, text in PICK_TEXT.items():
+        if reason.startswith(prefix):
+            return text.format(field=reason[len(prefix):])
     return reason
+
+
+def pick_field(card: ApprovalCard) -> str | None:
+    """The argument a pick card asks about, read back from its plain reason (None: not a pick card)."""
+    for reason in card.reasons:
+        if m := _PICK_RE.fullmatch(reason):
+            return next(v for v in m.groupdict().values() if v is not None)
+    return None
 
 
 def build_card(

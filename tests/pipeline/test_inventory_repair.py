@@ -136,6 +136,25 @@ async def test_inventory_probe_error_fails_closed(tmp_path, monkeypatch):
     assert len(reads) == 2 and all(p["is_error"] for p in reads)
 
 
+async def test_refused_inventory_read_names_its_cause(tmp_path):
+    """R27 I1: a harness read the Dispatcher refuses writes no tool.result, so the prefetch records why; the
+    host_error decision's fault record names the refusal, and the run still fails closed by risk."""
+    r = InventoryRig(tmp_path, decisions=[REJECT])
+    await r.start()
+    r.registry.pins[("windows-admin-mcp", INVENTORY)] = "0" * 64  # pin no longer ok: not_a_harness_read
+    [stop] = await r.batch(("services_stop", {"name": "Spooler"}), step="s1")
+    [get] = await r.batch(("services_get", {"name": "Spooler"}), step="s2")
+    faults = [e for e in r.events(kinds.DECISION_MADE) if e.payload["interceptor"] == ARG]
+    assert [(e.payload["verdict"], e.payload["reason"]) for e in faults] == [
+        ("Escalate", "host_error:LookupError"), ("Deny", "host_error:LookupError")]
+    for e, step in zip(faults, ("s1", "s2"), strict=True):
+        tb = r.log.blobs.get(e.blobs["traceback"]).decode("utf-8")
+        assert (f"no service inventory for step '{step}': ProbeError: probe svc_inventory('*') failed: "
+                "refused:not_a_harness_read") in tb  # McpProbes wraps the Dispatcher's refusal
+    assert stop.is_error and get.is_error and r.dispatched("model_call") == []
+    assert r.inventory_reads() == [] and not [e for e in r.events(kinds.TOOL_RESULT) if e.payload.get("tool") == INVENTORY]
+
+
 async def test_one_inventory_read_per_batch_before_any_decision(tmp_path):
     r = InventoryRig(tmp_path)
     await r.start()

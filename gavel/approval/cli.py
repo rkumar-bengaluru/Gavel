@@ -16,9 +16,10 @@ from typing import Any
 
 from rich.console import Console
 
+from gavel.approval.cards import pick_field
 from gavel.approval.port import ApprovalDecision
 from gavel.cli.escape import escape, escape_text
-from gavel.intercept.contract import PICK_PREFIXES, ApprovalCard
+from gavel.intercept.contract import ApprovalCard
 
 EVIDENCE_ROWS = (("Target", "target"), ("Now", "now"), ("Change", "change"), ("Collateral", "collateral"),
                  ("Undo", "undo"))
@@ -192,5 +193,5 @@ class CLIApprovalPort:
 
 
 def _pick_field(card: ApprovalCard) -> str:
-    """The argument a pick card asks about: the field of its pick_target: or clarify: reason."""
-    return next((r.split(":", 1)[1] for r in card.reasons if r.startswith(PICK_PREFIXES)), "name")
+    """The argument a pick card asks about (its plain pick reason, cards.pick_field; "name" if none)."""
+    return pick_field(card) or "name"

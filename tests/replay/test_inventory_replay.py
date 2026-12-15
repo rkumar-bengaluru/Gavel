@@ -8,8 +8,10 @@ import asyncio
 from conftest import make_response
 from fakes.inventory import InventoryRig, replay
 
+from gavel.approval.port import ApprovalDecision
 from gavel.bench.winsim import server as winsim_server
 from gavel.core import kinds
+from gavel.core.canon import sha256_hex
 from gavel.models.base import ToolCallReq
 
 ARG = "arg_validate@2"
@@ -63,5 +65,22 @@ async def test_two_typo_reads_one_response_replay_equal_with_delay(tmp_path, mon
     results = [e.payload for e in r.events(kinds.TOOL_RESULT) if e.payload.get("purpose") == "model_call"]
     assert [p["call_id"] for p in results] == ["c1", "c2", "c3"]  # model order, whichever answered first
     report, shadow = await replay(tmp_path, r, "read two services")
+    assert report.equal, report.first_diff
+    assert shadow.calls == []
+
+
+async def test_pick_edit_rechain_second_card_replays_equal(tmp_path):
+    """R27 minor 3: pick card -> edit to the picked name -> the chain re-runs -> approval_gate's second card ->
+    approve -> dispatch; the replay is equal and makes no WinSim call."""
+    picked = {"name": "Spooler"}
+    script = [_step(("services_stop", {"name": "SpoolerX"})), make_response("done")]
+    decisions = [ApprovalDecision("edit", "human:x", picked), ApprovalDecision("approve", "human:x")]
+    r = InventoryRig(tmp_path / "live", script=script, decisions=decisions)
+    assert (await r.live("stop the spooler")).status == "completed"
+    first, second = r.port.cards
+    assert first.options == ("edit", "reject") and second.args == picked and second.options[0] == "approve"
+    [d] = r.dispatched("model_call")
+    assert d.payload["args_hash"] == sha256_hex(picked)
+    report, shadow = await replay(tmp_path, r, "stop the spooler")
     assert report.equal, report.first_diff
     assert shadow.calls == []

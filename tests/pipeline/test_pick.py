@@ -15,8 +15,9 @@ from gavel.approval.cli import CLIApprovalPort
 from gavel.approval.port import ApprovalDecision
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
-from gavel.intercept.contract import PICK_PREFIXES, ApprovalCard, Escalate
+from gavel.intercept.contract import PICK_PREFIXES, ApprovalCard, Escalate, Hook, Kind
 
+PICK_NAME = "'name' does not name exactly one service: pick the target."  # pick_target:name on a card (R27)
 ARG = "arg_validate@2"
 REJECT = ApprovalDecision("reject", "human:x")
 APPROVE = ApprovalDecision("approve", "human:x")
@@ -44,7 +45,7 @@ async def test_spoolerx_stop_escalates_with_candidates_never_transforms(tmp_path
     probes = [e.payload["tool"] for e in r.dispatched("harness_read")]
     assert probes == ["config_get", "sim_probe_host_info", "sim_probe_svc_inventory"]  # no preview probe
     [card] = r.port.cards
-    assert card.reasons == ("pick_target:name",) and card.args == {"name": "SpoolerX"}
+    assert card.reasons == (PICK_NAME,) and card.args == {"name": "SpoolerX"}
     assert card.candidates == ({"name": "Spooler", "display_name": "Print Spooler", "status": "Running"},)
     assert card.options == ("edit", "reject") and card.preview is None and card.evidence is None
     assert res.is_error and r.dispatched("model_call") == []
@@ -58,18 +59,19 @@ async def test_display_name_with_space_on_write_escalates(tmp_path):
     assert [(d["verdict"], d["reason"]) for d in r.decisions(ARG)] == [("Escalate", "pick_target:name")]
     assert _later_gate_decisions(r) == []
     [card] = r.port.cards
-    assert card.reasons == ("pick_target:name",) and card.candidates[0]["name"] == "Spooler"
+    assert card.reasons == (PICK_NAME,) and card.candidates[0]["name"] == "Spooler"
+    assert r.events(kinds.ARGS_TRANSFORMED) == []  # a write's target is never transformed (R27 minor 3)
 
 
 async def test_pick_stops_chain_no_policy_or_approval_gate(tmp_path):
     """F2: no decision.made from policy_gate, target_resolve or approval_gate for the unrepaired args; the card's
-    reasons are only pick_target:name."""
+    reasons are only pick_target:name (shown as its plain sentence, R27)."""
     r = InventoryRig(tmp_path, decisions=[REJECT])
     await r.start()
     await r.batch(("services_stop", {"name": "SpoolerX"}))
     assert _later_gate_decisions(r) == []
     [card] = r.port.cards
-    assert card.reasons == ("pick_target:name",)
+    assert card.reasons == (PICK_NAME,)
     [resolved] = r.events(kinds.APPROVAL_RESOLVED)
     assert resolved.payload["action"] == "reject"
 
@@ -95,7 +97,7 @@ async def test_pick_rechains_and_binds_picked_args_hash(tmp_path):
     [res] = await r.batch(("services_stop", {"name": "SpoolerX"}))
     assert [d["verdict"] for d in r.decisions(ARG)] == ["Escalate", "Abstain"]  # the chain ran again on the pick
     first, second = r.port.cards
-    assert first.reasons == ("pick_target:name",) and second.args == picked and second.candidates == ()
+    assert first.reasons == (PICK_NAME,) and second.args == picked and second.candidates == ()
     assert not any(x.startswith(PICK_PREFIXES) for x in second.reasons) and second.evidence is not None
     assert second.options == ("approve", "edit", "reject")
     tokens = [e.payload["token"] for e in r.events(kinds.APPROVAL_RESOLVED) if "token" in e.payload]
@@ -111,7 +113,7 @@ async def test_pick_of_critical_service_denied_on_rechain(tmp_path):
     await r.start()
     [res] = await r.batch(("services_stop", {"name": "EventLogX"}))
     [card] = r.port.cards
-    assert card.reasons == ("pick_target:name",) and card.candidates[0]["name"] == "EventLog"
+    assert card.reasons == (PICK_NAME,) and card.candidates[0]["name"] == "EventLog"
     assert res.is_error and "protected" in res.text and r.dispatched("model_call") == []
     assert r.scenario.state.get("EventLog").status == "Running"
 
@@ -145,3 +147,43 @@ async def test_pick_list_escaped():
     assert "1. Spooler (Print \\u202eSpooler, Running)" in out and "2. Spool\\x1b[31mer (Evil, Stopped)" in out
     assert all("[a]pprove" not in p for p in prompts) and len(prompts) == 3
     assert dec.action == "edit" and dec.edited_args == {"name": "Spool\x1b[31mer"}
+
+
+def test_pick_reason_text_and_field_round_trip():
+    """R27 minor 1: the card shows a pick in plain words, and the CLI reads the field back from them."""
+    from gavel.approval.cards import _reason_text, pick_field
+
+    assert _reason_text("pick_target:name") == PICK_NAME
+    assert _reason_text("clarify:taskPath") == "'taskPath' is ambiguous: clarify the target."
+    card = ApprovalCard("t", {}, "h", ("destructive tool", _reason_text("clarify:taskPath")), "label")
+    assert pick_field(card) == "taskPath" and pick_field(ApprovalCard("t", {}, "h", ("x",), "label")) is None
+
+
+class _EarlyEscalate:
+    """An Escalate that is not a pick, before ArgValidate's priority (30), so one chain holds both kinds."""
+
+    id = "early_escalate"
+    version = "1"
+    kind = Kind.GATE
+    hooks = frozenset({Hook.PRE_TOOL_CALL})
+    mode = "enforce"
+    priority = 10
+    on_error = "deny"
+    timeout_s = 5.0
+
+    async def evaluate(self, ctx):
+        return Escalate("needs a second look")
+
+
+async def test_pick_mixed_with_other_escalation_fails_closed(tmp_path):
+    """R27 minor 3: a pick plus a non-pick Escalate in one chain is not all picks, so the preview runs; the preview of
+    the unrepaired target fails and the call is denied preview_failed: no card, nothing dispatched."""
+    r = InventoryRig(tmp_path, decisions=[APPROVE], edit=lambda items: [*items, _EarlyEscalate()])
+    await r.start()
+    [res] = await r.batch(("services_stop", {"name": "SpoolerX"}))
+    assert [(d["verdict"], d["reason"]) for d in r.decisions(ARG)] == [("Escalate", "pick_target:name")]
+    deny = [e.payload["reason"] for e in r.events(kinds.DECISION_MADE) if e.payload["interceptor"] == "preview@1"]
+    assert len(deny) == 1 and deny[0].startswith("preview_failed")
+    assert res.is_error and r.port.cards == [] and r.events(kinds.APPROVAL_REQUESTED) == []
+    assert r.dispatched("model_call") == [] and r.events(kinds.ARGS_TRANSFORMED) == []
+    assert r.scenario.state.get("Spooler").status == "Running"

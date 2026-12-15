@@ -35,3 +35,12 @@ def test_candidates_best_first():
     rows = [InventoryRow("Fax", "Fax", "Running"), InventoryRow("Spooler", "Print Spooler", "Running")]
     [(row, s)] = candidates("SpoolerX", rows)
     assert row.name == "Spooler" and 0.9 < s < 1.0
+
+
+def test_notes_ascii_matches_floor_shown_ascii():
+    """R27 minor 2: core/notes.py keeps its own copy of shown_ascii (core cannot import gavel.intercept); the two agree."""
+    from gavel.core.notes import _ascii
+    from gavel.intercept.floor import shown_ascii
+
+    for v in ("Spooler", "Print \u202eSpooler", "Spool\x1b[31mer\x00", "Caf\u00e9 \u00fcber", "tab\there", ""):
+        assert _ascii(v) == shown_ascii(v), repr(v)
