@@ -20,8 +20,7 @@ from gavel.core.budgets import Budgets
 from gavel.core.events import EventLog, read_events
 from gavel.core.render import render
 from gavel.core.ulid import new_ulid
-from gavel.intercept.bundle import BundleMissing, required_interceptors
-from gavel.intercept.pipeline import Pipeline
+from gavel.intercept.bundle import BundleMissing
 from gavel.models.factory import make_adapter
 from gavel.models.profiles import ARMS, ProfileError, load_profile
 from gavel.study.assemble import RunSpec, run_once
@@ -171,12 +170,12 @@ def cmd_run(
         profile_name, overrides or {}, task, servers, runs_dir, CLIApprovalPort(Console()), make_adapter,
         Budgets(tokens=profile.token_budget), run_mode="bench" if fault is not None else "live", cache=cache,
         toy=impl is None or toy,  # the toy server is off under --impl winsim unless --toy is given
-        run_id=run_id, registry_factory=local_registry, pipeline_factory=Pipeline,
-        interceptors_factory=required_interceptors,
+        run_id=run_id, profile=profile,
     )
+    spec.registry_factory = local_registry  # the one place this is set (a nobypass test pins it)
     try:
         result, _ = run_once(spec)
-    except ReadOnlyHostViolation as exc:  # raised before a log exists
+    except ReadOnlyHostViolation as exc:  # the registry check, run before the log is created
         print(escape_text(f"refused: read-only host mode: {exc}"))
         return 2
     except BundleMissing as exc:

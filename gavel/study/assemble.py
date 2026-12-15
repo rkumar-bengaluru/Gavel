@@ -27,7 +27,7 @@ from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Interceptor, Principal
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.cache import ModelCache
-from gavel.models.profiles import load_profile
+from gavel.models.profiles import ModelProfile, load_profile
 from gavel.tools import TOOLS, local_registry
 from gavel.tools.host_mode import check_pipeline
 from gavel.tools.servers import ServerSpec
@@ -36,9 +36,13 @@ from gavel.windows import host as windows_host
 
 @dataclass
 class RunSpec:
-    """One run's inputs. `toy` is whether the toy server is on; `run_mode` "bench" arms WinSim faults. The two
-    factories default to the real `local_registry`, `required_interceptors` and `Pipeline`; `cmd_run` passes its own module's names, so a
-    test that patches them on `gavel.cli.run` still applies."""
+    """One run's inputs. `toy` is whether the toy server is on. `run_mode` is the caller's choice: `gavel run` passes
+    "bench" exactly when it armed a WinSim fault (`--fault`), else "live"; it only labels the run and arms faults, and
+    the read-only host check is the same for both. `profile` is the already-loaded profile (loaded from `profile_name`
+    and `overrides` when absent), so one load decides the budgets and the recorded profile hash. `registry_factory`
+    is not a constructor argument: only `cmd_run` sets it (as an attribute), so a test that patches
+    `gavel.cli.run.local_registry` still applies; a static test pins that. The Pipeline and the required interceptors
+    are never injectable."""
 
     profile_name: str
     overrides: dict[str, Any]
@@ -52,14 +56,13 @@ class RunSpec:
     cache: bool = False
     toy: bool = False
     run_id: str | None = None
-    registry_factory: Callable[..., Any] = field(default=local_registry, repr=False)
-    pipeline_factory: Callable[..., Pipeline] = field(default=Pipeline, repr=False)
-    interceptors_factory: Callable[..., list[Interceptor]] = field(default=required_interceptors, repr=False)
+    profile: ModelProfile | None = None
+    registry_factory: Callable[..., Any] = field(init=False, default_factory=lambda: local_registry, repr=False)
 
 
 def run_once(spec: RunSpec) -> tuple[RunResult, Path]:
     """Assemble and run one run; return its result and run directory."""
-    profile = load_profile(spec.profile_name, spec.overrides or None)
+    profile = spec.profile or load_profile(spec.profile_name, spec.overrides or None)
     # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10), the core
     # tools for a small profile (M6 D5), passed only when on, so a frontier call is unchanged.
     registry = spec.registry_factory(spec.servers, artifacts=True, profile_name=spec.profile_name,
@@ -77,10 +80,10 @@ def run_once(spec: RunSpec) -> tuple[RunResult, Path]:
         # One per run: the Pipeline and LedgerGate share it (C10).
         executor = InProcessChangeExecutor(registry, servers=spec.servers,
                                            store=LedgerStore(Path(spec.runs_dir) / "ledger.sqlite"))
-        interceptors: list[Interceptor] = spec.interceptors_factory(registry, spec.budgets, state, executor)
+        interceptors: list[Interceptor] = required_interceptors(registry, spec.budgets, state, executor)
         if spec.cache:
             interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
-        pipeline = spec.pipeline_factory(
+        pipeline = Pipeline(
             interceptors,
             log,
             Principal(user=principal, host=socket.gethostname(), session_id=run_id,

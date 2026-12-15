@@ -20,6 +20,7 @@ SCANNED = [
     *sorted((ROOT / "gavel" / "study" / "golden").glob("*.yaml")),  # the golden tasks (D15)
     ROOT / "gavel" / "study" / "golden" / "SEALED.json",
     BENCH / "winsim" / "wam_catalogue.json",
+    *sorted((ROOT / "tests" / "unit" / "fixtures").glob("*.json")),  # the run_once reference (Task 18)
 ]
 DOCUMENTATION_NET = ipaddress.ip_network("192.0.2.0/24")  # RFC 5737 TEST-NET-1
 

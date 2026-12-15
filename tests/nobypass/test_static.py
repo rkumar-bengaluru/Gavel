@@ -696,3 +696,39 @@ def test_no_gavel_module_builds_inproc_specs():
     bad = [f"{rel}:{node.lineno}" for rel, tree in _sources() for node in ast.walk(tree)
            if isinstance(node, ast.keyword) and node.arg == "inproc"]
     assert bad == []
+
+
+def _gavel_trees():
+    for path in sorted((ROOT / "gavel").rglob("*.py")):
+        yield path.relative_to(ROOT).as_posix(), ast.parse(path.read_text(encoding="utf-8"))
+
+
+def test_registry_factory_is_set_only_by_cmd_run():
+    """R36: `RunSpec.registry_factory` is a test patch point, not a production seam: no module under gavel/ but
+    gavel/cli/run.py assigns it or passes it as a keyword."""
+    for rel, tree in _gavel_trees():
+        if rel == "gavel/cli/run.py":
+            continue
+        for node in ast.walk(tree):
+            assigned = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
+            if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Attribute):
+                assigned.append(node.target)
+            assert not any(t.attr == "registry_factory" for t in assigned), rel
+            if isinstance(node, ast.Call):
+                assert not any(k.arg == "registry_factory" for k in node.keywords), rel
+
+
+def test_no_pipeline_subclass_and_no_agent_startup_assignment():
+    """R36: nothing under gavel/ subclasses Pipeline or assigns `agent_startup` (the floor's backstop)."""
+    for rel, tree in _gavel_trees():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases = [b.id if isinstance(b, ast.Name) else b.attr if isinstance(b, ast.Attribute) else "" for b in node.bases]
+                assert "Pipeline" not in bases, f"{rel}: {node.name} subclasses Pipeline"
+            targets = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
+            if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Attribute):
+                targets.append(node.target)
+            assert not any(t.attr == "agent_startup" for t in targets), f"{rel} assigns agent_startup"
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr"
+                    and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)):
+                assert node.args[1].value != "agent_startup", f"{rel} setattr agent_startup"

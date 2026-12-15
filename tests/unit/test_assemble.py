@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import ast
-import getpass
 import json
 import re
-import socket
 from pathlib import Path
 
 from conftest import FakeAdapter, make_response
@@ -41,10 +39,9 @@ def normalized(run_dir: Path) -> list[dict]:
     events, _ = read_events(run_dir / "events.jsonl")
     rows = [{"kind": e.kind, "mode": e.mode, "actor": e.actor, "on_behalf_of": e.on_behalf_of, "seq": e.seq,
              "blobs": sorted(e.blobs), "payload": _strip(e.payload)} for e in events]
-    text = json.dumps(rows, sort_keys=True)
-    for secret, mask in ((getpass.getuser(), "<USER>"), (socket.gethostname(), "<HOST>")):
-        text = text.replace(secret, mask)
-    return json.loads(_ULID.sub("<ULID>", text))
+    for row in rows:  # the principal is masked by field, not by a text replace of this machine's names
+        row["on_behalf_of"] = "user:<USER>" if str(row["on_behalf_of"]).startswith("user:") else row["on_behalf_of"]
+    return json.loads(_ULID.sub("<ULID>", json.dumps(rows, sort_keys=True)))
 
 
 def _only_run(runs: Path) -> Path:
@@ -76,7 +73,8 @@ def test_cmd_run_behaviour_unchanged_after_extraction(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, _script()))
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "cli"), "count words"]) == 0
-    assert normalized(_only_run(tmp_path / "cli")) == ref
+    cli_run = normalized(_only_run(tmp_path / "cli"))
+    assert cli_run == ref and cli_run == normalized(run_dir)  # equivalence holds even if the fixture is regenerated
     assert capsys.readouterr().out.splitlines()[-1] == "done"
 
 
