@@ -1,0 +1,14 @@
+{
+  "result": [
+    {
+      "TimeCreated": "/Date(1768453260000)/",
+      "Id": 102,
+      "Message": "Task Scheduler successfully finished \"00000000-0000-4000-8000-000000000001\" instance of the \"\\SimBackup\" task for user \"SIMHOST\\simuser\"."
+    },
+    {
+      "TimeCreated": "/Date(1768453200000)/",
+      "Id": 100,
+      "Message": "Task Scheduler started \"00000000-0000-4000-8000-000000000001\" instance of the \"\\SimBackup\" task for user \"SIMHOST\\simuser\"."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "result": [
+    {"LocalPort": 445, "RemotePort": 0, "State": 2, "PID": 4, "ProcessName": "System", "Path": null},
+    {"LocalPort": 8080, "RemotePort": 0, "State": 2, "PID": 5150, "ProcessName": "simagent", "Path": "C:\\Program Files\\SimAgent\\simagent.exe"}
+  ]
+}

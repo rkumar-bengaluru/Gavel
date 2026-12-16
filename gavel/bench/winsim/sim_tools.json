@@ -85,6 +85,15 @@
     }
   },
   {
+    "name": "sim_probe_svc_inventory",
+    "description": "WinSim only: every service's name, display name and status, as strings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
     "name": "sim_probe_host_info",
     "description": "WinSim only: host facts read at startup; elevated is the scenario's elevated key.",
     "inputSchema": {

@@ -28,12 +28,18 @@ DEFAULT_TIMEOUT_S = 5.0
 # Label on every CLI approval card before the broker exists (design 4.7).
 APPROVAL_LABEL = "local approval (development mode, VM only)"
 
+# An Escalate whose reason starts with one of these asks the human which target, not whether to make a change
+# (M6 D13, F2): it ends the gate chain, its card has no preview, and only edit or reject may answer it. ArgValidate
+# emits pick_target:<field>; clarify:<field> is reserved for the clarification of an ambiguous target (7.6).
+PICK_PREFIXES = ("pick_target:", "clarify:")
+
 
 class ReplayDivergence(Exception):
     """Replay could not follow the recording (re-exported by gavel.replay.exact)."""
 
-    def __init__(self, step: int, expected: Any, got: Any) -> None:
-        super().__init__(f"replay diverged at step {step}: expected {expected!r}, got {got!r}")
+    def __init__(self, step: int, expected: Any, got: Any, *, at: str = "step") -> None:
+        # `at` names what `step` counts: a step, or a model call (a step may make several, M6 D8)
+        super().__init__(f"replay diverged at {at} {step}: expected {expected!r}, got {got!r}")
         self.step = step
         self.expected = expected
         self.got = got
@@ -95,6 +101,7 @@ class ApprovalCard:
     escalations: tuple[int, int] = (0, 0)  # (this card's number, the run's budget)
     finding: dict | None = None  # post_execution: expected, observed, diff, settle, rollback, open_ledger, ...
     options: tuple[str, ...] = ("approve", "edit", "reject")
+    candidates: tuple[dict, ...] = ()  # a pick card's targets (M6 D13): each {name, display_name, status}
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +134,7 @@ class Warn:
 class Deny:
     reason: str
     model_message: str = ""
+    finding: dict | None = None  # ArgValidate's {field, reason, candidates}; logged on decision.made (7.6)
 
     def __post_init__(self) -> None:
         if not self.model_message:
@@ -138,6 +146,7 @@ class Escalate:
     # card is optional: gates return Escalate(reason) and the pipeline builds the card in resolve_escalation.
     reason: str
     card: ApprovalCard | None = None
+    finding: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)

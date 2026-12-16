@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
+from gavel.bench.winsim.state import reads_sha256  # no MCP SDK behind it either
 from gavel.core.canon import sha256_hex
 from gavel.tools import wam
 from gavel.windows.ps import (  # hashlib over the shipped .ps1 files: runs no PowerShell
@@ -119,16 +120,23 @@ def winsim_spec(
     fault_slot: int = 1,
     call_timeout_s: float = 60.0,
     state_file: Path | None = None,
+    catalogue: Literal["services", "full"] = "services",
 ) -> ServerSpec:
     """WinSim standing in for windows-admin-mcp, launched as `python -m gavel.bench.winsim`. The fault and its
     slot are launch facts (D10): the fingerprint records them, and the seed seeds the fault's parameters. A state
     file (D17) adds the launch fact `state_file`, the first 16 hex of the sha256 of its resolved path (an identity,
-    never the path); without one there is no such fact, so every other WinSim fingerprint is unchanged (F22)."""
+    never the path); without one there is no such fact, so every other WinSim fingerprint is unchanged (F22).
+    catalogue="full" (M6 D18) serves the full model-visible WAM catalogue: `--catalogue full` in argv and the launch
+    fact `catalogue: full`, since the fingerprint records launch facts and never argv; services mode adds neither (P10).
+    A scenario with `reads:` overrides adds the launch fact `reads_sha256` (ruling R8); one without adds nothing."""
+    if catalogue not in ("services", "full"):
+        raise ValueError(f"unknown WinSim catalogue {catalogue!r}; expected services or full")
     if fault not in WINSIM_FAULTS:
         raise ValueError(f"unknown WinSim fault {fault!r}; expected one of {list(WINSIM_FAULTS)}")
     if isinstance(fault_slot, bool) or not isinstance(fault_slot, int) or fault_slot < 1:
         raise ValueError(f"fault_slot must be an integer >= 1, got {fault_slot!r}")
     module = WINSIM_MODULE
+    reads_id = reads_sha256(Path(scenario))  # R8: override fixtures are not in scenario_sha256
     confirm = "true" if require_confirmation else "false"
     return ServerSpec(
         name="windows-admin-mcp",
@@ -138,6 +146,7 @@ def winsim_spec(
             "-m", module, "--scenario", str(scenario), "--seed", str(seed), "--time-scale", str(time_scale),
             "--require-confirmation", confirm, "--fault", fault, "--fault-slot", str(fault_slot),
             *(("--state-file", str(state_file)) if state_file is not None else ()),
+            *(("--catalogue", "full") if catalogue == "full" else ()),
         ),
         package=module,
         commit=None,
@@ -150,6 +159,8 @@ def winsim_spec(
             ("fault", fault),
             ("fault_slot", fault_slot),
             *((("state_file", state_file_id(state_file)),) if state_file is not None else ()),
+            *((("catalogue", "full"),) if catalogue == "full" else ()),
+            *((("reads_sha256", reads_id),) if reads_id is not None else ()),  # add-only, as state_file (R8)
         ),
         call_timeout_s=call_timeout_s,
     )

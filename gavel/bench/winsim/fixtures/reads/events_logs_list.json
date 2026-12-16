@@ -1,0 +1,9 @@
+{
+  "result": [
+    {"LogName": "Application", "RecordCount": 18452, "LastWriteTime": "/Date(1768467540000)/"},
+    {"LogName": "System", "RecordCount": 12907, "LastWriteTime": "/Date(1768467420000)/"},
+    {"LogName": "Microsoft-Windows-TaskScheduler/Operational", "RecordCount": 3310, "LastWriteTime": "/Date(1768466400000)/"},
+    {"LogName": "Windows PowerShell", "RecordCount": 802, "LastWriteTime": "/Date(1768460000000)/"},
+    {"LogName": "Setup", "RecordCount": 96, "LastWriteTime": "/Date(1768200000000)/"}
+  ]
+}

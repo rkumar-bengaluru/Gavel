@@ -7,7 +7,7 @@ from gavel.tools.registry import ToolRegistry
 
 
 def unavailable_text(registry: ToolRegistry, name: str) -> str:
-    return f"Tool '{name}' is not available. Available tools: {', '.join(sorted(registry.visible()))}"
+    return f"Tool '{name}' is not available. Available tools: {', '.join(s.name for s in registry.specs())}"
 
 
 class ManifestGate:

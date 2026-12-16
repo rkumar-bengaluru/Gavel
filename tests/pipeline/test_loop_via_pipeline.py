@@ -340,7 +340,7 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
     import gavel.cli.run as cli_run
 
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
-    monkeypatch.setattr(cli_run, "required_interceptors", lambda *a, **k: [])
+    monkeypatch.setattr("gavel.study.assemble.required_interceptors", lambda *a, **k: [])
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
     missing = ("approval_gate, arg_validate, budget, ledger, manifest_gate, policy_gate, rollback, settle_verify, "
                "snapshot, target_resolve, tool_pin")
@@ -349,16 +349,17 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
 
 def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
     import gavel.cli.run as cli_run
+    from gavel.study import assemble
 
     seen = {}
-    real = cli_run.Pipeline
+    real = assemble.Pipeline
 
     def spy(*a, **k):
         p = real(*a, **k)
         seen["p"] = p
         return p
 
-    monkeypatch.setattr(cli_run, "Pipeline", spy)
+    monkeypatch.setattr(assemble, "Pipeline", spy)
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
     p = seen["p"]
@@ -561,7 +562,7 @@ async def test_fingerprint_lists_active_interceptors(tmp_path, profile):
     fp = log.events[0].payload["fingerprint"]["config"]["port"]
     expected = sorted(
         (
-            {"id": i, "version": "2" if i == "wam_config" else "1", "mode": "enforce", "kind": k, "priority": pr}
+            {"id": i, "version": "2" if i in ("wam_config", "arg_validate") else "1", "mode": "enforce", "kind": k, "priority": pr}
             for i, k, pr in [
                 ("manifest_gate", "gate", 10), ("tool_pin", "gate", 20), ("arg_validate", "transform", 30),
                 ("target_resolve", "transform", 35),

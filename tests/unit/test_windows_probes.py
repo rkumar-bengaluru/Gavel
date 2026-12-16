@@ -25,6 +25,7 @@ ARGS = {
     "task_info": {"path": "\\", "task": "T"},
     "proc_snapshot": {"target": "pid:4"},
     "proc_alive": {"pid": "4", "start_time": "2026-12-08T05:31:46.5000000Z"},
+    "svc_inventory": {},
 }
 T = "2026-12-12T18:30:20.8149790Z"
 
@@ -57,6 +58,8 @@ GOOD = {
     "proc_snapshot": [{"pid": 4, "name": "System", "path": None, "cmdline": None, "start_time": T, "parent_pid": 0,
                        "owner": None}],
     "proc_alive": [False],
+    "svc_inventory": [{"name": "EventLog", "display_name": "Windows Event Log", "status": "Running"},
+                      {"name": "Spooler", "display_name": "Print Spooler", "status": "Stopped"}],
 }
 
 
@@ -217,6 +220,16 @@ METHODS = (r"(?i)(\.|::)Stop\(", r"(?i)(\.|::)Start\(", r"(?i)(\.|::)Pause\(", r
            r"(?i)OpenSubKey\([^)\r\n]*\$true", r"(?i)(\.|::)Run\(", r"(?i)RegisterTaskDefinition", r"(?i)DeleteTask",
            r"(?i)(\.|::)RunEx\(", r"(?i)(\.|::)Delete\(", r"(?i)::(Move|Copy|Write\w*|Append\w*)\(",
            r"(?i)::SetEnvironmentVariable\(")
+
+
+def test_svc_inventory_script_only_enumerates_services():
+    """M6 D13: the one new script reads the service list and nothing else: no argument, and no cmdlet but
+    Get-Service and the pipeline's own Sort-Object and ForEach-Object (the read-only scan above covers it too)."""
+    assert PROBES["svc_inventory"].args == {} and PROBES["svc_inventory"].one is False
+    text = (SCRIPTS_ROOT / "svc_inventory.ps1").read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert set(re.findall(r"\b[A-Za-z]+-[A-Za-z]+\b", code)) == {"Get-Service", "Sort-Object", "ForEach-Object"}
+    assert "Get-CimInstance" not in text and "Win32_" not in text and "$GavelParams" not in text
 
 
 def test_read_only_scan_catches_state_changing_methods():

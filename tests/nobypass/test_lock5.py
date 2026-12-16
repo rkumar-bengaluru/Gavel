@@ -79,12 +79,14 @@ async def test_lock5_reason_by_mode(tmp_path, monkeypatch):
     # The floor, read-only host mode (impl wam marks the registry read-only).
     reg = ToolRegistry(dict(SHIPPED), {})
     reg.set_definitions(WAM, [ToolDefinition(WAM, "services_get", "d", {})], impl="wam")
+    reg.bind_enforcers(["arg_validate"])  # no Pipeline: the enforcer of services_get's `inventory` (M6 D13; R26 a)
     assert reg.read_only_host and reg.arg_guarded == {WAM}
     assert floor_refusal(_call("services_get", BAD), reg)[0] == "read_only_host_arg"
     # The floor, every mode: a registry that is not read-only, with winsim guarded for this test only.
     monkeypatch.setattr(registry_module, "ARG_GUARDED_IMPLS", frozenset({"winsim"}))
     sim = ToolRegistry(dict(SHIPPED), {})
     sim.set_definitions(WAM, [ToolDefinition(WAM, "services_get", "d", {})], impl="winsim")
+    sim.bind_enforcers(["arg_validate"])
     assert not sim.read_only_host and sim.arg_guarded == {WAM}
     reason, text = floor_refusal(_call("services_get", BAD), sim, visible_only=False)
     assert reason == "unsafe_arg"

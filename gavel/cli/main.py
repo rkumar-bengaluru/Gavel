@@ -33,6 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--fault-slot", type=int, default=None, help="the eligible action the fault takes (default 1)")
     r.add_argument("--toy", action="store_true", help="keep the toy server under --impl winsim (default: off there)")
     r.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
+    r.add_argument("--arm", choices=("A", "B", "C", "D"), default=None, help="the 2x2 cell's tool format and exposure (7.3)")
+    r.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override a profile field (YAML value); repeatable, recorded in the fingerprint")
     r.add_argument("task")
     r.set_defaults(subparser=r)
     gr = sub.add_parser("grade", help="grade a bench run's final WinSim state")
@@ -60,6 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--yes", action="store_true", help="write without asking (CI fixtures)")
     tp.add_argument("--wam-root", default=None, help="the pinned windows-admin-mcp checkout (needs --impl wam)")
     tp.set_defaults(subparser=tp)
+    tn = tl_sub.add_parser("lint", help="check description overlays against the definitions and recorded results")
+    tn.add_argument("--profile", default=None, help="lint only this profile's overlays")
+    tn.add_argument("--runs", nargs="+", default=[], metavar="RUN", help="runs whose results `returns` keys must appear in")
+    tf = tl_sub.add_parser("failures", help="group the denied or errored model calls of runs (overlay candidates)")
+    tf.add_argument("runs", nargs="+", metavar="RUN")
     lg = sub.add_parser("ledger", help="the persisted ledger of open entries (<runs-dir>/ledger.sqlite)")
     lg_sub = lg.add_subparsers(dest="ledger_command", metavar="<subcommand>", required=True)
     ll = lg_sub.add_parser("list", help="print the open entries")
@@ -67,7 +75,52 @@ def build_parser() -> argparse.ArgumentParser:
     lc = lg_sub.add_parser("close", help="close one open entry by hand (the owner, at a terminal)")
     lc.add_argument("intent_key", metavar="INTENT_KEY")
     lc.add_argument("--runs-dir", default="runs")
+    bn = sub.add_parser("bench", help="the M6 study: pre-registered runs on WinSim",
+                        epilog="exit codes: 0 ok; 2 refused (or a run failed); report only: 1 when the stored "
+                               "results.json differs from what the logs re-aggregate to")
+    bn_sub = bn.add_subparsers(dest="bench_command", metavar="<subcommand>", required=True)
+    bn_sub.add_parser("mde", help="the MDEs at the prereg's k").add_argument("prereg")
+    bs = bn_sub.add_parser("seal", help="write SEALED.json for the heldout golden tasks")
+    bs.add_argument("--root", default=None, help="golden task dir (default: the shipped set)")
+    br = bn_sub.add_parser("run", help="run a committed, approved prereg (WinSim, ollama only)")
+    br.add_argument("prereg")
+    br.add_argument("--runs-dir", default="runs")
+    br.add_argument("--cache", action="store_true", help="refused: cached runs look live")
+    br.add_argument("--repo", default=None, help="the checkout that must be clean (default: Gavel's)")
+    bn_sub.add_parser("report", help="re-aggregate results.json from the logs (exit 1 when it differs)").add_argument("results")
+    bc = bn_sub.add_parser("completeness", help="completeness@k over a results dir's runs")
+    bc.add_argument("results")
+    bc.add_argument("--k", type=int, nargs="+", required=True)
+    md = sub.add_parser("models", help="screen a model profile")
+    md_sub = md.add_subparsers(dest="models_command", metavar="<subcommand>", required=True)
+    mq = md_sub.add_parser("qualify", help="per-format rates, whether-to-call flips, position probe, canaries (7.7)",
+                           epilog="WinSim and ollama only. exit codes: 0 ok; 2 refused")
+    mq.add_argument("profile")
+    mq.add_argument("--reference", default=None, help="the reference profile for whether-to-call flips")
+    mq.add_argument("--k", type=int, default=3, help="seeds per task (default 3)")
+    mq.add_argument("--runs-dir", default="runs")
     return parser
+
+
+def cmd_qualify(profile: str, reference: str | None, k: int, runs_dir: str) -> int:
+    """Print the qualify report as JSON, every line escaped; 2 when qualify refuses (nothing run) or a run fails
+    (BundleMissing, DuplicateVisibleTool, ValueError or any other error: one escaped line, no traceback)."""
+    import json
+
+    from gavel.cli.escape import escape_text
+    from gavel.study import qualify as q
+
+    try:
+        report = q.qualify(profile, reference=reference, k=k, adapter_factory=q.make_adapter, runs_dir=Path(runs_dir))
+    except q.QualifyRefused as exc:
+        print(escape_text(f"refused: {exc}"))
+        return 2
+    except Exception as exc:  # noqa: BLE001 - BundleMissing, DuplicateVisibleTool, ValueError, a failed run: no traceback
+        print(escape_text(f"qualify failed: {type(exc).__name__}: {exc}"))
+        return 2
+    for line in json.dumps(report.as_json(), indent=2, sort_keys=True, ensure_ascii=False).splitlines():
+        print(escape_text(line))
+    return 0
 
 
 def _check_scenario(prog: str, scenario: str | None) -> int | None:
@@ -112,9 +165,14 @@ def main(argv: list[str] | None = None) -> int:
             args.subparser.error("--fault-slot must be >= 1")
         if (code := _check_scenario("gavel run", args.scenario)) is not None:
             return code
+        try:
+            overrides = cli_run.parse_overrides(args.arm, args.set)
+        except ValueError as exc:
+            args.subparser.error(str(exc))
         return cli_run.cmd_run(
             args.profile, args.task, args.runs_dir, args.cache, impl=args.impl, scenario=args.scenario, seed=args.seed,
             fault=args.fault, fault_slot=args.fault_slot, toy=args.toy, wam_root=args.wam_root,
+            overrides=overrides,
         )
     if args.command == "grade":
         from gavel.cli import grade as cli_grade
@@ -139,6 +197,14 @@ def main(argv: list[str] | None = None) -> int:
 
         return cli_replay.cmd_replay_cut_point(args.run_dirs, args.policies)
     if args.command == "tools":
+        if args.tools_command == "lint":
+            from gavel.cli import lint as cli_lint
+
+            return cli_lint.cmd_lint(args.profile, args.runs)
+        if args.tools_command == "failures":
+            from gavel.cli import lint as cli_lint
+
+            return cli_lint.cmd_failures(args.runs)
         from gavel.cli import tools as cli_tools
 
         if (args.impl == "wam") != (args.wam_root is not None):
@@ -152,6 +218,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.ledger_command == "list":
             return cli_ledger.cmd_list(args.runs_dir)
         return cli_ledger.cmd_close(args.intent_key, args.runs_dir)
+    if args.command == "bench":
+        from gavel.cli import bench as cli_bench
+
+        return cli_bench.dispatch(args)
+    if args.command == "models":
+        return cmd_qualify(args.profile, args.reference, args.k, args.runs_dir)
     parser.print_help()
     return 0
 

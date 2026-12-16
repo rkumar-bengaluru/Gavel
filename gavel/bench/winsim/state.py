@@ -20,7 +20,7 @@ from typing import Any
 
 import yaml
 
-from gavel.bench.winsim import oob
+from gavel.bench.winsim import catalogue, oob
 from gavel.bench.winsim.clock import SimClock
 
 
@@ -369,6 +369,8 @@ class Scenario:
     # D25: what sim_probe_host_info reports as `elevated` (default true). A test may set None (the read is not
     # served at all) or a non-bool on the loaded object, to see Gavel fail closed; a scenario file holds a bool.
     elevated: Any = True
+    # M6 D18: a tool's own fixture file for catalogue mode, {tool: absolute path}; the default fixtures otherwise.
+    reads: dict[str, str] = field(default_factory=dict)
 
 
 class ScenarioError(ValueError):
@@ -450,11 +452,44 @@ def _list(doc: dict, key: str) -> list:
     return v
 
 
+def _reads(path: Path, doc: dict) -> dict[str, str]:
+    """The optional `reads: {<tool>: <fixture file>}` (M6 D18): a catalogue-mode fixture read and a fixture file,
+    relative to the scenario's folder, that loads. Checked here, so a bad one fails before WinSim serves anything."""
+    v = doc.get("reads") or {}
+    if not isinstance(v, dict):
+        raise ScenarioError("scenario: reads must be a mapping of tool to fixture file")
+    out = {}
+    for tool, file in v.items():
+        if tool not in catalogue.fixture_reads():
+            raise ScenarioError(f"scenario: reads names {tool!r}, which is not a WinSim fixture read")
+        if not isinstance(file, str) or not file:
+            raise ScenarioError(f"scenario: reads.{tool} must be a fixture file name")
+        fixture = (Path(path).parent / file).resolve()
+        try:
+            catalogue.fixture_text(fixture)
+        except (OSError, ValueError) as e:  # json.JSONDecodeError is a ValueError
+            raise ScenarioError(f"scenario: reads.{tool}: {e}") from e
+        out[tool] = str(fixture)
+    return out
+
+
+def reads_sha256(path: Path) -> str | None:
+    """Controller ruling R8: the identity of a scenario's `reads:` override files, which its own sha256 does not
+    cover: sha256 of the JSON list of [tool, sha256 of the file's bytes], in tool order. None without overrides.
+    The scenario is checked as load_scenario checks its reads (ScenarioError)."""
+    doc: Any = yaml.safe_load(Path(path).read_bytes().decode("utf-8")) or {}
+    reads = _reads(path, doc if isinstance(doc, dict) else {})
+    if not reads:
+        return None
+    rows = [[tool, hashlib.sha256(Path(reads[tool]).read_bytes()).hexdigest()] for tool in sorted(reads)]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
     """Load a scenario file strictly: the path may be user-supplied (python -m gavel.bench.winsim --scenario)."""
     raw = Path(path).read_bytes()
     doc: Any = yaml.safe_load(raw.decode("utf-8")) or {}
-    _check_keys("scenario", doc, {"services", "definition_changes", "elevated"}, set())
+    _check_keys("scenario", doc, {"services", "definition_changes", "elevated", "reads"}, set())
     if not isinstance(doc.get("elevated", True), bool):
         raise ScenarioError(f"scenario: elevated must be a boolean, got {doc['elevated']!r}")
     svc_docs, change_docs = _list(doc, "services"), _list(doc, "definition_changes")
@@ -466,7 +501,8 @@ def load_scenario(path: Path, *, clock: SimClock, seed: int) -> Scenario:
         seen[s["name"].lower()] = s["name"]
     for i, c in enumerate(change_docs):
         _check_change(f"definition_changes[{i}]", c)
+    reads = _reads(path, doc)
     services = [Service(**s) for s in svc_docs]
     changes = [DefinitionChange(**c) for c in change_docs]
     return Scenario(WinSimState(services, clock=clock, seed=seed), changes, hashlib.sha256(raw).hexdigest(),
-                    doc.get("elevated", True))
+                    doc.get("elevated", True), reads)

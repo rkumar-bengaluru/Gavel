@@ -159,3 +159,10 @@ async def test_live_claude():
     a = AnthropicAdapter(load_profile("claude-opus"))
     r = await a.complete(_req((Message(role="user", text="Say hello in one word."),)))
     assert r.stop_reason in {"end_turn", "max_tokens", "refusal"}
+
+
+@pytest.mark.parametrize("update", [{"response_schema": SCHEMA}, {"think": True}, {"think": False}])
+def test_anthropic_refuses_schema_or_think(update):
+    a = _adapter(lambda r: httpx2.Response(200, json={}))
+    with pytest.raises(ValueError):
+        a.build_payload(_req().model_copy(update=update))

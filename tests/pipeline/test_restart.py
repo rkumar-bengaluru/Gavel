@@ -234,7 +234,11 @@ async def test_second_hang_marks_exited(tmp_path):
         assert res.verification == "unknown"
         assert r.pipeline._mcp.exited(WAM) and r.pipeline._mcp.needs_restart() == []
         (got,) = await r.batch(GET_SPOOLER, step="step-4")
-        assert got.is_error and got.text == f"error: server '{WAM}' exited"
+        # M6 D13 (P21, R26): the batch's inventory read meets the exited server first, so the read fails closed in
+        # ArgValidate (host_error) and is never sent; the exited server answered that harness read itself
+        assert got.is_error and got.text.startswith("host_error:LookupError")
+        last = [e.payload for e in r.events(kinds.TOOL_RESULT) if e.payload.get("tool") == "sim_probe_svc_inventory"][-1]
+        assert last["is_error"] and last["text"] == f"error: server '{WAM}' exited"
         assert len(r.restarts()) == 1  # no second restart
         assert not [e for e in r.events(kinds.TOOLS_LISTED) if e.step_id == "step-4"]
     finally:
@@ -397,7 +401,8 @@ CONFIG = json.dumps({"safety": {"requireConfirmation": True}, "audit": {"path": 
 
 class WamStub(Server):
     """Real WAM as read-only host mode sees it (impl wam), in-process: the pinned definitions in `tools`, config_get
-    with confirmation on, and services_get hanging while `hang` is set."""
+    with confirmation on, and services_list hanging while `hang` is set. (services_list: read-only mode without a
+    gavel-probes server has no live inventory, so services_get fails closed in ArgValidate and is never sent, M6 D13.)"""
 
     def __init__(self) -> None:
         self.tools = [d for d in WAM_DEFS if d.name in WAM_READ_TOOLS]
@@ -408,7 +413,7 @@ class WamStub(Server):
                                                annotations=d.annotations) for d in self.tools])
 
         async def on_call_tool(ctx, params):
-            if params.name == "services_get" and self.hang:
+            if params.name == "services_list" and self.hang:
                 await anyio.sleep_forever()
             text = CONFIG if params.name == "config_get" else "ok"
             return CallToolResult(content=[TextContent(type="text", text=text)])
@@ -430,7 +435,7 @@ async def test_restart_rechecks_host_allows(tmp_path, monkeypatch):
     try:
         assert r.registry.read_only_host and "services_stop" not in r.registry.visible()
         stub.hang = True
-        (res,) = await r.batch(GET_SPOOLER, step="step-1")
+        (res,) = await r.batch(("services_list", {}), step="step-1")  # M6 D13: a read that declares no inventory
         assert res.is_error and r.pipeline._mcp.needs_restart() == [WAM]
         stub.hang, stub.tools = False, list(WAM_DEFS)
         with pytest.raises(PipelineHalted, match="^read_only_host:services_start,services_stop$"):

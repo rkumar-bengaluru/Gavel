@@ -13,7 +13,7 @@ from gavel.models.base import ToolSpec
 from gavel.policies import PolicyError, PolicyLists, list_name, shipped_lists
 from gavel.policies.rules import PolicyRules, shipped_rules
 from gavel.tools.host_mode import READ_ONLY_IMPLS, host_allows
-from gavel.tools.manifest import EXECUTOR, ToolKey, ToolManifest
+from gavel.tools.manifest import EXECUTOR, ManifestError, Overlay, ToolKey, ToolManifest, check_aliases
 from gavel.tools.proof import AWAITING_VM_PROOF
 from gavel.tools.servers import ARG_GUARDED_IMPLS
 
@@ -73,6 +73,22 @@ def validate_policy_refs(
             if name is None or name not in lists:
                 src = (sources or {}).get(key, default_source)
                 raise PolicyError(f"{src}: " * (src is not None) + f"{key[0]}/{key[1]} {what} names no known list")
+    validate_closures(registry)
+
+
+def validate_closures(registry: ToolRegistry) -> None:
+    """Every `exposure_closure` member must be a manifest of the declaring tool's server that is model-visible with
+    risk read, and a read declares none (ManifestError, at Pipeline construction). Closure goes through
+    model-visible reads only: a probe or hidden tool is never exposed this way (D6, owner decision 15.11)."""
+    for (server, tool), m in registry.manifests.items():
+        if m.exposure_closure and m.risk == "read":
+            raise ManifestError(f"{server}/{tool}: a read tool declares no exposure_closure")
+        for name in m.exposure_closure:
+            member = registry.manifests.get((server, name))
+            if member is None:
+                raise ManifestError(f"{server}/{tool}: exposure_closure names unknown tool {name!r}")
+            if not member.model_visible or member.risk != "read":
+                raise ManifestError(f"{server}/{tool}: exposure_closure member {name!r} must be a model-visible read")
 
 
 class ToolRegistry:
@@ -88,6 +104,8 @@ class ToolRegistry:
         for key, m in manifests.items():
             if key != (m.server, m.tool):
                 raise ValueError(f"manifest key {key} does not match its manifest ({m.server}, {m.tool})")
+        check_aliases(manifests)  # D14: a policy bundle's manifests are checked too
+        self.overlay_profile: str | None = None  # set by local_registry(profile_name=): whose overlays the model sees
         self.manifests = manifests  # by reference: the gates and the pipeline see the same object
         self.pins = pins
         self.lists = lists if lists is not None else shipped_lists()  # no file is read at import time
@@ -140,6 +158,12 @@ class ToolRegistry:
         replay that loads the recorded definitions applies the same locks."""
         if impl in READ_ONLY_IMPLS:
             self.mark_read_only_host()
+        defined = {d.name for d in defs} | {k[1] for k in self.definitions if k[0] != server}
+        for key, m in sorted(self.manifests.items()):  # F28: an alias is never the name of anything a server defines
+            for profile, o in sorted(m.description_overlays.items()):
+                if o.alias in defined:
+                    raise ManifestError(f"{key[0]}/{key[1]}: alias {o.alias!r} (profile {profile!r}) is a tool name "
+                                        f"{server} or another server defines")
         self.definitions = {k: d for k, d in self.definitions.items() if k[0] != server}
         self.definitions.update({(server, d.name): d for d in defs})
         self.impls[server] = impl
@@ -198,13 +222,35 @@ class ToolRegistry:
             return visible
         return {name: key for name, key in visible.items() if host_allows(key, self.manifests.get(key))}
 
+    def overlay(self, key: ToolKey) -> Overlay | None:
+        """The overlay the model's profile sees for this tool (D14), if the manifest declares one."""
+        m = self.manifests.get(key)
+        return m.description_overlays.get(self.overlay_profile) if m is not None and self.overlay_profile else None
+
+    @property
+    def overlay_declared(self) -> bool:
+        """True when some manifest declares an overlay for the run's profile: only then is it recorded (P2, F3b)."""
+        return self.overlay_profile is not None and any(
+            self.overlay_profile in m.description_overlays for m in self.manifests.values())
+
+    def shown_description(self, key: ToolKey) -> str:
+        """What the model reads about this tool: the overlay's description, else the pinned definition's."""
+        o = self.overlay(key)
+        return o.description if o is not None else self.definitions[key].description
+
+    def aliases(self) -> dict[str, str]:
+        """Alias -> canonical name for the visible tools with one (D14). resolve() never accepts an alias."""
+        return {o.alias: name for name, key in self.visible().items() if (o := self.overlay(key)) and o.alias}
+
     def specs(self) -> list[ToolSpec]:
+        """The visible tools as the model sees them: the overlay's alias and description where there is one."""
         out = []
-        for name, key in sorted(self.visible().items()):
-            d = self.definitions[key]
-            schema = {k: v for k, v in d.input_schema.items() if k != "$schema"}
-            out.append(ToolSpec(name=name, description=d.description, input_schema=schema))
-        return out
+        for name, key in self.visible().items():
+            schema = {k: v for k, v in self.definitions[key].input_schema.items() if k != "$schema"}
+            o = self.overlay(key)
+            out.append(ToolSpec(name=o.alias if o and o.alias else name, description=self.shown_description(key),
+                                input_schema=schema))
+        return sorted(out, key=lambda s: s.name)
 
     def bundle_hash(self) -> str:
         return sha256_hex([self.manifests[k].model_dump(mode="json") for k in sorted(self.manifests)])

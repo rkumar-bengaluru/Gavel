@@ -5,11 +5,8 @@ A mixin of Pipeline. It holds no ticket key and no Dispatcher; it only logs thro
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import dataclasses
-import time
-import traceback
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,10 +14,11 @@ import jsonpatch
 
 from gavel.core import kinds
 from gavel.core.canon import sha256_hex
+from gavel.intercept.argval.fault import fail_closed
 from gavel.intercept.contract import (
     APPROVAL_LABEL,
     DEFAULT_TIMEOUT_S,
-    SEVERITY,
+    PICK_PREFIXES,
     Allow,
     ApprovalCard,
     Deny,
@@ -35,6 +33,7 @@ from gavel.intercept.contract import (
     Verdict,
     merge,
 )
+from gavel.intercept.evaluate import _outer_cancelled, run_one  # noqa: F401 - eventing.py imports _outer_cancelled from here
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +52,7 @@ class CallDecision:
 
 
 MAX_TRANSFORM_RESTARTS = 3
+FAIL_CLOSED_BY_RISK = frozenset({"arg_validate"})  # a fault of these (and of the built-in type alone) escalates a write
 
 
 def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
@@ -62,12 +62,6 @@ def _apply_patch(args: dict, patch: list[dict]) -> dict | None:
     except Exception:  # noqa: BLE001 - any patch failure is a host error
         return None
     return out if isinstance(out, dict) else None
-
-
-def _outer_cancelled() -> bool:
-    """True if the current task is being cancelled from outside (not raised by the callee)."""
-    task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
 
 
 def _timeout(i: Any) -> float:
@@ -98,7 +92,7 @@ class GateChainMixin:
         effective: list[Verdict] = []
         escalations: list[Escalate] = []
         for i in self._chain(hook):
-            verdict, latency_ms, tb = await self._evaluate(i, ctx)
+            verdict, fault, latency_ms, tb = await self._evaluate(i, ctx)
             applied: Verdict | None = Allow() if (i.mode == "shadow" and verdict is not None) else verdict
             applied = self._resolve_transform(i, applied, ctx)
             blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else None
@@ -115,6 +109,8 @@ class GateChainMixin:
                     "args_hash": ctx.tool.args_hash if ctx.tool else None,
                     "tool": ctx.tool.name if ctx.tool else None,
                     **({"call_id": ctx.tool.id} if ctx.tool else {}),
+                    **({"interceptor_fault": True} if fault else {}),
+                    **({"finding": f} if isinstance(verdict, Deny | Escalate) and (f := verdict.finding) else {}),
                 },
                 ctx=ctx,
                 blobs=blobs,
@@ -127,6 +123,8 @@ class GateChainMixin:
                 return GateResult(applied, tuple(escalations), f"{i.id}@{i.version}")
             if isinstance(applied, Escalate):
                 escalations.append(applied)
+                if applied.reason.startswith(PICK_PREFIXES):  # D13, F2: no later gate judges the unrepaired args
+                    return GateResult(applied, tuple(escalations))
             effective.append(applied)
         return GateResult(merge(effective), tuple(escalations))
 
@@ -188,36 +186,12 @@ class GateChainMixin:
         self.served_timeouts += served
         return served
 
-    async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, int, str | None]:
+    async def _evaluate(self, i: Interceptor, ctx: InterceptContext) -> tuple[Verdict | None, bool, int, str | None]:
+        """(verdict, interceptor_fault, latency_ms, traceback); the fail-closed conversion applies to the live
+        evaluation and the served timeout alike, so replay writes what live wrote (F5)."""
         if self._served_timeout(i, ctx):
-            return Deny("host_error:timeout"), 0, None
-        timeout = _timeout(i)
-        start = time.perf_counter()
-        tb: str | None = None
-        host_error = False
-        try:
-            verdict = await asyncio.wait_for(i.evaluate(ctx), timeout)  # type: ignore[attr-defined]
-        except TimeoutError as exc:
-            if time.perf_counter() - start >= timeout - 0.01:
-                verdict = Deny("host_error:timeout")
-            else:  # the gate raised its own TimeoutError
-                verdict = Deny(f"host_error:{type(exc).__name__}")
-                tb = traceback.format_exc()
-            host_error = True
-        except asyncio.CancelledError:
-            if _outer_cancelled():
-                raise
-            verdict = Deny("host_error:CancelledError")
-            tb = traceback.format_exc()
-            host_error = True
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            verdict = Deny(f"host_error:{type(exc).__name__}")
-            tb = traceback.format_exc()
-            host_error = True
-        elapsed = time.perf_counter() - start
-        if not host_error:
-            if verdict is not None and type(verdict) not in SEVERITY:
-                verdict = Deny("host_error:invalid_verdict")
-            elif elapsed >= timeout:  # overran: a late verdict is never honoured
-                verdict = Deny("host_error:timeout")
-        return verdict, int(elapsed * 1000), tb
+            verdict, ms, tb = Deny("host_error:timeout"), 0, None
+        else:
+            ev = await run_one(i, ctx, _timeout(i))
+            verdict, ms, tb = ev.verdict, ev.latency_ms, ev.traceback
+        return (*fail_closed(i, verdict, ctx, FAIL_CLOSED_BY_RISK), ms, tb)

@@ -210,7 +210,7 @@ def test_exact_replay_refusal_exits_2(tmp_path, capsys):
     run = run_scenario(tmp_path / "rec", "clean", adapter=fake_model(), approvals=human())
     _rechain_run_started(run, lambda config: config.update(render_policy="v1"))
     assert main(["replay", "--exact", str(run)]) == 2
-    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M4a); re-record the run\n"
+    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M6); re-record the run\n"
 
 
 def test_exact_replay_pre_run_divergence_exits_2(tmp_path, capsys):

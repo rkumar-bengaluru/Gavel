@@ -64,7 +64,8 @@ def _spec(impl: str, scenario: str | None, seed: int, wam_root: Path | None, sta
         return actions_spec(list_only=True)
     if impl == "wam":
         return wam_spec(wam_root, state_dir)  # type: ignore[arg-type]  # cmd_pin has refused a missing root
-    return winsim_spec(Path(scenario) if scenario else WINSIM_SCENARIO, seed)
+    # Full mode, a superset of services mode, so every re-pin keeps every full-mode definition (M6 D18, P10).
+    return winsim_spec(Path(scenario) if scenario else WINSIM_SCENARIO, seed, catalogue="full")
 
 
 def cmd_pin(impl: str, scenario: str | None, seed: int, yes: bool, wam_root: str | None = None) -> int:

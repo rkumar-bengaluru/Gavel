@@ -10,7 +10,14 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from gavel.change.rows import kind_of
-from gavel.intercept.contract import APPROVAL_LABEL, ApprovalCard, Escalate, ToolCall, ToolOutcome
+from gavel.intercept.contract import (
+    APPROVAL_LABEL,
+    PICK_PREFIXES,
+    ApprovalCard,
+    Escalate,
+    ToolCall,
+    ToolOutcome,
+)
 
 if TYPE_CHECKING:
     from gavel.change.types import Preview
@@ -77,16 +84,49 @@ def evidence(call: ToolCall, preview: Preview) -> dict[str, str]:
     }
 
 
+# The plain words for a pick or clarification code, for display only (R27, R28): card.reasons keep the codes.
+PICK_TEXT = {"pick_target:": "'{field}' does not name exactly one service: pick the target.",
+             "clarify:": "'{field}' is ambiguous: clarify the target."}
+
+
+def _reason_text(reason: str) -> str:
+    """A host_error:* escalation is ArgValidate's own fault (fail closed by risk, 7.6): say validation did not run."""
+    if reason.startswith("host_error:"):
+        return f"Validation did not run (Gavel's argument check failed: {reason}). Check the arguments yourself."
+    return reason
+
+
+def reason_display(reason: str) -> str:
+    """How a card reason is shown: a pick_target:/clarify: code becomes its plain sentence; anything else as is."""
+    for prefix, text in PICK_TEXT.items():
+        if reason.startswith(prefix):
+            return text.format(field=reason[len(prefix):])
+    return reason
+
+
+def pick_field(card: ApprovalCard) -> str | None:
+    """The argument a pick card asks about, from its structured pick_target:<field> or clarify:<field> code (the
+    first colon splits it; never from display text). None: the card carries no pick code."""
+    for reason in card.reasons:
+        if reason.startswith(PICK_PREFIXES) and (field := reason.split(":", 1)[1]):
+            return field
+    return None
+
+
 def build_card(
     call: ToolCall, escalations: Sequence[Escalate], *, preview: Preview | None = None,
     agent_says: str | None = None, used: int = 0, limit: int = 0,
 ) -> ApprovalCard:
     sem = next((e.card.preview for e in escalations if e.card is not None and e.card.preview), None)
+    # D13 (P21): a pick's candidates come from its Escalate's card stub, as a semantic transform's preview does; a card
+    # that asks which target offers only edit and reject (F2).
+    picked = next((e.card.candidates for e in escalations if e.card is not None and e.card.candidates), ())
+    pick = any(e.reason.startswith(PICK_PREFIXES) for e in escalations)
     return ApprovalCard(
         tool=call.name,
         args=copy.deepcopy(call.args),
         args_hash=call.args_hash,
-        reasons=tuple(e.reason for e in escalations),
+        reasons=tuple(_reason_text(e.reason) for e in escalations),
         label=APPROVAL_LABEL,
         preview=copy.deepcopy(sem) if sem else None,
         risk=call.manifest.risk,
@@ -94,6 +134,8 @@ def build_card(
         evidence=evidence(call, preview) if preview is not None else None,
         agent_says=agent_says,
         escalations=(used, limit),
+        options=("edit", "reject") if pick else ("approve", "edit", "reject"),
+        candidates=copy.deepcopy(picked),
     )
 
 

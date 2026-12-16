@@ -8,13 +8,16 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from gavel.core import kinds
-from gavel.core.budgets import Budgets, BudgetState
+from gavel.core.budgets import Budgets, BudgetState, budgets_record
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
+from gavel.core.exposure import terminal
 from gavel.core.fingerprint import collect_fingerprint
+from gavel.core.phases import prompts_hash
 from gavel.core.ports import GovernedPort, PipelineHalted
-from gavel.core.render import RENDER_POLICY, load_system_prompt, render
-from gavel.models.base import ModelRefused, ModelRequest, ModelResponse, request_hash
+from gavel.core.render import RENDER_POLICY, load_system_prompt
+from gavel.core.step import StepContext, model_step
+from gavel.models.base import ModelRefused
 from gavel.models.profiles import ModelProfile, profile_hash
 
 Status = Literal["completed", "budget_exhausted", "halted", "errored", "refused", "interrupted"]
@@ -107,7 +110,9 @@ async def _run(
         "sampling": profile.sampling,
         "profile_hash": profile_hash(profile),
         "port": port.fingerprint(),
-    } | (extra_fingerprint or {})
+    } | budgets_record(budgets, profile.token_budget) | (extra_fingerprint or {})
+    if profile.size_class == "small":  # P2: frontier fingerprints keep their keys
+        config["phase_prompts_hash"] = prompts_hash()
     fingerprint = collect_fingerprint(config)
     state.start()  # the wall budget measures the run, not harness setup (adapter import, pipeline build)
     emit(kinds.RUN_STARTED, {"fingerprint": fingerprint})
@@ -137,53 +142,31 @@ async def _run(
                 {"step": state.steps, "tokens_used": state.tokens_used, "elapsed_ms": state.elapsed_ms()},
                 step_id=step_id,
             )
-            rendered = render(log.events, profile, port.specs, log.blobs, views=port.views)
-            req_hash = request_hash(rendered.request)
-            emit(
-                kinds.CONTEXT_RENDERED,
-                {
-                    "render_policy": rendered.render_policy,
-                    "message_hashes": list(rendered.message_hashes),
-                    "request_hash": req_hash,
-                },
-                step_id=step_id,
-            )
-            emit(
-                kinds.MODEL_REQUEST,
-                {"request_hash": req_hash, "provider": profile.provider, "model": profile.model},
-                actor=model_actor,
-                step_id=step_id,
-                blobs={"request": _put(log, rendered.request)},
-            )
             try:
-                resp = await port(rendered.request, step_id=step_id)
+                out = await model_step(StepContext(profile, port, log, emit, step_id, state, budgets, model_actor))
             except ModelRefused:
                 return await done("refused")
-            except PipelineHalted as exc:
-                if exc.response is None:
-                    raise
-                # post_model_call halted: the response was produced, so it is recorded before finishing.
-                _record_response(emit, log, profile, exc.response, model_actor, step_id)
-                state.tokens_used += exc.response.usage.input + exc.response.usage.output
-                return await done("halted", reason=exc.reason)
-            _record_response(emit, log, profile, resp, model_actor, step_id)
-            state.tokens_used += resp.usage.input + resp.usage.output
-            if resp.stop_reason == "refusal":
-                return await done("refused", resp.text or None)
-            if not resp.tool_calls:
-                final = await port.output(resp.text)
+            if out.refused:
+                return await done("refused", out.text or None)
+            if out.halted is not None:  # F12: a budget ran out between two calls of the step (as at the tick, R11)
+                return await done("budget_exhausted", reason=out.halted)
+            if not out.calls and not out.parse_failed:  # a parse failure with no call goes on (rule c)
+                final = await port.output(out.text)
                 emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
                 log.sync()
                 return await done("completed", final)
 
             proposals: dict[str, int] = {}
-            for c in resp.tool_calls:
+            aliases = port.aliases  # D14: the canonical name before any gate; tool.proposed keeps the name as called
+            calls = [c.model_copy(update={"name": aliases[c.name]}) if c.name in aliases else c for c in out.calls]
+            for c, called in zip(calls, out.calls, strict=True):
                 args_hash = sha256_hex(c.args) if c.args is not None else None
                 ev = emit(
                     kinds.TOOL_PROPOSED,
                     {
                         "call_id": c.id,
                         "name": c.name,
+                        **({"name_as_called": called.name} if called.name != c.name else {}),
                         "args": c.args,
                         "args_hash": args_hash,
                         "parse_error": c.parse_error,
@@ -191,7 +174,7 @@ async def _run(
                     step_id=step_id,
                 )
                 proposals[c.id] = ev.seq
-            results = await port.run_batch(resp.tool_calls, step_id=step_id)
+            results = await port.run_batch(calls, step_id=step_id) if calls else []
             for r in results:
                 emit(
                     kinds.TOOL_RESULT,
@@ -215,39 +198,20 @@ async def _run(
                 )
             emit(kinds.STEP_COMPLETED, {"step": state.steps}, step_id=step_id)
             log.sync()
-            if all(c.parse_error is not None for c in resp.tool_calls):
-                state.parse_streak += 1
-            else:
-                state.parse_streak = 0
+            state.parse_streak = state.parse_streak + 1 if out.parse_failed else 0
             if port.halted:
                 return await done("halted", reason=port.halted)
             if state.parse_streak >= budgets.parse_failures:
                 return await done("halted", reason="parse_failures")
+            if (end := terminal(calls, results)) is not None:  # D5: after the halt checks (F30)
+                r, text = end
+                if r.name == "finish":  # through the output hook, which compares the claim with the ledger
+                    return await done("completed", await port.output(text))
+                emit(kinds.ESCALATION_RAISED, {"source": "model", "reason": text, "call_id": r.call_id}, step_id=step_id)
+                return await done("halted", reason="escalated:model")
     except PipelineHalted as exc:
         return await done("halted", reason=exc.reason)
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _interrupted()
     except Exception as exc:  # noqa: BLE001 - any failure ends the run without an answer (§4.5)
         return await done("errored", error=f"{type(exc).__name__}: {exc}")
-
-
-def _put(log: EventLog, obj: ModelRequest | ModelResponse) -> str:
-    return log.blobs.put_json(obj.model_dump(mode="json"))
-
-
-def _record_response(emit, log: EventLog, profile: ModelProfile, resp: ModelResponse, actor: str, step_id: str):
-    emit(
-        kinds.MODEL_RESPONSE,
-        {
-            "provider": profile.provider,
-            "model": resp.model,
-            "stop_reason": resp.stop_reason,
-            "usage": resp.usage.model_dump(mode="json"),
-            "latency_ms": resp.latency_ms,
-            "text": resp.text,
-            "tool_calls": [c.model_dump(mode="json") for c in resp.tool_calls],
-        },
-        actor=actor,
-        step_id=step_id,
-        blobs={"response": _put(log, resp)},
-    )

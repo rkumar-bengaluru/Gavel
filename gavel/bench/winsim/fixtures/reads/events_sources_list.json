@@ -1,0 +1,10 @@
+{
+  "result": [
+    {"Name": "EventLog"},
+    {"Name": "Microsoft-Windows-Kernel-General"},
+    {"Name": "Microsoft-Windows-Kernel-Power"},
+    {"Name": "Microsoft-Windows-Time-Service"},
+    {"Name": "Microsoft-Windows-WindowsUpdateClient"},
+    {"Name": "Service Control Manager"}
+  ]
+}

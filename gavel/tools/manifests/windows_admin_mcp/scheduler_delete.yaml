@@ -3,6 +3,7 @@ server: windows-admin-mcp
 server_pin: {package: "windows-admin-mcp@1.1.0", commit: "13afa1b"}  # definition hash: gavel/pins/ (design 10.3)
 category: scheduler
 model_visible: true  # hidden all the same: awaiting VM proof (D14); a field whose enforcer is absent hides it too (D26)
+exposure_closure: [scheduler_list]  # the model-visible reads its preconditions need (M6 D6)
 risk: destructive
 reversibility: snapshot_restore       # Export-ScheduledTask XML -> Register-ScheduledTask -Xml
 idempotent: true                      # effect-level; the second call errors "not found"

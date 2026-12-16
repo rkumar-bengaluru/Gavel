@@ -166,6 +166,25 @@
       },
       "hash": "cd7c650238bedbeedd13cffd88fe6db30acd2d6aa40ced137a91aba628a0577b"
     },
+    "probe_svc_inventory": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Gavel probe svc_inventory (design 5.3): runs a fixed read-only PowerShell script and returns its checked JSON value. Harness-only.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "name": "probe_svc_inventory"
+      },
+      "hash": "fa25f7c5f9f074a3d1437c081a4255a29b043a166fad6ec43a9a158e48bbac95"
+    },
     "probe_svc_recovery": {
       "definition": {
         "annotations": {

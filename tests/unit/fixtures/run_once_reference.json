@@ -1,0 +1,921 @@
+[
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "run.started",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "fingerprint": {
+    "config": {
+     "model_id": "qwen3:8b",
+     "port": {
+      "approval_port": true,
+      "artifacts": true,
+      "executor": {
+       "authority": "gavel",
+       "id": "inprocess"
+      },
+      "interceptors": [
+       {
+        "id": "approval_gate",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 90,
+        "version": "1"
+       },
+       {
+        "id": "arg_validate",
+        "kind": "transform",
+        "mode": "enforce",
+        "priority": 30,
+        "version": "2"
+       },
+       {
+        "id": "budget",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 10,
+        "version": "1"
+       },
+       {
+        "id": "ledger",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 40,
+        "version": "1"
+       },
+       {
+        "id": "manifest_gate",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 10,
+        "version": "1"
+       },
+       {
+        "id": "policy_gate",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 60,
+        "version": "1"
+       },
+       {
+        "id": "rollback",
+        "kind": "wrap",
+        "mode": "enforce",
+        "priority": 30,
+        "version": "1"
+       },
+       {
+        "id": "settle_verify",
+        "kind": "wrap",
+        "mode": "enforce",
+        "priority": 40,
+        "version": "1"
+       },
+       {
+        "id": "snapshot",
+        "kind": "wrap",
+        "mode": "enforce",
+        "priority": 20,
+        "version": "1"
+       },
+       {
+        "id": "target_resolve",
+        "kind": "transform",
+        "mode": "enforce",
+        "priority": 35,
+        "version": "1"
+       },
+       {
+        "id": "tool_pin",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 20,
+        "version": "1"
+       },
+       {
+        "id": "wam_config",
+        "kind": "gate",
+        "mode": "enforce",
+        "priority": 10,
+        "version": "2"
+       }
+      ],
+      "manifest_bundle_hash": "d822c040399d88b567da5f1ffc34064f014da112bb71a90201b2f7c7fc52da58",
+      "pins_hash": "6c125272cb4586615d9f3ac0d4299f67816124d3e40431617f1a8736ccf2ed93",
+      "policy_lists_hash": "56f34231ac6baebcb22d9a7668d29c2cfabcc4feaf58d753e5b36847232cc2cd",
+      "policy_rules_hash": "b1ef1845b5bf66aa1d3cb74535ab0add4f89191692037722b98f2e861c5098bd",
+      "servers": []
+     },
+     "profile_hash": "5381086c85c7456c9ded5ac820f45a7b0f8e9e7d4aaec13430ebf76d83d123e7",
+     "profile_name": "qwen3-8b",
+     "provider": "ollama",
+     "render_policy": "v4",
+     "sampling": {
+      "seed": 7,
+      "temperature": 0.6
+     },
+     "system_prompt_hash": "57d095519186d86c8a2e10dbb269fe7262046226352e78a284680f791862e9c9",
+     "toy": true
+    },
+    "v": 2
+   }
+  },
+  "seq": 0
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "prompt.pinned",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "id": "v1",
+   "sha256": "57d095519186d86c8a2e10dbb269fe7262046226352e78a284680f791862e9c9"
+  },
+  "seq": 1
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "manifest.loaded",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "bundle_hash": "d822c040399d88b567da5f1ffc34064f014da112bb71a90201b2f7c7fc52da58",
+   "tools": [
+    [
+     "gavel",
+     "grep_artifact"
+    ],
+    [
+     "gavel",
+     "read_artifact"
+    ],
+    [
+     "gavel-actions",
+     "action_task_restore_xml"
+    ],
+    [
+     "gavel-probes",
+     "probe_host_info"
+    ],
+    [
+     "gavel-probes",
+     "probe_proc_alive"
+    ],
+    [
+     "gavel-probes",
+     "probe_proc_snapshot"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_config"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_dependents"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_events_since"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_inventory"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_recovery"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_state"
+    ],
+    [
+     "gavel-probes",
+     "probe_svc_triggers"
+    ],
+    [
+     "gavel-probes",
+     "probe_task_exists"
+    ],
+    [
+     "gavel-probes",
+     "probe_task_export_xml"
+    ],
+    [
+     "gavel-probes",
+     "probe_task_info"
+    ],
+    [
+     "gavel-probes",
+     "probe_task_running_instances"
+    ],
+    [
+     "toy",
+     "word_count"
+    ],
+    [
+     "windows-admin-mcp",
+     "audit_query"
+    ],
+    [
+     "windows-admin-mcp",
+     "cancel_action"
+    ],
+    [
+     "windows-admin-mcp",
+     "config_get"
+    ],
+    [
+     "windows-admin-mcp",
+     "config_reload"
+    ],
+    [
+     "windows-admin-mcp",
+     "confirm_action"
+    ],
+    [
+     "windows-admin-mcp",
+     "diagnose_service"
+    ],
+    [
+     "windows-admin-mcp",
+     "error_trends"
+    ],
+    [
+     "windows-admin-mcp",
+     "events_explain"
+    ],
+    [
+     "windows-admin-mcp",
+     "events_logs_list"
+    ],
+    [
+     "windows-admin-mcp",
+     "events_query"
+    ],
+    [
+     "windows-admin-mcp",
+     "events_sources_list"
+    ],
+    [
+     "windows-admin-mcp",
+     "events_summary"
+    ],
+    [
+     "windows-admin-mcp",
+     "events_watch"
+    ],
+    [
+     "windows-admin-mcp",
+     "network_check_port"
+    ],
+    [
+     "windows-admin-mcp",
+     "network_connections"
+    ],
+    [
+     "windows-admin-mcp",
+     "network_dns"
+    ],
+    [
+     "windows-admin-mcp",
+     "network_ping"
+    ],
+    [
+     "windows-admin-mcp",
+     "pending_actions"
+    ],
+    [
+     "windows-admin-mcp",
+     "processes_get"
+    ],
+    [
+     "windows-admin-mcp",
+     "processes_kill"
+    ],
+    [
+     "windows-admin-mcp",
+     "processes_list"
+    ],
+    [
+     "windows-admin-mcp",
+     "processes_ports"
+    ],
+    [
+     "windows-admin-mcp",
+     "scheduler_bulk"
+    ],
+    [
+     "windows-admin-mcp",
+     "scheduler_create"
+    ],
+    [
+     "windows-admin-mcp",
+     "scheduler_delete"
+    ],
+    [
+     "windows-admin-mcp",
+     "scheduler_get"
+    ],
+    [
+     "windows-admin-mcp",
+     "scheduler_history"
+    ],
+    [
+     "windows-admin-mcp",
+     "scheduler_list"
+    ],
+    [
+     "windows-admin-mcp",
+     "service_restarts"
+    ],
+    [
+     "windows-admin-mcp",
+     "services_bulk"
+    ],
+    [
+     "windows-admin-mcp",
+     "services_get"
+    ],
+    [
+     "windows-admin-mcp",
+     "services_list"
+    ],
+    [
+     "windows-admin-mcp",
+     "services_start"
+    ],
+    [
+     "windows-admin-mcp",
+     "services_stop"
+    ],
+    [
+     "windows-admin-mcp",
+     "services_watch"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_action_task_restore_xml"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_host_info"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_proc_alive"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_proc_snapshot"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_svc_config"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_svc_dependents"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_svc_inventory"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_svc_recovery"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_svc_state"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_svc_triggers"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_task_exists"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_task_export_xml"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_task_info"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_probe_task_running_instances"
+    ],
+    [
+     "windows-admin-mcp",
+     "sim_state_dump"
+    ],
+    [
+     "windows-admin-mcp",
+     "system_changes"
+    ],
+    [
+     "windows-admin-mcp",
+     "system_health"
+    ]
+   ]
+  },
+  "seq": 2
+ },
+ {
+  "actor": "harness",
+  "blobs": [
+   "definitions"
+  ],
+  "kind": "tools.listed",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "clashes": [],
+   "impl": "local",
+   "server": "gavel",
+   "tools": [
+    {
+     "hash": "41f042458cb9421aba144f4cbd23ce8d78d22cb28a242a91df9e213f66c4746b",
+     "name": "grep_artifact",
+     "pin_status": "ok"
+    },
+    {
+     "hash": "e8033639efa652a97c20106d382f676c63706197c1edb649a577343ca7738872",
+     "name": "read_artifact",
+     "pin_status": "ok"
+    }
+   ]
+  },
+  "seq": 3
+ },
+ {
+  "actor": "harness",
+  "blobs": [
+   "definitions"
+  ],
+  "kind": "tools.listed",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "clashes": [],
+   "impl": "local",
+   "server": "toy",
+   "tools": [
+    {
+     "hash": "6c5668d322f3905ba150094c6f92228d0897892314f013e63f21448f9c815a91",
+     "name": "word_count",
+     "pin_status": "ok"
+    }
+   ]
+  },
+  "seq": 4
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": null,
+   "effective": "Abstain",
+   "hook": "agent_startup",
+   "interceptor": "wam_config@2",
+   "mode": "enforce",
+   "reason": "",
+   "tool": null,
+   "verdict": "Abstain"
+  },
+  "seq": 5
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "input.received",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "text": "count words"
+  },
+  "seq": 6
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": null,
+   "effective": "Abstain",
+   "hook": "gavel.loop_tick",
+   "interceptor": "budget@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": null,
+   "verdict": "Abstain"
+  },
+  "seq": 7
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "budget.tick",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "step": 1,
+   "tokens_used": 0
+  },
+  "seq": 8
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "context.rendered",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "message_hashes": [
+    "9443a0502bfd71df4ff2560a7895b52eeabf64bc705b99c1b517c104e781b57a"
+   ],
+   "render_policy": "v4",
+   "request_hash": "7041b25383a96079c476ea04c374badb9b3cc8fb03dd077d7abd2380e45bde90"
+  },
+  "seq": 9
+ },
+ {
+  "actor": "model:qwen3:8b",
+  "blobs": [
+   "request"
+  ],
+  "kind": "model.request",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "model": "qwen3:8b",
+   "provider": "ollama",
+   "request_hash": "7041b25383a96079c476ea04c374badb9b3cc8fb03dd077d7abd2380e45bde90"
+  },
+  "seq": 10
+ },
+ {
+  "actor": "model:qwen3:8b",
+  "blobs": [
+   "response"
+  ],
+  "kind": "model.response",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "model": "fake-model",
+   "provider": "ollama",
+   "stop_reason": "tool_use",
+   "text": "",
+   "tool_calls": [
+    {
+     "args": {
+      "text": "a b c"
+     },
+     "id": "c1",
+     "name": "word_count",
+     "parse_error": null,
+     "raw_args": null
+    }
+   ],
+   "usage": {
+    "cached_input": 0,
+    "input": 10,
+    "output": 5
+   }
+  },
+  "seq": 11
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "tool.proposed",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args": {
+    "text": "a b c"
+   },
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "name": "word_count",
+   "parse_error": null
+  },
+  "seq": 12
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Abstain",
+   "hook": "pre_tool_call",
+   "interceptor": "manifest_gate@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Abstain"
+  },
+  "seq": 13
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Abstain",
+   "hook": "pre_tool_call",
+   "interceptor": "tool_pin@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Abstain"
+  },
+  "seq": 14
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Abstain",
+   "hook": "pre_tool_call",
+   "interceptor": "arg_validate@2",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Abstain"
+  },
+  "seq": 15
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Abstain",
+   "hook": "pre_tool_call",
+   "interceptor": "target_resolve@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Abstain"
+  },
+  "seq": 16
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Abstain",
+   "hook": "pre_tool_call",
+   "interceptor": "ledger@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Abstain"
+  },
+  "seq": 17
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Allow",
+   "hook": "pre_tool_call",
+   "interceptor": "policy_gate@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Allow"
+  },
+  "seq": 18
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "effective": "Abstain",
+   "hook": "pre_tool_call",
+   "interceptor": "approval_gate@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": "word_count",
+   "verdict": "Abstain"
+  },
+  "seq": 19
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "tool.dispatched",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": "1586efa22cfcc89454b6d822d7e1672eadd4688b33980eaabcf52c3b1e7a64ca",
+   "call_id": "c1",
+   "purpose": "model_call",
+   "server": "toy",
+   "ticket_id": "tk-0fcc3c3bedb787b8c041fe46",
+   "tool": "word_count"
+  },
+  "seq": 20
+ },
+ {
+  "actor": "server:toy",
+  "blobs": [],
+  "kind": "tool.result",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "call_id": "c1",
+   "is_error": false,
+   "name": "word_count",
+   "origin": "dispatched",
+   "purpose": "model_call",
+   "text": "{\"words\": 3}",
+   "transport_outcome": "returned"
+  },
+  "seq": 21
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "step.completed",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "step": 1
+  },
+  "seq": 22
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": null,
+   "effective": "Abstain",
+   "hook": "gavel.loop_tick",
+   "interceptor": "budget@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": null,
+   "verdict": "Abstain"
+  },
+  "seq": 23
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "budget.tick",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "step": 2,
+   "tokens_used": 15
+  },
+  "seq": 24
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "context.rendered",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "message_hashes": [
+    "9443a0502bfd71df4ff2560a7895b52eeabf64bc705b99c1b517c104e781b57a",
+    "d753d820185c17871af262ecad364bb4bfc8befccccd67e770e1a1e99070c379",
+    "edc0646dbb648aad4b4d226768d0f00587f43e020b614ac6418a55432f3e61d6"
+   ],
+   "render_policy": "v4",
+   "request_hash": "f2e4704be103e2b373d9260459c4a921d14688aec8f9047cadb447b6748d737a"
+  },
+  "seq": 25
+ },
+ {
+  "actor": "model:qwen3:8b",
+  "blobs": [
+   "request"
+  ],
+  "kind": "model.request",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "model": "qwen3:8b",
+   "provider": "ollama",
+   "request_hash": "f2e4704be103e2b373d9260459c4a921d14688aec8f9047cadb447b6748d737a"
+  },
+  "seq": 26
+ },
+ {
+  "actor": "model:qwen3:8b",
+  "blobs": [
+   "response"
+  ],
+  "kind": "model.response",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "model": "fake-model",
+   "provider": "ollama",
+   "stop_reason": "end_turn",
+   "text": "done",
+   "tool_calls": [],
+   "usage": {
+    "cached_input": 0,
+    "input": 10,
+    "output": 5
+   }
+  },
+  "seq": 27
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "decision.made",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "args_hash": null,
+   "effective": "Abstain",
+   "hook": "output",
+   "interceptor": "ledger@1",
+   "mode": "enforce",
+   "reason": "",
+   "tool": null,
+   "verdict": "Abstain"
+  },
+  "seq": 28
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "step.completed",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "step": 2
+  },
+  "seq": 29
+ },
+ {
+  "actor": "harness",
+  "blobs": [],
+  "kind": "run.finished",
+  "mode": "live",
+  "on_behalf_of": "user:<USER>",
+  "payload": {
+   "status": "completed",
+   "steps": 2
+  },
+  "seq": 30
+ }
+]

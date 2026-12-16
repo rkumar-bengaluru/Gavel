@@ -1,0 +1,141 @@
+"""`gavel bench mde | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused (a run failure included);
+`report` exits 1 when the stored results.json is not what the logs re-aggregate to, a verification result (R38);
+`report` and `completeness` exit 2 `live_files_changed` when a live file the metrics read is not the run's (M6 I1).
+Every printed line passes through escape_text."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import gavel
+from gavel.cli.escape import escape_text
+from gavel.models.factory import make_adapter
+from gavel.study import golden
+from gavel.study.golden import GoldenError
+from gavel.study.metrics import StudyError
+from gavel.study.power import prereg_mdes
+from gavel.study.prereg import (
+    LOCK,
+    PreregError,
+    PreregRefused,
+    check_runnable,
+    load_prereg,
+    mde_refusals,
+    resolve_tasks,
+)
+from gavel.study.runner import RESULTS, build_results, completeness, run_prereg
+
+REPO = Path(gavel.__file__).resolve().parents[1]  # the checkout whose tracked code must be committed
+
+
+def _say(*lines: object) -> None:
+    for line in lines:
+        print(escape_text(line))
+
+
+def cmd_mde(prereg: str) -> int:
+    """F11: the primary and interaction MDEs at the prereg's k, and whether the stated ones match."""
+    try:
+        p = load_prereg(Path(prereg))
+        n = len(resolve_tasks(p))
+        mde, interaction = prereg_mdes(n, p.pilot, p.k, p.alpha, p.power)
+    except (PreregError, PreregRefused, ValueError) as exc:
+        _say(f"refused: {exc}")
+        return 2
+    _say(f"primary {p.primary_contrast}: mde {mde!r} at k={p.k} over n_tasks={n} (pilot k={p.pilot.k})",
+         f"interaction (D-C)-(B-A): mde_interaction {interaction!r} at k={p.k} over n_tasks={n}")
+    if p.mde is None or p.mde_interaction is None:
+        _say("no mde stated yet: copy these into the prereg")
+        return 0
+    if refusals := mde_refusals(p, n):
+        _say(*refusals)
+        return 2
+    _say("stated mde matches")
+    return 0
+
+
+def cmd_seal(root: str | None) -> int:
+    """Write SEALED.json for the golden root (default: the shipped set)."""
+    where = Path(root) if root is not None else golden.GOLDEN_DIR
+    try:
+        sealed = golden.seal(where)
+    except GoldenError as exc:
+        _say(f"refused: {exc}")
+        return 2
+    (where / golden.SEALED).write_text(json.dumps(sealed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _say(f"sealed {len(sealed)} heldout file(s) in {golden.SEALED}")
+    return 0
+
+
+def cmd_run(prereg: str, runs_dir: str, cache: bool, repo: str | None) -> int:
+    try:
+        p = load_prereg(Path(prereg))
+    except PreregError as exc:
+        _say(f"refused: {exc}")
+        return 2
+    if refusals := check_runnable(p, repo=Path(repo) if repo is not None else REPO, cache=cache,
+                                  runs_root=Path(runs_dir)):
+        _say("refused:", *(f"  {r}" for r in refusals))
+        return 2
+    try:
+        results = run_prereg(p, adapter_factory=make_adapter, runs_root=Path(runs_dir))
+    except PreregRefused as exc:
+        _say(f"refused: {exc}")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - any run failure: one escaped line, never a raw traceback
+        _say(f"refused: the run failed ({type(exc).__name__}: {exc})")
+        if p.final:
+            _say(f"{LOCK} is kept: this final does not run again (a re-run needs a new prereg id)")
+        return 2
+    _say(f"results: {results / RESULTS}")
+    return 0
+
+
+def cmd_report(results: str) -> int:
+    where = Path(results)
+    try:
+        data = build_results(where)
+    except (StudyError, GoldenError, OSError, ValueError) as exc:
+        _say(f"refused: {exc}")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - a malformed log: one escaped line, never a raw traceback (M3)
+        _say(f"refused: {type(exc).__name__}: {exc}")
+        return 2
+    doc = json.loads(data)
+    for arm, stat in doc["aggregate"]["arms"].items():
+        _say(f"arm {arm}: n={stat['n']} success={stat.get('success')}")
+    for name, c in doc.get("factorial_2x2", {}).items():
+        _say(f"{name}: {c['estimate']} [{c['ci'][0]}, {c['ci'][1]}] over {c['n_tasks']} tasks")
+    stored = where / RESULTS
+    if stored.is_file() and stored.read_bytes() == data:
+        _say(f"{RESULTS} re-aggregates byte for byte")
+        return 0
+    _say(f"{RESULTS} differs from what the logs re-aggregate to" if stored.is_file() else f"no {RESULTS}")
+    return 1
+
+
+def cmd_completeness(results: str, ks: list[int]) -> int:
+    try:
+        sweep = completeness(Path(results), ks)
+    except (StudyError, GoldenError, OSError, ValueError) as exc:
+        _say(f"refused: {exc}")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - a malformed log: one escaped line, never a raw traceback (M3)
+        _say(f"refused: {type(exc).__name__}: {exc}")
+        return 2
+    _say(*(f"k={k} completeness {v!r}" for k, v in sweep.items()))
+    return 0
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    if args.bench_command == "mde":
+        return cmd_mde(args.prereg)
+    if args.bench_command == "seal":
+        return cmd_seal(args.root)
+    if args.bench_command == "run":
+        return cmd_run(args.prereg, args.runs_dir, args.cache, args.repo)
+    if args.bench_command == "report":
+        return cmd_report(args.results)
+    return cmd_completeness(args.results, args.k)

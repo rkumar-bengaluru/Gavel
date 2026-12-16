@@ -12,7 +12,8 @@ from gavel.bench.winsim.state import ScenarioError, load_scenario
 from gavel.bench.winsim.wam_text import dump
 
 PROBES = ["sim_probe_svc_state", "sim_probe_svc_config", "sim_probe_svc_dependents", "sim_probe_svc_recovery", "sim_probe_svc_triggers"]
-SIM = [*PROBES, "sim_probe_host_info", "sim_state_dump"]  # host_info: M4b-1 Task 8 (D25)
+# host_info: M4b-1 Task 8 (D25); svc_inventory: M6 D13 (no name argument, so not in PROBES)
+SIM = [*PROBES, "sim_probe_svc_inventory", "sim_probe_host_info", "sim_state_dump"]
 
 
 async def test_probe_svc_state_strings():
@@ -152,7 +153,8 @@ def test_sim_tools_hidden_from_model():
     # Beside WinSim's own, the task and process probes the test fake serves (WinSim in M5; M4b-1 D15).
     taskproc = {f"sim_probe_{n}" for n in ("task_exists", "task_info", "task_export_xml", "task_running_instances",
                                            "proc_snapshot", "proc_alive")}
-    assert {k[1] for k in reg.harness_reads("probe") if k[0] == "windows-admin-mcp"} == set(PROBES) | taskproc
+    assert {k[1] for k in reg.harness_reads("probe") if k[0] == "windows-admin-mcp"} == (
+        set(PROBES) | taskproc | {"sim_probe_svc_inventory"})  # M6 D13
 
 
 async def test_probe_config_depends_on_is_canonical_case(tmp_path):

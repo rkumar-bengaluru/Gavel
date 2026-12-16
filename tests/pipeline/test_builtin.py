@@ -142,7 +142,7 @@ def test_builtin_attributes():
     ids = set()
     for g in all_five():
         ids.add(g.id)
-        assert g.version == "1" and g.mode == "enforce" and g.timeout_s == DEFAULT_TIMEOUT_S
+        assert g.version == ("2" if g.id == "arg_validate" else "1") and g.mode == "enforce" and g.timeout_s == DEFAULT_TIMEOUT_S
     assert ids == set(REQUIRED_BUNDLE)
     assert ArgValidate(ToolRegistry({}, {})).kind == Kind.TRANSFORM
     assert [g.priority for g in all_five()[:4]] == [10, 20, 30, 90]

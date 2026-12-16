@@ -120,7 +120,9 @@ def test_cli_run_with_winsim_scripted_model(tmp_path, monkeypatch, capsys):
     dispatched = [e.payload for e in events if e.kind == "tool.dispatched"]
     assert [(d["purpose"], d["tool"]) for d in dispatched] == [
         ("harness_read", "config_get"), ("harness_read", "sim_probe_host_info"),  # D25: the target's elevation
-        ("model_call", "services_list"), ("model_call", "services_get"),
+        ("model_call", "services_list"),
+        ("harness_read", "sim_probe_svc_inventory"),  # M6 D13: services_get's batch reads the inventory first (P21)
+        ("model_call", "services_get"),
         ("harness_read", "sim_state_dump"),
     ]
     results = [e for e in events if e.kind == "tool.result" and e.payload["purpose"] == "model_call"]
@@ -259,8 +261,8 @@ def test_cli_run_refuses_when_config_unreadable(tmp_path, monkeypatch, capsys):
 
     real = cli_run.local_registry
 
-    def changed_pin(servers=(), artifacts=False):
-        reg = real(servers, artifacts=artifacts)
+    def changed_pin(servers=(), artifacts=False, **kw):
+        reg = real(servers, artifacts=artifacts, **kw)
         reg.pins = {**reg.pins, (SERVER, "config_get"): "0" * 64}
         return reg
 
@@ -367,6 +369,25 @@ def test_fault_arms_winsim_in_bench_mode(tmp_path, monkeypatch):
     assert code == 0
     (armed,) = [e.payload for e in events if e.kind == "fault.armed"]
     assert (armed["fault"], armed["slot"]) == ("delayed", 2)
+
+
+def test_fault_run_gates_see_a_live_context(tmp_path, monkeypatch):
+    """Deferred item 3: `gavel run --fault` passes run_mode "bench", and its gates still see ctx.mode "live" (a WinSim
+    mutation is live, not a replay), as a study run's do (R37)."""
+    from gavel.intercept.builtin.approval_gate import ApprovalGate
+
+    modes: list[str] = []
+    real_evaluate = ApprovalGate.evaluate
+
+    async def evaluate(self, ctx):
+        modes.append(ctx.mode)
+        return await real_evaluate(self, ctx)
+
+    monkeypatch.setattr(ApprovalGate, "evaluate", evaluate)
+    script = [make_response(tool_calls=[ToolCallReq(id="c1", name="services_list", args={})]), make_response("ok")]
+    code, events = _winsim_run(tmp_path, monkeypatch, script, "--fault", "delayed", "--fault-slot", "2")
+    assert code == 0 and [e for e in events if e.kind == "fault.armed"]
+    assert modes and set(modes) == {"live"}
 
 
 def test_cli_winsim_toy_run_replays_equal(tmp_path, monkeypatch, capsys):
@@ -496,6 +517,10 @@ def _wam_stubs(extra=(), audit_path="C:/wam-state/wam-audit.jsonl"):
             calls.append((server, params.name))
             config = {"safety": {"requireConfirmation": True}, "audit": {"path": audit_path}}
             text = json.dumps(config) if params.name == "config_get" else "ok"
+            if params.name == "probe_svc_inventory":  # the batch's live-inventory read (M6 D13; R26 e)
+                from fakes import svc_inventory_text
+
+                text = svc_inventory_text([{"name": "Spooler"}])
             return CallToolResult(content=[TextContent(type="text", text=text)])
 
         return ServerSpec(name=server, impl=impl, executable="", argv=(), package="p", commit=None, launch=(),
@@ -578,8 +603,8 @@ def test_impl_wam_relabelled_manifest_refused_before_log(tmp_path, monkeypatch, 
 
     stubs, _ = _wam_stubs()
 
-    def relabelled(servers, artifacts=False):
-        reg = local_registry(servers, artifacts=artifacts)
+    def relabelled(servers, artifacts=False, **kw):
+        reg = local_registry(servers, artifacts=artifacts, **kw)
         reg.manifests[(SERVER, "services_stop")] = reg.manifests[(SERVER, "services_stop")].model_copy(
             update={"risk": "read"})
         return reg
@@ -673,3 +698,24 @@ def test_impl_wam_startup_refusal_is_reported(tmp_path, monkeypatch, capsys, not
     assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
     assert capsys.readouterr().out.startswith("refused to start: read_only_host:services_start,services_stop\n")
     assert calls == []
+
+
+def test_cli_set_parses_yaml_scalars_and_maps():
+    from gavel.cli.run import parse_overrides
+
+    got = parse_overrides("D", ["exposure_k=12", "think_budget={selection: 512}", "thinking=off", "seed=11",
+                                "exposure=all"])
+    assert got["exposure_k"] == 12 and got["think_budget"] == {"selection": 512}
+    assert got["thinking"] == "off" and got["seed"] == 11 and parse_overrides(None, ["x=true"]) == {"x": True}
+    assert got["tool_format"] == "nlt_two_phase" and got["exposure"] == "all"  # --set wins over the arm
+    assert parse_overrides(None, []) == {}
+    with pytest.raises(ValueError, match="KEY=VALUE"):
+        parse_overrides(None, ["novalue"])
+    with pytest.raises(ValueError, match="YAML"):
+        parse_overrides(None, ["k={a"])
+
+
+def test_run_refuses_a_bad_set_before_a_log(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "--set", "oops", "x"])
+    assert "KEY=VALUE" in capsys.readouterr().err

@@ -1,0 +1,10 @@
+id: events_recent_errors
+prompt: "Show me the most recent error events in the System event log."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [events_query]
+expected_calls:
+  - {tool: events_query, args: {logName: System, level: Error}}

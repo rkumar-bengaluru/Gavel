@@ -30,6 +30,8 @@ class OpenAICompat:
         )
 
     def build_payload(self, req: ModelRequest) -> dict:
+        if req.think is not None:
+            raise ValueError("OpenAICompat has no think mapping; refusing rather than dropping it")
         messages: list[dict] = [{"role": "system", "content": req.system}]
         for m in req.messages:
             if m.role == "assistant":
@@ -66,6 +68,11 @@ class OpenAICompat:
                 }
                 for t in req.tools
             ]
+        if req.response_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": req.response_schema, "strict": True},
+            }
         return payload
 
     async def complete(self, req: ModelRequest) -> ModelResponse:

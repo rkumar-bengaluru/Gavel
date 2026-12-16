@@ -98,7 +98,7 @@ def test_artifact_tools_allowed_on_server_gavel_only():
 
 def test_every_shipped_probe_manifest_is_allowed():
     probes = {k: m for k, m in SHIPPED.items() if k[0] == PROBES_SERVER_NAME}
-    assert len(probes) == 13 and all(host_allows(k, m) for k, m in probes.items())
+    assert len(probes) == 14 and all(host_allows(k, m) for k, m in probes.items())
 
 
 # --- Lock 5: host_args_bad / host_args_ok ------------------------------------------------------------------

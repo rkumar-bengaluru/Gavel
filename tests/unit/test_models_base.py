@@ -39,3 +39,36 @@ def test_message_is_frozen():
     m = Message(role="user", text="hi")
     with pytest.raises(ValidationError):
         m.text = "x"
+
+
+# P3: M4b-1's request hash and dump, captured before M6 added fields.
+HASH_AT_M4B1 = "8e8d8c4d3038d8512b5f875e733175157a2b7235a3cce3e53864685cae40a269"
+
+
+def test_request_hash_and_dump_unchanged_at_m4b1():
+    r = _req(seed=7)
+    assert request_hash(r) == HASH_AT_M4B1
+    dump = r.model_dump(mode="json")
+    assert dump["response_schema"] is None
+    assert not {"phase", "part", "think"} & dump.keys()
+
+
+def test_new_request_fields_appear_only_when_set():
+    r = _req().model_copy(update={"phase": "pick", "think": False})
+    dump = r.model_dump(mode="json")
+    assert dump["phase"] == "pick" and dump["think"] is False and "part" not in dump
+    assert request_hash(r) != HASH_AT_M4B1
+
+
+def test_response_and_usage_drop_empty_thinking():
+    from gavel.models.base import ModelResponse, Usage
+
+    u = Usage(input=1, output=2)
+    assert "thinking" not in u.model_dump(mode="json")
+    assert Usage(input=1, output=2, thinking=0).model_dump(mode="json")["thinking"] == 0
+    resp = ModelResponse(
+        text="", tool_calls=(), usage=u, latency_ms=0, provider_request_id=None,
+        stop_reason="end_turn", model="m", provider_blocks=None, raw={},
+    )
+    assert "thinking" not in resp.model_dump(mode="json")
+    assert resp.model_copy(update={"thinking": "hm"}).model_dump(mode="json")["thinking"] == "hm"

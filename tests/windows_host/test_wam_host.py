@@ -61,6 +61,7 @@ def test_real_wam_read_only_registry_offers_no_mutating_tool(wam_root, tmp_path)
     check_wam_checkout(root)
     spec = wam_spec(root, tmp_path / "state")
     registry = local_registry([spec])
+    registry.bind_enforcers(["arg_validate"])  # no Pipeline here: arg_validate enforces `inventory` (M6 D13, D26; R26 a)
     registry.set_definitions(spec.name, asyncio.run(Pipeline.list_definitions(spec)), impl=spec.impl)
     assert registry.read_only_host
     offered = {name for name, key in registry.visible().items() if key[0] == spec.name}

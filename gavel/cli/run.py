@@ -2,38 +2,31 @@
 
 from __future__ import annotations
 
-import asyncio
-import getpass
 import json
-import socket
+import re
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
+import yaml
 from rich.console import Console
 
 from gavel.approval.cli import CLIApprovalPort
-from gavel.change.executor import InProcessChangeExecutor
 from gavel.cli.escape import escape_lines, escape_text
 from gavel.cli.tools import ELEVATED
 from gavel.core import kinds
-from gavel.core.budgets import Budgets, BudgetState
-from gavel.core.events import EventLog
-from gavel.core.ledger_store import LedgerStore
-from gavel.core.loop import run
-from gavel.core.owner_lock import OwnerLock
+from gavel.core.budgets import Budgets
+from gavel.core.events import EventLog, read_events
 from gavel.core.render import render
 from gavel.core.ulid import new_ulid
-from gavel.intercept.builtin.model_cache import ModelCacheWrap
-from gavel.intercept.bundle import BundleMissing, required_interceptors
-from gavel.intercept.contract import Interceptor, Principal
-from gavel.intercept.pipeline import Pipeline
-from gavel.models.cache import ModelCache
+from gavel.intercept.bundle import BundleMissing
 from gavel.models.factory import make_adapter
-from gavel.models.profiles import ModelProfile, load_profile
-from gavel.tools import TOOLS, local_registry
-from gavel.tools.host_mode import ReadOnlyHostViolation, check_pipeline
-from gavel.tools.registry import DuplicateVisibleTool, ToolRegistry
+from gavel.models.profiles import ARMS, ProfileError, load_profile
+from gavel.study.assemble import RunSpec, run_once
+from gavel.tools import local_registry
+from gavel.tools.host_mode import ReadOnlyHostViolation
+from gavel.tools.registry import DuplicateVisibleTool
 from gavel.tools.servers import IMPLS, WINSIM_SCENARIO, ServerSpec, probes_spec, wam_spec
 from gavel.tools.wam import WamCheckoutError, check_wam_checkout
 from gavel.windows import host as windows_host
@@ -114,10 +107,37 @@ def _servers(
     return [factory(Path(scenario) if scenario else WINSIM_SCENARIO, 7 if seed is None else seed, **extra)]
 
 
+class _Yaml12Loader(yaml.SafeLoader):
+    """YAML where only true/false are booleans: `thinking=off` is the string "off", not False (YAML 1.1)."""
+
+
+_Yaml12Loader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in rs if tag != "tag:yaml.org,2002:bool"]
+    for ch, rs in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_Yaml12Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+                                    list("tTfF"))
+
+
+def parse_overrides(arm: str | None, sets: list[str]) -> dict[str, Any]:
+    """`--arm` then each `--set KEY=VALUE` (the value a YAML scalar or flow mapping; a later key wins) as profile
+    overrides. ValueError for a malformed pair."""
+    out: dict[str, Any] = dict(ARMS[arm]) if arm is not None else {}
+    for item in sets:
+        key, eq, raw = item.partition("=")
+        if not eq or not key.strip():
+            raise ValueError(f"--set needs KEY=VALUE, got {item!r}")
+        try:
+            out[key.strip()] = yaml.load(raw, Loader=_Yaml12Loader)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"--set {key.strip()}: not a YAML value: {raw!r}") from exc
+    return out
+
+
 def cmd_run(
     profile_name: str, task: str, runs_dir: str, cache: bool, *, impl: str | None = None,
     scenario: str | None = None, seed: int | None = None, fault: str | None = None, fault_slot: int | None = None,
-    toy: bool = False, wam_root: str | None = None,
+    toy: bool = False, wam_root: str | None = None, overrides: dict[str, Any] | None = None,
 ) -> int:
     """The Pipeline's run() closes every server in its finally (Task 2), so an interrupt leaves no child.
     `--impl wam` refuses (exit 2, before a log exists) an elevated token (M4a C3), a checkout that is not the
@@ -125,7 +145,11 @@ def cmd_run(
     if impl == "wam" and windows_host.is_elevated():  # C3: checked first, before anything else is read
         print(ELEVATED)
         return 2
-    profile = load_profile(profile_name)
+    try:
+        profile = load_profile(profile_name, overrides)
+    except ProfileError as exc:  # fail closed, before a log exists
+        print(escape_text(f"refused: {exc}"))
+        return 2
     root = Path(wam_root).resolve() if wam_root is not None else None
     if impl == "wam":
         try:
@@ -140,67 +164,20 @@ def cmd_run(
             raise
         print(escape_text(f"refused: {exc}"))  # no node.exe, no SystemRoot, no pwsh: nothing launched
         return 2
-    # Manifests and pin files: a bad one fails here, before a log exists. The artifact tools are on (C10).
-    registry = local_registry(servers, artifacts=True)
-    try:
-        check_pipeline(registry, servers, "live")  # the Pipeline checks again; here it refuses before a log exists
-    except ReadOnlyHostViolation as exc:
-        print(escape_text(f"refused: read-only host mode: {exc}"))
-        return 2
-    toy_on = impl is None or toy  # the toy server is off under --impl winsim unless --toy is given
-    if not toy_on:
-        registry.set_definitions("toy", [], impl="local")
     run_id = new_ulid()
     run_dir = Path(runs_dir) / run_id
-    owner = OwnerLock(run_dir).acquire()  # D19: first, for the run's whole life (a dead owner's entries are inherited)
-    try:
-        return _run_owned(profile, profile_name, task, runs_dir, cache, registry, servers, toy_on, fault, run_id,
-                          run_dir)
-    finally:
-        owner.release()
-
-
-def _run_owned(
-    profile: ModelProfile, profile_name: str, task: str, runs_dir: str, cache: bool, registry: ToolRegistry,
-    servers: list[ServerSpec], toy_on: bool, fault: str | None, run_id: str, run_dir: Path,
-) -> int:
-    """cmd_run's run, while it holds the run's owner lock."""
-    log = EventLog.create(run_dir, run_id)
-    principal = "user:" + getpass.getuser()
-    budgets = Budgets(tokens=profile.token_budget)
-    state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-    # One per run: the Pipeline and LedgerGate share it (C10).
-    executor = InProcessChangeExecutor(registry, servers=servers, store=LedgerStore(Path(runs_dir) / "ledger.sqlite"))
-    interceptors: list[Interceptor] = required_interceptors(registry, budgets, state, executor)
-    if cache:
-        interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
-    pipeline = Pipeline(
-        interceptors,
-        log,
-        Principal(user=principal, host=socket.gethostname(), session_id=run_id,
-                  elevation="elevated" if windows_host.is_elevated() else "standard"),  # M4a C3
-        CLIApprovalPort(Console()),
-        run_mode="bench" if fault is not None else "live",
-        tools={name: fn for name, (_, fn) in TOOLS.items()} if toy_on else {},
-        artifacts=True,
-        registry=registry,
-        servers=servers,
-        adapter=make_adapter(profile),
-        executor=executor,
+    spec = RunSpec(
+        profile_name, overrides or {}, task, servers, runs_dir, CLIApprovalPort(Console()), make_adapter,
+        Budgets(tokens=profile.token_budget), run_mode="bench" if fault is not None else "live", cache=cache,
+        toy=impl is None or toy,  # the toy server is off under --impl winsim unless --toy is given
+        run_id=run_id, profile=profile,
     )
+    spec.registry_factory = local_registry  # the one place this is set (a nobypass test pins it)
     try:
-        result = asyncio.run(
-            run(
-                task,
-                profile=profile,
-                port=pipeline,
-                log=log,
-                principal=principal,
-                budgets=budgets,
-                budget_state=state,
-                extra_fingerprint={"profile_name": profile_name, "toy": toy_on},
-            )
-        )
+        result, _ = run_once(spec)
+    except ReadOnlyHostViolation as exc:  # the registry check, run before the log is created
+        print(escape_text(f"refused: read-only host mode: {exc}"))
+        return 2
     except BundleMissing as exc:
         print(f"refused to start: missing {', '.join(exc.missing)}")
         return 1
@@ -210,9 +187,8 @@ def _run_owned(
     except KeyboardInterrupt:
         print(f"interrupted: {run_dir}")
         return 130
-    finally:
-        log.close()
-    last = log.last.payload if log.last is not None else {}
+    events, _ = read_events(run_dir / "events.jsonl")
+    last = events[-1].payload if events else {}
     reason = last.get("reason", "")
     if result.status == "halted" and result.steps == 0 and _refused_at_startup(reason):
         print(f"refused to start: {escape_text(reason)}")
@@ -238,8 +214,10 @@ def cmd_prompt_show(profile_name: str, task: str) -> int:
             log.append(
                 kinds.INPUT_RECEIVED, {"text": task}, actor="harness", on_behalf_of="user:prompt-show"
             )
-            # The tools `gavel run` offers with no server: the toy and the artifact tools (C10).
-            rendered = render(log.events, profile, local_registry(artifacts=True).specs(), log.blobs)
+            # The tools `gavel run` offers with no server: the toy and the artifact tools (C10), and the core tools
+            # for a small profile (M6 D5).
+            specs = local_registry(artifacts=True, core=profile.size_class == "small", profile_name=profile_name).specs()
+            rendered = render(log.events, profile, specs, log.blobs)
         finally:
             log.close()
     print(json.dumps(adapter.build_payload(rendered.request), ensure_ascii=False, indent=2))

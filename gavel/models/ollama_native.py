@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 
 import httpx
@@ -74,6 +75,10 @@ class OllamaNative:
                 }
                 for t in req.tools
             ]
+        if req.response_schema is not None:
+            payload["format"] = req.response_schema
+        if req.think is not None:
+            payload["think"] = req.think
         return payload
 
     def _unavailable(self, detail: str) -> ModelUnavailable:
@@ -115,13 +120,22 @@ class OllamaNative:
         latency_ms = int((time.perf_counter() - t0) * 1000)
         msg = data.get("message") or {}
         calls = tuple(self._parse_call(i, tc) for i, tc in enumerate(msg.get("tool_calls") or []))
+        thinking = msg.get("thinking") or ""
+        # eval_count already includes thinking tokens; usage.thinking is an estimate and is never added to output.
+        usage = Usage(
+            input=data.get("prompt_eval_count", 0),
+            output=data.get("eval_count", 0),
+            thinking=math.ceil(len(thinking) / 4) if thinking else None,
+        )
+        stop = "max_tokens" if data.get("done_reason") == "length" else "end_turn"
         return ModelResponse(
             text=msg.get("content") or "",
             tool_calls=calls,
-            usage=Usage(input=data.get("prompt_eval_count", 0), output=data.get("eval_count", 0)),
+            usage=usage,
+            thinking=thinking,
             latency_ms=latency_ms,
             provider_request_id=None,
-            stop_reason="tool_use" if calls else "end_turn",
+            stop_reason="tool_use" if calls else stop,
             model=data.get("model") or self.profile.model,
             provider_blocks=None,
             raw=data,

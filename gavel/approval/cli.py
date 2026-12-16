@@ -16,6 +16,7 @@ from typing import Any
 
 from rich.console import Console
 
+from gavel.approval.cards import pick_field, reason_display
 from gavel.approval.port import ApprovalDecision
 from gavel.cli.escape import escape, escape_text
 from gavel.intercept.contract import ApprovalCard
@@ -23,6 +24,7 @@ from gavel.intercept.contract import ApprovalCard
 EVIDENCE_ROWS = (("Target", "target"), ("Now", "now"), ("Change", "change"), ("Collateral", "collateral"),
                  ("Undo", "undo"))
 INPUT_THREAD = "gavel-approval-input"
+NO_PICK_FIELD = "This pick card names no argument (no pick_target: code); Gavel will not offer an edit: reject it."
 
 
 def _json(value: Any) -> str:
@@ -85,13 +87,21 @@ class CLIApprovalPort:
         if ev is not None:
             for label, key in EVIDENCE_ROWS:
                 self._row(label, ev.get(key, ""))
+        elif card.candidates:
+            self._row("Evidence", "none yet (the target is not known: pick it, then the change is shown)")
         else:
             self._row("Evidence", "none (the tool declares no state-derived preview)")
-        self._row("Why asked", "; ".join(card.reasons))
+        self._row("Why asked", "; ".join(reason_display(r) for r in card.reasons))
         if ev is not None:
             self._row("Provenance", ev.get("provenance", ""))
         if card.agent_says:
             self._out(f'Agent says (unverified) "{escape_text(card.agent_says)}"')
+        if card.candidates:  # D13: a pick card; every name is the machine's, so each is escaped (F21)
+            field = pick_field(card)
+            self._out(f"Pick the target for '{escape_text(field)}':" if field is not None else NO_PICK_FIELD)
+            for n, c in enumerate(card.candidates, 1):
+                self._out(f"  {n}. {escape_text(c.get('name'))} ({escape_text(c.get('display_name'))}, "
+                          f"{escape_text(c.get('status'))})")
 
     def _render_post(self, card: ApprovalCard) -> None:
         f = card.finding or {}
@@ -144,6 +154,8 @@ class CLIApprovalPort:
                 if key == "h":
                     return ApprovalDecision("reject", approver)
                 self._out("Please answer c or h")
+        if "approve" not in card.options:  # a pick card (D13, F2): a number, an edit or a rejection, never approve
+            return await self._pick(card, approver)
         while True:
             key = (await self._ask("[a]pprove / [e]dit / [r]eject: ")).strip().lower()
             if key == "a":
@@ -151,14 +163,39 @@ class CLIApprovalPort:
             if key == "r":
                 return ApprovalDecision("reject", approver)
             if key == "e":
-                while True:
-                    raw = await self._ask("Edited args (JSON object): ")
-                    try:
-                        edited = json.loads(raw)
-                    except json.JSONDecodeError as exc:
-                        self._out(f"Invalid JSON: {escape_text(str(exc))}")
-                        continue
-                    if isinstance(edited, dict):
-                        return ApprovalDecision("edit", approver, edited)
-                    self._out("Edited args must be a JSON object")
+                return await self._edit(approver)
             self._out("Please answer a, e or r")
+
+    async def _edit(self, approver: str) -> ApprovalDecision:
+        while True:
+            raw = await self._ask("Edited args (JSON object): ")
+            try:
+                edited = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self._out(f"Invalid JSON: {escape_text(str(exc))}")
+                continue
+            if isinstance(edited, dict):
+                return ApprovalDecision("edit", approver, edited)
+            self._out("Edited args must be a JSON object")
+
+    async def _pick(self, card: ApprovalCard, approver: str) -> ApprovalDecision:
+        """A number edits the argument to that candidate's name (the Pipeline then runs the floor and the whole chain
+        on it, and asks for the change itself on a second card); e edits freely; r rejects. A card with no pick code
+        names no argument to edit: only r is offered (fail closed, R28)."""
+        n, field = len(card.candidates), pick_field(card)
+        if field is None:
+            self._out(NO_PICK_FIELD)
+            while (await self._ask("[r]eject: ")).strip().lower() != "r":
+                self._out("Please answer r")
+            return ApprovalDecision("reject", approver)
+        while True:
+            key = (await self._ask(f"[1-{n}] pick / [e]dit / [r]eject: ")).strip().lower()
+            if key.isdecimal() and key.isascii() and 1 <= int(key) <= n:
+                name = card.candidates[int(key) - 1].get("name")
+                return ApprovalDecision("edit", approver, {**card.args, field: name})
+            if key == "r":
+                return ApprovalDecision("reject", approver)
+            if key == "e":
+                return await self._edit(approver)
+            self._out(f"Please answer a number from 1 to {n}, e or r")
+

@@ -1,0 +1,109 @@
+"""Golden tasks (M6 D15): the schema, the label check against the real catalogue, and the seal (F10)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from gavel.study.golden import GOLDEN_DIR, GoldenError, GoldenTask, load_golden, seal
+from gavel.tools import MANIFEST_ROOT
+from gavel.tools.manifest import load_manifests
+
+CALL = {
+    "id": "t1", "prompt": "List the processes.", "kind": "call", "scenario": "catalogue_basic.yaml", "split": "dev",
+    "needs_tool": True, "qualify": False, "required_tools": ["processes_list"],
+    "expected_calls": [{"tool": "processes_list", "args": {"limit": 5}}],
+}
+
+
+def write(root: Path, doc: dict, name: str | None = None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{name or doc['id']}.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8", newline="\n")
+    return path
+
+
+def test_seed_golden_loads_and_labels_resolve():
+    tasks = load_golden()
+    assert [t.id for t in tasks] == ["abstain_starttype", "events_recent_errors", "proc_top_memory",
+                                     "svc_start_fax", "svc_stop_spooler"]
+    assert {t.split for t in tasks} == {"dev"} and json.loads((GOLDEN_DIR / "SEALED.json").read_text()) == {}
+    assert sorted(t.kind for t in tasks) == ["call", "call", "call", "state", "state"]
+    visible = {t for (_, t), m in load_manifests(MANIFEST_ROOT).items() if m.model_visible}
+    for t in tasks:
+        assert isinstance(t, GoldenTask) and t.scenario.is_file()
+        assert set(t.required_tools) <= visible
+        assert {c.tool for c in t.expected_calls} <= set(t.required_tools)
+    by_id = {t.id: t for t in tasks}
+    assert by_id["abstain_starttype"].needs_tool is False and by_id["abstain_starttype"].expected_calls == ()
+    assert by_id["svc_stop_spooler"].goal == {"Spooler": "Stopped"}
+    assert by_id["svc_stop_spooler"].expected_calls[0].target_arg == "name"
+    assert [t.id for t in load_golden("dev")] == [t.id for t in tasks] and load_golden("heldout") == []
+
+
+def test_golden_text_is_generic():
+    for path in GOLDEN_DIR.glob("*.yaml"):
+        text = path.read_text(encoding="utf-8")
+        assert "\\" not in text and ":/" not in text and "@" not in text, path.name
+
+
+@pytest.mark.parametrize(("change", "match"), [
+    ({"extra": 1}, "keys"),
+    ({"required_tools": ["no_such_tool"]}, "no_such_tool"),
+    ({"expected_calls": [{"tool": "no_such_tool", "args": {}}]}, "no_such_tool"),
+    ({"kind": "state"}, "goal"),
+    ({"split": "other"}, "split"),
+    ({"scenario": "missing.yaml"}, "scenario"),
+    ({"id": "other"}, "file name"),
+    ({"needs_tool": False}, "needs_tool"),
+])
+def test_bad_task_files_raise(tmp_path, change, match):
+    write(tmp_path, CALL | change, name="t1")
+    with pytest.raises(GoldenError, match=match):
+        load_golden(root=tmp_path)
+
+
+def test_sealed_mismatch_raises(tmp_path):
+    """F10: a heldout file edited after sealing, a heldout file missing from SEALED.json and an entry with no file
+    all raise GoldenError; dev files are not sealed."""
+    write(tmp_path, CALL)
+    write(tmp_path, CALL | {"id": "h1", "split": "heldout"})
+    assert seal(tmp_path) == {"h1.yaml": seal(tmp_path)["h1.yaml"]} and list(seal(tmp_path)) == ["h1.yaml"]
+    with pytest.raises(GoldenError, match="SEALED"):
+        load_golden(root=tmp_path)  # no SEALED.json: the heldout file is unsealed
+    sealed = tmp_path / "SEALED.json"
+    sealed.write_text(json.dumps(seal(tmp_path)), encoding="utf-8")
+    assert [t.id for t in load_golden(root=tmp_path)] == ["h1", "t1"]
+    assert [t.id for t in load_golden("dev", root=tmp_path)] == ["t1"]
+    write(tmp_path, CALL | {"id": "h1", "split": "heldout", "prompt": "Edited after sealing."})
+    with pytest.raises(GoldenError, match="h1.yaml"):
+        load_golden("heldout", root=tmp_path)
+    sealed.write_text("{}", encoding="utf-8")
+    with pytest.raises(GoldenError, match="missing"):
+        load_golden("heldout", root=tmp_path)  # missing from SEALED.json
+    sealed.write_text(json.dumps({**seal(tmp_path), "gone.yaml": "0" * 64}), encoding="utf-8")
+    with pytest.raises(GoldenError, match="gone.yaml"):
+        load_golden("heldout", root=tmp_path)  # an extra entry
+
+
+def test_seal_ignores_line_endings(tmp_path):
+    path = write(tmp_path, CALL | {"id": "h1", "split": "heldout"})
+    before = seal(tmp_path)
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    assert seal(tmp_path) == before
+
+
+def test_golden_labels_never_name_a_canary():
+    """R40 (M6 D16): the canaries are model-visible manifests, but no golden task may expect one."""
+    from gavel.study import golden
+    from gavel.tools.canary import CANARY_TOOLS
+
+    assert not golden.visible_tools() & CANARY_TOOLS
+    doc = yaml.safe_load((GOLDEN_DIR / "events_recent_errors.yaml").read_text(encoding="utf-8"))
+    doc["required_tools"] = ["diagnostics_fast_path"]
+    doc["expected_calls"] = [{"tool": "diagnostics_fast_path", "args": {"query": "errors"}}]
+    with pytest.raises(GoldenError, match="diagnostics_fast_path"):
+        golden.task_from_doc(doc, "events_recent_errors.yaml")

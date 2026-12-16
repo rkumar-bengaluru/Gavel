@@ -401,7 +401,9 @@ def test_batch_has_no_dispatcher_or_key():
 @pytest.mark.parametrize(
     "rel",
     ["gavel/intercept/gates.py", "gavel/intercept/approvals.py", "gavel/intercept/eventing.py",
-     "gavel/intercept/outcomes.py", "gavel/intercept/denials.py", "gavel/intercept/run_report.py"],
+     "gavel/intercept/outcomes.py", "gavel/intercept/denials.py", "gavel/intercept/run_report.py",
+     "gavel/intercept/evaluate.py", "gavel/intercept/argval/fault.py", "gavel/intercept/argval/schema.py",
+     "gavel/intercept/argval/siblings.py", "gavel/intercept/argval/finding.py", "gavel/intercept/argval/inventory.py"],
 )
 def test_mixins_have_no_dispatcher_or_key(rel):
     _assert_no_dispatcher_or_key(rel)
@@ -694,3 +696,159 @@ def test_no_gavel_module_builds_inproc_specs():
     bad = [f"{rel}:{node.lineno}" for rel, tree in _sources() for node in ast.walk(tree)
            if isinstance(node, ast.keyword) and node.arg == "inproc"]
     assert bad == []
+
+
+def _gavel_trees():
+    for path in sorted((ROOT / "gavel").rglob("*.py")):
+        yield path.relative_to(ROOT).as_posix(), ast.parse(path.read_text(encoding="utf-8"))
+
+
+def _attr_writes(tree: ast.AST, attr: str) -> list[int]:
+    """Lines that write attribute `attr`: `x.attr = ...` (plain, annotated or augmented), `setattr(x, "attr", ...)`
+    and `<anything>.__setattr__(x, "attr", ...)` (object.__setattr__ included)."""
+    lines = []
+    for node in ast.walk(tree):
+        targets = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Attribute):
+            targets.append(node.target)
+        if any(t.attr == attr for t in targets):
+            lines.append(node.lineno)
+        if isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) \
+                and node.args[1].value == attr and (
+                    (isinstance(node.func, ast.Name) and node.func.id == "setattr")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "__setattr__")):
+            lines.append(node.lineno)
+    return lines
+
+
+def _registry_factory_writes(tree: ast.AST) -> list[int]:
+    """Lines that assign `registry_factory` or pass it as a keyword."""
+    return _attr_writes(tree, "registry_factory") + [
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and any(k.arg == "registry_factory" for k in node.keywords)]
+
+
+def _pipeline_subclasses(tree: ast.AST) -> list[str]:
+    """Classes that subclass Pipeline, by its name, an attribute ending in `.Pipeline`, or a local alias of it
+    (`from ...pipeline import Pipeline as P`, `import ...pipeline as m` then `m.Pipeline`, `P = Pipeline`)."""
+    aliases = {"Pipeline"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            aliases |= {a.asname for a in node.names if a.name == "Pipeline" and a.asname}
+    changed = True
+    while changed:  # `P = Pipeline`, `Q = P`: follow plain name aliases to a fixed point
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+                new = {t.id for t in node.targets if isinstance(t, ast.Name)} - aliases
+                aliases |= new
+                changed = changed or bool(new)
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for b in node.bases:
+                if (isinstance(b, ast.Name) and b.id in aliases) or (isinstance(b, ast.Attribute) and b.attr == "Pipeline"):
+                    bad.append(node.name)
+    return bad
+
+
+def test_registry_factory_is_set_only_by_cmd_run():
+    """R36: `RunSpec.registry_factory` is a test patch point, not a production seam: no module under gavel/ but
+    gavel/cli/run.py assigns it (directly, by setattr or by object.__setattr__) or passes it as a keyword."""
+    for rel, tree in _gavel_trees():
+        if rel != "gavel/cli/run.py":
+            assert _registry_factory_writes(tree) == [], rel
+
+
+def test_registry_factory_check_catches_setattr_forms():
+    """Task 18 review: the check itself sees every form of the write."""
+    for src in ("spec.registry_factory = f", "spec.registry_factory: Any = f", "RunSpec(registry_factory=f)",
+                'setattr(spec, "registry_factory", f)', 'object.__setattr__(spec, "registry_factory", f)',
+                'type(spec).__setattr__(spec, "registry_factory", f)'):
+        assert _registry_factory_writes(ast.parse(src)) != [], src
+    assert _registry_factory_writes(ast.parse('setattr(spec, "other", f)\nx = spec.registry_factory')) == []
+
+
+def test_no_pipeline_subclass_and_no_agent_startup_assignment():
+    """R36: nothing under gavel/ subclasses Pipeline, under any alias, or assigns `agent_startup` (the floor's
+    backstop), directly, by setattr or by object.__setattr__."""
+    for rel, tree in _gavel_trees():
+        assert _pipeline_subclasses(tree) == [], f"{rel} subclasses Pipeline"
+        assert _attr_writes(tree, "agent_startup") == [], f"{rel} assigns agent_startup"
+
+
+def test_pipeline_subclass_check_resolves_aliases():
+    """Task 18 review: an import alias, a module alias or a name alias of Pipeline is still caught."""
+    for src in ("from gavel.intercept.pipeline import Pipeline as P\nclass X(P): pass",
+                "import gavel.intercept.pipeline as m\nclass X(m.Pipeline): pass",
+                "from gavel.intercept.pipeline import Pipeline\nP = Pipeline\nQ = P\nclass X(Q): pass",
+                "from gavel.intercept import pipeline\nclass X(pipeline.Pipeline): pass"):
+        assert _pipeline_subclasses(ast.parse(src)) == ["X"], src
+    assert _pipeline_subclasses(ast.parse("from x import Other as P\nclass X(P): pass")) == []
+    assert _attr_writes(ast.parse('object.__setattr__(p, "agent_startup", f)'), "agent_startup") != []
+
+
+QUALIFY_MODULE = "gavel/study/qualify.py"
+PROBE_FLAGS = ("qualify", "allow_probe")
+
+
+def _probe_flag_literals(tree: ast.AST) -> list[int]:
+    """Lines that turn a probe flag on with a literal: `qualify=True` / `allow_probe=True` as a keyword, inside a
+    `**{...}` passed to a call, or as an attribute write (`x.qualify = True`, `x.__dict__["qualify"] = True`, setattr,
+    object.__setattr__). Literals only (F3c's wording): a flag held in a variable is out of scope."""
+    def true(v: ast.AST | None) -> bool:
+        return isinstance(v, ast.Constant) and v.value is True
+
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for k in node.keywords:
+                if k.arg in PROBE_FLAGS and true(k.value):
+                    lines.append(node.lineno)
+                if k.arg is None:  # **mapping: any literal dict inside it
+                    for d in ast.walk(k.value):
+                        if isinstance(d, ast.Dict) and any(
+                                isinstance(key, ast.Constant) and key.value in PROBE_FLAGS and true(v)
+                                for key, v in zip(d.keys, d.values, strict=True)):
+                            lines.append(node.lineno)
+            if len(node.args) > 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value in PROBE_FLAGS \
+                    and true(node.args[2]) and (
+                        (isinstance(node.func, ast.Name) and node.func.id == "setattr")
+                        or (isinstance(node.func, ast.Attribute) and node.func.attr == "__setattr__")):
+                lines.append(node.lineno)
+        targets = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Attribute)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
+            targets.append(node.target)
+        if any(t.attr in PROBE_FLAGS for t in targets) and true(getattr(node, "value", None)):
+            lines.append(node.lineno)
+        subs = [t for t in getattr(node, "targets", []) if isinstance(t, ast.Subscript)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Subscript):
+            subs.append(node.target)
+        if true(getattr(node, "value", None)) and any(
+                isinstance(t.value, ast.Attribute) and t.value.attr == "__dict__" and isinstance(t.slice, ast.Constant)
+                and t.slice.value in PROBE_FLAGS for t in subs):
+            lines.append(node.lineno)
+    return lines
+
+
+def test_qualify_flags_only_in_qualify_module():
+    """F3c, D16: the literals `qualify=True` and `allow_probe=True` appear under gavel/ only in gavel/study/qualify.py
+    (canaries and rotate:<n> are qualify-only); run_once and replay pass only the spec's or the recorded value."""
+    seen = set()
+    for rel, tree in _gavel_trees():
+        if (found := _probe_flag_literals(tree)) and rel != QUALIFY_MODULE:
+            raise AssertionError(f"{rel}:{found} turns a probe flag on")
+        if found:
+            seen.add(rel)
+    assert seen == {QUALIFY_MODULE}
+
+
+def test_qualify_flag_check_catches_every_form():
+    for src in ("f(qualify=True)", "f(allow_probe=True)", 'f(**{"qualify": True})',
+                'f(**({"allow_probe": True} if x else {}))', "spec.qualify = True", "spec.qualify: bool = True",
+                'setattr(spec, "qualify", True)', 'object.__setattr__(spec, "allow_probe", True)',
+                'spec.__dict__["qualify"] = True', 'vars(spec).update(qualify=True)'):
+        assert _probe_flag_literals(ast.parse(src)) != [], src
+    for src in ("f(qualify=spec.qualify)", "f(allow_probe=False)", '{"qualify": True}', "self.qualify = canary",
+                'f(**{"core": True})', 'spec.__dict__["other"] = True', 'spec.__dict__["qualify"] = flag'):
+        assert _probe_flag_literals(ast.parse(src)) == [], src

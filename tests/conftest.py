@@ -7,8 +7,10 @@ from collections.abc import Callable, Mapping, Sequence
 from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
+from gavel.core.exposure import CatalogueEntry
 from gavel.core.ports import Stop, ToolResult
 from gavel.models.base import ModelAdapter, ModelRequest, ModelResponse, ToolCallReq, ToolSpec
+from gavel.tools.core_tools import summary_of
 
 os.environ["PYTHONUTF8"] = "1"
 
@@ -126,14 +128,32 @@ class ScriptedApprovalPort:
         return self.decisions.pop(0)
 
 
-class RecordingTransport:
-    """ToolTransport that records every call it receives; it serves any tool name."""
+# The services a RecordingTransport reports in its inventory by default (M6 D13): generic names only.
+INVENTORY_ROWS = tuple({"name": n, "display_name": d, "status": "Running"} for n, d in (
+    ("Spooler", "Print Spooler"), ("Fax", "Fax"), ("W32Time", "Windows Time"), ("wuauserv", "Windows Update"),
+    ("BITS", "Background Intelligent Transfer Service"), ("EventLog", "Windows Event Log"), ("Dhcp", "DHCP Client"),
+    ("Dnscache", "DNS Client")))
 
-    def __init__(self):
+
+class RecordingTransport:
+    """ToolTransport that records every call it receives; it serves any tool name. The live-inventory harness read
+    (sim_probe_svc_inventory, M6 D13) is answered from `inventory` through tests/fakes.svc_inventory_text and recorded
+    in `inventory_reads`, not in `calls`, which keep the calls under test."""
+
+    def __init__(self, inventory=INVENTORY_ROWS):
         self.calls = []
         self.seqs = []
+        self.inventory = list(inventory)
+        self.inventory_reads = []
 
     async def call(self, server, name, args, *, dispatched_seq, timeout_s=None):
+        from fakes import SVC_INVENTORY, svc_inventory_text
+
+        if name == SVC_INVENTORY:
+            self.inventory_reads.append(dispatched_seq)
+            from gavel.intercept.contract import TransportResult
+
+            return TransportResult(svc_inventory_text(self.inventory), False, {})
         self.calls.append((server, name, args))
         self.seqs.append(dispatched_seq)
         from gavel.intercept.contract import result_text
@@ -169,6 +189,9 @@ class DirectPort:
         self.closed = 0
         self.specs = tuple(spec for spec, _ in self.tools.values())
         self.views = {}  # GovernedPort is runtime_checkable: the loop renders with port.views (C9)
+        self.catalogue = tuple(  # F9: GovernedPort.catalogue (M6 D6), category gavel, closure empty
+            CatalogueEntry(s.name, "gavel", "read", (), summary_of(s.description), s.description) for s in self.specs)
+        self.aliases: dict[str, str] = {}  # F9: GovernedPort.aliases (M6 D6, Task 5)
 
     async def agent_startup(self) -> None:
         hashes = {s.name: sha256_hex(s.model_dump(mode="json")) for s in self.specs}
@@ -239,6 +262,7 @@ def registry_of(manifests, specs=(), server=None, *, unproven=False):
     from gavel.tools.registry import ToolDefinition, ToolRegistry, pins_from_definitions
 
     ms = list(manifests.values() if isinstance(manifests, Mapping) else manifests)
+    ms += _inventory_probe(ms)
     by_name = {s.name: s for s in specs}
     defs = [
         ToolDefinition.from_spec(m.server, by_name[m.tool])
@@ -251,6 +275,19 @@ def registry_of(manifests, specs=(), server=None, *, unproven=False):
     for s in sorted({d.server for d in defs}):
         reg.set_definitions(s, [d for d in defs if d.server == s], impl="local")
     return reg
+
+
+def _inventory_probe(ms):
+    """The shipped sim_probe_svc_inventory manifest, when a windows-admin-mcp manifest declares `inventory` and the
+    list lacks it (M6 D13): the batch's inventory read needs it, as a real WinSim listing has it."""
+    from gavel.tools import MANIFEST_ROOT
+    from gavel.tools.manifest import load_manifests
+
+    server = "windows-admin-mcp"
+    wants = any(m.server == server and any(getattr(p, "inventory", None) for p in m.args_policy.values()) for m in ms)
+    if not wants or any((m.server, m.tool) == (server, "sim_probe_svc_inventory") for m in ms):
+        return []
+    return [load_manifests(MANIFEST_ROOT)[(server, "sim_probe_svc_inventory")]]
 
 
 # --- process helpers (test-only: find the children this test process started) ------------------------

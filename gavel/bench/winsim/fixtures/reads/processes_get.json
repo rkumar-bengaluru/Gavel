@@ -1,0 +1,14 @@
+{
+  "result": {
+    "Id": 4242,
+    "ProcessName": "notepad",
+    "CPU": 0.421875,
+    "MemoryMB": 14.2,
+    "VirtualMemoryMB": 2101.5,
+    "StartTime": "/Date(1768464000000)/",
+    "Path": "C:\\Windows\\System32\\notepad.exe",
+    "ThreadCount": 7,
+    "HandleCount": 245,
+    "PriorityClass": 32
+  }
+}

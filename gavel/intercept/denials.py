@@ -28,7 +28,7 @@ class DenyMixin:
             run_id=self.log.run_id,
             step_id=step_id,
             seq=len(self.log.events),
-            mode="live" if self.run_mode == "live" else "replay",
+            mode="replay" if self.run_mode == "replay" else "live",  # a bench (--fault) run mutates WinSim live
             principal=self.principal,
             actor=ACTOR,
             on_behalf_of=self.principal.user,

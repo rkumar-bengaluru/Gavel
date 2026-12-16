@@ -75,16 +75,16 @@ def test_replay_zero_calls(tmp_path, monkeypatch):
 
 def test_replay_detects_render_change(tmp_path, monkeypatch):
     run_dir = record(tmp_path / "RUN1")
-    from gavel.core import loop
+    from gavel.core import step
 
-    real = loop.render
+    real = step.render
 
     def changed(*a, **k):
         r = real(*a, **k)
         req = r.request.model_copy(update={"system": r.request.system + " "})
         return dataclasses.replace(r, request=req)
 
-    monkeypatch.setattr(loop, "render", changed)
+    monkeypatch.setattr(step, "render", changed)
     with pytest.raises(ReplayDivergence) as ei:
         replay_exact(run_dir, tmp_path / "out")
     assert ei.value.step == 1
@@ -175,7 +175,7 @@ def _fake_log(run_dir, events):
 
 
 def _fp(**config):
-    return {"fingerprint": {"v": 2, "config": {"render_policy": "v3", **config}, "environment": {}}}
+    return {"fingerprint": {"v": 2, "config": {"render_policy": "v4", **config}, "environment": {}}}
 
 
 @pytest.mark.parametrize(
@@ -289,7 +289,7 @@ def test_pre_m4a_recording_refused(tmp_path):
 
     run = record(tmp_path / "RUN1")
     _edit_run_started(run, lambda fp: fp["config"].update(render_policy="v2"))
-    with pytest.raises(ReplayRefused, match=r"render policy v2 \(before M4a\); re-record the run"):
+    with pytest.raises(ReplayRefused, match=r"render policy v2 \(before M6\); re-record the run"):
         replay_exact(run, tmp_path / "o")
     shipped_policy_dir = tmp_path / "policies"
     shipped_policy_dir.mkdir()
@@ -302,12 +302,12 @@ def test_exact_replay_refuses_render_v1_recording(tmp_path):
 
     run_dir = record(tmp_path / "RUN1")
     _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
-    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M4a\); re-record the run"):
+    with pytest.raises(ReplayRefused, match=r"recorded with render policy v1 \(before M6\); re-record the run"):
         replay_exact(run_dir, tmp_path / "out")
 
 
-@pytest.mark.parametrize("value", ["v0", "v2", "v4", None])
-def test_exact_replay_refusal_names_any_render_policy_but_v3(tmp_path, value):
+@pytest.mark.parametrize("value", ["v0", "v2", "v3", None])
+def test_exact_replay_refusal_names_any_render_policy_but_v4(tmp_path, value):
     from gavel.replay.exact import ReplayRefused
 
     run_dir = record(tmp_path / "RUN1")
@@ -846,7 +846,7 @@ def test_render_policy_refusal_beats_budget_wall(tmp_path, capsys):
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=10**9, wall_s=0), status="budget_exhausted")
     _edit_run_started(run_dir, lambda fp: fp["config"].update(render_policy="v1"))
     assert main(["replay", "--exact", str(run_dir)]) == 2  # refused (M4a Task 12)
-    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M4a); re-record the run\n"
+    assert capsys.readouterr().out == "refused: recorded with render policy v1 (before M6); re-record the run\n"
 
 
 # --- M4a Task 11: spill to handle (C10) ---------------------------------------------------------------------

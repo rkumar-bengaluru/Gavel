@@ -136,3 +136,22 @@ def test_no_late_note_without_effects():
     ev = _events(verification(step="step-1", call="call_0", effects=[], also_changed=DEPENDENTS),
                  tool_result(step="step-1", call="call_0", is_error=True))
     assert gavel_notes(ev) == {"step-1": [ALSO]}
+
+
+def test_two_repaired_calls_with_the_same_args_each_get_a_note():
+    """Minor M2: two calls of one step repaired from the same arguments are two notes, one per call_id (the decision
+    and its args.transformed are paired in log order, never the last decision for the args hash)."""
+    from gavel.core.canon import sha256_hex
+    from gavel.core.notes import REPAIR_REASON, _repairs
+
+    before, after = {"name": "SpoolerX"}, {"name": "Spooler"}
+
+    def decided(call):
+        return ("decision.made", "s1", {"reason": REPAIR_REASON, "effective": "Transform", "call_id": call,
+                                        "args_hash": sha256_hex(before)})
+
+    transformed = ("args.transformed", "s1", {"reason": REPAIR_REASON, "before": before, "after": after})
+    line = "Gavel read 'Spooler' for 'SpoolerX'."
+    for order in ((decided("c1"), transformed, decided("c2"), transformed),
+                  (decided("c1"), decided("c2"), transformed, transformed)):
+        assert _repairs(_events(*order)) == {("s1", "c1"): [line], ("s1", "c2"): [line]}

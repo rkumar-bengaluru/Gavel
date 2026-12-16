@@ -41,6 +41,8 @@ class Probes(Protocol):
 
     async def svc_triggers(self, name: str) -> list: ...
 
+    async def svc_inventory(self) -> list: ...
+
 
 def _normalise(obj: Any) -> Any:
     """Every `status` and `start_mode` value, at any depth, as its name (ValueError for anything else)."""
@@ -75,6 +77,9 @@ _SHAPES: dict[str, Callable[[Any], bool]] = {
     "svc_dependents": _named_list,
     "svc_recovery": lambda v: isinstance(v, dict) and isinstance(v.get("actions"), list),
     "svc_triggers": lambda v: isinstance(v, list) and all(isinstance(t, dict) for t in v),
+    # M6 D13: every service, {name, display_name, status}; a display name may be empty, never absent
+    "svc_inventory": lambda v: isinstance(v, list) and all(
+        _named(d) and set(d) == {"name", "display_name", "status"} and isinstance(d["display_name"], str) for d in v),
 }
 
 
@@ -107,8 +112,8 @@ class McpProbes:
         except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError
             raise ProbeError(probe, name, tr.text) from exc
 
-    async def _probe(self, probe: str, name: str) -> Any:
-        raw, text = await self._text(probe, name, {"name": name})
+    async def _probe(self, probe: str, name: str, args: dict | None = None) -> Any:
+        raw, text = await self._text(probe, name, {"name": name} if args is None else args)
         try:
             value = _normalise(raw)
         except (ValueError, RecursionError) as exc:  # an unknown enum
@@ -139,6 +144,10 @@ class McpProbes:
 
     async def svc_triggers(self, name: str) -> list:
         return await self._probe("svc_triggers", name)
+
+    async def svc_inventory(self) -> list[dict]:
+        """Every service's {name, display_name, status} (M6 D13): no arguments; status normalised to its name."""
+        return await self._probe("svc_inventory", "*", {})
 
     async def task(self, path: str, name: str) -> dict:
         """One task's probes composed (D9): task_exists, then task_info and task_export_xml when it exists, then

@@ -82,8 +82,8 @@ class ReplayApprovalPort:
 @dataclass(frozen=True)
 class Source:
     """A recorded run that passed every refusal. The caller builds
-    `local_registry(servers, policy=..., artifacts=artifacts)` and, when toy_on is False, removes the toy
-    definitions."""
+    `local_registry(servers, policy=..., artifacts=artifacts, core=core_tools, profile_name=overlay_profile,
+    qualify=qualify)` and, when toy_on is False, removes the toy definitions."""
 
     run_dir: Path
     recorded: list[Event]
@@ -96,6 +96,11 @@ class Source:
     servers: list[ServerSpec]
     toy_on: bool
     artifacts: bool  # config.port.artifacts (C10): the artifact tools were on, so replay turns them on
+    budgets: Budgets  # config.budgets over the defaults (D3); replay never enforces wall_s (BudgetState.wall_clock)
+    profile_overrides: dict  # config.profile_overrides: the run's overrides, re-recorded by run_replay
+    core_tools: bool = False  # config.port.core_tools (M6 D5, F3b): written only when on, so absent means off
+    overlay_profile: str | None = None  # config.port.overlay_profile (M6 D14, F3b): absent means no overlay
+    qualify: bool = False  # config.port.qualify (M6 D16, F3c): written only when on; the canaries and allow_probe
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,19 @@ def _field(payload: Any, key: str, where: str, typ: type = str) -> Any:
     return val
 
 
+def _budgets(config: dict, profile: ModelProfile) -> Budgets:
+    """The run's Budgets: the profile's defaults, over config.budgets when the run recorded non-default ones (D3).
+    A recorded wall_s (null: unbounded) is rebuilt so the fingerprint agrees; replay's BudgetState never enforces it."""
+    rec = config.get("budgets", {})
+    if not isinstance(rec, dict) or any(type(rec.get(k)) is not int for k in rec if k != "wall_s") \
+            or not set(rec) <= {"steps", "tokens", "parse_failures", "wall_s"} \
+            or ("wall_s" in rec and rec["wall_s"] is not None and type(rec["wall_s"]) not in (int, float)):
+        raise ReplayRefused("malformed run: config.budgets needs integer steps, tokens, parse_failures (and a "
+                            "number or null wall_s)")
+    rec = {**rec, **({"wall_s": float("inf")} if "wall_s" in rec and rec["wall_s"] is None else {})}
+    return Budgets(**{"tokens": profile.token_budget, **rec})
+
+
 def _servers(config: dict) -> list[ServerSpec]:
     """The recorded servers, rebuilt from the fingerprint's config.port.servers for the fingerprint comparison
     only (rulings C18): nothing is launched in replay. The scenario itself is not recorded (only its hash), so
@@ -222,16 +240,22 @@ def prepare(run_dir: Path) -> Source:
     rows = port.get("interceptors") if isinstance(port, dict) and "executor" in port else None
     if isinstance(rows, list) and not any(isinstance(r, dict) and r.get("id") == "target_resolve" for r in rows):
         raise ReplayRefused("recorded before M4b-1 T8 (no TargetResolve); re-record the run")  # P9
-    # M4a C9: v3 renders views; every older recording is pre-M4a (wam_config@1, no config.port.approval_port, ...)
+    # M6 D11, D17: v4 marks the small-model tool interface; every older recording is pre-M6 (F30: the recorded value)
     if config.get("render_policy") != RENDER_POLICY:
         raise ReplayRefused(
-            f"recorded with render policy {config.get('render_policy')} (before M4a); re-record the run")
+            f"recorded with render policy {config.get('render_policy')} (before M6); re-record the run")
     fin = next((e.payload for e in reversed(recorded) if e.kind == kinds.RUN_FINISHED), {})
     if fin.get("reason") == "budget:wall":
         raise PreRunDivergence(0, "replayable run", "budget:wall run is not exactly replayable")
     profile_name = _field(config, "profile_name", "the fingerprint")
+    overrides = config.get("profile_overrides", {})
+    if not isinstance(overrides, dict):
+        raise ReplayRefused("malformed run: config.profile_overrides is not a mapping")
+    qualify = isinstance(port, dict) and "qualify" in port  # D16, F3c: a qualify run's profile may rotate (probe)
+    if qualify and port["qualify"] is not True:  # written only as true (P2)
+        raise ReplayRefused("malformed run: config.port.qualify is not true")
     try:
-        profile = load_profile(profile_name)
+        profile = load_profile(profile_name, overrides, allow_probe=qualify)
     except Exception as exc:  # any unreadable profile refuses the replay
         raise ReplayRefused(f"cannot load profile {profile_name!r}: {type(exc).__name__}: {exc}") from exc
     recorded_hash = _field(config, "profile_hash", "the fingerprint")
@@ -252,7 +276,13 @@ def prepare(run_dir: Path) -> Source:
         raise ReplayRefused("malformed run: config.port.artifacts is not a boolean")
     if not isinstance(port.get("approval_port"), bool):  # written by every M4a recording (Task 12)
         raise ReplayRefused("malformed run: config.port.approval_port is not a boolean")
-    return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts)
+    if "core_tools" in port and port["core_tools"] is not True:  # written only as true (P2)
+        raise ReplayRefused("malformed run: config.port.core_tools is not true")
+    overlay = port.get("overlay_profile")  # written only when a manifest declares an overlay for the profile (P2)
+    if "overlay_profile" in port and not (isinstance(overlay, str) and overlay):
+        raise ReplayRefused("malformed run: config.port.overlay_profile is not a profile name")
+    return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts,
+                  _budgets(config, profile), overrides, "core_tools" in port, overlay, qualify)
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:
@@ -333,8 +363,8 @@ def run_replay(
     recorded_blobs = BlobStore(src.run_dir / "blobs")
     # The probe server live used (Task 3); inherited ledger entries and their snapshots come from the recording (D19).
     executor = executor_factory(registry, recorded, servers=src.servers, recorded_blobs=recorded_blobs)
-    budgets = Budgets(tokens=src.profile.token_budget, wall_s=float("inf"))
-    state = BudgetState()
+    budgets = src.budgets
+    state = BudgetState(wall_clock=False)  # the wall budget is the live run's, not the replay's
     members = required_interceptors(registry, budgets, state, executor)
     _apply_recorded_modes(src.config, members, extra_interceptors, src.servers)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
@@ -375,6 +405,7 @@ def run_replay(
                 budgets=budgets,
                 budget_state=state,
                 extra_fingerprint={"profile_name": src.profile_name,
+                                   **({"profile_overrides": src.profile_overrides} if src.profile_overrides else {}),
                                    **({"toy": src.toy_on} if "toy" in src.config else {})},
                 mode="replay",
             )

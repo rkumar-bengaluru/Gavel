@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
+    from gavel.change.inventory import InventoryKind, InventoryRow
     from gavel.core.events import Event
     from gavel.core.ledger import Ledger
     from gavel.intercept.contract import ApprovalToken, Finding, ToolCall, TransportResult
@@ -233,3 +234,10 @@ class ChangeExecutor(Protocol):
 
     async def record_failure(self, call: ToolCall, stage: str, exc: BaseException, *, step_id: str | None) -> None:
         ...
+
+    # The live inventory (M6 D13; gavel/change/inventory.py): the batch prefetches it, ArgValidate reads the cache.
+    async def prefetch(self, kind: InventoryKind, step_id: str | None) -> None: ...
+
+    async def inventory(self, kind: InventoryKind, step_id: str | None) -> tuple[InventoryRow, ...]: ...
+
+    def cached_inventory(self, kind: InventoryKind, step_id: str | None) -> tuple[InventoryRow, ...]: ...

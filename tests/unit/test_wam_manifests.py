@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from gavel.tools import MANIFEST_ROOT
 from gavel.tools.host_mode import WAM_MUTATING, WAM_READ_TOOLS, WAM_SERVER
-from gavel.tools.manifest import Display, ToolManifest, load_manifests
+from gavel.tools.manifest import ArgPolicy, Display, ToolManifest, load_manifests
 
 ROOT = Path(__file__).resolve().parents[2]
 WAM_PIN_FILE = ROOT / "gavel" / "pins" / "windows-admin-mcp.wam.json"
@@ -23,6 +23,7 @@ VISIBLE_READS = WAM_READ_TOOLS - NETWORK_EGRESS - HARNESS_READS - DEFECTIVE_READ
 # Hidden for want of a manifest (5.7). Task 9 shipped scheduler_delete and processes_kill (hidden by C11).
 WITHOUT_MANIFEST = {"services_restart", "services_set_startup", "scheduler_enable", "scheduler_disable",
                     "scheduler_run"}
+INVENTORY_READS = {"services_get", "diagnose_service"}  # their `name` declares `inventory` (M6 D13)
 UNENFORCED = {"scheduler_delete", "processes_kill"}  # model_visible: true, hidden by unenforced fields (C11)
 MUTATION = re.compile(r"Start-Service|Stop-Service|Restart-Service|Set-Service|Stop-Process|Register-|Unregister-"
                       r"|Enable-Scheduled|Disable-Scheduled|Start-Scheduled")
@@ -56,10 +57,12 @@ def test_visible_read_set_is_20():
     visible = {t for t, m in ms.items() if m.model_visible}
     assert len(VISIBLE_READS) == 20
     assert visible - {"services_start", "services_stop"} - UNENFORCED == VISIBLE_READS
-    assert {t for t in visible if ms[t].unenforced(frozenset())} == UNENFORCED
+    # arg_validate bound: the enforcer of `inventory` that the shipped bundle always has (M6 D13; R26 a)
+    assert {t for t in visible if ms[t].unenforced(frozenset({"arg_validate"}))} == UNENFORCED
     for tool in VISIBLE_READS:
         m = ms[tool]
-        assert (m.risk, m.native_gate, m.inverse, m.args_policy) == ("read", "none", None, {}), tool
+        policy = {} if tool not in INVENTORY_READS else {"name": ArgPolicy(inventory="service")}  # M6 D13
+        assert (m.risk, m.native_gate, m.inverse, m.args_policy) == ("read", "none", None, policy), tool
         assert m.reversibility is None, tool
         expected = (False, "never") if tool == "events_watch" else (True, "idempotent")  # WAM keeps a watermark
         assert (m.idempotent, m.retry_safe) == expected, tool

@@ -5,6 +5,7 @@ every result is checked against its exact shape after; anything else is a `Windo
 that cannot prove its answer never returns one. The scripts only read: services through `Get-Service`,
 `Win32_Service` and the service's registry key (C5), events through `Get-WinEvent`, tasks through the
 ScheduledTasks cmdlets and `Schedule.Service` COM, processes through `Win32_Process` and its `GetOwner`.
+svc_inventory (M6 D13) lists every service with `Get-Service` and no argument.
 """
 
 from __future__ import annotations
@@ -146,6 +147,9 @@ PROBES: Mapping[str, ProbeSpec] = MappingProxyType({
         pid=_int, name=_str, path=_opt_str, cmdline=_opt_str, start_time=_opt_utc, parent_pid=_int,
         owner=_opt_str))),
     "proc_alive": ProbeSpec("proc_alive", {"pid": PID, "start_time": TIME}, True, _bool),
+    # M6 D13: every service (Get-Service, no argument), for ArgValidate's live-inventory repair
+    "svc_inventory": ProbeSpec("svc_inventory", {}, False, _list_of(_record(
+        name=_str, display_name=lambda d: isinstance(d, str), status=lambda s: s in STATUS_NAMES))),
 })
 
 

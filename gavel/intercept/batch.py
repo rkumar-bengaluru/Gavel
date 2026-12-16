@@ -15,6 +15,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ports import ToolResult
 from gavel.intercept import eventbuf
+from gavel.intercept.argval.siblings import inventory_arg
 from gavel.intercept.contract import (
     Allow,
     ApprovalToken,
@@ -239,6 +240,8 @@ class BatchMixin:
             seen[key] = n
             work.append((n, call))
 
+        if any(inventory_arg(c.manifest) for _, c in work):  # D13, F4: one read before any decision; prefetch never
+            await self.executor.prefetch("service", step_id)  # raises: a failure is recorded, ArgValidate fails closed
         all_read = all(r is None for r in results) and all(c.manifest.risk == "read" for _, c in work)
         if all_read:
             decided = list(await asyncio.gather(*(self._decide(c, ctx) for _, c in work)))

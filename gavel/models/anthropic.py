@@ -45,6 +45,8 @@ class AnthropicAdapter:
         return blocks
 
     def build_payload(self, req: ModelRequest) -> dict:
+        if req.response_schema is not None or req.think is not None:
+            raise ValueError("AnthropicAdapter takes no response_schema or think; the frontier profile never sets them")
         messages: list[dict] = []
         for m in req.messages:
             if m.role == "assistant":

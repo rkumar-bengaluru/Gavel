@@ -1,0 +1,17 @@
+{
+  "result": {
+    "eventId": 7031,
+    "source": "Service Control Manager",
+    "description": "A service terminated unexpectedly and a recovery action was triggered.",
+    "commonCauses": [
+      "The service process exited with an unhandled error",
+      "A service it depends on stopped",
+      "The service binary or its configuration is damaged"
+    ],
+    "suggestedFixes": [
+      "Look for related errors in the Application log around the same time",
+      "Review the service's recovery settings",
+      "Repair or reinstall the software that owns the service"
+    ]
+  }
+}

@@ -36,6 +36,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--fault-slot", type=int, default=1, help="inject at this eligible action (1 = the first)")
     p.add_argument("--state-file", type=Path, default=None,
                    help="load the service state from this file when it exists, and save it after every call (D17)")
+    p.add_argument("--catalogue", choices=("services", "full"), default="services",
+                   help="services: WAM's services tools (the default); full: the whole model-visible WAM catalogue (M6 D18)")
     return p
 
 
@@ -104,7 +106,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             server = build_server(
                 scenario, confirmation_ttl_s=a.ttl_s, require_confirmation=a.require_confirmation,
-                fault=FaultSpec(a.fault, a.fault_slot, a.seed), after_call=save,
+                fault=FaultSpec(a.fault, a.fault_slot, a.seed), after_call=save, catalogue=a.catalogue,
             )
         except (OSError, ValueError, yaml.YAMLError) as e:
             parser.error(f"scenario {a.scenario}: {e}")

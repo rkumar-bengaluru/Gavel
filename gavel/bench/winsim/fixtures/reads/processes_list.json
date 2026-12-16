@@ -1,0 +1,9 @@
+{
+  "result": [
+    {"Id": 5150, "ProcessName": "simagent", "CPU": 812.53125, "MemoryMB": 240.6, "StartTime": "/Date(1768446000000)/"},
+    {"Id": 1312, "ProcessName": "explorer", "CPU": 95.140625, "MemoryMB": 152.3, "StartTime": "/Date(1768445400000)/"},
+    {"Id": 2048, "ProcessName": "spoolsv", "CPU": 3.75, "MemoryMB": 18.9, "StartTime": "/Date(1768445300000)/"},
+    {"Id": 4242, "ProcessName": "notepad", "CPU": 0.421875, "MemoryMB": 14.2, "StartTime": "/Date(1768464000000)/"},
+    {"Id": 4243, "ProcessName": "notepad", "CPU": 0.15625, "MemoryMB": 13.8, "StartTime": "/Date(1768465800000)/"}
+  ]
+}

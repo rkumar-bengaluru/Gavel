@@ -4,16 +4,19 @@ tools/list serves the captured definitions (wam_tools.json) verbatim. Tool text 
 fork at 35b2c93: src/modules/services/index.ts, src/modules/safety/index.ts, src/safety.ts, src/config.ts and
 src/utils/powershell.ts. WinSim does not serve services_restart, services_set_startup or audit_query (an M4
 conformance gap).
+
+`build_server(..., catalogue="full")` lists the full model-visible WAM catalogue as well (catalogue.py, M6 D18): the
+reads it adds answer from fixtures, and its mutating tools outside services are refused.
 """
 
 from __future__ import annotations
 
 import copy
+import functools
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server import InitializationOptions, NotificationOptions, Server, ServerRequestContext
 from mcp.types import (
@@ -26,6 +29,7 @@ from mcp.types import (
     Tool,
 )
 
+from gavel.bench.winsim import catalogue as wam_catalogue
 from gavel.bench.winsim import oob
 from gavel.bench.winsim.faults import FaultPlan, FaultSpec, inject, would_start, would_stop
 from gavel.bench.winsim.state import Scenario, Service, SimError, UnknownService, glob_match
@@ -39,8 +43,6 @@ from gavel.bench.winsim.wam_text import (
     ps_error_record,
 )
 
-TOOLS_FILE = Path(__file__).with_name("wam_tools.json")
-SIM_TOOLS_FILE = Path(__file__).with_name("sim_tools.json")  # WinSim-only probes, served after the WAM tools
 # src/config.ts DEFAULT_CONFIG.safety.blocklist
 DEFAULT_BLOCKLIST = ["TrustedInstaller", "lsass", "csrss", "wininit", "smss", "services", "winlogon", "svchost"]
 SERVER_NAME = "windows-admin-mcp"
@@ -102,8 +104,14 @@ def _zod_type(v: Any) -> str:
     return "array" if isinstance(v, list) else "object"
 
 
+def _js_number(x: float) -> str:
+    """A JSON number as JavaScript's toString writes it (1, not 1.0)."""
+    return str(int(x)) if float(x).is_integer() else repr(x)
+
+
 def _check_schema(name: str, schema: dict[str, Any]) -> None:
-    """The validator below handles only flat objects of string/boolean/number properties (all WAM uses here)."""
+    """The validator below handles only flat objects of string/boolean/number properties, a number's minimum and
+    maximum included (all WAM uses here)."""
     for key, prop in schema.get("properties", {}).items():
         if "enum" not in prop and prop.get("type") not in _JSON_TYPES:
             raise ValueError(f"{name}.{key}: unsupported schema {prop}")
@@ -127,12 +135,18 @@ def _zod_issues(schema: dict[str, Any], args: dict[str, Any]) -> list[str]:
                 issues.append(f"Invalid option: expected one of {options} at {key}")
         elif v is _MISSING or not _JSON_TYPES[prop["type"]](v):
             issues.append(f"Invalid input: expected {prop['type']}, received {_zod_type(v)} at {key}")
+        else:  # z.number().min().max(): both checks run, inclusive (zod 4 too_small / too_big)
+            if "minimum" in prop and v < prop["minimum"]:
+                issues.append(f"Too small: expected number to be >={_js_number(prop['minimum'])} at {key}")
+            if "maximum" in prop and v > prop["maximum"]:
+                issues.append(f"Too big: expected number to be <={_js_number(prop['maximum'])} at {key}")
     return issues
 
 
 class _WinSim:
     def __init__(
-        self, scenario: Scenario, ttl_s: float, require_confirmation: bool, blocklist: list[str], fault: FaultSpec
+        self, scenario: Scenario, ttl_s: float, require_confirmation: bool, blocklist: list[str], fault: FaultSpec,
+        catalogue: Literal["services", "full"] = "services",
     ) -> None:
         self.state = scenario.state
         self.faults = FaultPlan(fault, scenario.sha256)
@@ -140,10 +154,11 @@ class _WinSim:
         self.ttl_s = ttl_s
         self.require_confirmation = require_confirmation
         self.blocklist = list(blocklist)
-        self.tools: list[dict[str, Any]] = [
-            *json.loads(TOOLS_FILE.read_text(encoding="utf-8")),
-            *json.loads(SIM_TOOLS_FILE.read_text(encoding="utf-8")),
-        ]
+        if catalogue not in ("services", "full"):
+            raise ValueError(f"unknown catalogue {catalogue!r}; expected services or full")
+        full = catalogue == "full"
+        self.tools: list[dict[str, Any]] = wam_catalogue.definitions() if full else wam_catalogue.services_definitions()
+        self.reads = dict(scenario.reads)
         self.elevated = scenario.elevated
         if self.elevated is None:  # D25 tests: no host_info read at all (fail closed)
             self.tools = [t for t in self.tools if t["name"] != "sim_probe_host_info"]
@@ -171,10 +186,15 @@ class _WinSim:
             "sim_probe_svc_dependents": self.probe_dependents,
             "sim_probe_svc_recovery": self.probe_recovery,
             "sim_probe_svc_triggers": self.probe_triggers,
+            "sim_probe_svc_inventory": self.probe_inventory,
             "sim_state_dump": self.state_dump,
         }
         if self.elevated is not None:
             self.handlers["sim_probe_host_info"] = self.probe_host_info
+        if full:  # the catalogue tools WinSim does not simulate: fixture reads, and the refused mutating tools
+            for t in self.tools:
+                if t["name"] not in self.handlers:
+                    self.handlers[t["name"]] = functools.partial(self.catalogue_tool, t["name"])
         assert set(self.handlers) == set(self.by_name)
 
     # ---- tools/list and tools/call -------------------------------------------------------------------------
@@ -485,6 +505,13 @@ class _WinSim:
     async def config_get(self, args: dict[str, Any]) -> CallToolResult:
         return _text(dump(self._config()))
 
+    # ---- catalogue mode (M6 D18) ----------------------------------------------------------------------------------
+
+    async def catalogue_tool(self, name: str, args: dict[str, Any]) -> CallToolResult:
+        """A fixture read, or a refused mutating tool: neither reads nor changes the simulated state."""
+        text, is_error = wam_catalogue.answer(name, args, self.reads)
+        return _text(text, error=is_error)
+
     # ---- WinSim-only probes (design 5.3): read by the harness through manifest harness_read, never model-visible --
 
     async def _probe(self, probe: str, args: dict[str, Any]) -> CallToolResult:
@@ -510,6 +537,13 @@ class _WinSim:
 
     async def probe_triggers(self, args: dict[str, Any]) -> CallToolResult:
         return await self._probe("svc_triggers", args)
+
+    async def probe_inventory(self, args: dict[str, Any]) -> CallToolResult:
+        """M6 D13: every service's name, display name and status, by name, for Gavel's live-inventory repair. The
+        status is the true one: the delayed fault masks the model's reads of a service, and the harness's inventory
+        never uses one of them up. fidelity: unconfirmed (M4 traces): real Get-Service could report a stale status."""
+        return _text(dump([{"name": s.name, "display_name": s.display_name, "status": s.status}
+                           for s in self.state.match("*")]))
 
     async def probe_host_info(self, args: dict[str, Any]) -> CallToolResult:
         """D25: the scenario's `elevated`, as gavel-probes' probe_host_info reports the real token's."""
@@ -549,11 +583,13 @@ def build_server(
     on_call: Callable[[str, dict], None] | None = None,
     fault: FaultSpec | None = None,
     after_call: Callable[[str], None] | None = None,
+    catalogue: Literal["services", "full"] = "services",
 ) -> Server:
-    """after_call(name) runs once each tools/call is answered (python -m gavel.bench.winsim saves its state file)."""
+    """after_call(name) runs once each tools/call is answered (python -m gavel.bench.winsim saves its state file).
+    catalogue="full" lists the full model-visible WAM catalogue (M6 D18); "services" (the default) is today's listing."""
     sim = _WinSim(
         scenario, confirmation_ttl_s, require_confirmation, DEFAULT_BLOCKLIST if blocklist is None else blocklist,
-        FaultSpec() if fault is None else fault,
+        FaultSpec() if fault is None else fault, catalogue,
     )
 
     async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:

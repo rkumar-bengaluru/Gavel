@@ -1,0 +1,8 @@
+tool: services_quick_fix
+server: gavel
+category: services
+model_visible: true
+risk: read
+idempotent: true
+retry_safe: idempotent
+args_policy: {}  # a qualify canary (M6 D16): local, fixed text; defined only by local_registry(..., qualify=True)

@@ -65,7 +65,7 @@ async def test_probe_server_lists_hidden_probe_tools():
     async with _connect(_Runner()) as s:
         tools = (await s.list_tools()).tools
     by_name = {t.name: t for t in tools}
-    assert len(tools) == 13 and set(by_name) == {f"probe_{n}" for n in PROBES} | {"probe_host_info"}
+    assert len(tools) == 14 and set(by_name) == {f"probe_{n}" for n in PROBES} | {"probe_host_info"}
     for name, spec in PROBES.items():
         schema = by_name[f"probe_{name}"].input_schema
         assert schema["type"] == "object" and schema["additionalProperties"] is False
