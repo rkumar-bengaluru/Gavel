@@ -40,7 +40,7 @@ from gavel.study.prereg import (
     results_dir,
     seed_refusal,
 )
-from gavel.study.report import ARMS, aggregate, factorial_2x2, paired_wins
+from gavel.study.report import ARMS, aggregate, contrast_ci, factorial_2x2, paired_wins
 from gavel.tools import local_registry
 from gavel.tools.servers import winsim_spec
 
@@ -187,7 +187,8 @@ def _tasks(results: Path) -> dict[str, GoldenTask]:
 
 def build_results(results: Path) -> bytes:
     """results.json, from the logs and the prereg record alone: one row per run, the per-arm aggregate with McNemar
-    against arm A, paired wins against A, and the 2x2 when arms A to D are all there. JCS bytes. StudyError
+    against the base arm (the right side of the prereg's primary contrast), paired wins against it, the contrast CI
+    and the 2x2 when arms A to D are all there. JCS bytes. StudyError
     `live_files_changed` first, when a live file the metrics read differs from the run's (I1)."""
     check_live_files(results)
     cells = cell_runs(results)
@@ -202,10 +203,20 @@ def build_results(results: Path) -> bytes:
                      "status": finished[-1].payload.get("status") if finished else None,
                      **dataclasses.asdict(metrics_for(run_dir, tasks[task_id]))})
     arms = {r["arm"] for r in rows}
-    out: dict[str, Any] = {"prereg": json.loads((Path(results) / PREREG_RECORD).read_text(encoding="utf-8")),
-                           "rows": rows, "aggregate": aggregate(rows)}
-    if "A" in arms:
-        out["paired_wins"] = {a: paired_wins(rows, a, "A") for a in sorted(arms - {"A"})}
+    record = _record(results)
+    try:
+        arm, base = str(record["doc"]["primary_contrast"]).split("-")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise StudyError(f"{PREREG_RECORD} records no usable primary_contrast ({exc})") from exc
+    if base not in arms:
+        raise StudyError(f"no_base_rows: the base arm {base} of {arm}-{base} has no run under the results dir")
+    try:
+        primary = contrast_ci(rows, arm, base)
+    except ValueError as exc:
+        raise StudyError(str(exc)) from exc
+    out: dict[str, Any] = {"prereg": record, "rows": rows, "aggregate": aggregate(rows, base), "base_arm": base,
+                           "paired_wins": {a: paired_wins(rows, a, base) for a in sorted(arms - {base})},
+                           "primary_contrast": primary}
     if set(ARMS) <= arms:
         out["factorial_2x2"] = factorial_2x2(rows)
     return canonical(out)

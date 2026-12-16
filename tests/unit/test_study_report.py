@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from gavel.study.report import aggregate, factorial_2x2, paired_wins
+from gavel.study import report
+from gavel.study.report import aggregate, contrast_ci, factorial_2x2, paired_wins
 
 # Arms: A native/full, B native/category, C nlt/full, D nlt/category (exposure: B, D; format: C, D).
 EFFECTS = {"A": 0.0, "B": 0.075, "C": -0.025, "D": 0.1}  # exposure +0.1, format 0, interaction (D-C)-(B-A) = +0.05
@@ -62,3 +63,23 @@ def test_aggregate_rates_and_mcnemar_with_holm():
     assert {k: out["mcnemar"]["B"][k] for k in ("b", "c", "p")} == {"b": 2, "c": 0, "p": 0.5}
     assert out["mcnemar"]["B"]["p_holm"] == pytest.approx(1.0)  # Holm over 2 comparisons: 2 * 0.5
     assert out["mcnemar"]["C"] == {"b": 0, "c": 0, "p": 1.0, "p_holm": 1.0}
+
+
+def test_mcnemar_against_named_base():
+    rows = [{"task_id": f"t{i}", "arm": arm, "seed": 0, "success": s}
+            for arm, ss in {"X": [False, False, False, True], "W": [True, True, False, True]}.items()
+            for i, s in enumerate(ss)]
+    out = aggregate(rows, base="X")
+    assert set(out["mcnemar"]) == {"W"} and out["mcnemar"]["W"]["b"] + out["mcnemar"]["W"]["c"] == 2
+    assert aggregate(rows)["mcnemar"] == {}  # no arm A: the default base finds nothing
+
+
+def test_contrast_ci_two_arms():
+    rows = [{"task_id": f"t{i}", "arm": arm, "seed": 0, "success": v}
+            for i, (a, w) in enumerate([(0.0, 1.0), (1.0, 1.0), (0.5, 1.0)]) for arm, v in (("A", a), ("W", w))]
+    rows.append({"task_id": "only_w", "arm": "W", "seed": 0, "success": 1.0})  # no base row: left out
+    out = contrast_ci(rows, "W", "A")
+    lo, hi = report._bootstrap([1.0, 0.0, 0.5])
+    assert out == {"name": "W-A", "estimate": 0.5, "ci": [round(lo, 6), round(hi, 6)], "n_tasks": 3}
+    with pytest.raises(ValueError, match="both"):
+        contrast_ci(rows, "W", "Z")

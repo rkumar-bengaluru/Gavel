@@ -127,6 +127,8 @@ def cmd_report(results: str) -> int:
     doc = json.loads(data)
     for arm, stat in doc["aggregate"]["arms"].items():
         _say(f"arm {arm}: n={stat['n']} success={stat.get('success')}")
+    if (c := doc.get("primary_contrast")) is not None:
+        _say(f"primary {c['name']}: {c['estimate']} [{c['ci'][0]}, {c['ci'][1]}] over {c['n_tasks']} tasks")
     for name, c in doc.get("factorial_2x2", {}).items():
         _say(f"{name}: {c['estimate']} [{c['ci'][0]}, {c['ci'][1]}] over {c['n_tasks']} tasks")
     stored = where / RESULTS

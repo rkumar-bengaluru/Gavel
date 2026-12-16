@@ -52,6 +52,17 @@ def factorial_2x2(rows: Sequence[dict]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def contrast_ci(rows: Sequence[dict], arm: str, base: str) -> dict[str, Any]:
+    """{name: "<arm>-<base>", estimate, ci: [lo, hi], n_tasks}: the mean over tasks of the per-task mean difference
+    `arm - base` of `success`, over the tasks with rows in both arms, with its task-cluster bootstrap CI (D9)."""
+    diffs = [c[arm] - c[base] for _t, c in sorted(_task_cells(rows).items()) if arm in c and base in c]
+    if not diffs:
+        raise ValueError(f"no task has a row in both arm {arm} and arm {base}")
+    lo, hi = _bootstrap(diffs)
+    return {"name": f"{arm}-{base}", "estimate": round(sum(diffs) / len(diffs), PLACES),
+            "ci": [round(lo, PLACES), round(hi, PLACES)], "n_tasks": len(diffs)}
+
+
 def paired_wins(rows: Sequence[dict], arm: str, base: str) -> dict[str, int]:
     """Tasks where `arm`'s mean success is above (won), below (lost) or equal to (tied) `base`'s, over the tasks that
     have rows in both."""
@@ -63,9 +74,9 @@ def paired_wins(rows: Sequence[dict], arm: str, base: str) -> dict[str, int]:
     return {"won": won, "lost": lost, "tied": tied}
 
 
-def aggregate(rows: Sequence[dict]) -> dict[str, Any]:
+def aggregate(rows: Sequence[dict], base: str = "A") -> dict[str, Any]:
     """Per arm: `n` and the mean of `success` and of every other numeric metric over the runs that have it (a None is
-    skipped, never counted as zero); then McNemar against arm A for every other arm, paired by (task_id, seed), with
+    skipped, never counted as zero); then McNemar against arm `base` for every other arm, paired by (task_id, seed), with
     Holm across them. Everything is derived from the rows, so a report re-aggregates from the logs byte for byte."""
     by_arm: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
@@ -79,14 +90,14 @@ def aggregate(rows: Sequence[dict]) -> dict[str, Any]:
                 stat[key] = round(sum(vals) / len(vals), PLACES)
         arms[arm] = stat
     out: dict[str, Any] = {"arms": arms, "mcnemar": {}}
-    if "A" in by_arm:
-        base = {(r["task_id"], r.get("seed")): bool(r["success"]) for r in by_arm["A"]}
+    if base in by_arm:
+        base_runs = {(r["task_id"], r.get("seed")): bool(r["success"]) for r in by_arm[base]}
         raw: dict[str, tuple[int, int]] = {}
-        for arm in sorted(set(by_arm) - {"A"}):
-            keys = sorted((k for k in base if (k[0], k[1]) in {(r["task_id"], r.get("seed")) for r in by_arm[arm]}),
+        for arm in sorted(set(by_arm) - {base}):
+            keys = sorted((k for k in base_runs if (k[0], k[1]) in {(r["task_id"], r.get("seed")) for r in by_arm[arm]}),
                           key=lambda k: (str(k[0]), str(k[1])))
             there = {(r["task_id"], r.get("seed")): bool(r["success"]) for r in by_arm[arm]}
-            raw[arm] = paired_counts([base[k] for k in keys], [there[k] for k in keys])
+            raw[arm] = paired_counts([base_runs[k] for k in keys], [there[k] for k in keys])
         p = {arm: mcnemar_exact(b, c) for arm, (b, c) in raw.items()}
         adjusted = holm(p)
         out["mcnemar"] = {arm: {"b": raw[arm][0], "c": raw[arm][1], "p": round(p[arm], PLACES),

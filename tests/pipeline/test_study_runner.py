@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from conftest import FakeAdapter, make_response
+from fakes import arm_overrides
 from fakes.study import committed_prereg, fake_factory, heldout_root, prereg_doc
 
 from gavel.cli.main import main
@@ -24,6 +25,7 @@ from gavel.replay.exact import replay_exact
 from gavel.replay.source import prepare
 from gavel.study import golden
 from gavel.study.approvals import BENCH_APPROVABLE, BenchApprovalPort
+from gavel.study.metrics import StudyError
 from gavel.study.prereg import PreregRefused, check_runnable, load_prereg
 from gavel.study.runner import build_results, run_prereg
 from gavel.tools import local_registry
@@ -346,3 +348,37 @@ def test_bench_malformed_log_is_one_escaped_line(tmp_path, monkeypatch, capsys, 
     assert main(["bench", command, str(tmp_path), *(["--k", "3"] if command == "completeness" else [])]) == 2
     out = capsys.readouterr().out
     assert out.startswith("refused: ") and "KeyError" in out and "\x1b" not in out and len(out.splitlines()) == 1
+
+
+def test_results_base_arm_from_contrast(tmp_path):
+    doc = prereg_doc(arms={"X": arm_overrides("A"), "W": arm_overrides("D")}, primary_contrast="W-X", k=1)
+    results = run_prereg(load_prereg(committed_prereg(tmp_path / "repo", doc)), adapter_factory=fake_factory(),
+                         runs_root=tmp_path / "runs")
+    out = json.loads((results / "results.json").read_bytes())
+    assert out["base_arm"] == "X" and set(out["paired_wins"]) == {"W"} and set(out["aggregate"]["mcnemar"]) == {"W"}
+    assert out["primary_contrast"]["name"] == "W-X" and out["primary_contrast"]["n_tasks"] == 2
+    shutil.rmtree(results / "X")
+    with pytest.raises(StudyError, match="no_base_rows"):
+        build_results(results)
+
+
+def test_a_to_d_fixture_base_is_a(tmp_path):
+    arms = {a: arm_overrides(a) for a in "ABCD"}
+    doc = prereg_doc(arms=arms, primary_contrast="D-A", k=1, tasks=["abstain_starttype"])
+    results = run_prereg(load_prereg(committed_prereg(tmp_path / "repo", doc)), adapter_factory=fake_factory(),
+                         runs_root=tmp_path / "runs")
+    out = json.loads((results / "results.json").read_bytes())
+    assert out["base_arm"] == "A"
+    assert set(out["aggregate"]["mcnemar"]) == set(out["paired_wins"]) == {"B", "C", "D"}
+    rows = out["rows"]
+    per = {(r["arm"]): float(r["success"]) for r in rows}  # one task, one seed: the per-task mean is the row
+    assert out["primary_contrast"]["estimate"] == per["D"] - per["A"] and "factorial_2x2" in out
+
+
+def test_report_prints_contrast(tmp_path, capsys):
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    c = json.loads((results / "results.json").read_bytes())["primary_contrast"]
+    assert main(["bench", "report", str(results)]) == 0
+    assert (f"primary D-A: {c['estimate']} [{c['ci'][0]}, {c['ci'][1]}] over {c['n_tasks']} tasks"
+            in capsys.readouterr().out)
