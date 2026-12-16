@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from fakes.study import PILOT, committed_prereg, heldout_root, mdes, prereg_doc
+from fakes.study import PILOT, committed_prereg, fake_factory, heldout_root, mdes, prereg_doc
 
 from gavel.cli.main import main
 from gavel.study import golden
@@ -74,20 +74,26 @@ def test_bench_help_documents_exit_codes(capsys):
 
 
 def test_bench_run_failure_is_escaped_exit_2_and_keeps_the_lock(tmp_path, monkeypatch, capsys):
-    """Minor 1: any exception from the runner prints one escaped line (type and message), exits 2, never a raw
-    traceback; a final says its FINAL.lock is kept."""
+    """Minor 1: a run failure prints one escaped line (type and message), exits 2, never a raw traceback; a final
+    says its FINAL.lock is kept. M6b D5: the preflight adapter builds, every cell's factory call then raises, so the
+    third harness error in a row stops the final (harness_failing, the last error named) after the lock."""
     monkeypatch.setattr(golden, "GOLDEN_DIR", heldout_root(tmp_path))
     repo, runs = tmp_path / "repo", tmp_path / "runs"
-    doc = prereg_doc(id="t19-fail", experiment="go_no_go", split="heldout", tasks=None, seed_base=1_000_000, k=1)
+    doc = prereg_doc(id="t19-fail", experiment="go_no_go", split="heldout", tasks=None, seed_base=1_000_000, k=2)
     path = committed_prereg(repo, doc)
+    calls: list = []
 
     def broken(profile):
+        calls.append(profile)
+        if len(calls) == 1:
+            return fake_factory()(profile)  # the preflight passes
         raise RuntimeError("adapter down\x1b[31m")
 
     monkeypatch.setattr("gavel.cli.bench.make_adapter", broken)
     assert main(["bench", "run", str(path), "--runs-dir", str(runs), "--repo", str(repo)]) == 2
     out = capsys.readouterr().out
-    assert "RuntimeError: adapter down\\x1b[31m" in out and "\x1b" not in out and "Traceback" not in out
+    assert "harness_failing" in out and "RuntimeError: adapter down\\x1b[31m" in out
+    assert "\x1b" not in out and "Traceback" not in out
     assert "FINAL.lock is kept" in out and (runs / "study" / "t19-fail" / "FINAL.lock").is_file()
 
 

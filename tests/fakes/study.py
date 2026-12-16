@@ -84,20 +84,32 @@ def _call(name: str, args: dict) -> ToolCallReq:
 
 
 def script_for(profile) -> list:
-    """One step that ends the run with finish: a native call (arms A, B) or the NLT phases (category for
-    category_then_tools, then selection and arguments)."""
-    if profile.tool_format == "native":
-        return [make_response(tool_calls=[_call("finish", {"summary": "Done."})])]
+    """One step that ends the run with finish: the category phase for category_then_tools (arms B, D), then a native
+    call (arms A, B) or the NLT phases (selection and arguments)."""
     category = [make_response("services")] if profile.exposure == "category_then_tools" else []
+    if profile.tool_format == "native":  # arm B answers the category phase first too
+        return [*category, make_response(tool_calls=[_call("finish", {"summary": "Done."})])]
     return [*category, make_response("finish: YES"), make_response('{"summary": "Done."}')]
 
 
-def fake_factory(seen: list | None = None):
-    """An adapter factory for run_prereg: a FakeAdapter scripted for the profile; `seen` collects the profiles."""
+def fake_factory(seen: list | None = None, *, complete_faults: dict[int, BaseException] | None = None,
+                 factory_faults: dict[int, BaseException] | None = None, preflight_error: BaseException | None = None):
+    """An adapter factory for run_prereg: a FakeAdapter scripted for the profile; `seen` collects the profiles.
+    run_prereg's first call builds the preflight adapter (call 0); call n >= 1 builds the n-th cell's adapter, in
+    arm -> task -> seed order. `complete_faults[n]` is raised from that adapter's `complete` (the path a real Ollama
+    fault or a Ctrl+C takes inside the run), `factory_faults[n]` from the factory itself, and `preflight_error` from
+    the preflight adapter's `preflight()` (M6b D5)."""
+    calls = [0]
+
     def make(profile):
+        n = calls[0]
+        calls[0] += 1
         if seen is not None:
             seen.append(profile)
-        return FakeAdapter(profile, script_for(profile))
+        if factory_faults and n in factory_faults:
+            raise factory_faults[n]
+        script = [complete_faults[n]] if complete_faults and n in complete_faults else script_for(profile)
+        return FakeAdapter(profile, script, preflight_error=preflight_error if n == 0 else None)
     return make
 
 

@@ -147,14 +147,15 @@ def test_final_run_takes_lock_once(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("gavel.cli.bench.make_adapter", factory)
     argv = ["bench", "run", str(path), "--runs-dir", str(runs), "--repo", str(repo)]
     assert main(argv) == 0, capsys.readouterr()
-    assert locked_at_first_call == [True, True] and lock.is_file()
+    # the preflight's adapter is built before the lock (M6b D5: a model that is not there takes no lock)
+    assert locked_at_first_call == [False, True, True] and lock.is_file()
     assert len(_run_dirs(lock.parent)) == 2  # one heldout task x arms A, D x k 1
     capsys.readouterr()
     assert main(argv) == 2
     assert "already_run" in capsys.readouterr().out
     with pytest.raises(PreregRefused, match="already_run"):
         run_prereg(load_prereg(path), adapter_factory=factory, runs_root=runs)
-    assert len(locked_at_first_call) == 2  # nothing ran again
+    assert len(locked_at_first_call) == 3  # nothing ran again
 
 
 def test_report_reaggregates_byte_for_byte(tmp_path, monkeypatch, capsys):

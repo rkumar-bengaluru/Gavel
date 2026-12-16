@@ -113,3 +113,7 @@ class ModelAdapter(Protocol):
     def build_payload(self, req: ModelRequest) -> dict: ...
 
     async def complete(self, req: ModelRequest) -> ModelResponse: ...
+
+    def preflight(self) -> None:
+        """Check the model is there before a study runs (M6b D5, F10): raises on failure, generates nothing and is
+        not a run. A no-op by default; Ollama's asks `POST /api/show`. The study runner calls it when present."""

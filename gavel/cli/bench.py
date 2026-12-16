@@ -1,6 +1,7 @@
 """`gavel bench mde | pilot | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused (a run failure included);
 `report` exits 1 when the stored results.json is not what the logs re-aggregate to, a verification result (R38);
 `report` and `completeness` exit 2 `live_files_changed` when a live file the metrics read is not the run's (M6 I1).
+`run --resume` continues a non-final experiment (M6b D5); `run` exits 130 when a run was interrupted.
 Every printed line passes through escape_text."""
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from gavel.study.prereg import (
     load_prereg,
     mde_refusals,
     resolve_tasks,
+    results_dir,
 )
 from gavel.study.runner import RESULTS, build_results, completeness, run_prereg
 
@@ -90,24 +92,32 @@ def cmd_seal(root: str | None) -> int:
     return 0
 
 
-def cmd_run(prereg: str, runs_dir: str, cache: bool, repo: str | None) -> int:
+def cmd_run(prereg: str, runs_dir: str, cache: bool, repo: str | None, resume: bool = False) -> int:
+    """Exit 130 when a run was interrupted (Ctrl+C): a non-final continues with --resume, a final never does (D5)."""
     try:
         p = load_prereg(Path(prereg))
     except PreregError as exc:
         _say(f"refused: {exc}")
         return 2
-    if refusals := check_runnable(p, repo=Path(repo) if repo is not None else REPO, cache=cache,
-                                  runs_root=Path(runs_dir)):
+    checkout = Path(repo) if repo is not None else REPO
+    if refusals := check_runnable(p, repo=checkout, cache=cache, runs_root=Path(runs_dir), resume=resume):
         _say("refused:", *(f"  {r}" for r in refusals))
         return 2
+    locked = results_dir(p, Path(runs_dir)) / LOCK
     try:
-        results = run_prereg(p, adapter_factory=make_adapter, runs_root=Path(runs_dir))
+        results = run_prereg(p, adapter_factory=make_adapter, runs_root=Path(runs_dir), resume=resume, repo=checkout)
+    except KeyboardInterrupt:
+        _say(f"interrupted: {results_dir(p, Path(runs_dir))}",
+             f"{LOCK} is kept: a final never resumes" if p.final else "continue it with gavel bench run --resume")
+        return 130
     except PreregRefused as exc:
         _say(f"refused: {exc}")
+        if p.final and locked.is_file():
+            _say(f"{LOCK} is kept: this final does not run again (a re-run needs a new prereg id)")
         return 2
     except Exception as exc:  # noqa: BLE001 - any run failure: one escaped line, never a raw traceback
         _say(f"refused: the run failed ({type(exc).__name__}: {exc})")
-        if p.final:
+        if p.final and locked.is_file():
             _say(f"{LOCK} is kept: this final does not run again (a re-run needs a new prereg id)")
         return 2
     _say(f"results: {results / RESULTS}")
@@ -127,6 +137,8 @@ def cmd_report(results: str) -> int:
     doc = json.loads(data)
     for arm, stat in doc["aggregate"]["arms"].items():
         _say(f"arm {arm}: n={stat['n']} success={stat.get('success')}")
+    for arm, cells in doc.get("harness_errors", {}).items():  # D5: never rows, so never in n
+        _say(f"arm {arm}: {len(cells)} harness error(s): {', '.join(f'{t}/{s}' for t, s in cells)}")
     if (c := doc.get("primary_contrast")) is not None:
         _say(f"primary {c['name']}: {c['estimate']} [{c['ci'][0]}, {c['ci'][1]}] over {c['n_tasks']} tasks")
     for name, c in doc.get("factorial_2x2", {}).items():
@@ -160,7 +172,7 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.bench_command == "seal":
         return cmd_seal(args.root)
     if args.bench_command == "run":
-        return cmd_run(args.prereg, args.runs_dir, args.cache, args.repo)
+        return cmd_run(args.prereg, args.runs_dir, args.cache, args.repo, args.resume)
     if args.bench_command == "report":
         return cmd_report(args.results)
     return cmd_completeness(args.results, args.k)

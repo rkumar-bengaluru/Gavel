@@ -86,29 +86,29 @@ def run_once(spec: RunSpec) -> tuple[RunResult, Path]:
     owner = OwnerLock(run_dir).acquire()  # D19: first, for the run's whole life (a dead owner's entries are inherited)
     try:
         log = EventLog.create(run_dir, run_id)
-        principal = "user:" + getpass.getuser()
-        state = BudgetState()  # shared by BudgetGate and the loop, which updates it
-        # One per run: the Pipeline and LedgerGate share it (C10).
-        executor = InProcessChangeExecutor(registry, servers=spec.servers,
-                                           store=LedgerStore(Path(spec.runs_dir) / "ledger.sqlite"))
-        interceptors: list[Interceptor] = required_interceptors(registry, spec.budgets, state, executor)
-        if spec.cache:
-            interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
-        pipeline = Pipeline(
-            interceptors,
-            log,
-            Principal(user=principal, host=socket.gethostname(), session_id=run_id,
-                      elevation="elevated" if windows_host.is_elevated() else "standard"),  # M4a C3
-            spec.approval_port,
-            run_mode=spec.run_mode,
-            tools={name: fn for name, (_, fn) in TOOLS.items()} if spec.toy else {},
-            artifacts=True,
-            registry=registry,
-            servers=spec.servers,
-            adapter=spec.adapter_factory(profile),
-            executor=executor,
-        )
-        try:
+        try:  # closed on every exit, so a failed cell can be moved in the same process (M6b F17)
+            principal = "user:" + getpass.getuser()
+            state = BudgetState()  # shared by BudgetGate and the loop, which updates it
+            # One per run: the Pipeline and LedgerGate share it (C10).
+            executor = InProcessChangeExecutor(registry, servers=spec.servers,
+                                               store=LedgerStore(Path(spec.runs_dir) / "ledger.sqlite"))
+            interceptors: list[Interceptor] = required_interceptors(registry, spec.budgets, state, executor)
+            if spec.cache:
+                interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
+            pipeline = Pipeline(
+                interceptors,
+                log,
+                Principal(user=principal, host=socket.gethostname(), session_id=run_id,
+                          elevation="elevated" if windows_host.is_elevated() else "standard"),  # M4a C3
+                spec.approval_port,
+                run_mode=spec.run_mode,
+                tools={name: fn for name, (_, fn) in TOOLS.items()} if spec.toy else {},
+                artifacts=True,
+                registry=registry,
+                servers=spec.servers,
+                adapter=spec.adapter_factory(profile),
+                executor=executor,
+            )
             result = asyncio.run(
                 run(
                     spec.task_text,

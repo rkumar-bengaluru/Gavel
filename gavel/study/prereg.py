@@ -111,6 +111,8 @@ def load_prereg(path: Path) -> Prereg:
     _need(isinstance(arms, dict) and bool(arms) and all(isinstance(a, str) and _ARM.fullmatch(a) and isinstance(o, dict)
                                                          for a, o in arms.items()),
           "arms must map arm names (letters, digits, '_') to override mappings")
+    _need(not any(a.startswith("_") for a in arms),  # a `_` name under the results dir is bookkeeping (M6b F17)
+          "an arm name may not start with '_'")
     _need(_int(doc["k"]) and doc["k"] >= 1, "k must be a positive integer")
     _need(_int(doc["seed_base"]), "seed_base must be an integer")
     budgets = doc["budgets"]
@@ -208,6 +210,12 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
                           errors="replace", check=False)
 
 
+def git_head(repo: Path) -> str | None:
+    """`git rev-parse HEAD` of the checkout; None when it is not one (M6b D5: prereg.json records it)."""
+    head = _git(Path(repo), "rev-parse", "HEAD")
+    return (head.stdout.strip() or None) if head.returncode == 0 else None
+
+
 def _tree_refusals(p: Prereg, repo: Path) -> list[str]:
     """The prereg file and the tracked code must be committed (`git status --porcelain`), and no untracked file may
     sit where a run reads (I3: gavel/, which holds the golden tasks, manifests, profiles and scenarios, and
@@ -254,8 +262,9 @@ def _arm_refusals(p: Prereg) -> list[str]:
     return out
 
 
-def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> list[str]:
-    """Every reason `gavel bench run` refuses this prereg (D15); empty means runnable."""
+def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path, resume: bool = False) -> list[str]:
+    """Every reason `gavel bench run` refuses this prereg (D15); empty means runnable. With `resume`, a non-final's
+    results dir may hold a first pass (the runner checks it against the record, M6b D5)."""
     out = _tree_refusals(p, Path(repo))
     if not p.owner_approved.strip():
         out.append("unapproved: owner_approved is empty")
@@ -279,7 +288,7 @@ def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> li
         out.append(f"final_not_heldout: a {p.experiment} experiment runs on split heldout, not {p.split}")
     if (seeds := seed_refusal(p)) is not None:
         out.append(seeds)
-    if (rerun := rerun_refusal(p, runs_root)) is not None:
+    if (rerun := rerun_refusal(p, runs_root, resume=resume)) is not None:
         out.append(rerun)
     return out
 
@@ -292,9 +301,12 @@ def seed_refusal(p: Prereg) -> str | None:
     return f"seed_range: seeds {p.seed_base}..{p.seed_base + p.k - 1} leave [{lo}, {hi}) of split {p.split}"
 
 
-def rerun_refusal(p: Prereg, runs_root: Path) -> str | None:
+def rerun_refusal(p: Prereg, runs_root: Path, *, resume: bool = False) -> str | None:
     """A final whose FINAL.lock exists ran already; any prereg whose results dir holds anything else is not re-run
-    into it (a re-run needs a new prereg id the owner signs)."""
+    into it (a re-run needs a new prereg id the owner signs). Under `resume` a final is refused (it never resumes)
+    and a non-final's results dir may hold its first pass (M6b D5)."""
+    if resume:
+        return "resume_final: a final never resumes (its harness errors stay recorded for its gate)" if p.final else None
     results = results_dir(p, runs_root)
     if p.final and (results / LOCK).exists():
         return f"already_run: {LOCK} exists; a final runs once (a re-run needs a new prereg id)"

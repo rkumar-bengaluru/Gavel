@@ -77,7 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--runs-dir", default="runs")
     bn = sub.add_parser("bench", help="the M6 study: pre-registered runs on WinSim",
                         epilog="exit codes: 0 ok; 2 refused (or a run failed); report only: 1 when the stored "
-                               "results.json differs from what the logs re-aggregate to")
+                               "results.json differs from what the logs re-aggregate to; run only: 130 interrupted")
     bn_sub = bn.add_subparsers(dest="bench_command", metavar="<subcommand>", required=True)
     bn_sub.add_parser("mde", help="the MDEs at the prereg's k").add_argument("prereg")
     bn_sub.add_parser("pilot", help="estimate the pilot block (variance pair) from a pilot's results dir").add_argument("results")
@@ -88,6 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--runs-dir", default="runs")
     br.add_argument("--cache", action="store_true", help="refused: cached runs look live")
     br.add_argument("--repo", default=None, help="the checkout that must be clean (default: Gavel's)")
+    br.add_argument("--resume", action="store_true",
+                    help="continue a non-final experiment: skip finished cells, retire and re-run the rest")
     bn_sub.add_parser("report", help="re-aggregate results.json from the logs (exit 1 when it differs)").add_argument("results")
     bc = bn_sub.add_parser("completeness", help="completeness@k over a results dir's runs")
     bc.add_argument("results")

@@ -18,6 +18,7 @@ from gavel.models.profiles import ModelProfile
 
 DEFAULT_BASE_URL = "http://localhost:11434"
 TIMEOUT_S = 600
+PREFLIGHT_TIMEOUT_S = 30
 
 
 class OllamaNative:
@@ -108,6 +109,26 @@ class OllamaNative:
             if attempt < self.retries - 1:
                 await asyncio.sleep(self.backoff_s * (2**attempt))
         raise self._unavailable(f"failed after {self.retries} attempts: {err}")
+
+    def preflight(self) -> None:
+        """M6b D5 (F10): one `POST /api/show` for the profile's model, which neither generates nor loads it; called
+        synchronously, before any run. ModelUnavailable when Ollama is unreachable or does not have the model."""
+        asyncio.run(self._show())
+
+    async def _show(self) -> None:
+        url, payload = f"{self.base_url}/api/show", {"model": self.profile.model}
+        try:
+            if self.client is not None:
+                resp = await self.client.post(url, json=payload)
+            else:
+                async with httpx.AsyncClient(timeout=PREFLIGHT_TIMEOUT_S) as client:
+                    resp = await client.post(url, json=payload)
+        except (httpx.TransportError, httpx.TimeoutException) as e:
+            raise self._unavailable(repr(e)) from e
+        if resp.status_code == 404:
+            raise self._unavailable(f"model not found; try `ollama pull {self.profile.model}` ({resp.text})")
+        if resp.status_code >= 400:
+            raise self._unavailable(f"HTTP {resp.status_code}: {resp.text}")
 
     async def complete(self, req: ModelRequest) -> ModelResponse:
         payload = self.build_payload(req)
