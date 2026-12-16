@@ -15,10 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import gavel.tools
 from gavel.core import kinds
 from gavel.core.events import Event, read_events
 from gavel.tools.display import ENUM_TABLES
-from gavel.tools.manifest import Overlay, ToolManifest
+from gavel.tools.manifest import Overlay, ToolManifest, load_manifests
 from gavel.tools.registry import ToolDefinition
 
 EXAMPLES = 3  # example args kept per failure group
@@ -104,6 +105,12 @@ def lint_tool(m: ToolManifest, d: ToolDefinition, profile: str | None, results: 
                 errors.append(f"{label}: defaults {arg!r} is {value!r}, the schema default is {schema['default']!r}")
         smells += _smells(label, o, d, body)
     return LintReport(errors, smells)
+
+
+def declared_overlays() -> frozenset[str]:
+    """Every overlay name a shipped manifest declares (M6b D6): what a prereg arm's `overlay` may name. The manifest
+    root is read at call time, never bound by value."""
+    return frozenset(name for m in load_manifests(gavel.tools.MANIFEST_ROOT).values() for name in m.description_overlays)
 
 
 def run_events(run_dir: Path, warn: Callable[[str], None] | None = None) -> list[Event]:

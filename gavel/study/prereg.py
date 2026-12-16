@@ -18,6 +18,7 @@ from gavel.models.profiles import apply_overrides, load_profile
 from gavel.study import golden
 from gavel.study.golden import GoldenError, GoldenTask
 from gavel.study.power import Pilot, prereg_mdes
+from gavel.tools.lint import declared_overlays
 
 EXPERIMENTS = ("pilot", "completeness", "primary_2x2", "nested", "go_no_go", "overlay_promotion")
 FINAL_EXPERIMENTS = frozenset({"go_no_go", "overlay_promotion"})
@@ -25,6 +26,7 @@ NO_MDE_EXPERIMENTS = frozenset({"pilot", "completeness"})  # D3: they estimate o
 SPLITS = ("dev", "heldout", "all")
 SEED_RANGES = {"dev": (0, 1_000_000), "heldout": (1_000_000, 2_000_000)}
 LOCK = "FINAL.lock"
+OVERLAY = "overlay"  # M6b D6: an arm's description overlay; not a profile field
 READ_PATHS = ("gavel", "docs/prereg")  # what a study run loads from the checkout: untracked files there are refused
 MDE_TOLERANCE = 1e-9
 _REQUIRED = {"id", "experiment", "profile", "arms", "split", "k", "seed_base", "budgets", "primary_metric",
@@ -236,16 +238,29 @@ def _tree_refusals(p: Prereg, repo: Path) -> list[str]:
     return out
 
 
+def split_arm(arm: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    """An arm's profile overrides and its `overlay` (None when absent; M6b D6): the overlay never reaches the profile."""
+    return {k: v for k, v in arm.items() if k != OVERLAY}, arm.get(OVERLAY)
+
+
+def overlay_refusals(p: Prereg) -> list[str]:
+    """`unknown_overlay:<arm>:<name>` for each arm whose `overlay` no shipped manifest declares (M6b D6)."""
+    declared = declared_overlays()
+    return [f"unknown_overlay:{arm}:{o[OVERLAY]}" for arm, o in p.arms.items()
+            if OVERLAY in o and not (isinstance(o[OVERLAY], str) and o[OVERLAY] in declared)]
+
+
 def _arm_refusals(p: Prereg) -> list[str]:
-    """Every arm's profile loads with its overrides and the run seed, sets thinking, and sets arg_mode when its format
-    needs it (F8); the provider is ollama (no billed run)."""
+    """Every arm's profile loads with its overrides (its `overlay` removed) and the run seed, sets thinking, and sets
+    arg_mode when its format needs it (F8); the provider is ollama (no billed run); its overlay is declared (D6)."""
     try:
         base = load_profile(p.profile)
     except Exception as exc:  # noqa: BLE001 - any failure to load is a refusal, printed escaped
         return [f"profile_error: profile {p.profile} does not load ({exc})"]
     out = [] if base.provider == "ollama" else [f"not_ollama: profile {p.profile} has provider {base.provider}"]
-    for arm, overrides in p.arms.items():
-        overrides = {**overrides, "seed": p.seed_base}
+    out += overlay_refusals(p)
+    for arm, doc in p.arms.items():
+        overrides = {**split_arm(doc)[0], "seed": p.seed_base}
         try:
             raw = apply_overrides(base, overrides)
         except Exception as exc:  # noqa: BLE001

@@ -1,6 +1,7 @@
 """`gavel tools lint [--profile P] [--runs RUN ...]` and `gavel tools failures RUN ...` (M6 D14).
 
-lint exits 1 on a hard error, 0 otherwise (smells are advisory). failures writes nothing. Everything printed comes
+lint exits 1 on a hard error, 0 otherwise (smells are advisory). failures writes nothing, and refuses (exit 2,
+`final_runs:<dir>`) a run under a dir holding a final's FINAL.lock before it reads any run (M6b). Everything printed comes
 from manifests, server definitions, model-supplied arguments or recordings, so all of it goes through escape_text."""
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from gavel.cli.escape import escape_text
 from gavel.core import kinds
+from gavel.study.prereg import LOCK
 from gavel.tools import local_registry
 from gavel.tools.lint import failures, format_args, lint_tool, run_events
 from gavel.tools.pins import PinError, load_pinned_definitions
@@ -81,7 +83,17 @@ def cmd_lint(profile: str | None, runs: Sequence[str]) -> int:
     return 1 if errors else 0
 
 
+def _final_dir(run: str) -> Path | None:
+    """The nearest dir at or above `run` that holds a final's FINAL.lock, up to the filesystem root."""
+    start = Path(run).resolve()
+    return next((d for d in (start, *start.parents) if (d / LOCK).exists()), None)
+
+
 def cmd_failures(runs: Sequence[str]) -> int:
+    for run in runs:  # M6b: a final's runs are never read, so no overlay is written from them; refused before any read
+        if (final := _final_dir(run)) is not None:
+            print(escape_text(f"refused: final_runs:{final}"))
+            return 2
     try:
         groups = failures([Path(r) for r in runs], _warn)
     except OSError as exc:

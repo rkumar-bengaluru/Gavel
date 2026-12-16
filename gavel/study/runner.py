@@ -38,10 +38,12 @@ from gavel.study.prereg import (
     Prereg,
     PreregRefused,
     git_head,
+    overlay_refusals,
     rerun_refusal,
     resolve_tasks,
     results_dir,
     seed_refusal,
+    split_arm,
 )
 from gavel.study.report import ARMS, aggregate, contrast_ci, factorial_2x2, paired_wins
 from gavel.tools import local_registry
@@ -68,14 +70,15 @@ def _run_one(p: Prereg, arm: str, task: GoldenTask, seed: int, cell: Path,
     `interrupted` run raises KeyboardInterrupt: the experiment stops, and the cell is partial for --resume."""
     cell.mkdir(parents=True, exist_ok=True)  # empty: one runs dir, and so one ledger, per run (F16)
     servers = [winsim_spec(task.scenario, seed, catalogue="full")]
-    overrides = {**p.arms[arm], "seed": seed}
+    profile_overrides, overlay = split_arm(p.arms[arm])  # D6: the overlay is not a profile field
+    overrides = {**profile_overrides, "seed": seed}
     budgets = Budgets(**{"wall_s": float("inf"), **p.budgets,  # no wall_s: unbounded, so time never censors an arm
                          **({"steps": 1} if task.kind == "call" else {})})  # a call task: one step
     try:
         result, run_dir = run_once(RunSpec(
             profile_name=p.profile, overrides=overrides, task_text=task.prompt, servers=servers, runs_dir=str(cell),
             approval_port=BenchApprovalPort(servers, []), adapter_factory=adapter_factory, budgets=budgets,
-            run_mode="live", profile=load_profile(p.profile, overrides),
+            run_mode="live", profile=load_profile(p.profile, overrides), overlay_profile=overlay,
         ))
     except PreregRefused:
         raise
@@ -97,7 +100,7 @@ def _preflight(p: Prereg, adapter_factory: Callable[[Any], Any]) -> None:
     """F10: the model is there before any run (and before a final's lock): the first arm's adapter's preflight."""
     arm = next(iter(p.arms))
     try:
-        adapter = adapter_factory(load_profile(p.profile, {**p.arms[arm], "seed": p.seed_base}))
+        adapter = adapter_factory(load_profile(p.profile, {**split_arm(p.arms[arm])[0], "seed": p.seed_base}))
         if (check := getattr(adapter, "preflight", None)) is not None:  # adapters other than Ollama's: no call
             check()
     except Exception as exc:  # any failure to reach the model refuses the experiment, and no lock is taken
@@ -125,9 +128,10 @@ def run_prereg(p: Prereg, *, adapter_factory: Callable[[Any], Any] = make_adapte
                resume: bool = False, repo: Path | None = None) -> Path:
     """Run every cell; return the results dir. PreregRefused before any run for a task the experiment may not read,
     no task at all, a provider other than ollama or an impl other than winsim (checked here too, so a caller that
-    skips check_runnable still makes no billed call and touches no real machine), seeds outside the split's range,
-    a final that already ran, a results dir that is not empty (unless resuming), a resume refusal (D5), or a model
-    the preflight cannot reach (`model_unavailable`). `repo` is the checkout whose HEAD prereg.json records as
+    skips check_runnable still makes no billed call and touches no real machine), an arm overlay no manifest declares
+    (`unknown_overlay`, D6), seeds outside the split's range, a final that already ran, a results dir that is not
+    empty (unless resuming), a resume refusal (D5), or a model the preflight cannot reach (`model_unavailable`).
+    `repo` is the checkout whose HEAD prereg.json records as
     `git_sha` (null without one). Harness errors are recorded per cell; three in a row raise `harness_failing`,
     and an interrupted run raises KeyboardInterrupt. Under `resume`, finished cells are skipped and error or partial
     ones retired and re-run."""
@@ -141,6 +145,8 @@ def run_prereg(p: Prereg, *, adapter_factory: Callable[[Any], Any] = make_adapte
     git_sha = git_head(repo) if repo is not None else None
     rerun = rerun_refusal(p, runs_root, resume=resume)  # resume_final for a final
     resuming = rerun is None and resume and results.is_dir() and any(results.iterdir())
+    if unknown := overlay_refusals(p):  # D6: an arm must not silently run without its overlay
+        raise PreregRefused("unknown_overlay", ", ".join(unknown))
     for refusal in (seed_refusal(p), rerun, _resume_refusal(p, results, git_sha) if resuming else None):
         if refusal is not None:
             raise PreregRefused(*refusal.split(": ", 1))
