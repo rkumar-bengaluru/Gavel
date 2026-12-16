@@ -6,7 +6,15 @@ import pytest
 import yaml
 from fakes.study import committed_prereg, prereg_doc
 
-from gavel.study.prereg import FINAL_EXPERIMENTS, SEED_RANGES, PreregError, check_runnable, load_prereg
+from gavel.study.prereg import (
+    FINAL_EXPERIMENTS,
+    NO_MDE_EXPERIMENTS,
+    SEED_RANGES,
+    PreregError,
+    check_runnable,
+    load_prereg,
+    mde_refusals,
+)
 
 # A case's refusal code, where the test id is not the code itself.
 CODE = {"anthropic_profile": "not_ollama", "real_wam_impl": "not_winsim", "null_arm_thinking": "null_arm_field",
@@ -109,3 +117,23 @@ def test_wall_s_is_an_optional_budget(tmp_path):
         path.write_text(yaml.safe_dump(prereg_doc(budgets={"tokens": 100000, "wall_s": bad})), encoding="utf-8")
         with pytest.raises(PreregError, match="budgets"):
             load_prereg(path)
+
+
+def _write(tmp_path, **changes):
+    drop = changes.pop("drop", ())
+    return committed_prereg(tmp_path / "repo", {k: v for k, v in prereg_doc(**changes).items() if k not in drop})
+
+
+@pytest.mark.parametrize("experiment", sorted(NO_MDE_EXPERIMENTS))
+def test_no_mde_experiment_loads_and_runs_without_mde_keys(experiment, tmp_path):
+    path = _write(tmp_path, experiment=experiment, drop=("pilot", "max_mde", "mde", "mde_interaction"))
+    p = load_prereg(path)
+    assert p.pilot is None and p.max_mde is None and mde_refusals(p, 27) == []
+    assert check_runnable(p, repo=tmp_path / "repo", cache=False, runs_root=tmp_path / "runs") == []
+
+
+def test_primary_still_needs_pilot_and_max_mde(tmp_path):
+    with pytest.raises(PreregError, match="pilot"):
+        load_prereg(_write(tmp_path, experiment="primary_2x2", drop=("pilot",)))
+    with pytest.raises(PreregError, match="max_mde"):
+        load_prereg(_write(tmp_path / "b", experiment="primary_2x2", drop=("max_mde",)))

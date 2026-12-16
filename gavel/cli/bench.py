@@ -1,4 +1,4 @@
-"""`gavel bench mde | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused (a run failure included);
+"""`gavel bench mde | pilot | seal | run | report | completeness` (M6 D15). Exit 0 ok, 2 refused (a run failure included);
 `report` exits 1 when the stored results.json is not what the logs re-aggregate to, a verification result (R38);
 `report` and `completeness` exit 2 `live_files_changed` when a live file the metrics read is not the run's (M6 I1).
 Every printed line passes through escape_text."""
@@ -15,9 +15,10 @@ from gavel.models.factory import make_adapter
 from gavel.study import golden
 from gavel.study.golden import GoldenError
 from gavel.study.metrics import StudyError
-from gavel.study.power import prereg_mdes
+from gavel.study.power import estimate_pilot, prereg_mdes
 from gavel.study.prereg import (
     LOCK,
+    NO_MDE_EXPERIMENTS,
     PreregError,
     PreregRefused,
     check_runnable,
@@ -39,6 +40,8 @@ def cmd_mde(prereg: str) -> int:
     """F11: the primary and interaction MDEs at the prereg's k, and whether the stated ones match."""
     try:
         p = load_prereg(Path(prereg))
+        if p.experiment in NO_MDE_EXPERIMENTS:
+            raise PreregRefused("no_mde_experiment", f"a {p.experiment} experiment states no MDE")
         n = len(resolve_tasks(p))
         mde, interaction = prereg_mdes(n, p.pilot, p.k, p.alpha, p.power)
     except (PreregError, PreregRefused, ValueError) as exc:
@@ -53,6 +56,24 @@ def cmd_mde(prereg: str) -> int:
         _say(*refusals)
         return 2
     _say("stated mde matches")
+    return 0
+
+
+def cmd_pilot(results: str) -> int:
+    """D2: the pilot block for the next prereg, estimated from a finished results dir's rows."""
+    stored = Path(results) / RESULTS
+    if not stored.is_file():
+        _say(f"refused: no {RESULTS} under {results} (run the pilot first)")
+        return 2
+    try:
+        doc = json.loads(stored.read_text(encoding="utf-8"))
+        est = estimate_pilot(doc["rows"], doc["prereg"]["doc"]["primary_contrast"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _say(f"refused: {type(exc).__name__}: {exc}")
+        return 2
+    _say("pilot:", *(f"  {key}: {'null' if est[key] is None else repr(est[key])}"
+                     for key in ("sd_between", "sd_within", "k", "sd_between_int", "sd_within_int")),
+         f"# between_raw {est['between_raw']!r}", f"# between_raw_int {est['between_raw_int']!r}")
     return 0
 
 
@@ -132,6 +153,8 @@ def cmd_completeness(results: str, ks: list[int]) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     if args.bench_command == "mde":
         return cmd_mde(args.prereg)
+    if args.bench_command == "pilot":
+        return cmd_pilot(args.results)
     if args.bench_command == "seal":
         return cmd_seal(args.root)
     if args.bench_command == "run":

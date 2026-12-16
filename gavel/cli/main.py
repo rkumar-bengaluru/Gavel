@@ -80,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
                                "results.json differs from what the logs re-aggregate to")
     bn_sub = bn.add_subparsers(dest="bench_command", metavar="<subcommand>", required=True)
     bn_sub.add_parser("mde", help="the MDEs at the prereg's k").add_argument("prereg")
+    bn_sub.add_parser("pilot", help="estimate the pilot block (variance pair) from a pilot's results dir").add_argument("results")
     bs = bn_sub.add_parser("seal", help="write SEALED.json for the heldout golden tasks")
     bs.add_argument("--root", default=None, help="golden task dir (default: the shipped set)")
     br = bn_sub.add_parser("run", help="run a committed, approved prereg (WinSim, ollama only)")

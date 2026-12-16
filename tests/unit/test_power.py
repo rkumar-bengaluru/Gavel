@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
+import statistics
 from math import sqrt
 
 import pytest
 
 from gavel.bench.stats import mde_tasks
-from gavel.study.power import Pilot, prereg_mdes, sd_at_k
+from gavel.study.power import Pilot, estimate_pilot, prereg_mdes, sd_at_k
 
 
 def test_mde_at_planned_k():
@@ -39,3 +41,44 @@ def test_bad_inputs_refused():
             sd_at_k(*bad)
     with pytest.raises(ValueError):
         prereg_mdes(0, Pilot(0.2, 0.3, 3, 0.25, 0.4), 5, 0.05, 0.8)
+
+
+def rows_from(spec: dict) -> list[dict]:
+    """{task: {arm: [success per seed]}} -> results rows."""
+    return [{"arm": arm, "task_id": t, "seed": i, "success": bool(v)}
+            for t, arms in spec.items() for arm, vals in arms.items() for i, v in enumerate(vals)]
+
+
+def test_estimate_pilot_decomposes_variance():
+    est = estimate_pilot(rows_from({"t1": {"A": [1, 1], "D": [1, 0]}, "t2": {"A": [0, 0], "D": [1, 1]}}), "D-A")
+    assert est["k"] == 2 and est["sd_within"] == 0.5
+    assert est["sd_between"] == 1.0 and est["between_raw"] == 1.0
+
+
+def test_estimate_pilot_uses_harmonic_mean_when_unbalanced():
+    est = estimate_pilot(rows_from({"t1": {"A": [1, 1, 0], "D": [1, 0, 0]}, "t2": {"A": [0, 0], "D": [1, 1]}}), "D-A")
+    assert est["k"] == 2
+    d1 = [0, -1, 0]
+    within = math.sqrt(sum((x - statistics.mean(d1)) ** 2 for x in d1) / 3)
+    raw = statistics.variance([statistics.mean(d1), 1.0]) - within**2 / 2.4
+    assert est["between_raw"] == round(raw, 6)
+    assert est["sd_between_int"] is None and est["sd_within_int"] is None
+
+
+def test_estimate_pilot_truncates_negative_between_variance_but_reports_raw():
+    est = estimate_pilot(rows_from({"t1": {"A": [1, 0], "D": [0, 1]}, "t2": {"A": [1, 0], "D": [0, 1]}}), "D-A")
+    assert est["sd_between"] == 0.0 and est["between_raw"] < 0
+
+
+def test_estimate_pilot_interaction_over_four_arms():
+    cell = {"A": [0, 0], "B": [1, 0], "C": [0, 1], "D": [1, 1]}
+    other = {"A": [1, 1], "B": [0, 0], "C": [0, 0], "D": [0, 0]}
+    est = estimate_pilot(rows_from({"t1": cell, "t2": other}), "D-A")
+    # interaction per seed: t1 = [(1-0)-(1-0), (1-1)-(0-0)] = [0, 0]; t2 = [1, 1]
+    assert est["sd_within_int"] == 0.0 and est["sd_between_int"] is not None
+    assert est["between_raw_int"] == 0.5
+
+
+def test_estimate_pilot_needs_two_tasks():
+    with pytest.raises(ValueError, match="2 tasks"):
+        estimate_pilot(rows_from({"t1": {"A": [1, 1], "D": [1, 0]}}), "D-A")

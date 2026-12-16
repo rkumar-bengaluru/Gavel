@@ -89,3 +89,31 @@ def test_bench_run_failure_is_escaped_exit_2_and_keeps_the_lock(tmp_path, monkey
     out = capsys.readouterr().out
     assert "RuntimeError: adapter down\\x1b[31m" in out and "\x1b" not in out and "Traceback" not in out
     assert "FINAL.lock is kept" in out and (runs / "study" / "t19-fail" / "FINAL.lock").is_file()
+
+
+def test_bench_mde_refuses_a_no_mde_experiment(tmp_path, capsys):
+    doc = {k: v for k, v in prereg_doc(experiment="pilot").items() if k not in ("pilot", "max_mde")}
+    assert main(["bench", "mde", str(committed_prereg(tmp_path / "repo", doc))]) == 2
+    assert "refused: no_mde_experiment" in capsys.readouterr().out
+
+
+def test_bench_pilot_prints_a_pasteable_block(tmp_path, capsys):
+    import textwrap
+
+    import yaml
+    from fakes.study import fake_factory
+
+    from gavel.study.prereg import load_prereg
+    from gavel.study.runner import run_prereg
+
+    doc = {k: v for k, v in prereg_doc(experiment="pilot", k=2).items() if k not in ("pilot", "max_mde")}
+    p = load_prereg(committed_prereg(tmp_path / "repo", doc))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    assert main(["bench", "pilot", str(results)]) == 0
+    out = capsys.readouterr().out
+    block = yaml.safe_load(textwrap.dedent(out.split("pilot:\n", 1)[1]))
+    assert set(block) == {"sd_between", "sd_within", "k", "sd_between_int", "sd_within_int"}
+    assert block["sd_between_int"] is None and block["k"] == 2
+    assert "# between_raw " in out and "# between_raw_int None" in out
+    assert main(["bench", "pilot", str(tmp_path / "nowhere")]) == 2
+    assert "refused:" in capsys.readouterr().out

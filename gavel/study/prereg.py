@@ -21,14 +21,15 @@ from gavel.study.power import Pilot, prereg_mdes
 
 EXPERIMENTS = ("pilot", "completeness", "primary_2x2", "nested", "go_no_go", "overlay_promotion")
 FINAL_EXPERIMENTS = frozenset({"go_no_go", "overlay_promotion"})
+NO_MDE_EXPERIMENTS = frozenset({"pilot", "completeness"})  # D3: they estimate or measure, so no MDE is stated
 SPLITS = ("dev", "heldout", "all")
 SEED_RANGES = {"dev": (0, 1_000_000), "heldout": (1_000_000, 2_000_000)}
 LOCK = "FINAL.lock"
 READ_PATHS = ("gavel", "docs/prereg")  # what a study run loads from the checkout: untracked files there are refused
 MDE_TOLERANCE = 1e-9
 _REQUIRED = {"id", "experiment", "profile", "arms", "split", "k", "seed_base", "budgets", "primary_metric",
-             "primary_contrast", "alpha", "power", "pilot", "max_mde", "owner_approved"}
-_OPTIONAL = {"mde", "mde_interaction", "tasks", "impl"}
+             "primary_contrast", "alpha", "power", "owner_approved"}
+_OPTIONAL = {"pilot", "max_mde", "mde", "mde_interaction", "tasks", "impl"}  # the first three: required unless NO_MDE
 _PILOT = {"sd_between", "sd_within", "k", "sd_between_int", "sd_within_int"}
 _BUDGETS = {"tokens", "steps", "parse_failures", "wall_s"}  # every one is recorded (D3); wall_s absent: unbounded (I2)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -64,9 +65,9 @@ class Prereg:
     primary_contrast: str
     alpha: float
     power: float
-    pilot: Pilot
-    max_mde: float
     owner_approved: str
+    pilot: Pilot | None = None  # absent only for a NO_MDE_EXPERIMENTS experiment
+    max_mde: float | None = None
     mde: float | None = None
     mde_interaction: float | None = None
     tasks: tuple[str, ...] | None = None  # the golden task ids to run; absent: every task of the split
@@ -116,12 +117,14 @@ def load_prereg(path: Path) -> Prereg:
     _need(isinstance(budgets, dict) and "tokens" in budgets and set(budgets) <= _BUDGETS
           and all((_num(v) if k == "wall_s" else _int(v)) and v > 0 for k, v in budgets.items()),
           f"budgets must set tokens and may set {sorted(_BUDGETS)}: positive integers (wall_s: positive seconds)")
-    pilot = doc["pilot"]
-    _need(isinstance(pilot, dict) and set(pilot) == _PILOT and all(_num(v) for v in pilot.values())
-          and _int(pilot["k"]), f"pilot must hold exactly {sorted(_PILOT)}, numbers (k an integer)")
+    pilot = doc.get("pilot")
+    if pilot is not None or doc["experiment"] not in NO_MDE_EXPERIMENTS:
+        _need(isinstance(pilot, dict) and set(pilot) == _PILOT and all(_num(v) for v in pilot.values())
+              and _int(pilot["k"]), f"pilot must hold exactly {sorted(_PILOT)}, numbers (k an integer)")
     for key in ("alpha", "power"):
         _need(_num(doc[key]) and 0 < doc[key] < 1, f"{key} must be a number between 0 and 1")
-    _need(_num(doc["max_mde"]), "max_mde must be a number")
+    _need(_num(doc.get("max_mde")) or (doc.get("max_mde") is None and doc["experiment"] in NO_MDE_EXPERIMENTS),
+          "max_mde must be a number")
     for key in ("mde", "mde_interaction"):
         _need(doc.get(key) is None or _num(doc[key]), f"{key} must be a number")
     _need(isinstance(doc["primary_metric"], str), "primary_metric must be a string")
@@ -137,8 +140,9 @@ def load_prereg(path: Path) -> Prereg:
         path=path, sha256=hashlib.sha256(raw).hexdigest(), doc=doc, id=doc["id"], experiment=doc["experiment"],
         profile=doc["profile"], arms={a: dict(o) for a, o in arms.items()}, split=doc["split"], k=doc["k"],
         seed_base=doc["seed_base"], budgets=dict(budgets), primary_metric=doc["primary_metric"],
-        primary_contrast=contrast, alpha=float(doc["alpha"]), power=float(doc["power"]), pilot=Pilot(**pilot),
-        max_mde=float(doc["max_mde"]), owner_approved=doc["owner_approved"] or "",
+        primary_contrast=contrast, alpha=float(doc["alpha"]), power=float(doc["power"]),
+        pilot=None if pilot is None else Pilot(**pilot),
+        max_mde=None if doc.get("max_mde") is None else float(doc["max_mde"]), owner_approved=doc["owner_approved"] or "",
         mde=None if doc.get("mde") is None else float(doc["mde"]),
         mde_interaction=None if doc.get("mde_interaction") is None else float(doc["mde_interaction"]),
         tasks=None if tasks is None else tuple(tasks), impl=doc.get("impl", "winsim"),
@@ -179,8 +183,11 @@ def resolve_tasks(p: Prereg) -> list[GoldenTask]:
 
 
 def mde_refusals(p: Prereg, n_tasks: int) -> list[str]:
-    """The stated MDEs against D15's computation at the prereg's k (F11), and mde against max_mde."""
-    if p.mde is None or p.mde_interaction is None:
+    """The stated MDEs against D15's computation at the prereg's k (F11), and mde against max_mde. A NO_MDE
+    experiment (pilot, completeness) has none."""
+    if p.experiment in NO_MDE_EXPERIMENTS:
+        return []
+    if p.pilot is None or p.max_mde is None or p.mde is None or p.mde_interaction is None:
         return ["no_mde: mde and mde_interaction must be stated (gavel bench mde computes them)"]
     try:
         mde, interaction = prereg_mdes(n_tasks, p.pilot, p.k, p.alpha, p.power)
@@ -259,7 +266,7 @@ def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> li
         tasks = None
     if tasks == []:
         out.append(f"no_tasks: split {p.split} holds no golden task")
-    elif tasks:
+    elif tasks and p.experiment not in NO_MDE_EXPERIMENTS:
         out += mde_refusals(p, len(tasks))
     out += _arm_refusals(p)
     if cache:
