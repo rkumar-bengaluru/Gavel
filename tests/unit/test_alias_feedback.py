@@ -265,3 +265,24 @@ async def test_ledger_gate_names_alias(tmp_path, monkeypatch, alias, shown):
     verdict = await LedgerGate(_Executor()).evaluate(ctx)
     assert verdict.reason == "unknown_outcome_open"
     assert verdict.model_message.startswith(f"An earlier identical '{shown}' call has not been confirmed")
+
+
+@pytest.mark.parametrize(("aliased", "read"), [(True, "find_service"), (False, "services_get")])
+async def test_ledger_gate_names_the_read_by_its_alias(tmp_path, monkeypatch, aliased, read):
+    """T5: the sibling read the open-outcome text suggests is named as the model sees it (the inverted alias map of
+    the executor's registry), services_get byte for byte as before without an alias."""
+    rig = _rig(tmp_path, monkeypatch, [make_response("done")], aliased=aliased)
+    await rig.live("hello")  # the registry learns the server's tools from the run's tools/list
+    manifest = rig.registry.manifests[(WAM, "services_stop")]
+    call = ToolCall.from_req(ToolCallReq(id="c1", name="services_stop", args={"name": "Spooler"}), manifest)
+    ctx = InterceptContext(hook=Hook.PRE_TOOL_CALL, run_id="r", step_id="step-1", seq=0, mode="live",
+                           principal=PRINCIPAL, actor="model", on_behalf_of="tester", tool=call)
+
+    class Executor:
+        ledger = _OpenLedger()
+        registry = rig.registry
+
+    verdict = await LedgerGate(Executor()).evaluate(ctx)
+    assert verdict.model_message.endswith(f"Read the current state with {read}, or call escalate.")
+    if aliased:
+        _no_canonical(verdict.model_message.replace("services_stop", ""))

@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from gavel.change.types import ChangeExecutor
 
 
+READ_SIBLING = "services_get"  # the read the open-outcome text suggests, named by its alias when it has one (T5)
+
+
 class LedgerGate:
     id = "ledger"
     version = "1"
@@ -50,8 +53,15 @@ class LedgerGate:
             return Deny(
                 "unknown_outcome_open",
                 f"An earlier identical '{call.shown}' call has not been confirmed; Gavel will not send it again. "
-                "Read the current state with services_get, or call escalate.",
+                f"Read the current state with {self._shown(READ_SIBLING)}, or call escalate.",
             )
         if any(e["server"] == call.server and same_resource(call, e["target"]) for e in ledger.report()["unknown"]):
             return Escalate("open_ledger_same_resource")  # 9.5: another change to this resource is unconfirmed (P2)
         return None
+
+    def _shown(self, name: str) -> str:
+        """A tool named as the model sees it: its alias in the executor's registry when it has one (D7, the inverted
+        alias map, as ArgValidate._shown); the name itself without a registry."""
+        registry = getattr(self.executor, "registry", None)
+        aliases = registry.aliases() if registry is not None else {}
+        return {canonical: alias for alias, canonical in aliases.items()}.get(name, name)
