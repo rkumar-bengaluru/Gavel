@@ -9,14 +9,15 @@ import dataclasses
 
 import pytest
 from conftest import make_response
+from fakes.inventory import PRINCIPAL, WAM, InventoryRig
 from fakes.inventory import PROFILE as INVENTORY_PROFILE
-from fakes.inventory import WAM, InventoryRig
 from fakes.overlays import OVTEST, overlay_manifest_root
 
 from gavel.approval.port import ApprovalDecision
 from gavel.core import kinds
-from gavel.core.render import render
-from gavel.intercept.contract import ToolCall
+from gavel.core.render import minimal_args_view, render
+from gavel.intercept.builtin.ledger_gate import LedgerGate
+from gavel.intercept.contract import Hook, InterceptContext, ToolCall
 from gavel.intercept.floor import floor_refusal
 from gavel.models.base import ToolCallReq
 from gavel.tools.manifest import ArgsRules
@@ -216,3 +217,51 @@ async def test_no_alias_requests_byte_identical(tmp_path, monkeypatch):
     assert text.startswith("Gavel: your services_get call was not run") and "services_list" in text
     assert ToolCall.from_req(_call("services_get", {}), rig.registry.manifests[(WAM, "services_get")]).shown == \
         "services_get"
+
+
+async def _read_run(tmp_path, monkeypatch, name):
+    rig = _rig(tmp_path, monkeypatch, [make_response(tool_calls=[_call(name, {"name": "Spooler"})]),
+                                       make_response("done")], aliased=name != "services_get")
+    await rig.live("read the spooler")
+    [res] = _model_results(rig)
+    assert not res["is_error"]
+    return rig
+
+
+@pytest.mark.parametrize(("name", "shown"), [("find_service", "find_service"), ("services_get", "services_get")])
+async def test_result_lines_name_alias(tmp_path, monkeypatch, name, shown):
+    """Successful results too: the text_fallback FALLBACK_RESULT line and the minimal view's "Result of" line name
+    the call as made (the canonical name, byte for byte as before, when there is no alias)."""
+    rig = await _read_run(tmp_path, monkeypatch, name)
+    events = _first_step(rig.log.events)
+    fallback = INVENTORY_PROFILE.model_copy(update={"tool_format": "text_fallback"})
+    texts = [m.text for m in render(events, fallback, (), rig.log.blobs).request.messages]
+    assert [t for t in texts if t.startswith("Gavel: result of ")] and \
+        all(t.startswith(f"Gavel: result of {shown}: ") for t in texts if t.startswith("Gavel: result of "))
+    msgs, seqs = minimal_args_view(rig.log.events, "step-2", ())
+    lines = [m.text for m in msgs if m.text.startswith("Result of ")]
+    assert seqs and len(lines) == 1 and lines[0].startswith(f"Result of {shown}:\n")
+    if name == "find_service":
+        _no_canonical("\n".join([t for t in texts if t.startswith("Gavel: result of ")] + lines))
+
+
+class _OpenLedger:
+    def open_for(self, server, name, args_hash):
+        return object()
+
+
+class _Executor:
+    ledger = _OpenLedger()
+
+
+@pytest.mark.parametrize(("alias", "shown"), [("halt_service", "halt_service"), (None, "services_stop")])
+async def test_ledger_gate_names_alias(tmp_path, monkeypatch, alias, shown):
+    rig = _rig(tmp_path, monkeypatch)
+    manifest = rig.registry.manifests[(WAM, "services_stop")]
+    call = ToolCall.from_req(ToolCallReq(id="c1", name="services_stop", args={"name": "Spooler"},
+                                         name_as_called=alias), manifest)
+    ctx = InterceptContext(hook=Hook.PRE_TOOL_CALL, run_id="r", step_id="step-1", seq=0, mode="live",
+                           principal=PRINCIPAL, actor="model", on_behalf_of="tester", tool=call)
+    verdict = await LedgerGate(_Executor()).evaluate(ctx)
+    assert verdict.reason == "unknown_outcome_open"
+    assert verdict.model_message.startswith(f"An earlier identical '{shown}' call has not been confirmed")

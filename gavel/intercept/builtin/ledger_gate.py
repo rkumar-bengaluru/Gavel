@@ -49,7 +49,7 @@ class LedgerGate:
         if ledger.open_for(call.server, call.name, call.args_hash) is not None:
             return Deny(
                 "unknown_outcome_open",
-                f"An earlier identical '{call.name}' call has not been confirmed; Gavel will not send it again. "
+                f"An earlier identical '{call.shown}' call has not been confirmed; Gavel will not send it again. "
                 "Read the current state with services_get, or call escalate.",
             )
         if any(e["server"] == call.server and same_resource(call, e["target"]) for e in ledger.report()["unknown"]):

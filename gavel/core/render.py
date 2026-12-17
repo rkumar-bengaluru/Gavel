@@ -141,7 +141,7 @@ def render(
                 (messages if fallback else later.setdefault(e.step_id, [])).append(line)
             elif fallback:
                 messages.append(Message(role="user", text=FALLBACK_RESULT.format(
-                    tool=p["name"], quoted=quote_server_text(text, limit))))
+                    tool=called.get(e.seq) or p["name"], quoted=quote_server_text(text, limit))))
             else:
                 messages.append(Message(role="tool", text=text, tool_call_id=p["call_id"], is_error=p["is_error"]))
             if last_tool.get(e.step_id) == e.seq:
@@ -198,7 +198,7 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
                 messages.append(Message(role="user", text=_described(p, text, failed[key], findings.get(key),
                                                                      spill_tokens * 4, called.get(e.seq))))
             else:
-                messages.append(Message(role="user", text=f"Result of {p['name']}:\n{quote_server_text(text, spill_tokens * 4)}"))
+                messages.append(Message(role="user", text=f"Result of {called.get(e.seq) or p['name']}:\n{quote_server_text(text, spill_tokens * 4)}"))
     return messages, tuple(shown)
 
 
