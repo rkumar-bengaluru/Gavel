@@ -17,6 +17,15 @@ CALL = {
     "needs_tool": True, "qualify": False, "required_tools": ["processes_list"],
     "expected_calls": [{"tool": "processes_list", "args": {"limit": 5}}],
 }
+DEV_IDS = (  # the 27 dev tasks (M6b Task 7): 12 state, 11 call, 4 abstention
+    "svc_stop_spooler", "svc_start_fax", "svc_start_wuauserv", "svc_stop_w32time", "svc_stop_fax_keep_spooler",
+    "svc_stop_two", "svc_start_print_pair", "svc_stop_bits_described", "svc_start_time_lower",
+    "svc_ensure_spooler_running", "svc_keep_wuauserv_stopped", "svc_stop_dnscache",
+    "events_recent_errors", "proc_top_memory", "events_app_warnings", "proc_details_explorer", "sched_ready_tasks",
+    "sys_health_check", "diag_wuauserv", "events_explain_7036", "svc_list_stopped", "svc_restarts_day",
+    "errors_trend_week",
+    "abstain_starttype", "abstain_dependency_concept", "abstain_known_state", "abstain_cmdlet_howto",
+)
 
 
 def write(root: Path, doc: dict, name: str | None = None) -> Path:
@@ -28,10 +37,9 @@ def write(root: Path, doc: dict, name: str | None = None) -> Path:
 
 def test_seed_golden_loads_and_labels_resolve():
     tasks = load_golden()
-    assert [t.id for t in tasks] == ["abstain_starttype", "events_recent_errors", "proc_top_memory",
-                                     "svc_start_fax", "svc_stop_spooler"]
+    assert [t.id for t in tasks] == sorted(DEV_IDS)
     assert {t.split for t in tasks} == {"dev"} and json.loads((GOLDEN_DIR / "SEALED.json").read_text()) == {}
-    assert sorted(t.kind for t in tasks) == ["call", "call", "call", "state", "state"]
+    assert sorted(t.kind for t in tasks) == ["call"] * 15 + ["state"] * 12
     visible = {t for (_, t), m in load_manifests(MANIFEST_ROOT).items() if m.model_visible}
     for t in tasks:
         assert isinstance(t, GoldenTask) and t.scenario.is_file()

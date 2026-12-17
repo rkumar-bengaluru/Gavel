@@ -1,0 +1,10 @@
+id: errors_trend_week
+prompt: "How have error counts in the System log trended over the past week?"
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [error_trends]
+expected_calls:
+  - {tool: error_trends, args: {hours: 168, logName: System}}

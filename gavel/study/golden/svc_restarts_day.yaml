@@ -1,0 +1,10 @@
+id: svc_restarts_day
+prompt: "Which services restarted in the last 24 hours?"
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [service_restarts]
+expected_calls:
+  - {tool: service_restarts, args: {hours: 24}}

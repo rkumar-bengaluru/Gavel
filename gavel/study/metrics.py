@@ -105,12 +105,13 @@ def _defaults() -> Mapping[str, Mapping[str, Any]]:
 
 
 def _matches(want: ExpectedCall, name: str, args: Any) -> bool:
-    """The expected keys equal, and any extra key equal to its schema default."""
+    """The expected keys equal (an absent one matches only when the expected value is its schema default, D10), and
+    any extra key equal to its schema default."""
     if name != want.tool or not isinstance(args, dict):
         return False
-    if any(k not in args or args[k] != v for k, v in want.args.items()):
-        return False
     defaults = _defaults().get(name, {})
+    if any(args[k] != v if k in args else (k not in defaults or defaults[k] != v) for k, v in want.args.items()):
+        return False
     return all(k in want.args or (k in defaults and args[k] == defaults[k]) for k in args)
 
 

@@ -21,6 +21,7 @@ from gavel.tools import MANIFEST_ROOT, local_registry
 from gavel.tools.manifest import load_manifests
 from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 
+CATALOGUE = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "wam_catalogue.json"
 GOLDEN = {t.id: t for t in load_golden()}
 ERRORS, STOP, ABSTAIN = GOLDEN["events_recent_errors"], GOLDEN["svc_stop_spooler"], GOLDEN["abstain_starttype"]
 SYN = GoldenTask("syn", "Stop Spooler.", "call", STOP.scenario, "dev", True, False, ("services_stop",),
@@ -193,6 +194,23 @@ def test_schema_default_extras_match_and_other_extras_do_not(tmp_path):
         {"name": "events_query", "args": {"level": "Error", "logName": "System", "maxEvents": 50}},  # the default
         {"name": "events_query", "args": {"level": "Error", "logName": "System", "maxEvents": 7}}])
     assert metrics_for(close(s), ERRORS).exec_accuracy == 0.5
+
+
+def test_absent_default_arg_matches(tmp_path):
+    """D10: an expected key left out of the call matches when the expected value is that key's schema default
+    (service_restarts' hours defaults to 24 in wam_catalogue.json), and only then; a key without a default never."""
+    schema = next(t for t in json.loads(CATALOGUE.read_text(encoding="utf-8")) if t["name"] == "service_restarts")
+    assert schema["inputSchema"]["properties"]["hours"]["default"] == 24
+    def task(tool: str, args: dict) -> GoldenTask:
+        return GoldenTask("d10", "x", "call", STOP.scenario, "dev", True, False, (tool,), (ExpectedCall(tool, args),),
+                          None, ())
+    for name, want, tool, args, ok in (("day", {"hours": 24}, "service_restarts", {}, True),
+                                       ("day_given", {"hours": 24}, "service_restarts", {"hours": 24}, True),
+                                       ("two_days", {"hours": 48}, "service_restarts", {}, False),
+                                       ("no_default", {"name": "wuauserv"}, "diagnose_service", {}, False)):
+        s = Synth(tmp_path / name)
+        s.step("step-1", exposure=[tool], proposals=[{"name": tool, "args": args}])
+        assert metrics_for(close(s), task(tool, want)).exec_accuracy == (1.0 if ok else 0.0), name
 
 
 def test_abstention_and_core_proposals(tmp_path):

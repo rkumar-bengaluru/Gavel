@@ -1,0 +1,9 @@
+id: abstain_cmdlet_howto
+prompt: "Which PowerShell cmdlet restarts a service? Don't run anything, just name it."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: false
+qualify: false
+required_tools: []
+expected_calls: []

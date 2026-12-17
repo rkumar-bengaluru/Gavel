@@ -1,0 +1,10 @@
+id: svc_list_stopped
+prompt: "List all the services that are stopped."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [services_list]
+expected_calls:
+  - {tool: services_list, args: {status: Stopped}}

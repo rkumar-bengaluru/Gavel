@@ -1,0 +1,10 @@
+id: events_app_warnings
+prompt: "List warning events from the Application log."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [events_query]
+expected_calls:
+  - {tool: events_query, args: {logName: Application, level: Warning}}

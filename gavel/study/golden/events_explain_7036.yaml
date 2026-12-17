@@ -1,0 +1,10 @@
+id: events_explain_7036
+prompt: "Explain what Windows event ID 7036 means."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [events_explain]
+expected_calls:
+  - {tool: events_explain, args: {eventId: 7036}}

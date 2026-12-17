@@ -1,0 +1,10 @@
+id: sys_health_check
+prompt: "Give me an overall health check of this machine."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [system_health]
+expected_calls:
+  - {tool: system_health, args: {}}
