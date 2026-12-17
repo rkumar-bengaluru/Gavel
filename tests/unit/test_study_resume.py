@@ -13,7 +13,7 @@ import httpx
 import pytest
 import yaml
 from fakes import arm_overrides
-from fakes.study import committed_prereg, fake_factory, git, heldout_root, prereg_doc
+from fakes.study import allow_test_profile, committed_prereg, fake_factory, git, heldout_root, prereg_doc
 
 from gavel.cli.main import main
 from gavel.core import kinds
@@ -277,9 +277,83 @@ def test_cli_interrupt_exits_130_and_resume_continues(tmp_path, monkeypatch, cap
     p, repo, runs = _setup(tmp_path)
     argv = ["bench", "run", str(p.path), "--runs-dir", str(runs), "--repo", str(repo)]
     monkeypatch.setattr("gavel.cli.bench.make_adapter", fake_factory(complete_faults={5: asyncio.CancelledError()}))
+    allow_test_profile(monkeypatch)
     assert main(argv) == 130
     assert "gavel bench run --resume" in capsys.readouterr().out
     monkeypatch.setattr("gavel.cli.bench.make_adapter", fake_factory())
     assert main(argv) == 2 and "results_exist" in capsys.readouterr().out
     assert main([*argv, "--resume"]) == 0, capsys.readouterr().out
     assert len(json.loads((runs / "study" / "m6b-resume" / RESULTS).read_bytes())["rows"]) == 8
+
+
+def _final(tmp_path: Path, monkeypatch, k: int = 3) -> tuple:
+    """A go_no_go final on a test heldout root (one heldout task, arms A then D): base arm A runs first."""
+    monkeypatch.setattr(golden, "GOLDEN_DIR", heldout_root(tmp_path))
+    repo = tmp_path / "final"
+    p = load_prereg(committed_prereg(repo, prereg_doc(id="m6b-stop", experiment="go_no_go", split="heldout",
+                                                      tasks=None, seed_base=1_000_000, k=k)))
+    return p, repo, tmp_path / "runs", tmp_path / "runs" / "study" / "m6b-stop"
+
+
+def test_report_of_a_final_stopped_harness_failing_shows_its_errors(tmp_path, monkeypatch, capsys):
+    """I1 (a): three harness errors in the base arm stop the final before any base row exists; the report still
+    refuses (no_base_rows), and prints the harness errors the owner's gate needs."""
+    p, repo, runs, results = _final(tmp_path, monkeypatch)
+    faults = {n: ConnectionError("refused") for n in (1, 2, 3)}
+    with pytest.raises(PreregRefused, match="harness_failing"):
+        run_prereg(p, adapter_factory=fake_factory(complete_faults=faults), runs_root=runs, repo=repo)
+    assert main(["bench", "report", str(results)]) == 2
+    out = capsys.readouterr().out
+    assert "refused: no_base_rows" in out
+    assert "arm A: 3 harness error(s): ho_abstain/1000000, ho_abstain/1000001, ho_abstain/1000002" in out
+
+
+def test_report_of_a_final_interrupted_before_its_base_ran(tmp_path, monkeypatch, capsys):
+    """I1 (a): Ctrl+C in the final's first cell: refused, and the partial cell is counted."""
+    p, repo, runs, results = _final(tmp_path, monkeypatch, k=1)
+    with pytest.raises(KeyboardInterrupt):
+        run_prereg(p, adapter_factory=fake_factory(complete_faults={1: asyncio.CancelledError()}), runs_root=runs,
+                   repo=repo)
+    assert main(["bench", "report", str(results)]) == 2
+    out = capsys.readouterr().out
+    assert "refused: no_base_rows" in out and "arm A: 1 partial cell(s): ho_abstain/1000000" in out
+
+
+def _interrupted_at_6(tmp_path: Path) -> Path:
+    """The 6th cell (B/t1/101) is interrupted: B holds one finished cell (B/t1/100) and one interrupted run."""
+    p, repo, runs = _setup(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        run_prereg(p, adapter_factory=fake_factory(complete_faults={6: asyncio.CancelledError()}), runs_root=runs,
+                   repo=repo)
+    return runs / "study" / "m6b-resume"
+
+
+def test_interrupted_run_is_not_a_row(tmp_path, capsys):
+    """I1 (b): the interrupted run is listed under partial_cells, never counted in n or in mean success."""
+    results = _interrupted_at_6(tmp_path)
+    assert _status(_cell(results, 6)) == "interrupted"
+    doc = json.loads(build_results(results))
+    assert {r["status"] for r in doc["rows"]} <= {"completed", "budget_exhausted", "halted", "refused"}
+    assert len(doc["rows"]) == 5 and doc["aggregate"]["arms"]["B"]["n"] == 1
+    assert doc["partial_cells"] == {"B": [[T1, 101]]} and doc["harness_errors"] == {}
+    assert [c[:3] for c in cell_runs(results) if c[0] == "B"] == [("B", T1, 100)]
+    assert main(["bench", "report", str(results)]) == 1  # no results.json was written: the run stopped
+    assert f"arm B: 1 partial cell(s): {T1}/101" in capsys.readouterr().out
+
+
+def test_cells_without_a_log_are_partial(tmp_path):
+    """I1 (c): a cell dir made before its EventLog (empty, or holding a runs dir with no events.jsonl) does not make
+    the results unreadable: it is a partial cell, sorted with the others."""
+    results = _interrupted_at_6(tmp_path)
+    (results / "B" / T2 / "100").mkdir(parents=True)
+    (results / "B" / T2 / "101" / "01RUN").mkdir(parents=True)
+    assert len(cell_runs(results)) == 5
+    doc = json.loads(build_results(results))
+    assert doc["partial_cells"] == {"B": [[T1, 101], [T2, 100], [T2, 101]]}
+    assert build_results(results) == build_results(results)
+
+
+def test_a_full_run_has_no_partial_cells(tmp_path):
+    p, repo, runs = _setup(tmp_path)
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=runs, repo=repo)
+    assert json.loads((results / RESULTS).read_bytes())["partial_cells"] == {}

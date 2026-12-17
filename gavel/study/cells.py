@@ -7,6 +7,7 @@ running it again. Every top-level name starting with `_` is bookkeeping, never a
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -63,6 +64,30 @@ def retire(results: Path, cell: Path) -> Path:
 def skipped(results: Path, cell: Path) -> bool:
     """Not a row: a cell under a `_` name (bookkeeping such as `_retired`) or one that holds a harness error."""
     return Path(cell).relative_to(results).parts[0].startswith("_") or (Path(cell) / HARNESS_ERROR).exists()
+
+
+def walk(results: Path) -> Iterator[tuple[str, str, int, Path]]:
+    """(arm, task id, seed, cell) of every cell dir under an arm (not a `_` name), sorted. StudyError for a seed dir
+    not a number."""
+    found = []
+    for cell in Path(results).glob("*/*/*"):
+        arm, task, seed = cell.relative_to(results).parts
+        if not cell.is_dir() or arm.startswith("_"):
+            continue
+        if not seed.isdigit():
+            raise StudyError(f"{arm}/{task}/{seed} is not a seed dir")
+        found.append((arm, task, int(seed), cell))
+    yield from sorted(found, key=lambda c: c[:3])
+
+
+def partial_cells(results: Path) -> dict[str, list[list[Any]]]:
+    """{arm: [[task id, seed], ...]} of every cell that is neither finished nor a harness error: an interrupted or
+    unsealed run, a runs dir with no log, or an empty cell (I1). Never rows. Sorted."""
+    out: dict[str, list[list[Any]]] = {}
+    for arm, task, seed, cell in walk(results):
+        if cell_state(cell) in ("partial", "empty"):
+            out.setdefault(arm, []).append([task, seed])
+    return {arm: sorted(cells) for arm, cells in sorted(out.items())}
 
 
 def harness_errors(results: Path) -> dict[str, list[list[Any]]]:

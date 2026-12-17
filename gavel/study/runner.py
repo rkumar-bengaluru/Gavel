@@ -182,18 +182,10 @@ def run_prereg(p: Prereg, *, adapter_factory: Callable[[Any], Any] = make_adapte
 
 
 def cell_runs(results: Path) -> list[tuple[str, str, int, Path]]:
-    """(arm, task id, seed, run dir) of every row's run under the results dir, sorted; harness-error cells and `_`
-    names are not rows (cells.skipped). StudyError for a runs dir that does not hold exactly one run."""
-    out = []
-    for runs_dir in Path(results).glob("*/*/*"):
-        if not runs_dir.is_dir() or cells.skipped(results, runs_dir):
-            continue
-        arm, task_id, seed = runs_dir.relative_to(results).parts
-        runs = cells.run_dirs(runs_dir)
-        if len(runs) != 1 or not seed.isdigit():
-            raise StudyError(f"{arm}/{task_id}/{seed} holds {len(runs)} runs, not one")
-        out.append((arm, task_id, int(seed), runs[0]))
-    return sorted(out, key=lambda c: (c[0], c[1], c[2]))
+    """(arm, task id, seed, run dir) of every row's run under the results dir, sorted: finished cells only. Harness-
+    error cells, partial or empty cells (cells.partial_cells) and `_` names are not rows."""
+    return [(arm, task_id, seed, cells.run_dirs(cell)[0]) for arm, task_id, seed, cell in cells.walk(results)
+            if not cells.skipped(results, cell) and cells.cell_state(cell) == "finished"]
 
 
 def live_bundle_hash(core: bool) -> str:
@@ -264,7 +256,8 @@ def _tasks(results: Path) -> dict[str, GoldenTask]:
 def build_results(results: Path) -> bytes:
     """results.json, from the logs and the prereg record alone: one row per run, the per-arm aggregate with McNemar
     against the base arm (the right side of the prereg's primary contrast), paired wins against it, the contrast CI
-    and the 2x2 when arms A to D are all there, and the harness-error cells per arm (D5). JCS bytes. StudyError
+    and the 2x2 when arms A to D are all there, the harness-error cells per arm (D5) and the partial cells per arm (an
+interrupted, unsealed or empty cell, never a row: I1). JCS bytes. StudyError
     `live_files_changed` first, when a live file the metrics read differs from the run's (I1)."""
     check_live_files(results)
     found = cell_runs(results)
@@ -292,6 +285,7 @@ def build_results(results: Path) -> bytes:
         raise StudyError(str(exc)) from exc
     out: dict[str, Any] = {"prereg": record, "rows": rows, "aggregate": aggregate(rows, base), "base_arm": base,
                            "harness_errors": cells.harness_errors(results),
+                           "partial_cells": cells.partial_cells(results),
                            "paired_wins": {a: paired_wins(rows, a, base) for a in sorted(arms - {base})},
                            "primary_contrast": primary}
     if set(ARMS) <= arms:

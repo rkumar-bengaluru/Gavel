@@ -1,7 +1,7 @@
 """`gavel tools lint [--profile P] [--runs RUN ...]` and `gavel tools failures RUN ...` (M6 D14).
 
-lint exits 1 on a hard error, 0 otherwise (smells are advisory). failures writes nothing, and refuses (exit 2,
-`final_runs:<dir>`) a run under a dir holding a final's FINAL.lock before it reads any run (M6b). Everything printed comes
+lint exits 1 on a hard error, 0 otherwise (smells are advisory). failures writes nothing. Both refuse (exit 2,
+`final_runs:<dir>`) a run under a dir holding a final's FINAL.lock before they read any run (M6b). Everything printed comes
 from manifests, server definitions, model-supplied arguments or recordings, so all of it goes through escape_text."""
 
 from __future__ import annotations
@@ -53,6 +53,9 @@ def _results(runs: Sequence[str], tool: str) -> list:
 
 
 def cmd_lint(profile: str | None, runs: Sequence[str]) -> int:
+    if (refused := _final_refusal(runs)) is not None:  # M6b: a final's runs are never read, as for failures
+        print(escape_text(refused))
+        return 2
     for run in runs:  # up front, whatever the manifests declare
         try:
             run_events(Path(run), _warn)  # once per run: a broken chain warns here, then is mined as far as it reads
@@ -89,11 +92,18 @@ def _final_dir(run: str) -> Path | None:
     return next((d for d in (start, *start.parents) if (d / LOCK).exists()), None)
 
 
-def cmd_failures(runs: Sequence[str]) -> int:
-    for run in runs:  # M6b: a final's runs are never read, so no overlay is written from them; refused before any read
+def _final_refusal(runs: Sequence[str]) -> str | None:
+    """`refused: final_runs:<dir>` for the first run under a final's dir; checked before any run is read."""
+    for run in runs:
         if (final := _final_dir(run)) is not None:
-            print(escape_text(f"refused: final_runs:{final}"))
-            return 2
+            return f"refused: final_runs:{final}"
+    return None
+
+
+def cmd_failures(runs: Sequence[str]) -> int:
+    if (refused := _final_refusal(runs)) is not None:  # M6b: no overlay is written from a final's runs
+        print(escape_text(refused))
+        return 2
     try:
         groups = failures([Path(r) for r in runs], _warn)
     except OSError as exc:

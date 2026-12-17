@@ -114,6 +114,12 @@ def fake_factory(seen: list | None = None, *, complete_faults: dict[int, BaseExc
     return make
 
 
+def allow_test_profile(monkeypatch) -> None:
+    """`gavel bench run` refuses a `test-` profile (M6b final fix M6); a CLI test that runs a prereg past
+    check_runnable lifts that one refusal, and only it."""
+    monkeypatch.setattr("gavel.cli.bench._test_profile_refusals", lambda p: [])
+
+
 def task(task_id: str) -> GoldenTask:
     (t,) = [t for t in load_golden(None, root=golden.GOLDEN_DIR) if t.id == task_id]
     return t

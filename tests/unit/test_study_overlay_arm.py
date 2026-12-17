@@ -111,3 +111,19 @@ def test_failures_refuses_final_runs(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.startswith("refused: final_runs:") and str(results.resolve()) in out
     assert len(out.splitlines()) == 1  # refused before any run was read, the plain one included
+
+
+def test_lint_refuses_final_runs(tmp_path, capsys):
+    """M6b final fix M3: `gavel tools lint --runs` refuses a final's runs as failures does, before reading any."""
+    results = tmp_path / "runs" / "study" / "t4-final"
+    run = results / "A" / TASK / "1000000" / "run1"
+    shutil.copytree(FIXTURE_RUN, run)
+    assert main(["tools", "lint", "--runs", str(run)]) in (0, 1)
+    capsys.readouterr()
+    (results / LOCK).write_text("x\n", encoding="utf-8")
+    plain = tmp_path / "plain"
+    shutil.copytree(FIXTURE_RUN, plain)
+    assert main(["tools", "lint", "--runs", str(plain), str(run)]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("refused: final_runs:") and str(results.resolve()) in out
+    assert len(out.splitlines()) == 1
