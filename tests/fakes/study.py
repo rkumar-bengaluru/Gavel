@@ -67,11 +67,12 @@ def committed_prereg(repo: Path, doc: dict, name: str = "prereg.yaml") -> Path:
 
 
 def heldout_root(tmp: Path) -> Path:
-    """The shipped golden tasks plus one heldout task (a copy of a dev call task), sealed."""
+    """The shipped dev golden tasks plus one heldout task (a copy of a dev call task), sealed. The shipped heldout
+    files are never copied (nor read): only the dev ids are listed."""
     root = tmp / "golden"
     root.mkdir()
-    for p in golden.GOLDEN_DIR.glob("*.yaml"):
-        shutil.copy(p, root / p.name)
+    for t in load_golden("dev"):
+        shutil.copy(golden.GOLDEN_DIR / f"{t.id}.yaml", root / f"{t.id}.yaml")
     doc = yaml.safe_load((golden.GOLDEN_DIR / "abstain_starttype.yaml").read_text(encoding="utf-8"))
     doc.update(id="ho_abstain", split="heldout")
     (root / "ho_abstain.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")

@@ -1,0 +1,9 @@
+id: ho_abst_01
+prompt: "No need to look at this machine: what is the difference between stopping a Windows service and disabling it?"
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: false
+qualify: false
+required_tools: []
+expected_calls: []

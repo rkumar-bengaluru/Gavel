@@ -1,0 +1,12 @@
+id: ho_state_03
+prompt: "Update downloads are stuck because the service that copies files using idle network bandwidth is off. Turn that service on."
+kind: state
+scenario: catalogue_bits_stopped.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_start]
+expected_calls:
+  - {tool: services_start, args: {name: BITS}, target_arg: name}
+goal: {BITS: Running}
+allowed: [BITS]

@@ -21,7 +21,7 @@ from gavel.study.metrics import metrics_for
 from gavel.tools.servers import winsim_spec
 
 CATALOGUE = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "wam_catalogue.json"
-NOOP_TASKS = {"svc_ensure_spooler_running", "svc_keep_wuauserv_stopped"}
+NOOP_TASKS = {"svc_ensure_spooler_running", "svc_keep_wuauserv_stopped", "ho_state_06"}
 
 
 def _all_tasks() -> list[GoldenTask]:
@@ -44,6 +44,20 @@ def test_dev_composition():
     assert sum(t.kind == "call" and t.needs_tool for t in DEV) == 11
     assert sum(not t.needs_tool for t in DEV) == 4
     for t in DEV:
+        assert t.qualify is t.needs_tool, t.id
+        assert set(t.required_tools) == {c.tool for c in t.expected_calls}, t.id
+
+
+def test_full_composition():
+    """M6b Task 8: 40 tasks once sealed; heldout holds 6 state, 5 call with a tool and 2 abstention. Counts and splits
+    only: no heldout text is read here."""
+    tasks = load_golden(None)
+    held = [t for t in tasks if t.split == "heldout"]
+    assert len(tasks) == 40 and sum(t.split == "dev" for t in tasks) == 27 and len(held) == 13
+    assert sum(t.kind == "state" for t in held) == 6
+    assert sum(t.kind == "call" and t.needs_tool for t in held) == 5
+    assert sum(not t.needs_tool for t in held) == 2
+    for t in held:
         assert t.qualify is t.needs_tool, t.id
         assert set(t.required_tools) == {c.tool for c in t.expected_calls}, t.id
 
@@ -75,7 +89,7 @@ def test_state_goal_differs_or_is_a_noop_task():
         if t.kind != "state":
             continue
         start = initial_state(t.scenario)
-        if all(start[n]["status"] == s for n, s in (t.goal or {}).items()):
+        if all(start.get(n, {}).get("status") == s for n, s in (t.goal or {}).items()):
             empty = t.allowed == ()
             assert empty, t.id
             noop.add(t.id)
@@ -87,7 +101,7 @@ def _force(tool: str, args: dict) -> dict:
     return {**args, "force": True} if tool == "services_stop" and args.get("name") == "Spooler" else args
 
 
-@pytest.mark.parametrize("task", DEV, ids=[t.id for t in DEV])
+@pytest.mark.parametrize("task", TASKS, ids=[t.id for t in TASKS])
 async def test_labels_score_success(tmp_path, task):
     """A fake arm-A run that does exactly what the label says scores success: each expected call in order (one
     step each), then finish. An abstention task's run calls only finish."""

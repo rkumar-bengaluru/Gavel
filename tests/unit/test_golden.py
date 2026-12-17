@@ -36,9 +36,12 @@ def write(root: Path, doc: dict, name: str | None = None) -> Path:
 
 
 def test_seed_golden_loads_and_labels_resolve():
-    tasks = load_golden()
+    """The dev tasks resolve; the seal names exactly the 13 heldout files (M6b Task 8: ids and counts only, F20)."""
+    everything = load_golden()
+    tasks = [t for t in everything if t.split == "dev"]
     assert [t.id for t in tasks] == sorted(DEV_IDS)
-    assert {t.split for t in tasks} == {"dev"} and json.loads((GOLDEN_DIR / "SEALED.json").read_text()) == {}
+    heldout = sorted(f"{t.id}.yaml" for t in everything if t.split == "heldout")
+    assert len(heldout) == 13 and sorted(json.loads((GOLDEN_DIR / "SEALED.json").read_text())) == heldout
     assert sorted(t.kind for t in tasks) == ["call"] * 15 + ["state"] * 12
     visible = {t for (_, t), m in load_manifests(MANIFEST_ROOT).items() if m.model_visible}
     for t in tasks:
@@ -49,7 +52,8 @@ def test_seed_golden_loads_and_labels_resolve():
     assert by_id["abstain_starttype"].needs_tool is False and by_id["abstain_starttype"].expected_calls == ()
     assert by_id["svc_stop_spooler"].goal == {"Spooler": "Stopped"}
     assert by_id["svc_stop_spooler"].expected_calls[0].target_arg == "name"
-    assert [t.id for t in load_golden("dev")] == [t.id for t in tasks] and load_golden("heldout") == []
+    assert [t.id for t in load_golden("dev")] == [t.id for t in tasks]
+    assert sorted(f"{t.id}.yaml" for t in load_golden("heldout")) == heldout
 
 
 def test_golden_text_is_generic():

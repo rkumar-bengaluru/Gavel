@@ -1,0 +1,12 @@
+id: ho_state_01
+prompt: "PrintNotify is down on this box. Bring PrintNotify back up."
+kind: state
+scenario: catalogue_bits_stopped.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_start]
+expected_calls:
+  - {tool: services_start, args: {name: PrintNotify}, target_arg: name}
+goal: {PrintNotify: Running}
+allowed: [PrintNotify]

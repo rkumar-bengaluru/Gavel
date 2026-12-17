@@ -1,0 +1,10 @@
+id: ho_call_01
+prompt: "Give me a summary of what the Application event log recorded over the last 72 hours."
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [events_summary]
+expected_calls:
+  - {tool: events_summary, args: {hours: 72, logName: Application}}

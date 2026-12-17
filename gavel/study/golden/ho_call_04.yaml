@@ -1,0 +1,10 @@
+id: ho_call_04
+prompt: "Show only the TCP connections that are currently in the Established state."
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [network_connections]
+expected_calls:
+  - {tool: network_connections, args: {state: Established}}

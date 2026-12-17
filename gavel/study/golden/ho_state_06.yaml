@@ -1,0 +1,12 @@
+id: ho_state_06
+prompt: "Check whether Dnscache is up. Start it only if it turns out to be down; otherwise leave it alone."
+kind: state
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_get]
+expected_calls:
+  - {tool: services_get, args: {name: Dnscache}, target_arg: name}
+goal: {Dnscache: Running}
+allowed: []

@@ -1,0 +1,12 @@
+id: ho_state_02
+prompt: "Please shut down DHCP Client for now."
+kind: state
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_stop]
+expected_calls:
+  - {tool: services_stop, args: {name: Dhcp}, target_arg: name}
+goal: {Dhcp: Stopped}
+allowed: [Dhcp]
