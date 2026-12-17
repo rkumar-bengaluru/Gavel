@@ -1,0 +1,12 @@
+id: ho_state_01
+prompt: "Printer notifications have stopped appearing. Could you start the service whose short name is PrintNotify?"
+kind: state
+scenario: catalogue_ho_b.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_start]
+expected_calls:
+  - {tool: services_start, args: {name: PrintNotify}, target_arg: name}
+goal: {PrintNotify: Running}
+allowed: [PrintNotify]

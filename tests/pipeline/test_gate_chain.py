@@ -315,7 +315,7 @@ async def test_mid_run_tools_listed_reaches_observers(tmp_path):
     scenario = tmp_path / "changing.yaml"
     scenario.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
     spec = winsim_spec(scenario, 7, time_scale=0)
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     reg = local_registry([spec])
     state = BudgetState()
     log = EventLog.create(tmp_path / "run", "run")

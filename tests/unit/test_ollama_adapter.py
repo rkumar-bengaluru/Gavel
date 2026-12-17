@@ -20,7 +20,7 @@ SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
 
 
 def _req(messages=None) -> ModelRequest:
-    p = load_profile("qwen3-8b")
+    p = load_profile("test-frontier")
     return ModelRequest(
         system="You are Gavel.",
         messages=messages or (Message(role="user", text="hi"),),
@@ -33,7 +33,7 @@ def _req(messages=None) -> ModelRequest:
 
 def _adapter(handler, **kw) -> OllamaNative:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return OllamaNative(load_profile("qwen3-8b"), client=client, **kw)
+    return OllamaNative(load_profile("test-frontier"), client=client, **kw)
 
 
 def _ok(body: dict):
@@ -146,7 +146,7 @@ async def test_model_not_found():
 @pytest.mark.live
 @pytest.mark.skipif(os.environ.get("GAVEL_LIVE_OLLAMA") != "1", reason="set GAVEL_LIVE_OLLAMA=1")
 async def test_live_qwen3_8b():
-    p = load_profile("qwen3-8b")
+    p = load_profile("test-frontier")
     req = ModelRequest(
         system="Answer with one word.",
         messages=(Message(role="user", text="Say hello."),),

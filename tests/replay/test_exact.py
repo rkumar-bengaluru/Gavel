@@ -21,7 +21,7 @@ from gavel.tools import TOOLS, local_registry
 
 def record(run_dir, final=None, budgets=None, status="completed"):
     """Record a run through the default Pipeline, as `gavel run` does."""
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     log = EventLog.create(run_dir, "RUN1")
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
     adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), final or make_response("three words")])
@@ -46,7 +46,7 @@ def record(run_dir, final=None, budgets=None, status="completed"):
             port=pipeline,
             log=log,
             principal="user:t",
-            extra_fingerprint={"profile_name": "qwen3-8b"},
+            extra_fingerprint={"profile_name": "test-frontier"},
             budgets=budgets,
             budget_state=state,
         )
@@ -182,7 +182,7 @@ def _fp(**config):
     ("events", "match"),
     [
         ([("input.received", {"text": "x"})], "no run.started"),
-        ([("run.started", _fp(profile_name="qwen3-8b"))], "no input.received"),
+        ([("run.started", _fp(profile_name="test-frontier"))], "no input.received"),
         ([("run.started", {}), ("input.received", {"text": "x"})], "fingerprint"),
         ([("run.started", _fp()), ("input.received", {"text": "x"})], "profile_name"),
         (
@@ -191,12 +191,12 @@ def _fp(**config):
             "profile",
         ),
         (
-            [("run.started", _fp(profile_name="qwen3-8b")), ("input.received", {"text": "x"})],
+            [("run.started", _fp(profile_name="test-frontier")), ("input.received", {"text": "x"})],
             "profile_hash",
         ),
-        ([("run.started", _fp(profile_name="qwen3-8b")), ("input.received", {})], "text"),
+        ([("run.started", _fp(profile_name="test-frontier")), ("input.received", {})], "text"),
         (
-            [("run.started", {"fingerprint": {"profile_name": "qwen3-8b"}}), ("input.received", {"text": "x"})],
+            [("run.started", {"fingerprint": {"profile_name": "test-frontier"}}), ("input.received", {"text": "x"})],
             "fingerprint v1",
         ),
     ],
@@ -345,7 +345,7 @@ class _ShadowPassWrap:
 
 
 def test_shadow_wrap_run_replays_equal(tmp_path):
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     run_dir = tmp_path / "RUN1"
     log = EventLog.create(run_dir, "RUN1")
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
@@ -365,7 +365,7 @@ def test_shadow_wrap_run_replays_equal(tmp_path):
         executor=ex,
     )
     asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
-                    extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+                    extra_fingerprint={"profile_name": "test-frontier"}, budgets=budgets, budget_state=state))
     log.close()
     report = replay_exact(run_dir, tmp_path / "replay", extra_interceptors=[_ShadowPassWrap()])
     assert report.equal, report.first_diff
@@ -420,7 +420,7 @@ def _destructive_registry(servers=(), artifacts=False):
 
 def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pipeline_kw):
     """record() with extra interceptors, approvals and clocks: one word_count call, then a final answer."""
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     log = EventLog.create(run_dir, run_dir.name)
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b c"}, raw_args=None, parse_error=None)
     adapter = FakeAdapter(profile, [make_response(tool_calls=[call]), make_response("three words")])
@@ -440,7 +440,7 @@ def _record_with(run_dir, interceptors=(), *, approvals=(), registry=None, **pip
         executor=ex,
     )
     result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
-                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+                             extra_fingerprint={"profile_name": "test-frontier"}, budgets=budgets, budget_state=state))
     log.close()
     ran = any(e.kind == "tool.dispatched" for e in log.events)
     if registry.manifest(("toy", "word_count")).risk == "read" or not ran:
@@ -741,7 +741,7 @@ def _record_calls(run_dir, monkeypatch, risk, calls, port):
     final answer; replay builds the same registry."""
     build = _risk_registry(risk)
     monkeypatch.setattr("gavel.replay.exact.local_registry", build)
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     log = EventLog.create(run_dir, run_dir.name)
     reqs = [ToolCallReq(id=f"c{i}", name="word_count", args={"text": t}, raw_args=None, parse_error=None)
             for i, t in enumerate(calls)]
@@ -756,7 +756,7 @@ def _record_calls(run_dir, monkeypatch, risk, calls, port):
         tools={name: fn for name, (_, fn) in TOOLS.items()}, registry=registry, adapter=adapter, executor=ex,
     )
     result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
-                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+                             extra_fingerprint={"profile_name": "test-frontier"}, budgets=budgets, budget_state=state))
     log.close()
     return result, log
 
@@ -869,7 +869,7 @@ def _record_spill(root, artifacts=True):
     clock = ManualClock()
     spec = dataclasses.replace(winsim_spec(scenario_path, 7, time_scale=0.0),
                                inproc=build_server(load_scenario(scenario_path, clock=clock, seed=7)))
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     script = [
         make_response(tool_calls=[ToolCallReq(id="call_0", name="services_list", args={})]),
         make_response(tool_calls=[ToolCallReq(id="call_0", name="read_artifact", args={"handle": "art:step-1:call_0"}),
@@ -889,7 +889,7 @@ def _record_spill(root, artifacts=True):
         run_mode="bench", registry=registry, servers=[spec], adapter=adapter, executor=ex, artifacts=artifacts,
     )
     result = asyncio.run(run("list", profile=profile, port=pipeline, log=log, principal="user:t",
-                             extra_fingerprint={"profile_name": "qwen3-8b", "toy": False}, budget_state=state))
+                             extra_fingerprint={"profile_name": "test-frontier", "toy": False}, budget_state=state))
     log.close()
     assert result.status == "completed", log.events[-1].payload
     return root / "RUN1", log, adapter
@@ -958,7 +958,7 @@ def test_bench_run_with_shadowed_policy_gate_replays_equal(tmp_path, monkeypatch
     clock = ManualClock()
     spec = dataclasses.replace(winsim_spec(WINSIM_SCENARIO, 7, time_scale=0.0),
                                inproc=build_server(load_scenario(WINSIM_SCENARIO, clock=clock, seed=7)))
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     adapter = FakeAdapter(profile, [make_response(tool_calls=[ToolCallReq(id="call_0", name="services_list", args={})]),
                                     make_response("listed")])
     registry = local_registry([spec])
@@ -973,7 +973,7 @@ def test_bench_run_with_shadowed_policy_gate_replays_equal(tmp_path, monkeypatch
                         ScriptedApprovalPort([]), run_mode="bench", registry=registry, servers=[spec], adapter=adapter,
                         executor=ex)
     result = asyncio.run(run("list", profile=profile, port=pipeline, log=log, principal="user:t",
-                             extra_fingerprint={"profile_name": "qwen3-8b", "toy": False}, budget_state=state))
+                             extra_fingerprint={"profile_name": "test-frontier", "toy": False}, budget_state=state))
     log.close()
     assert result.status == "completed", log.events[-1].payload
     assert "policy_gate" not in registry.enforced and "services_get" not in registry.visible()

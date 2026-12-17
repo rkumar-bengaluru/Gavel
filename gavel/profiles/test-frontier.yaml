@@ -1,0 +1,13 @@
+# For tests only: a frontier profile with native FakeAdapter scripts. Never a bench or `gavel run` default.
+name: test-frontier
+provider: ollama
+model: qwen3:8b
+base_url: null
+sampling:
+  temperature: 0.6
+  seed: 7
+max_tokens: 4096
+num_ctx: 16384
+token_budget: 400000
+tool_format: native
+fallbacks: null

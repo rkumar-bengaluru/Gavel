@@ -37,7 +37,7 @@ from gavel.tools.servers import ServerSpec
 WAM = "windows-admin-mcp"
 INVENTORY = "sim_probe_svc_inventory"
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 SCENARIO = """services:
   - {name: Spooler, display_name: Print Spooler, status: Running, start_mode: Automatic}
   - {name: Fax, display_name: Fax, status: Running, start_mode: Manual}

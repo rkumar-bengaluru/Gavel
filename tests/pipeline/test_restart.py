@@ -52,7 +52,7 @@ TIMEOUT_S = 1.0  # P22: explicit and short in every hang spec
 NO_HANG_S = 60.0
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 APPROVE = ApprovalDecision("approve", "human:p")
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 STOP_SPOOLER = (STOP, {"name": "Spooler", "force": True})
 GET_SPOOLER = ("services_get", {"name": "Spooler"})
 RESTARTED = {"restarted": True, "restart_reason": "unresponsive"}

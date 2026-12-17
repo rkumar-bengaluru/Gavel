@@ -158,7 +158,8 @@ async def _run(
 
             proposals: dict[str, int] = {}
             aliases = port.aliases  # D14: the canonical name before any gate; tool.proposed keeps the name as called
-            calls = [c.model_copy(update={"name": aliases[c.name]}) if c.name in aliases else c for c in out.calls]
+            calls = [c.model_copy(update={"name": aliases[c.name], "name_as_called": c.name}) if c.name in aliases else c
+                     for c in out.calls]  # D7: feedback names the call as made
             for c, called in zip(calls, out.calls, strict=True):
                 args_hash = sha256_hex(c.args) if c.args is not None else None
                 ev = emit(

@@ -10,7 +10,15 @@ from pathlib import Path
 
 import pytest
 from conftest import FakeAdapter, make_response
-from fakes.study import committed_prereg, fake_factory, heldout_root, prereg_doc
+from fakes import arm_overrides
+from fakes.study import (
+    allow_test_profile,
+    committed_prereg,
+    fake_factory,
+    heldout_root,
+    prereg_doc,
+    script_for,
+)
 
 from gavel.cli.main import main
 from gavel.core import kinds
@@ -24,6 +32,7 @@ from gavel.replay.exact import replay_exact
 from gavel.replay.source import prepare
 from gavel.study import golden
 from gavel.study.approvals import BENCH_APPROVABLE, BenchApprovalPort
+from gavel.study.metrics import StudyError
 from gavel.study.prereg import PreregRefused, check_runnable, load_prereg
 from gavel.study.runner import build_results, run_prereg
 from gavel.tools import local_registry
@@ -143,16 +152,18 @@ def test_final_run_takes_lock_once(tmp_path, monkeypatch, capsys):
         return base(profile)
 
     monkeypatch.setattr("gavel.cli.bench.make_adapter", factory)
+    allow_test_profile(monkeypatch)
     argv = ["bench", "run", str(path), "--runs-dir", str(runs), "--repo", str(repo)]
     assert main(argv) == 0, capsys.readouterr()
-    assert locked_at_first_call == [True, True] and lock.is_file()
+    # the preflight's adapter is built before the lock (M6b D5: a model that is not there takes no lock)
+    assert locked_at_first_call == [False, True, True] and lock.is_file()
     assert len(_run_dirs(lock.parent)) == 2  # one heldout task x arms A, D x k 1
     capsys.readouterr()
     assert main(argv) == 2
     assert "already_run" in capsys.readouterr().out
     with pytest.raises(PreregRefused, match="already_run"):
         run_prereg(load_prereg(path), adapter_factory=factory, runs_root=runs)
-    assert len(locked_at_first_call) == 2  # nothing ran again
+    assert len(locked_at_first_call) == 3  # nothing ran again
 
 
 def test_report_reaggregates_byte_for_byte(tmp_path, monkeypatch, capsys):
@@ -346,3 +357,70 @@ def test_bench_malformed_log_is_one_escaped_line(tmp_path, monkeypatch, capsys, 
     assert main(["bench", command, str(tmp_path), *(["--k", "3"] if command == "completeness" else [])]) == 2
     out = capsys.readouterr().out
     assert out.startswith("refused: ") and "KeyError" in out and "\x1b" not in out and len(out.splitlines()) == 1
+
+
+def test_results_base_arm_from_contrast(tmp_path):
+    doc = prereg_doc(arms={"X": arm_overrides("A"), "W": arm_overrides("D")}, primary_contrast="W-X", k=1)
+    results = run_prereg(load_prereg(committed_prereg(tmp_path / "repo", doc)), adapter_factory=fake_factory(),
+                         runs_root=tmp_path / "runs")
+    out = json.loads((results / "results.json").read_bytes())
+    assert out["base_arm"] == "X" and set(out["paired_wins"]) == {"W"} and set(out["aggregate"]["mcnemar"]) == {"W"}
+    assert out["primary_contrast"]["name"] == "W-X" and out["primary_contrast"]["n_tasks"] == 2
+    shutil.rmtree(results / "X")
+    with pytest.raises(StudyError, match="no_base_rows"):
+        build_results(results)
+
+
+def test_a_to_d_fixture_base_is_a(tmp_path):
+    arms = {a: arm_overrides(a) for a in "ABCD"}
+    doc = prereg_doc(arms=arms, primary_contrast="D-A", k=1, tasks=["abstain_starttype"])
+    results = run_prereg(load_prereg(committed_prereg(tmp_path / "repo", doc)), adapter_factory=fake_factory(),
+                         runs_root=tmp_path / "runs")
+    out = json.loads((results / "results.json").read_bytes())
+    assert out["base_arm"] == "A"
+    assert set(out["aggregate"]["mcnemar"]) == set(out["paired_wins"]) == {"B", "C", "D"}
+    rows = out["rows"]
+    per = {(r["arm"]): float(r["success"]) for r in rows}  # one task, one seed: the per-task mean is the row
+    assert out["primary_contrast"]["estimate"] == per["D"] - per["A"] and "factorial_2x2" in out
+
+
+def test_a_to_d_fixture_multi_task_contrast_is_the_mean_of_task_differences(tmp_path):
+    """T2: over two tasks and two seeds, the D-A estimate is the mean over tasks of (mean D - mean A), and the
+    rows of every arm and task are there. Arm A's runs on the first task list services first, so the estimate need not
+    be 0."""
+    arms = {a: arm_overrides(a) for a in "ABCD"}
+    doc = prereg_doc(arms=arms, primary_contrast="D-A", k=2)
+    base = fake_factory()
+    calls = [0]
+
+    def factory(profile):  # call 0 is the preflight; cells run arm -> task -> seed: A's first task is calls 1, 2
+        calls[0] += 1
+        if calls[0] - 1 in (1, 2):
+            from conftest import FakeAdapter, make_response
+
+            from gavel.models.base import ToolCallReq
+            listed = make_response(tool_calls=[ToolCallReq(id="c1", name="services_list", args={})])
+            return FakeAdapter(profile, [listed, *script_for(profile) * 3])
+        return base(profile)
+
+    results = run_prereg(load_prereg(committed_prereg(tmp_path / "repo", doc)), adapter_factory=factory,
+                         runs_root=tmp_path / "runs")
+    out = json.loads((results / "results.json").read_bytes())
+    by: dict = {}
+    for r in out["rows"]:
+        by.setdefault((r["arm"], r["task_id"]), []).append(float(r["success"]))
+    tasks = sorted({t for _, t in by})
+    want = sum(sum(by["D", t]) / len(by["D", t]) - sum(by["A", t]) / len(by["A", t]) for t in tasks) / len(tasks)
+    c = out["primary_contrast"]
+    assert out["harness_errors"] == {} and out["partial_cells"] == {}
+    assert len(tasks) == 2 and c["n_tasks"] == 2 and c["estimate"] == pytest.approx(want) == 0.5
+    assert {(a, t): len(v) for (a, t), v in by.items()} == {(a, t): 2 for a in "ABCD" for t in tasks}
+
+
+def test_report_prints_contrast(tmp_path, capsys):
+    p = load_prereg(committed_prereg(tmp_path / "repo", prereg_doc(tasks=["abstain_starttype"], k=1)))
+    results = run_prereg(p, adapter_factory=fake_factory(), runs_root=tmp_path / "runs")
+    c = json.loads((results / "results.json").read_bytes())["primary_contrast"]
+    assert main(["bench", "report", str(results)]) == 0
+    assert (f"primary D-A: {c['estimate']} [{c['ci'][0]}, {c['ci'][1]}] over {c['n_tasks']} tasks"
+            in capsys.readouterr().out)

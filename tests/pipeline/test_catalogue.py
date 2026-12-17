@@ -25,7 +25,7 @@ def _pipeline(tmp_path, *, unpin=()):
     return Pipeline(required_interceptors(registry, Budgets(tokens=10**6), BudgetState(), ex),
                     EventLog.create(tmp_path / "run"), Principal("u", "h", "standard", "s"), None,
                     registry=registry, artifacts=True, executor=ex,
-                    adapter=FakeAdapter(load_profile("qwen3-8b"), []))
+                    adapter=FakeAdapter(load_profile("test-frontier"), []))
 
 
 def test_catalogue_fills_closure_with_visible_reads(tmp_path):

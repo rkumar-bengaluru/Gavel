@@ -12,7 +12,7 @@ from gavel.core.views import MOJIBAKE_LINE, ResultView
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
 from gavel.tools.host_mode import ARTIFACT_TOOLS
 
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 SHIPPED = ("claude-opus", "openai-compat-local", "qwen3-4b", "qwen3-8b")
 HASHES_AT_0FD065C = {
     "claude-opus": "8c7dc54d14447ce9176d298e7b1b0af3fd7f1fe595f5709d5684f16ab285fe20",
@@ -142,7 +142,7 @@ def test_profile_hashes_unchanged():
 
 
 def test_profile_spill_fields_optional_and_hashed_when_set():
-    p = load_profile("qwen3-8b")
+    p = load_profile("test-frontier")
     assert p.spill_tokens is None and p.preview_lines is None
     set_ = p.model_copy(update={"spill_tokens": 1800})
     assert profile_hash(set_) != profile_hash(p)

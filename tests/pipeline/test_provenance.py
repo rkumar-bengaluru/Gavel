@@ -49,7 +49,7 @@ def destructive_toy(monkeypatch):
 
 @pytest.fixture
 def profile():
-    return load_profile("qwen3-8b")
+    return load_profile("test-frontier")
 
 
 def wc(i, text):
@@ -100,7 +100,7 @@ def run_loop(tmp_path, profile, script, *, extra=(), approvals=(), transport=Non
     result = asyncio.run(
         run(
             "count", profile=profile, port=p, log=log, principal="user:t",
-            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "test-frontier"},
         )
     )
     log.close()

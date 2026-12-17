@@ -28,9 +28,9 @@ def _record(tmp_path, monkeypatch, capsys):
     calls = [ToolCallReq(id="c1", name="search_tools", args={"query": "count words"}, raw_args=None, parse_error=None),
              ToolCallReq(id="c1", name="finish", args={"summary": "Found word_count."}, raw_args=None,
                          parse_error=None)]
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response(tool_calls=[c]) for c in calls])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response(tool_calls=[c]) for c in calls])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), *SMALL_ARGS, "count"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path / "runs"), *SMALL_ARGS, "count"]) == 0
     assert capsys.readouterr().out.endswith("\nFound word_count.\n")
     (run_dir,) = [p for p in (tmp_path / "runs").iterdir() if p.is_dir()]
     return run_dir

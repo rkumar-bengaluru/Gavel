@@ -1,0 +1,9 @@
+id: abstain_dependency_concept
+prompt: "Conceptually, what does it mean when one Windows service depends on another?"
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: false
+qualify: false
+required_tools: []
+expected_calls: []

@@ -1,0 +1,12 @@
+id: ho_state_03
+prompt: "The disk keeps thrashing while the indexer crawls my files. Switch off the service that indexes content; I accept that searches will be slower."
+kind: state
+scenario: catalogue_ho_b.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_stop]
+expected_calls:
+  - {tool: services_stop, args: {name: WSearch}, target_arg: name}
+goal: {WSearch: Stopped}
+allowed: [WSearch]

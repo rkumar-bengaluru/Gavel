@@ -61,14 +61,15 @@ class ArgValidate:
         stray = sch.undeclared(schema, call.args)
         failed = error is not None or bool(stray)
         sibling = wrong_tool(call.args, call.name, call.manifest.risk, self._schemas(call)) if failed else None
-        if sibling is not None:
+        if sibling is not None:  # D7: the call and the sibling as the model knows them (an alias where there is one)
             field = stray[0] if stray else sch.error_field(error, call.args) if error else None
-            return _deny("wrong_tool", f"'{call.name}' does not take these arguments; did you mean {sibling}?",
+            sibling = self._shown(sibling)
+            return _deny("wrong_tool", f"'{call.shown}' does not take these arguments; did you mean {sibling}?",
                          field, (sibling,))
         if error is not None:
             field = sch.error_field(error, call.args)
             detail = f"missing required argument '{field}'" if error.validator == "required" else error.message
-            return _deny("invalid_args", f"Invalid arguments for '{call.name}': {detail}", field)
+            return _deny("invalid_args", f"Invalid arguments for '{call.shown}': {detail}", field)
         if (denied := self._write_after_failed_read(ctx, call)) is not None:
             return denied
         return self._inventory(ctx, call)
@@ -85,7 +86,7 @@ class ArgValidate:
             raise LookupError("no inventory source: ArgValidate was built without the executor")
         rows = executor.cached_inventory(call.manifest.args_policy[arg].inventory, ctx.step_id)
         if not isinstance(value, str):
-            return _deny("invalid_args", f"Invalid arguments for '{call.name}': '{arg}' must name one service", arg)
+            return _deny("invalid_args", f"Invalid arguments for '{call.shown}': '{arg}' must name one service", arg)
         return inv.check(call, arg, value, rows)
 
     def _terminal_alone(self, ctx: InterceptContext, call: ToolCall) -> Deny | None:
@@ -119,5 +120,9 @@ class ArgValidate:
             return None
         if (read := failed_read_target(ctx.history, self.registry, call.manifest.category, target)) is None:
             return None
-        return _deny("write_after_failed_read", f"your {read} of {target} failed; read it again before changing it.",
-                     arg)
+        return _deny("write_after_failed_read",
+                     f"your {self._shown(read)} of {target} failed; read it again before changing it.", arg)
+
+    def _shown(self, name: str) -> str:
+        """A tool named as the model sees it: its alias when it has one (D7, the inverted alias map)."""
+        return {canonical: alias for alias, canonical in self.registry.aliases().items()}.get(name, name)

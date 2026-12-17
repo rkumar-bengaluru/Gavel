@@ -383,7 +383,7 @@ async def test_off_wrap_skipped(tmp_path):
 
 @pytest.fixture
 def profile():
-    return load_profile("qwen3-8b")
+    return load_profile("test-frontier")
 
 
 def request(text="hi"):

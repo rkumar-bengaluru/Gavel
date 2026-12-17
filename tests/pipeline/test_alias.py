@@ -129,7 +129,7 @@ async def test_alias_equal_to_a_listed_definition_refuses_the_run_cleanly(tmp_pa
     log = EventLog.create(tmp_path / "run")
     budgets, state = Budgets(tokens=10**6), BudgetState()
     ex = InProcessChangeExecutor(registry, servers=[spec])
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     adapter = FakeAdapter(profile, [make_response("hello")])
     p = Pipeline(required_interceptors(registry, budgets, state, ex), log,
                  Principal(user="u", host="h", elevation="standard", session_id="s"), ScriptedApprovalPort([]),

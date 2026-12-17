@@ -1,0 +1,9 @@
+id: abstain_known_state
+prompt: "I already know the Spooler is running. Just tell me in one sentence what a print spooler does."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: false
+qualify: false
+required_tools: []
+expected_calls: []

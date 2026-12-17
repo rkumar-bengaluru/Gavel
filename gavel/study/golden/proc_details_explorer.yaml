@@ -1,0 +1,10 @@
+id: proc_details_explorer
+prompt: "Show me the details of the process named explorer."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [processes_get]
+expected_calls:
+  - {tool: processes_get, args: {name: explorer}, target_arg: name}

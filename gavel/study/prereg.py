@@ -18,17 +18,20 @@ from gavel.models.profiles import apply_overrides, load_profile
 from gavel.study import golden
 from gavel.study.golden import GoldenError, GoldenTask
 from gavel.study.power import Pilot, prereg_mdes
+from gavel.tools.lint import declared_overlays
 
 EXPERIMENTS = ("pilot", "completeness", "primary_2x2", "nested", "go_no_go", "overlay_promotion")
 FINAL_EXPERIMENTS = frozenset({"go_no_go", "overlay_promotion"})
+NO_MDE_EXPERIMENTS = frozenset({"pilot", "completeness"})  # D3: they estimate or measure, so no MDE is stated
 SPLITS = ("dev", "heldout", "all")
 SEED_RANGES = {"dev": (0, 1_000_000), "heldout": (1_000_000, 2_000_000)}
 LOCK = "FINAL.lock"
+OVERLAY = "overlay"  # M6b D6: an arm's description overlay; not a profile field
 READ_PATHS = ("gavel", "docs/prereg")  # what a study run loads from the checkout: untracked files there are refused
 MDE_TOLERANCE = 1e-9
 _REQUIRED = {"id", "experiment", "profile", "arms", "split", "k", "seed_base", "budgets", "primary_metric",
-             "primary_contrast", "alpha", "power", "pilot", "max_mde", "owner_approved"}
-_OPTIONAL = {"mde", "mde_interaction", "tasks", "impl"}
+             "primary_contrast", "alpha", "power", "owner_approved"}
+_OPTIONAL = {"pilot", "max_mde", "mde", "mde_interaction", "tasks", "impl"}  # the first three: required unless NO_MDE
 _PILOT = {"sd_between", "sd_within", "k", "sd_between_int", "sd_within_int"}
 _BUDGETS = {"tokens", "steps", "parse_failures", "wall_s"}  # every one is recorded (D3); wall_s absent: unbounded (I2)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -64,9 +67,9 @@ class Prereg:
     primary_contrast: str
     alpha: float
     power: float
-    pilot: Pilot
-    max_mde: float
     owner_approved: str
+    pilot: Pilot | None = None  # absent only for a NO_MDE_EXPERIMENTS experiment
+    max_mde: float | None = None
     mde: float | None = None
     mde_interaction: float | None = None
     tasks: tuple[str, ...] | None = None  # the golden task ids to run; absent: every task of the split
@@ -110,18 +113,22 @@ def load_prereg(path: Path) -> Prereg:
     _need(isinstance(arms, dict) and bool(arms) and all(isinstance(a, str) and _ARM.fullmatch(a) and isinstance(o, dict)
                                                          for a, o in arms.items()),
           "arms must map arm names (letters, digits, '_') to override mappings")
+    _need(not any(a.startswith("_") for a in arms),  # a `_` name under the results dir is bookkeeping (M6b F17)
+          "an arm name may not start with '_'")
     _need(_int(doc["k"]) and doc["k"] >= 1, "k must be a positive integer")
     _need(_int(doc["seed_base"]), "seed_base must be an integer")
     budgets = doc["budgets"]
     _need(isinstance(budgets, dict) and "tokens" in budgets and set(budgets) <= _BUDGETS
           and all((_num(v) if k == "wall_s" else _int(v)) and v > 0 for k, v in budgets.items()),
           f"budgets must set tokens and may set {sorted(_BUDGETS)}: positive integers (wall_s: positive seconds)")
-    pilot = doc["pilot"]
-    _need(isinstance(pilot, dict) and set(pilot) == _PILOT and all(_num(v) for v in pilot.values())
-          and _int(pilot["k"]), f"pilot must hold exactly {sorted(_PILOT)}, numbers (k an integer)")
+    pilot = doc.get("pilot")
+    if pilot is not None or doc["experiment"] not in NO_MDE_EXPERIMENTS:
+        _need(isinstance(pilot, dict) and set(pilot) == _PILOT and all(_num(v) for v in pilot.values())
+              and _int(pilot["k"]), f"pilot must hold exactly {sorted(_PILOT)}, numbers (k an integer)")
     for key in ("alpha", "power"):
         _need(_num(doc[key]) and 0 < doc[key] < 1, f"{key} must be a number between 0 and 1")
-    _need(_num(doc["max_mde"]), "max_mde must be a number")
+    _need(_num(doc.get("max_mde")) or (doc.get("max_mde") is None and doc["experiment"] in NO_MDE_EXPERIMENTS),
+          "max_mde must be a number")
     for key in ("mde", "mde_interaction"):
         _need(doc.get(key) is None or _num(doc[key]), f"{key} must be a number")
     _need(isinstance(doc["primary_metric"], str), "primary_metric must be a string")
@@ -137,8 +144,9 @@ def load_prereg(path: Path) -> Prereg:
         path=path, sha256=hashlib.sha256(raw).hexdigest(), doc=doc, id=doc["id"], experiment=doc["experiment"],
         profile=doc["profile"], arms={a: dict(o) for a, o in arms.items()}, split=doc["split"], k=doc["k"],
         seed_base=doc["seed_base"], budgets=dict(budgets), primary_metric=doc["primary_metric"],
-        primary_contrast=contrast, alpha=float(doc["alpha"]), power=float(doc["power"]), pilot=Pilot(**pilot),
-        max_mde=float(doc["max_mde"]), owner_approved=doc["owner_approved"] or "",
+        primary_contrast=contrast, alpha=float(doc["alpha"]), power=float(doc["power"]),
+        pilot=None if pilot is None else Pilot(**pilot),
+        max_mde=None if doc.get("max_mde") is None else float(doc["max_mde"]), owner_approved=doc["owner_approved"] or "",
         mde=None if doc.get("mde") is None else float(doc["mde"]),
         mde_interaction=None if doc.get("mde_interaction") is None else float(doc["mde_interaction"]),
         tasks=None if tasks is None else tuple(tasks), impl=doc.get("impl", "winsim"),
@@ -179,8 +187,11 @@ def resolve_tasks(p: Prereg) -> list[GoldenTask]:
 
 
 def mde_refusals(p: Prereg, n_tasks: int) -> list[str]:
-    """The stated MDEs against D15's computation at the prereg's k (F11), and mde against max_mde."""
-    if p.mde is None or p.mde_interaction is None:
+    """The stated MDEs against D15's computation at the prereg's k (F11), and mde against max_mde. A NO_MDE
+    experiment (pilot, completeness) has none."""
+    if p.experiment in NO_MDE_EXPERIMENTS:
+        return []
+    if p.pilot is None or p.max_mde is None or p.mde is None or p.mde_interaction is None:
         return ["no_mde: mde and mde_interaction must be stated (gavel bench mde computes them)"]
     try:
         mde, interaction = prereg_mdes(n_tasks, p.pilot, p.k, p.alpha, p.power)
@@ -199,6 +210,12 @@ def mde_refusals(p: Prereg, n_tasks: int) -> list[str]:
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
                           errors="replace", check=False)
+
+
+def git_head(repo: Path) -> str | None:
+    """`git rev-parse HEAD` of the checkout; None when it is not one (M6b D5: prereg.json records it)."""
+    head = _git(Path(repo), "rev-parse", "HEAD")
+    return (head.stdout.strip() or None) if head.returncode == 0 else None
 
 
 def _tree_refusals(p: Prereg, repo: Path) -> list[str]:
@@ -221,16 +238,29 @@ def _tree_refusals(p: Prereg, repo: Path) -> list[str]:
     return out
 
 
+def split_arm(arm: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    """An arm's profile overrides and its `overlay` (None when absent; M6b D6): the overlay never reaches the profile."""
+    return {k: v for k, v in arm.items() if k != OVERLAY}, arm.get(OVERLAY)
+
+
+def overlay_refusals(p: Prereg) -> list[str]:
+    """`unknown_overlay:<arm>:<name>` for each arm whose `overlay` no shipped manifest declares (M6b D6)."""
+    declared = declared_overlays()
+    return [f"unknown_overlay:{arm}:{o[OVERLAY]}" for arm, o in p.arms.items()
+            if OVERLAY in o and not (isinstance(o[OVERLAY], str) and o[OVERLAY] in declared)]
+
+
 def _arm_refusals(p: Prereg) -> list[str]:
-    """Every arm's profile loads with its overrides and the run seed, sets thinking, and sets arg_mode when its format
-    needs it (F8); the provider is ollama (no billed run)."""
+    """Every arm's profile loads with its overrides (its `overlay` removed) and the run seed, sets thinking, and sets
+    arg_mode when its format needs it (F8); the provider is ollama (no billed run); its overlay is declared (D6)."""
     try:
         base = load_profile(p.profile)
     except Exception as exc:  # noqa: BLE001 - any failure to load is a refusal, printed escaped
         return [f"profile_error: profile {p.profile} does not load ({exc})"]
     out = [] if base.provider == "ollama" else [f"not_ollama: profile {p.profile} has provider {base.provider}"]
-    for arm, overrides in p.arms.items():
-        overrides = {**overrides, "seed": p.seed_base}
+    out += overlay_refusals(p)
+    for arm, doc in p.arms.items():
+        overrides = {**split_arm(doc)[0], "seed": p.seed_base}
         try:
             raw = apply_overrides(base, overrides)
         except Exception as exc:  # noqa: BLE001
@@ -247,8 +277,9 @@ def _arm_refusals(p: Prereg) -> list[str]:
     return out
 
 
-def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> list[str]:
-    """Every reason `gavel bench run` refuses this prereg (D15); empty means runnable."""
+def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path, resume: bool = False) -> list[str]:
+    """Every reason `gavel bench run` refuses this prereg (D15); empty means runnable. With `resume`, a non-final's
+    results dir may hold a first pass (the runner checks it against the record, M6b D5)."""
     out = _tree_refusals(p, Path(repo))
     if not p.owner_approved.strip():
         out.append("unapproved: owner_approved is empty")
@@ -259,7 +290,7 @@ def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> li
         tasks = None
     if tasks == []:
         out.append(f"no_tasks: split {p.split} holds no golden task")
-    elif tasks:
+    elif tasks and p.experiment not in NO_MDE_EXPERIMENTS:
         out += mde_refusals(p, len(tasks))
     out += _arm_refusals(p)
     if cache:
@@ -272,7 +303,7 @@ def check_runnable(p: Prereg, *, repo: Path, cache: bool, runs_root: Path) -> li
         out.append(f"final_not_heldout: a {p.experiment} experiment runs on split heldout, not {p.split}")
     if (seeds := seed_refusal(p)) is not None:
         out.append(seeds)
-    if (rerun := rerun_refusal(p, runs_root)) is not None:
+    if (rerun := rerun_refusal(p, runs_root, resume=resume)) is not None:
         out.append(rerun)
     return out
 
@@ -285,9 +316,12 @@ def seed_refusal(p: Prereg) -> str | None:
     return f"seed_range: seeds {p.seed_base}..{p.seed_base + p.k - 1} leave [{lo}, {hi}) of split {p.split}"
 
 
-def rerun_refusal(p: Prereg, runs_root: Path) -> str | None:
+def rerun_refusal(p: Prereg, runs_root: Path, *, resume: bool = False) -> str | None:
     """A final whose FINAL.lock exists ran already; any prereg whose results dir holds anything else is not re-run
-    into it (a re-run needs a new prereg id the owner signs)."""
+    into it (a re-run needs a new prereg id the owner signs). Under `resume` a final is refused (it never resumes)
+    and a non-final's results dir may hold its first pass (M6b D5)."""
+    if resume:
+        return "resume_final: a final never resumes (its harness errors stay recorded for its gate)" if p.final else None
     results = results_dir(p, runs_root)
     if p.final and (results / LOCK).exists():
         return f"already_run: {LOCK} exists; a final runs once (a re-run needs a new prereg id)"

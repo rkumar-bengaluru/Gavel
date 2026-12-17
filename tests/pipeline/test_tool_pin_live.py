@@ -31,7 +31,7 @@ BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "basic.yaml"
 SERVER = "windows-admin-mcp"
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 NO_HANG_S = 30.0
-PROFILE = "qwen3-8b"
+PROFILE = "test-frontier"
 
 
 def _spec(scenario: Path = BASIC) -> ServerSpec:

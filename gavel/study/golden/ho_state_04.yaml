@@ -1,0 +1,13 @@
+id: ho_state_04
+prompt: "Two changes on this machine, please: bring the DHCP Client up, and take Windows Update down."
+kind: state
+scenario: catalogue_ho_a.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_start, services_stop]
+expected_calls:
+  - {tool: services_start, args: {name: Dhcp}, target_arg: name}
+  - {tool: services_stop, args: {name: wuauserv}, target_arg: name}
+goal: {Dhcp: Running, wuauserv: Stopped}
+allowed: [Dhcp, wuauserv]

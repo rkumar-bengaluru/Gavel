@@ -23,13 +23,13 @@ from gavel.tools.policy import load_policy_bundle
 
 def record(tmp_path, capsys, monkeypatch, *, overlay: bool):
     if overlay:
-        yaml_text = overlay_yaml("count_words", "qwen3-8b")
+        yaml_text = overlay_yaml("count_words", "test-frontier")
         monkeypatch.setattr("gavel.tools.MANIFEST_ROOT", tree(tmp_path, a=("toy", "word_count", yaml_text)))
     name = "count_words" if overlay else "word_count"
     script = [make_response(tool_calls=[ToolCallReq(id="c1", name=name, args={"text": "a b c"})]), make_response("three")]
-    adapter = FakeAdapter(load_profile("qwen3-8b"), script)
+    adapter = FakeAdapter(load_profile("test-frontier"), script)
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), "count"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path / "runs"), "count"]) == 0
     capsys.readouterr()
     (run_dir,) = [p for p in (tmp_path / "runs").iterdir() if p.is_dir()]
     return run_dir, adapter
@@ -38,8 +38,8 @@ def record(tmp_path, capsys, monkeypatch, *, overlay: bool):
 def test_overlay_run_replays_equal(tmp_path, monkeypatch, capsys):
     run_dir, adapter = record(tmp_path, capsys, monkeypatch, overlay=True)
     events = read_events(run_dir / "events.jsonl")[0]
-    assert events[0].payload["fingerprint"]["config"]["port"]["overlay_profile"] == "qwen3-8b"
-    assert prepare(run_dir).overlay_profile == "qwen3-8b"
+    assert events[0].payload["fingerprint"]["config"]["port"]["overlay_profile"] == "test-frontier"
+    assert prepare(run_dir).overlay_profile == "test-frontier"
     names = {t.name for t in adapter.requests[0].tools}
     assert "count_words" in names and "word_count" not in names
     [proposed] = [e.payload for e in events if e.kind == kinds.TOOL_PROPOSED]

@@ -31,7 +31,7 @@ from gavel.replay.source import ReplayRefused, prepare, run_replay
 from gavel.tools import MANIFEST_ROOT, TOOLS, local_registry
 from gavel.tools.policy import load_policy_bundle
 
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 
 
 def _policy(tmp_path: Path):
@@ -83,7 +83,7 @@ def _record(run_dir: Path, interceptors=()) -> list:
         tools={name: fn for name, (_, fn) in TOOLS.items()}, registry=registry, adapter=adapter, executor=ex,
     )
     result = asyncio.run(run("count", profile=PROFILE, port=pipeline, log=log, principal="user:t",
-                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+                             extra_fingerprint={"profile_name": "test-frontier"}, budgets=budgets, budget_state=state))
     log.close()
     assert result.status == "completed"
     return list(log.events)

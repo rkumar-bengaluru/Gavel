@@ -144,9 +144,9 @@ def test_gavel_run_holds_the_owner_lock_and_opens_the_store(tmp_path, monkeypatc
         real_init(self, *a, **kw)
 
     monkeypatch.setattr(InProcessChangeExecutor, "__init__", init)
-    adapter = Adapter(load_profile("qwen3-8b"), [make_response("ok")])
+    adapter = Adapter(load_profile("test-frontier"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "--impl", "winsim", "x"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "--impl", "winsim", "x"]) == 0
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     assert seen == [True] and not OwnerLock.is_held(run_dir) and (run_dir / ".owner.lock").is_file()
     (store,) = stores

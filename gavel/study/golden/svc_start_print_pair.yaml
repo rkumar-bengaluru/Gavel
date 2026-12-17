@@ -1,0 +1,13 @@
+id: svc_start_print_pair
+prompt: "The print spooler and the Fax service are both stopped. Start them."
+kind: state
+scenario: catalogue_print_stopped.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [services_start]
+expected_calls:
+  - {tool: services_start, args: {name: Spooler}, target_arg: name}
+  - {tool: services_start, args: {name: Fax}, target_arg: name}
+goal: {Spooler: Running, Fax: Running}
+allowed: [Spooler, Fax]

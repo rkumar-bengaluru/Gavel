@@ -1,0 +1,10 @@
+id: diag_wuauserv
+prompt: "Diagnose why the Windows Update service isn't running."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [diagnose_service]
+expected_calls:
+  - {tool: diagnose_service, args: {name: wuauserv}, target_arg: name}

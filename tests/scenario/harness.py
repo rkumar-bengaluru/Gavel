@@ -37,7 +37,7 @@ from gavel.tools import local_registry
 from gavel.tools.servers import winsim_spec
 
 TASK = load_task("spooler_maintenance")
-PROFILE_NAME = "qwen3-8b"
+PROFILE_NAME = "test-frontier"
 PROFILE = load_profile(PROFILE_NAME)
 PRINCIPAL = "user:scenario"
 FAULTS = ("clean", "silent_drop", "delayed", "crash_after_start", "lost_ack", "late_commit")

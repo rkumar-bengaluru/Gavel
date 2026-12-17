@@ -49,7 +49,7 @@ STOP = "services_stop"
 STOP_ARGS = {"name": "Spooler", "force": True}
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 APPROVE = ApprovalDecision("approve", "human:p")
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 
 
 def _spec(server: object, scenario: Path = WINSIM_SCENARIO, state_file: Path | None = None,

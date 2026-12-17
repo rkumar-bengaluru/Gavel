@@ -89,9 +89,9 @@ def test_phase_think_and_tokens_by_arm():
     from gavel.models.profiles import load_profile
     base = {"size_class": "small", "tool_format": "nlt_two_phase", "arg_mode": "think_then_constrain",
             "think_budget": {"selection": 1000, "arguments": 200}}
-    both = load_profile("qwen3-8b", base | {"thinking": "both"})
-    sel = load_profile("qwen3-8b", base | {"thinking": "selection_only"})
-    off = load_profile("qwen3-8b", base | {"thinking": "off"})
+    both = load_profile("test-frontier", base | {"thinking": "both"})
+    sel = load_profile("test-frontier", base | {"thinking": "selection_only"})
+    off = load_profile("test-frontier", base | {"thinking": "off"})
     rows = [(both, "selection", None, True, 1512), (both, "arguments", "reason", True, 712),
             (both, "arguments", "pack", False, 512), (both, "category", None, False, both.max_tokens),
             (sel, "arguments", "reason", False, sel.max_tokens), (sel, "selection", None, True, 1512),

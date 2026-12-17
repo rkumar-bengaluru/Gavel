@@ -1,0 +1,12 @@
+id: ho_state_02
+prompt: "This computer has a static IP address now, so the DHCP Client is no longer needed. Turn that service off."
+kind: state
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_stop]
+expected_calls:
+  - {tool: services_stop, args: {name: Dhcp}, target_arg: name}
+goal: {Dhcp: Stopped}
+allowed: [Dhcp]

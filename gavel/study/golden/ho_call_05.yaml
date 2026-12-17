@@ -1,0 +1,10 @@
+id: ho_call_05
+prompt: "What has changed on this computer during the past 24 hours?"
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [system_changes]
+expected_calls:
+  - {tool: system_changes, args: {hours: 24}}

@@ -1,0 +1,10 @@
+id: ho_call_03
+prompt: 'Which processes are running whose names start with "note"?'
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [processes_list]
+expected_calls:
+  - {tool: processes_list, args: {namePattern: "note*"}}

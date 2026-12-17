@@ -1,0 +1,10 @@
+id: sched_ready_tasks
+prompt: "List the scheduled tasks that are in the Ready state."
+kind: call
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [scheduler_list]
+expected_calls:
+  - {tool: scheduler_list, args: {state: Ready}}

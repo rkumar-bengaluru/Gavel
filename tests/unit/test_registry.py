@@ -199,7 +199,7 @@ def test_cli_duplicate_visible_names_refuse_to_start(tmp_path, monkeypatch, caps
 
     monkeypatch.setattr("gavel.cli.run.local_registry", dup)
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "t"]) == 1
     assert "refused to start: duplicate tool names word_count" in capsys.readouterr().out
 
 
@@ -265,7 +265,7 @@ def test_manifest_loaded_event_and_fingerprint_hash_match(tmp_path, monkeypatch)
     from gavel.core.events import read_events
 
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "t"]) == 0
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]  # not ledger.sqlite (D18)
     events, _ = read_events(run_dir / "events.jsonl")
     kinds = [e.kind for e in events]

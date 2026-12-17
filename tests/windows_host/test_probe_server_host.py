@@ -30,7 +30,7 @@ from gavel.verify.normalise import STATUS_NAMES
 
 pytestmark = pytest.mark.windows_host
 
-PROFILE = "qwen3-8b"
+PROFILE = "test-frontier"
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 RUN_ID = "01JPROBEHOST00000000000000"
 SCRIPTS = Path(__file__).parent / "scripts"

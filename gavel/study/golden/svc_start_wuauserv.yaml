@@ -1,0 +1,12 @@
+id: svc_start_wuauserv
+prompt: "Windows Update isn't running. Please start it."
+kind: state
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [services_start]
+expected_calls:
+  - {tool: services_start, args: {name: wuauserv}, target_arg: name}
+goal: {wuauserv: Running}
+allowed: [wuauserv]

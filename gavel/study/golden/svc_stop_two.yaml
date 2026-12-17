@@ -1,0 +1,13 @@
+id: svc_stop_two
+prompt: "Stop both the Fax service and PrintNotify."
+kind: state
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [services_stop]
+expected_calls:
+  - {tool: services_stop, args: {name: Fax}, target_arg: name}
+  - {tool: services_stop, args: {name: PrintNotify}, target_arg: name}
+goal: {Fax: Stopped, PrintNotify: Stopped}
+allowed: [Fax, PrintNotify]

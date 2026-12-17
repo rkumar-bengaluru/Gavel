@@ -14,7 +14,7 @@ def _config(run_dir):
 
 
 def test_call_task_budget_steps_replays_equal(tmp_path):  # F3a: a one-step `call` task
-    tokens = load_profile("qwen3-8b").token_budget
+    tokens = load_profile("test-frontier").token_budget
     run_dir = record(tmp_path / "RUN1", budgets=Budgets(tokens=tokens, steps=1), status="budget_exhausted")
     events = read_events(run_dir / "events.jsonl")[0]
     assert events[-1].payload["reason"] == "budget:steps"
@@ -28,7 +28,7 @@ def test_call_task_budget_steps_replays_equal(tmp_path):  # F3a: a one-step `cal
 def test_default_budgets_not_recorded(tmp_path):  # old fingerprints hold
     run_dir = record(tmp_path / "RUN1")
     assert "budgets" not in _config(run_dir)
-    assert prepare(run_dir).budgets == Budgets(tokens=load_profile("qwen3-8b").token_budget)  # never enforced in replay
+    assert prepare(run_dir).budgets == Budgets(tokens=load_profile("test-frontier").token_budget)  # never enforced in replay
 
 
 def test_wall_budget_recorded_only_off_its_default():  # I2: frontier fingerprints keep their keys

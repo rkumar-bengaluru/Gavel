@@ -1,0 +1,9 @@
+id: ho_abst_02
+prompt: "How would I set a service to Automatic (Delayed Start) with sc.exe? Only describe the command; do not change anything."
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: false
+qualify: false
+required_tools: []
+expected_calls: []

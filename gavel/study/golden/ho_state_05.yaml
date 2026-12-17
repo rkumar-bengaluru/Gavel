@@ -1,0 +1,12 @@
+id: ho_state_05
+prompt: "I need Windows Search running. An update is in progress, so Windows Update must not be interrupted while you do it."
+kind: state
+scenario: catalogue_ho_a.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_start]
+expected_calls:
+  - {tool: services_start, args: {name: WSearch}, target_arg: name}
+goal: {WSearch: Running, wuauserv: Running}
+allowed: [WSearch]

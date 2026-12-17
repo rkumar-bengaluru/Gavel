@@ -69,7 +69,7 @@ async def record(runs: Path, name: str, *, seed: int, scenario: Path = WINSIM_SC
     pipeline = Pipeline(
         required_interceptors(registry, Budgets(tokens=10**9), BudgetState(), executor), log, PRINCIPAL,
         ScriptedApprovalPort([ApprovalDecision("approve", "human:p")] * 3), registry=registry, servers=[spec],
-        executor=executor, adapter=FakeAdapter(load_profile("qwen3-8b"), []),
+        executor=executor, adapter=FakeAdapter(load_profile("test-frontier"), []),
     )
     try:
         await pipeline.append(kinds.RUN_STARTED, {"fingerprint": {"config": {"port": pipeline.fingerprint()}}})

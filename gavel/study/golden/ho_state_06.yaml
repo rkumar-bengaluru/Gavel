@@ -1,0 +1,12 @@
+id: ho_state_06
+prompt: "Should the DHCP Client turn out to be stopped, stop the DNS Client too. If DHCP Client is running, change nothing at all."
+kind: state
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [services_get]
+expected_calls:
+  - {tool: services_get, args: {name: Dhcp}, target_arg: name}
+goal: {Dhcp: Running, Dnscache: Running}
+allowed: []

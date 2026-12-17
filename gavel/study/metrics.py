@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,10 @@ class RunMetrics:
     tokens: int
     thinking_tokens: int
     answer_tokens: int
+    model_calls: int  # model.response events
+    peak_request_bytes: int  # the largest model.request blob (D8, F13): deterministic prompt size
+    peak_input_tokens: int  # largest usage.input; Ollama's prompt_eval_count leaves out a cached prefix: report, never decide
+    wall_s: float | None  # first event to run.finished, from the envelope ts; None when unfinished
 
 
 def _load(run_dir: Path) -> tuple[list[Event], BlobStore]:
@@ -100,12 +105,13 @@ def _defaults() -> Mapping[str, Mapping[str, Any]]:
 
 
 def _matches(want: ExpectedCall, name: str, args: Any) -> bool:
-    """The expected keys equal, and any extra key equal to its schema default."""
+    """The expected keys equal (an absent one matches only when the expected value is its schema default, D10), and
+    any extra key equal to its schema default."""
     if name != want.tool or not isinstance(args, dict):
         return False
-    if any(k not in args or args[k] != v for k, v in want.args.items()):
-        return False
     defaults = _defaults().get(name, {})
+    if any(args[k] != v if k in args else (k not in defaults or defaults[k] != v) for k, v in want.args.items()):
+        return False
     return all(k in want.args or (k in defaults and args[k] == defaults[k]) for k in args)
 
 
@@ -149,6 +155,27 @@ def _state_success(events: Sequence[Event], task: GoldenTask) -> bool:
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return False
     return g.goal_met and not g.changed_outside_allowed
+
+
+def _peak_request_bytes(events: Sequence[Event], blobs: BlobStore) -> int:
+    sizes = []
+    for e in events:
+        if e.kind == kinds.MODEL_REQUEST and "request" in e.blobs:
+            try:
+                sizes.append(len(blobs.get(e.blobs["request"])))
+            except OSError:
+                continue  # an unreadable blob has no size
+    return max(sizes, default=0)
+
+
+def _wall_s(events: Sequence[Event]) -> float | None:
+    end = next((e for e in events if e.kind == kinds.RUN_FINISHED), None)
+    if end is None:
+        return None
+    try:
+        return round((datetime.fromisoformat(end.ts) - datetime.fromisoformat(events[0].ts)).total_seconds(), 3)
+    except (TypeError, ValueError):
+        return None
 
 
 def _at(e: Event) -> tuple[str | None, Any]:
@@ -212,7 +239,10 @@ def metrics_for(run_dir: Path, task: GoldenTask) -> RunMetrics:
         tokens=sum(int((r.get("usage") or {}).get("input", 0)) + int((r.get("usage") or {}).get("output", 0))
                    for r in responses),
         thinking_tokens=sum(int(r.get("thinking_tokens") or 0) for r in responses),
-        answer_tokens=sum(int(r.get("answer_tokens") or 0) for r in responses))
+        answer_tokens=sum(int(r.get("answer_tokens") or 0) for r in responses),
+        model_calls=len(responses), peak_request_bytes=_peak_request_bytes(events, blobs),
+        peak_input_tokens=max((int((r.get("usage") or {}).get("input", 0)) for r in responses), default=0),
+        wall_s=_wall_s(events))
 
 
 # --- the completeness sweep (D7, F25)

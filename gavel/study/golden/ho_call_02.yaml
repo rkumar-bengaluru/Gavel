@@ -1,0 +1,10 @@
+id: ho_call_02
+prompt: "Which providers write entries into the Security log? List the event sources."
+kind: call
+scenario: catalogue_basic.yaml
+split: heldout
+needs_tool: true
+qualify: true
+required_tools: [events_sources_list]
+expected_calls:
+  - {tool: events_sources_list, args: {logName: Security}}

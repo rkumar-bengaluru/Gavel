@@ -108,8 +108,8 @@
       "policy_rules_hash": "b1ef1845b5bf66aa1d3cb74535ab0add4f89191692037722b98f2e861c5098bd",
       "servers": []
      },
-     "profile_hash": "5381086c85c7456c9ded5ac820f45a7b0f8e9e7d4aaec13430ebf76d83d123e7",
-     "profile_name": "qwen3-8b",
+     "profile_hash": "02338cdbaae67eea2e1333eedb566d712dc7cb74640a3871572ca13f476630b5",
+     "profile_name": "test-frontier",
      "provider": "ollama",
      "render_policy": "v4",
      "sampling": {

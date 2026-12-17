@@ -30,20 +30,20 @@ class RecordingAdapter:
 
 
 def test_prompt_show_matches_sent(tmp_path, monkeypatch, capsys):
-    adapter = RecordingAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    adapter = RecordingAdapter(load_profile("test-frontier"), [make_response("done")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "X"]) == 0
     capsys.readouterr()
-    assert main(["prompt", "show", "--profile", "qwen3-8b", "--task", "X"]) == 0
+    assert main(["prompt", "show", "--profile", "test-frontier", "--task", "X"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown == adapter.payloads[0]
 
 
 def test_run_completed_and_replay_cli(tmp_path, monkeypatch, capsys):
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b"}, raw_args=None, parse_error=None)
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response(tool_calls=[call]), make_response("two")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response(tool_calls=[call]), make_response("two")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "count"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "count"]) == 0
     out = capsys.readouterr().out
     assert out.rstrip().endswith("two")
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
@@ -54,7 +54,7 @@ def test_run_completed_and_replay_cli(tmp_path, monkeypatch, capsys):
 
 def test_interrupt(tmp_path, monkeypatch):
     adapter = FakeAdapter(
-        load_profile("qwen3-8b"),
+        load_profile("test-frontier"),
         [
             make_response(
                 tool_calls=[
@@ -65,7 +65,7 @@ def test_interrupt(tmp_path, monkeypatch):
         ],
     )
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "task"]) == 130
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "task"]) == 130
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")
     assert events[-1].kind == "run.finished"
@@ -85,9 +85,9 @@ def _call(cid, name, args):
 
 
 def _winsim_run(tmp_path, monkeypatch, script, *extra):
-    adapter = FakeAdapter(load_profile("qwen3-8b"), script)
+    adapter = FakeAdapter(load_profile("test-frontier"), script)
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    code = main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, *extra, "services"])
+    code = main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *WINSIM, *extra, "services"])
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")
     assert verify_log(run_dir / "events.jsonl").status == "intact"
@@ -182,11 +182,11 @@ def test_cli_run_interrupt_leaves_no_child(tmp_path, monkeypatch, capsys):
             return await super().complete(req)
 
     adapter = Watching(
-        load_profile("qwen3-8b"),
+        load_profile("test-frontier"),
         [make_response(tool_calls=[_call("c1", "services_list", {})]), KeyboardInterrupt()],
     )
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    code = main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "services"])
+    code = main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *WINSIM, "services"])
     assert code == 130
     assert seen, "WinSim was not started as a child process"
     deadline = time.monotonic() + 5
@@ -215,9 +215,9 @@ def test_cli_run_refuses_when_confirmation_off(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_run_without_impl_has_no_server(tmp_path, monkeypatch):
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "x"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "x"]) == 0
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")
     (started,) = [e for e in events if e.kind == "run.started"]
@@ -239,7 +239,7 @@ def test_cli_run_missing_scenario_is_a_usage_error(tmp_path, monkeypatch, capsys
     _no_adapter(monkeypatch)
     missing = tmp_path / "nope.yaml"
     runs = tmp_path / "runs"
-    argv = ["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WINSIM, "--scenario", str(missing), "x"]
+    argv = ["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WINSIM, "--scenario", str(missing), "x"]
     assert main(argv) == 2
     assert capsys.readouterr().err.strip() == f"gavel run: error: scenario not found: {missing}"
     assert not runs.exists()  # no log was created
@@ -249,7 +249,7 @@ def test_cli_run_missing_scenario_is_a_usage_error(tmp_path, monkeypatch, capsys
 def test_cli_run_scenario_or_seed_requires_impl(tmp_path, monkeypatch, capsys, extra):
     _no_adapter(monkeypatch)
     with pytest.raises(SystemExit) as e:
-        main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "x"])
+        main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *extra, "x"])
     assert e.value.code == 2
     assert "--scenario/--seed require --impl" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
@@ -301,9 +301,9 @@ def test_server_start_error_line_is_escaped():
 
 
 def test_cli_run_final_text_is_escaped(tmp_path, monkeypatch, capsys):
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("first\x1b[2K line\n\u202esecond")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("first\x1b[2K line\n\u202esecond")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "x"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "x"]) == 0
     out = capsys.readouterr().out
     assert "\x1b" not in out and "\u202e" not in out
     assert out.splitlines()[-2:] == [r"first\x1b[2K line", r"\u202esecond"]  # newlines kept, controls escaped
@@ -344,13 +344,13 @@ def _offered(adapter):
 
 
 def test_toy_off_under_winsim(tmp_path, monkeypatch):
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "x"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *WINSIM, "x"]) == 0
     assert "services_list" in _offered(adapter) and "word_count" not in _offered(adapter)
-    adapter2 = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    adapter2 = FakeAdapter(load_profile("test-frontier"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter2)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
     assert {"services_list", "word_count"} <= _offered(adapter2)
 
 
@@ -358,7 +358,7 @@ def test_fault_requires_winsim(tmp_path, monkeypatch, capsys):
     _no_adapter(monkeypatch)
     for extra in (["--fault", "silent_drop"], ["--fault-slot", "2"], ["--impl", "winsim", "--fault-slot", "2"]):
         with pytest.raises(SystemExit) as e:
-            main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "x"])
+            main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *extra, "x"])
         assert e.value.code == 2
         assert "require" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
@@ -391,9 +391,9 @@ def test_fault_run_gates_see_a_live_context(tmp_path, monkeypatch):
 
 
 def test_cli_winsim_toy_run_replays_equal(tmp_path, monkeypatch, capsys):
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *WINSIM, "--toy", "x"]) == 0
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")
     (started,) = [e for e in events if e.kind == "run.started"]
@@ -411,9 +411,9 @@ def test_run_warns_on_shutdown_error(tmp_path, monkeypatch, capsys):
         raise RuntimeError("pipe \x1b[31mstuck")
 
     monkeypatch.setattr(Pipeline, "agent_shutdown", boom)
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("done")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "X"]) == 0
     captured = capsys.readouterr()
     warnings = [line for line in captured.err.splitlines() if line.startswith("warning: shutdown failed:")]
     assert len(warnings) == 1 and "\x1b" not in warnings[0]
@@ -450,9 +450,9 @@ def test_run_prints_halt_reason_and_open_ledger_entries(tmp_path, monkeypatch, c
     monkeypatch.setattr(Pipeline, "loop_tick", tick)
     monkeypatch.setattr(Pipeline, "final_report", lambda self: report)
     call = _call("c1", "word_count", {"text": "a"})
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response(tool_calls=[call])])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response(tool_calls=[call])])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 1
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "X"]) == 1
     out = capsys.readouterr().out
     assert "\x1b" not in out and "\u202e" not in out
     lines = out.splitlines()
@@ -469,16 +469,16 @@ def test_run_prints_unreadable_ledger(tmp_path, monkeypatch, capsys):
     from gavel.intercept.pipeline import Pipeline
 
     monkeypatch.setattr(Pipeline, "final_report", lambda self: {"ledger": {"error": "OSError: disk\x1b[31m"}})
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("done")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "X"]) == 0
     assert capsys.readouterr().out.splitlines()[-2:] == ["done", "ledger: unreadable: OSError: disk\\x1b[31m"]
 
 
 def test_run_without_ledger_entries_prints_no_report(tmp_path, monkeypatch, capsys):
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("done")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("done")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "X"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "X"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == "done"
 
 
@@ -540,7 +540,7 @@ def test_impl_wam_requires_wam_root(tmp_path, capsys):
         ([*WAM_ROOT, str(tmp_path), "--toy"], "--toy cannot be used with --impl wam"),
     ]:
         with pytest.raises(SystemExit) as e:
-            main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), *argv, "t"])
+            main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path / "runs"), *argv, "t"])
         assert e.value.code == 2 and message in capsys.readouterr().err, argv
     assert not (tmp_path / "runs").exists()
 
@@ -553,7 +553,7 @@ def test_elevated_refused(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: pytest.fail("checked after elevation"))
     monkeypatch.setattr("gavel.cli.run.load_profile", lambda name: pytest.fail("profile loaded before elevation"))
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
     assert capsys.readouterr().out == ELEVATED + "\n"
     assert ELEVATED == "refused: read-only host mode will not run elevated; start Gavel from a non-elevated shell"
     assert not runs.exists()  # no run dir, no log
@@ -567,7 +567,7 @@ def test_impl_wam_checkout_refused_escaped(tmp_path, monkeypatch, capsys, not_el
 
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", refuse)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
     out = capsys.readouterr().out
     assert out == "refused: windows-admin-mcp checkout is not the pinned build: dirty tree: \\x1b[31msrc/x.ts\n"
     assert not runs.exists()
@@ -582,7 +582,7 @@ def test_impl_wam_spec_refused_escaped(tmp_path, monkeypatch, capsys, not_elevat
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
     monkeypatch.setattr(wam, "resolve_node", no_node)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
     assert capsys.readouterr().out == "refused: node.exe not found on PATH \\x1b[2K\n"
     assert not (runs / ".wam" / "wam-config.json").exists() and not [p for p in runs.glob("*") if p.name != ".wam"]
 
@@ -613,7 +613,7 @@ def test_impl_wam_relabelled_manifest_refused_before_log(tmp_path, monkeypatch, 
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     monkeypatch.setattr("gavel.cli.run.local_registry", relabelled)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 2
     assert capsys.readouterr().out == "refused: read-only host mode: services_stop\n"
     assert not runs.exists()
 
@@ -625,7 +625,7 @@ def test_audit_path_halt_prints_refused_to_start(tmp_path, monkeypatch, capsys, 
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
     assert "refused to start: wam_audit_path_relative" in capsys.readouterr().out.splitlines()
     (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")
@@ -641,12 +641,12 @@ def test_impl_wam_run_refuses_writes_and_replays_equal(tmp_path, monkeypatch, ca
                                   _call("c2", "services_get", {"name": "Spooler"})]),
         make_response("done"),
     ]
-    adapter = FakeAdapter(load_profile("qwen3-8b"), script)
+    adapter = FakeAdapter(load_profile("test-frontier"), script)
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
     from gavel.tools.host_mode import ARTIFACT_TOOLS, WAM_READ_TOOLS
 
     hidden_reads = {"config_get", "pending_actions", "audit_query", "scheduler_get", "network_ping", "network_check_port",
@@ -674,7 +674,7 @@ def test_refused_harness_read_is_logged_and_replays_equal(tmp_path, monkeypatch,
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 0
     assert (SERVER, "sim_state_dump") not in calls
     (run_dir,) = [p for p in runs.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")
@@ -695,7 +695,7 @@ def test_impl_wam_startup_refusal_is_reported(tmp_path, monkeypatch, capsys, not
     monkeypatch.setattr("gavel.cli.run.check_wam_checkout", lambda root: None)
     monkeypatch.setattr("gavel.cli.run._servers", lambda *a, **kw: stubs)
     runs = tmp_path / "runs"
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), *WAM_ROOT, str(tmp_path), "t"]) == 1
     assert capsys.readouterr().out.startswith("refused to start: read_only_host:services_start,services_stop\n")
     assert calls == []
 
@@ -717,5 +717,5 @@ def test_cli_set_parses_yaml_scalars_and_maps():
 
 def test_run_refuses_a_bad_set_before_a_log(tmp_path, capsys):
     with pytest.raises(SystemExit):
-        main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "--set", "oops", "x"])
+        main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "--set", "oops", "x"])
     assert "KEY=VALUE" in capsys.readouterr().err

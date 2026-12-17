@@ -1,0 +1,12 @@
+id: svc_ensure_spooler_running
+prompt: "Make sure the Print Spooler (Spooler) is running."
+kind: state
+scenario: catalogue_basic.yaml
+split: dev
+needs_tool: true
+qualify: true
+required_tools: [services_get]
+expected_calls:
+  - {tool: services_get, args: {name: Spooler}, target_arg: name}
+goal: {Spooler: Running}
+allowed: []

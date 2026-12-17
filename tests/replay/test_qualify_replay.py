@@ -26,8 +26,8 @@ from gavel.tools.policy import load_policy_bundle
 
 def _record(tmp_path: Path) -> Path:
     (task,) = [t for t in load_golden("dev") if t.id == "events_recent_errors"]
-    overrides = q.probe_overrides(load_profile("qwen3-8b"), "events_query", 3) | {"seed": 5}
-    return q.qualify_run("qwen3-8b", overrides, task, 5, tmp_path / "runs",
+    overrides = q.probe_overrides(load_profile("test-frontier"), "events_query", 3) | {"seed": 5}
+    return q.qualify_run("test-frontier", overrides, task, 5, tmp_path / "runs",
                          factory(lambda p, text: [("services_quick_fix", {"name": "Spooler"})]))
 
 
@@ -67,4 +67,4 @@ def test_replay_refuses_a_malformed_qualify_flag(tmp_path):
 def test_rotate_refused_without_the_recorded_flag():
     """A rotate:<n> profile loads only with allow_probe, which replay passes only from the recorded flag."""
     with pytest.raises(ProfileError, match="probes only"):
-        load_profile("qwen3-8b", q.probe_overrides(load_profile("qwen3-8b"), "events_query", 3))
+        load_profile("test-frontier", q.probe_overrides(load_profile("test-frontier"), "events_query", 3))

@@ -98,12 +98,18 @@ def make_response(text="", tool_calls=(), stop_reason=None, model="fake-model"):
 
 
 class FakeAdapter:
-    """Scripted ModelAdapter: items are ModelResponse (returned) or BaseException (raised)."""
+    """Scripted ModelAdapter: items are ModelResponse (returned) or BaseException (raised). `preflight_error`, when
+    set, is what `preflight()` raises (M6b D5); otherwise the preflight passes without a call."""
 
-    def __init__(self, profile, script):
+    def __init__(self, profile, script, *, preflight_error: BaseException | None = None):
         self.profile = profile
         self.script = list(script)
         self.requests = []
+        self.preflight_error = preflight_error
+
+    def preflight(self) -> None:
+        if self.preflight_error is not None:
+            raise self.preflight_error
 
     def build_payload(self, req) -> dict:
         return {"fake": True, "request": req.model_dump(mode="json")}

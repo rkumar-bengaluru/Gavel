@@ -13,9 +13,9 @@ from gavel.replay.source import PreRunDivergence
 
 def _record(tmp_path, monkeypatch, capsys, *extra):
     call = ToolCallReq(id="c1", name="word_count", args={"text": "a b"}, raw_args=None, parse_error=None)
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response(tool_calls=[call]), make_response("two")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response(tool_calls=[call]), make_response("two")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), *extra, "count"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), *extra, "count"]) == 0
     capsys.readouterr()
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     return run_dir
@@ -44,6 +44,6 @@ def test_no_overrides_no_fingerprint_key(tmp_path, monkeypatch, capsys):
 
 
 def test_refused_override_makes_no_log(tmp_path, monkeypatch, capsys):
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "--set", "bogus=1", "x"]) == 2
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "--set", "bogus=1", "x"]) == 2
     assert "bogus" in capsys.readouterr().out
     assert not [p for p in tmp_path.iterdir() if p.is_dir()]

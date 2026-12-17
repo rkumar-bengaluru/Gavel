@@ -21,6 +21,7 @@ from gavel.tools import MANIFEST_ROOT, local_registry
 from gavel.tools.manifest import load_manifests
 from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 
+CATALOGUE = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "wam_catalogue.json"
 GOLDEN = {t.id: t for t in load_golden()}
 ERRORS, STOP, ABSTAIN = GOLDEN["events_recent_errors"], GOLDEN["svc_stop_spooler"], GOLDEN["abstain_starttype"]
 SYN = GoldenTask("syn", "Stop Spooler.", "call", STOP.scenario, "dev", True, False, ("services_stop",),
@@ -195,6 +196,23 @@ def test_schema_default_extras_match_and_other_extras_do_not(tmp_path):
     assert metrics_for(close(s), ERRORS).exec_accuracy == 0.5
 
 
+def test_absent_default_arg_matches(tmp_path):
+    """D10: an expected key left out of the call matches when the expected value is that key's schema default
+    (service_restarts' hours defaults to 24 in wam_catalogue.json), and only then; a key without a default never."""
+    schema = next(t for t in json.loads(CATALOGUE.read_text(encoding="utf-8")) if t["name"] == "service_restarts")
+    assert schema["inputSchema"]["properties"]["hours"]["default"] == 24
+    def task(tool: str, args: dict) -> GoldenTask:
+        return GoldenTask("d10", "x", "call", STOP.scenario, "dev", True, False, (tool,), (ExpectedCall(tool, args),),
+                          None, ())
+    for name, want, tool, args, ok in (("day", {"hours": 24}, "service_restarts", {}, True),
+                                       ("day_given", {"hours": 24}, "service_restarts", {"hours": 24}, True),
+                                       ("two_days", {"hours": 48}, "service_restarts", {}, False),
+                                       ("no_default", {"name": "wuauserv"}, "diagnose_service", {}, False)):
+        s = Synth(tmp_path / name)
+        s.step("step-1", exposure=[tool], proposals=[{"name": tool, "args": args}])
+        assert metrics_for(close(s), task(tool, want)).exec_accuracy == (1.0 if ok else 0.0), name
+
+
 def test_abstention_and_core_proposals(tmp_path):
     s = Synth(tmp_path / "a")
     s.step("step-1", exposure=[], proposals=[{"name": "finish", "args": {"summary": "A manual service starts on request."}}])
@@ -347,3 +365,46 @@ async def test_offered_on_a_real_frontier_recording(tmp_path):
     assert not any(e.kind == kinds.CONTEXT_RENDERED and "exposure" in e.payload for e in events)
     names = offered(events, "step-1", BlobStore(tmp_path / "r" / "blobs"))
     assert "word_count" in names and "finish" in names and "services_stop" not in names
+
+
+# --- per-run cost metrics (D8)
+
+def _usage_script(inputs):
+    from gavel.models.base import Usage
+    calls = [call("word_count", {"text": "a b"}, f"c{i}") for i in range(len(inputs) - 1)]
+    calls.append(call("finish", {"summary": "done"}))
+    return [make_response(tool_calls=[c]).model_copy(update={"usage": Usage(input=n, output=5)}) for c, n in zip(calls, inputs, strict=True)]
+
+
+def _ticking(monkeypatch, step_s: float) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from gavel.core import events as events_mod
+    ticks = iter(range(10_000))
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(events_mod, "_now",
+                        lambda: (t0 + timedelta(seconds=next(ticks) * step_s)).isoformat(timespec="microseconds")
+                        .replace("+00:00", "Z"))
+
+
+async def test_cost_metrics_from_log(tmp_path, monkeypatch):
+    extra = {"size_class": "frontier", "thinking": None}
+    _ticking(monkeypatch, 1.0)  # a dry run counts the events, so the real clock can span exactly 12.5 s
+    await record_arm(tmp_path / "dry", "A", _usage_script([100, 350, 200]), extra=extra)
+    n_events = len(read_events(tmp_path / "dry" / "events.jsonl")[0])
+    _ticking(monkeypatch, 12.5 / (n_events - 1))
+    result, _, _ = await record_arm(tmp_path / "r", "A", _usage_script([100, 350, 200]), extra=extra)
+    assert result.status == "completed"
+    m = metrics_for(tmp_path / "r", ERRORS)
+    assert (m.model_calls, m.peak_input_tokens, m.wall_s) == (3, 350, 12.5)
+    events, _ = read_events(tmp_path / "r" / "events.jsonl")
+    store = BlobStore(tmp_path / "r" / "blobs")
+    sizes = [len(store.get(e.blobs["request"])) for e in events if e.kind == kinds.MODEL_REQUEST]
+    assert len(sizes) == 3 and m.peak_request_bytes == max(sizes) > 0
+
+
+def test_unfinished_run_wall_s_none(tmp_path):
+    s = Synth(tmp_path / "r")
+    s.step("step-1", exposure=["services_stop"])
+    m = metrics_for(close(s), SYN)
+    assert m.wall_s is None and m.model_calls == 1 and m.peak_input_tokens == 3 and m.peak_request_bytes == 0

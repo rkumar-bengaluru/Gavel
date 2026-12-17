@@ -31,7 +31,7 @@ def prereg_doc(**changes: Any) -> dict:
     `changes` applied (a value of None removes the key). Pass n_tasks-affecting changes before computing: the MDEs
     are recomputed unless `mde`/`mde_interaction` are given."""
     doc: dict[str, Any] = {
-        "id": "t19-screen", "experiment": "primary_2x2", "profile": "qwen3-8b",
+        "id": "t19-screen", "experiment": "primary_2x2", "profile": "test-frontier",
         "arms": {"A": arm_overrides("A"), "D": arm_overrides("D")}, "split": "dev", "tasks": list(SCREEN_TASKS),
         "k": 2, "seed_base": 100, "budgets": {"tokens": 100000}, "primary_metric": "success",
         "primary_contrast": "D-A", "alpha": 0.05, "power": 0.8, "pilot": dict(PILOT), "max_mde": 10.0,
@@ -67,11 +67,12 @@ def committed_prereg(repo: Path, doc: dict, name: str = "prereg.yaml") -> Path:
 
 
 def heldout_root(tmp: Path) -> Path:
-    """The shipped golden tasks plus one heldout task (a copy of a dev call task), sealed."""
+    """The shipped dev golden tasks plus one heldout task (a copy of a dev call task), sealed. The shipped heldout
+    files are never copied (nor read): only the dev ids are listed."""
     root = tmp / "golden"
     root.mkdir()
-    for p in golden.GOLDEN_DIR.glob("*.yaml"):
-        shutil.copy(p, root / p.name)
+    for t in load_golden("dev"):
+        shutil.copy(golden.GOLDEN_DIR / f"{t.id}.yaml", root / f"{t.id}.yaml")
     doc = yaml.safe_load((golden.GOLDEN_DIR / "abstain_starttype.yaml").read_text(encoding="utf-8"))
     doc.update(id="ho_abstain", split="heldout")
     (root / "ho_abstain.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
@@ -84,21 +85,39 @@ def _call(name: str, args: dict) -> ToolCallReq:
 
 
 def script_for(profile) -> list:
-    """One step that ends the run with finish: a native call (arms A, B) or the NLT phases (category for
-    category_then_tools, then selection and arguments)."""
-    if profile.tool_format == "native":
-        return [make_response(tool_calls=[_call("finish", {"summary": "Done."})])]
+    """One step that ends the run with finish: the category phase for category_then_tools (arms B, D), then a native
+    call (arms A, B) or the NLT phases (selection and arguments)."""
     category = [make_response("services")] if profile.exposure == "category_then_tools" else []
+    if profile.tool_format == "native":  # arm B answers the category phase first too
+        return [*category, make_response(tool_calls=[_call("finish", {"summary": "Done."})])]
     return [*category, make_response("finish: YES"), make_response('{"summary": "Done."}')]
 
 
-def fake_factory(seen: list | None = None):
-    """An adapter factory for run_prereg: a FakeAdapter scripted for the profile; `seen` collects the profiles."""
+def fake_factory(seen: list | None = None, *, complete_faults: dict[int, BaseException] | None = None,
+                 factory_faults: dict[int, BaseException] | None = None, preflight_error: BaseException | None = None):
+    """An adapter factory for run_prereg: a FakeAdapter scripted for the profile; `seen` collects the profiles.
+    run_prereg's first call builds the preflight adapter (call 0); call n >= 1 builds the n-th cell's adapter, in
+    arm -> task -> seed order. `complete_faults[n]` is raised from that adapter's `complete` (the path a real Ollama
+    fault or a Ctrl+C takes inside the run), `factory_faults[n]` from the factory itself, and `preflight_error` from
+    the preflight adapter's `preflight()` (M6b D5)."""
+    calls = [0]
+
     def make(profile):
+        n = calls[0]
+        calls[0] += 1
         if seen is not None:
             seen.append(profile)
-        return FakeAdapter(profile, script_for(profile))
+        if factory_faults and n in factory_faults:
+            raise factory_faults[n]
+        script = [complete_faults[n]] if complete_faults and n in complete_faults else script_for(profile)
+        return FakeAdapter(profile, script, preflight_error=preflight_error if n == 0 else None)
     return make
+
+
+def allow_test_profile(monkeypatch) -> None:
+    """`gavel bench run` refuses a `test-` profile (M6b final fix M6); a CLI test that runs a prereg past
+    check_runnable lifts that one refusal, and only it."""
+    monkeypatch.setattr("gavel.cli.bench._test_profile_refusals", lambda p: [])
 
 
 def task(task_id: str) -> GoldenTask:
