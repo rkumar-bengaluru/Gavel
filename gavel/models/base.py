@@ -118,4 +118,6 @@ class ModelAdapter(Protocol):
 
     def preflight(self) -> None:
         """Check the model is there before a study runs (M6b D5, F10): raises on failure, generates nothing and is
-        not a run. A no-op by default; Ollama's asks `POST /api/show`. The study runner calls it when present."""
+        not a run. Ollama's asks `POST /api/show`. A Protocol supplies no default to its implementers, so an adapter
+        need not define it: the study runner calls it through `getattr(adapter, "preflight", None)`, and an adapter
+        without it is skipped."""

@@ -82,3 +82,13 @@ def test_estimate_pilot_interaction_over_four_arms():
 def test_estimate_pilot_needs_two_tasks():
     with pytest.raises(ValueError, match="2 tasks"):
         estimate_pilot(rows_from({"t1": {"A": [1, 1], "D": [1, 0]}}), "D-A")
+
+
+def test_estimate_pilot_harmonic_mean_with_a_one_seed_task():
+    """T1b: a task with n_t = 1 adds nothing within (no df) but weighs in h = 2 / (1/3 + 1/1) = 1.5, and k is 1."""
+    est = estimate_pilot(rows_from({"t1": {"A": [1, 1, 0], "D": [1, 0, 0]}, "t2": {"A": [0], "D": [1]}}), "D-A")
+    d1 = [0, -1, 0]
+    within = math.sqrt(sum((x - statistics.mean(d1)) ** 2 for x in d1) / 2)
+    raw = statistics.variance([statistics.mean(d1), 1.0]) - within**2 / 1.5
+    assert est["k"] == 1 and est["sd_within"] == round(within, 6)
+    assert est["between_raw"] == round(raw, 6) and est["sd_between"] == round(math.sqrt(max(0.0, raw)), 6)

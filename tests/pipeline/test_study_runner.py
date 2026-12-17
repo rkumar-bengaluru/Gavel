@@ -11,7 +11,14 @@ from pathlib import Path
 import pytest
 from conftest import FakeAdapter, make_response
 from fakes import arm_overrides
-from fakes.study import committed_prereg, fake_factory, heldout_root, prereg_doc
+from fakes.study import (
+    allow_test_profile,
+    committed_prereg,
+    fake_factory,
+    heldout_root,
+    prereg_doc,
+    script_for,
+)
 
 from gavel.cli.main import main
 from gavel.core import kinds
@@ -145,6 +152,7 @@ def test_final_run_takes_lock_once(tmp_path, monkeypatch, capsys):
         return base(profile)
 
     monkeypatch.setattr("gavel.cli.bench.make_adapter", factory)
+    allow_test_profile(monkeypatch)
     argv = ["bench", "run", str(path), "--runs-dir", str(runs), "--repo", str(repo)]
     assert main(argv) == 0, capsys.readouterr()
     # the preflight's adapter is built before the lock (M6b D5: a model that is not there takes no lock)
@@ -374,6 +382,39 @@ def test_a_to_d_fixture_base_is_a(tmp_path):
     rows = out["rows"]
     per = {(r["arm"]): float(r["success"]) for r in rows}  # one task, one seed: the per-task mean is the row
     assert out["primary_contrast"]["estimate"] == per["D"] - per["A"] and "factorial_2x2" in out
+
+
+def test_a_to_d_fixture_multi_task_contrast_is_the_mean_of_task_differences(tmp_path):
+    """T2: over two tasks and two seeds, the D-A estimate is the mean over tasks of (mean D - mean A), and the
+    rows of every arm and task are there. Arm A's runs on the first task list services first, so the estimate need not
+    be 0."""
+    arms = {a: arm_overrides(a) for a in "ABCD"}
+    doc = prereg_doc(arms=arms, primary_contrast="D-A", k=2)
+    base = fake_factory()
+    calls = [0]
+
+    def factory(profile):  # call 0 is the preflight; cells run arm -> task -> seed: A's first task is calls 1, 2
+        calls[0] += 1
+        if calls[0] - 1 in (1, 2):
+            from conftest import FakeAdapter, make_response
+
+            from gavel.models.base import ToolCallReq
+            listed = make_response(tool_calls=[ToolCallReq(id="c1", name="services_list", args={})])
+            return FakeAdapter(profile, [listed, *script_for(profile) * 3])
+        return base(profile)
+
+    results = run_prereg(load_prereg(committed_prereg(tmp_path / "repo", doc)), adapter_factory=factory,
+                         runs_root=tmp_path / "runs")
+    out = json.loads((results / "results.json").read_bytes())
+    by: dict = {}
+    for r in out["rows"]:
+        by.setdefault((r["arm"], r["task_id"]), []).append(float(r["success"]))
+    tasks = sorted({t for _, t in by})
+    want = sum(sum(by["D", t]) / len(by["D", t]) - sum(by["A", t]) / len(by["A", t]) for t in tasks) / len(tasks)
+    c = out["primary_contrast"]
+    assert out["harness_errors"] == {} and out["partial_cells"] == {}
+    assert len(tasks) == 2 and c["n_tasks"] == 2 and c["estimate"] == pytest.approx(want) == 0.5
+    assert {(a, t): len(v) for (a, t), v in by.items()} == {(a, t): 2 for a in "ABCD" for t in tasks}
 
 
 def test_report_prints_contrast(tmp_path, capsys):

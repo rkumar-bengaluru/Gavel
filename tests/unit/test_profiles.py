@@ -126,10 +126,21 @@ SHIPPED_QWEN3_ALLOWLIST = {
 
 
 def test_tests_do_not_load_shipped_qwen3():
+    """Any non-comment mention of the shipped profile name (not its -q8 reference), in a test module or a test
+    fixture (yaml, json, jsonl), outside the allowlist."""
+    import re
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
-    hits = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py")
-                  if '"qwen3-8b"' in p.read_text(encoding="utf-8")
-                  and p.relative_to(root).as_posix() not in SHIPPED_QWEN3_ALLOWLIST)
+    name = re.compile(r"qwen3-8b(?!-q8)")
+
+    def mentions(path: Path) -> bool:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        return any(name.search(line) for line in lines if not line.lstrip().startswith("#"))
+
+    files = [p for ext in ("py", "yaml", "json", "jsonl") for p in root.rglob(f"*.{ext}")]
+    hits = sorted(p.relative_to(root).as_posix() for p in files
+                  if p.relative_to(root).as_posix() not in SHIPPED_QWEN3_ALLOWLIST and mentions(p))
     assert hits == [], f"tests load the shipped qwen3-8b profile, use test-frontier: {hits}"
     assert load_profile("test-frontier").size_class == "frontier"
+    assert name.search('load_profile("qwen3-8b")') and name.search("profile: qwen3-8b")
+    assert not name.search("qwen3-8b-q8") and not name.search("qwen3:8b")

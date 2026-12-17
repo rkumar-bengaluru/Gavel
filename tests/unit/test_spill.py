@@ -142,7 +142,7 @@ def test_profile_hashes_unchanged():
 
 
 def test_profile_spill_fields_optional_and_hashed_when_set():
-    p = load_profile("qwen3-8b")
+    p = load_profile("test-frontier")
     assert p.spill_tokens is None and p.preview_lines is None
     set_ = p.model_copy(update={"spill_tokens": 1800})
     assert profile_hash(set_) != profile_hash(p)
