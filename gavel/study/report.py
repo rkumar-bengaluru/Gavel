@@ -7,6 +7,7 @@ is never part of a run or its replay (F24)."""
 
 from __future__ import annotations
 
+import math
 import random
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -88,6 +89,11 @@ def aggregate(rows: Sequence[dict], base: str = "A") -> dict[str, Any]:
             vals = [float(r[key]) for r in by_arm[arm] if isinstance(r.get(key), bool | int | float)]
             if vals:
                 stat[key] = round(sum(vals) / len(vals), PLACES)
+        walls = sorted(float(r["wall_s"]) for r in by_arm[arm] if isinstance(r.get("wall_s"), int | float)
+                       and not isinstance(r.get("wall_s"), bool))
+        for pct in (50, 95):
+            if walls:
+                stat[f"wall_s_p{pct}"] = round(walls[math.ceil(pct / 100 * len(walls)) - 1], PLACES)
         arms[arm] = stat
     out: dict[str, Any] = {"arms": arms, "mcnemar": {}}
     if base in by_arm:

@@ -83,3 +83,12 @@ def test_contrast_ci_two_arms():
     assert out == {"name": "W-A", "estimate": 0.5, "ci": [round(lo, 6), round(hi, 6)], "n_tasks": 3}
     with pytest.raises(ValueError, match="both"):
         contrast_ci(rows, "W", "Z")
+
+
+def test_wall_s_percentiles():
+    rows = [{"task_id": f"t{i}", "arm": "A", "seed": 0, "success": True, "wall_s": float(i)} for i in range(1, 11)]
+    rows.append({"task_id": "t11", "arm": "A", "seed": 0, "success": True, "wall_s": None})
+    rows.append({"task_id": "t1", "arm": "B", "seed": 0, "success": True, "wall_s": None})
+    out = aggregate(rows)["arms"]
+    assert out["A"]["wall_s_p50"] == 5 and out["A"]["wall_s_p95"] == 10 and out["A"]["wall_s"] == 5.5
+    assert "wall_s_p50" not in out["B"] and "wall_s_p95" not in out["B"]
