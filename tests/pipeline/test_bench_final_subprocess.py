@@ -1,6 +1,7 @@
 """M6b Task 8: `gavel bench run` of a final in a separate process (closes the carryover item "`bench run` of a final
 is untested in a separate process"). The child loads the shipped, sealed heldout set itself: nothing is monkeypatched,
-so it reaches the lock check only when the real heldout split resolves (no `no_tasks`). Only refusal codes are
+so `already_run` is its only refusal only when every other check passes: the real heldout split resolves (no
+`no_tasks`), the prereg is approved, the tree is clean and the seeds and profile are in range. Only refusal codes are
 asserted; no heldout text is read or printed (F20)."""
 
 from __future__ import annotations
@@ -23,9 +24,11 @@ def test_go_no_go_reaches_the_lock_path(tmp_path):
     argv = ["bench", "run", str(path), "--runs-dir", str(runs), "--repo", str(repo)]
     proc = subprocess.run([sys.executable, "-c", CHILD, *argv], capture_output=True, text=True, encoding="utf-8",
                           timeout=300, check=False)
-    out = proc.stdout + proc.stderr
-    code, locked, no_tasks = proc.returncode, "already_run" in out, "no_tasks" in out
+    lines = proc.stdout.splitlines()
+    head = lines.index("refused:") if "refused:" in lines else -1
+    reasons = [line.split(":", 1)[0].strip() for line in lines[head + 1:] if line.startswith("  ")] if head >= 0 else []
+    code, only_lock = proc.returncode, reasons == ["already_run"]  # plain values: no output text in a failure (F20)
     assert code == 2, "exit code"
-    assert locked, "already_run missing"
-    assert not no_tasks, "no_tasks present"
+    assert head >= 0, "no refused: header"
+    assert only_lock, "already_run is not the only refusal"
     assert sorted(p.name for p in lock.parent.iterdir()) == ["FINAL.lock"]  # nothing ran

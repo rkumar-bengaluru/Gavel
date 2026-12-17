@@ -1,7 +1,7 @@
 id: ho_state_01
 prompt: "PrintNotify is down on this box. Bring PrintNotify back up."
 kind: state
-scenario: catalogue_bits_stopped.yaml
+scenario: catalogue_ho_b.yaml
 split: heldout
 needs_tool: true
 qualify: true

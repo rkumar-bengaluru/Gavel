@@ -1,5 +1,5 @@
-# catalogue_basic.yaml with BITS and PrintNotify Stopped (M6b Task 8).
-# Serve it with --catalogue full. Latencies are simulation choices, not WAM facts. fidelity: unconfirmed
+# A catalogue-mode variant of catalogue_basic.yaml for the M6b heldout set (statuses differ; one generic service
+# added). Serve it with --catalogue full. Latencies are simulation choices, not WAM facts. fidelity: unconfirmed
 services:
   - name: Spooler
     display_name: "Druckwarteschlange für café"
@@ -16,14 +16,14 @@ services:
     stop_latency: 1
   - name: PrintNotify
     display_name: 'Printer "Extensions" and Notifications'
-    status: Stopped
+    status: Running
     start_mode: Manual
     depends_on: [Spooler]
     start_latency: 1
     stop_latency: 1
   - name: wuauserv
     display_name: Windows Update
-    status: Stopped
+    status: Running
     start_mode: Manual
     start_latency: 2
     stop_latency: 1
@@ -36,7 +36,7 @@ services:
     stop_latency: 1
   - name: Dhcp
     display_name: DHCP Client
-    status: Running
+    status: Stopped
     start_mode: Automatic
     start_latency: 1
     stop_latency: 1
@@ -48,7 +48,7 @@ services:
     stop_latency: 1
   - name: BITS
     display_name: Background Intelligent Transfer Service
-    status: Stopped
+    status: Running
     start_mode: Automatic
     delayed_auto: true
     start_latency: 1
@@ -68,3 +68,10 @@ services:
     crash_after_start_p: 1.0
     crash_delay: 5
     recovery_restart: 30
+  - name: WSearch
+    display_name: Windows Search
+    status: Stopped
+    start_mode: Automatic
+    delayed_auto: true
+    start_latency: 1
+    stop_latency: 1

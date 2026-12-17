@@ -1,10 +1,10 @@
 id: ho_call_03
-prompt: "Something is holding port 8080. Which process owns it?"
+prompt: 'List every running process whose name begins with "note".'
 kind: call
 scenario: catalogue_basic.yaml
 split: heldout
 needs_tool: true
 qualify: true
-required_tools: [processes_ports]
+required_tools: [processes_list]
 expected_calls:
-  - {tool: processes_ports, args: {port: 8080}}
+  - {tool: processes_list, args: {namePattern: "note*"}}

@@ -1,12 +1,12 @@
 id: ho_state_03
-prompt: "Update downloads are stuck because the service that copies files using idle network bandwidth is off. Turn that service on."
+prompt: "The disk keeps thrashing while the indexer crawls my files. Switch off the service that indexes content so searches return quickly."
 kind: state
-scenario: catalogue_bits_stopped.yaml
+scenario: catalogue_ho_b.yaml
 split: heldout
 needs_tool: true
 qualify: true
-required_tools: [services_start]
+required_tools: [services_stop]
 expected_calls:
-  - {tool: services_start, args: {name: BITS}, target_arg: name}
-goal: {BITS: Running}
-allowed: [BITS]
+  - {tool: services_stop, args: {name: WSearch}, target_arg: name}
+goal: {WSearch: Stopped}
+allowed: [WSearch]
