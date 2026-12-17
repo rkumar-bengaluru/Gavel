@@ -36,7 +36,7 @@ WAM = "windows-admin-mcp"
 
 @pytest.fixture
 def small():
-    return load_profile("qwen3-8b", SMALL_TEST)
+    return load_profile("test-frontier", SMALL_TEST)
 
 
 def call(i: int, name: str, args: dict) -> ToolCallReq:

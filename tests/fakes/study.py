@@ -31,7 +31,7 @@ def prereg_doc(**changes: Any) -> dict:
     `changes` applied (a value of None removes the key). Pass n_tasks-affecting changes before computing: the MDEs
     are recomputed unless `mde`/`mde_interaction` are given."""
     doc: dict[str, Any] = {
-        "id": "t19-screen", "experiment": "primary_2x2", "profile": "qwen3-8b",
+        "id": "t19-screen", "experiment": "primary_2x2", "profile": "test-frontier",
         "arms": {"A": arm_overrides("A"), "D": arm_overrides("D")}, "split": "dev", "tasks": list(SCREEN_TASKS),
         "k": 2, "seed_base": 100, "budgets": {"tokens": 100000}, "primary_metric": "success",
         "primary_contrast": "D-A", "alpha": 0.05, "power": 0.8, "pilot": dict(PILOT), "max_mde": 10.0,

@@ -39,7 +39,7 @@ HIDDEN_SPECS = [
 HIDDEN_MANIFESTS = {
     n: ToolManifest(tool=n, server="toy", risk="write", model_visible=False, category="internal") for n in HIDDEN
 }
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 
 json_value = st.recursive(
     st.none() | st.booleans() | st.integers(-10, 10) | st.text(max_size=8),

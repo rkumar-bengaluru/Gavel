@@ -30,7 +30,7 @@ from gavel.tools.servers import winsim_spec
 ROOT = Path(__file__).resolve().parents[2]
 CATALOGUE_BASIC = ROOT / "gavel" / "bench" / "winsim" / "scenarios" / "catalogue_basic.yaml"
 WAM = "windows-admin-mcp"
-PROFILE = "qwen3-8b"
+PROFILE = "test-frontier"
 MANIFESTS = load_manifests(MANIFEST_ROOT)
 MODEL_VISIBLE_WAM = {t for (s, t), m in MANIFESTS.items() if s == WAM and m.model_visible}
 NO_HANG_S = 60.0

@@ -487,7 +487,7 @@ async def test_startup_halts_if_a_mutating_tool_would_be_visible(tmp_path, monke
     p = _pipeline(log, _specs())
     sent = _record(p)
     try:
-        result = await run("t", profile=load_profile("qwen3-8b"), port=p, log=log, principal="u",
+        result = await run("t", profile=load_profile("test-frontier"), port=p, log=log, principal="u",
                            budgets=Budgets(tokens=10**6), budget_state=BudgetState())
     finally:
         log.close()

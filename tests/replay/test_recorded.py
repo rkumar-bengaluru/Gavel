@@ -144,7 +144,7 @@ async def test_transport_field_only_when_model_text_differs(tmp_path):
 
 
 async def test_transport_field_reaches_tool_result_payload(tmp_path):
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     call = ToolCallReq(id="c1", name="r", args={}, raw_args=None, parse_error=None)
     for wraps, expect in (([], False), ([SubWrap()], True)):
         d = tmp_path / str(expect)
@@ -298,7 +298,7 @@ def _f6_adapter(tmp_path, fin: dict, *, answered: int) -> RecordedAdapter:
                        blobs={"response": log.blobs.put_json(make_response("text").model_dump(mode="json"))})
     log.append(kinds.RUN_FINISHED, {"steps": 1, **fin}, actor="harness", on_behalf_of="u")
     log.close()
-    return RecordedAdapter(log.events, log.blobs, load_profile("qwen3-8b"))
+    return RecordedAdapter(log.events, log.blobs, load_profile("test-frontier"))
 
 
 @pytest.mark.parametrize(("fin", "raised"), [

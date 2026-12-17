@@ -290,7 +290,7 @@ async def _record(run_dir, spec):
     from gavel.models.profiles import load_profile
     from gavel.tools import TOOLS, local_registry
 
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     reg = local_registry([spec])
     state = BudgetState()
     log = EventLog.create(run_dir, run_dir.name)
@@ -305,7 +305,7 @@ async def _record(run_dir, spec):
     try:
         result = await asyncio.wait_for(
             run("services", profile=profile, port=p, log=log, principal="u", budget_state=state,
-                extra_fingerprint={"profile_name": "qwen3-8b"}),
+                extra_fingerprint={"profile_name": "test-frontier"}),
             30.0,
         )
     finally:

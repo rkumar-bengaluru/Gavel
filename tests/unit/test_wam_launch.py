@@ -268,7 +268,7 @@ def test_manifest_server_pins_match_wam_pin():
 def test_run_accepts_impl_wam_only_with_wam_root(capsys):
     """Task 6b wired `gavel run --impl wam` (read-only host mode; tests/unit/test_cli_run.py covers it)."""
     with pytest.raises(SystemExit) as e:
-        main(["run", "--profile", "qwen3-8b", "--impl", "wam", "t"])
+        main(["run", "--profile", "test-frontier", "--impl", "wam", "t"])
     assert e.value.code == 2
     assert "--impl wam requires --wam-root" in capsys.readouterr().err
 

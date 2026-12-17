@@ -113,7 +113,7 @@ def _winsim_pipeline(tmp_path) -> Pipeline:
     return Pipeline(required_interceptors(registry, Budgets(tokens=10**6), BudgetState(), ex),
                     EventLog.create(tmp_path / "run"), Principal("u", "h", "standard", "s"), None,
                     registry=registry, artifacts=True, executor=ex,
-                    adapter=FakeAdapter(load_profile("qwen3-8b"), []))
+                    adapter=FakeAdapter(load_profile("test-frontier"), []))
 
 
 def test_search_tools_never_returns_hidden_unpinned_or_unavailable(tmp_path):

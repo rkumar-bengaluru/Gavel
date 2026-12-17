@@ -169,7 +169,7 @@ def test_real_wam_readonly_run(wam_root, shell, wam_child, tmp_path, monkeypatch
         make_response(tool_calls=[_req("art1", "read_artifact", {"handle": "set from the services_list result"})]),
         make_response("done"),
     ]
-    adapter = _Scripted(load_profile("qwen3-8b"), script)
+    adapter = _Scripted(load_profile("test-frontier"), script)
 
     sent: list[tuple[str, str, dict]] = []
     blocked: list[tuple[str, str, dict]] = []
@@ -187,7 +187,7 @@ def test_real_wam_readonly_run(wam_root, shell, wam_child, tmp_path, monkeypatch
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
     monkeypatch.setattr("gavel.cli.run.probes_spec", lambda: probes_spec(**shell))
     runs = tmp_path / "runs"
-    code = main(["run", "--profile", "qwen3-8b", "--runs-dir", str(runs), "--impl", "wam", "--wam-root", str(root),
+    code = main(["run", "--profile", "test-frontier", "--runs-dir", str(runs), "--impl", "wam", "--wam-root", str(root),
                  TASK])
     out = capsys.readouterr().out
     # The C15 reading is taken at once, before replay and verify, so PING's 60 s cannot run out first.

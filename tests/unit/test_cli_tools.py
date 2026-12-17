@@ -327,6 +327,6 @@ def test_cmd_pin_written_path_is_escaped(pin_root, monkeypatch, capsys):
 
 def test_run_impl_choices_exclude_probes(capsys):
     with pytest.raises(SystemExit) as e:
-        main(["run", "--profile", "qwen3-8b", "--task", "t", "--impl", "probes"])
+        main(["run", "--profile", "test-frontier", "--task", "t", "--impl", "probes"])
     assert e.value.code == 2
     assert "invalid choice: 'probes'" in capsys.readouterr().err

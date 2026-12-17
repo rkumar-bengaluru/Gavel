@@ -34,7 +34,7 @@ WAM = "windows-admin-mcp"
 STOP, START = "services_stop", "services_start"
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 APPROVE = ApprovalDecision("approve", "human:p")
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 
 
 class _Raising:

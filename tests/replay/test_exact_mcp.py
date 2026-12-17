@@ -28,7 +28,7 @@ from gavel.tools.servers import WINSIM_SCENARIO, winsim_spec
 from gavel.verify.normalise import START_TYPE_NAMES, STATUS_NAMES
 
 SERVER = "windows-admin-mcp"
-PROFILE = "qwen3-8b"
+PROFILE = "test-frontier"
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 RUN_ID = "01JREC0000000000000000000M"
 

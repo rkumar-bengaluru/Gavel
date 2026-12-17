@@ -74,7 +74,7 @@ def test_qualify_three_formats_with_fakes(tmp_path, monkeypatch):
     """Per-format rates come from the fake runs, each task scored per its kind: the call task on its first offered
     proposal, the state task on the final WinSim state. Every run records the format's overrides and qualify."""
     _narrow(monkeypatch, CALL_TASK, STATE_TASK)
-    report = q.qualify("qwen3-8b", reference=None, k=1, adapter_factory=factory(_right), runs_dir=tmp_path)
+    report = q.qualify("test-frontier", reference=None, k=1, adapter_factory=factory(_right), runs_dir=tmp_path)
     assert set(report.formats) == set(FORMATS) and report.flips == {f: None for f in FORMATS}
     assert len(report.rows) == 6 and report.position_accuracy == {}
     tasks = {t.id: t for t in _tasks(CALL_TASK, STATE_TASK)}
@@ -94,7 +94,7 @@ def test_qualify_three_formats_with_fakes(tmp_path, monkeypatch):
         for r in rows:
             config = _events(r["run_dir"])[0].payload["fingerprint"]["config"]
             assert config["port"]["qualify"] is True
-            base = q.format_overrides(load_profile("qwen3-8b"), fmt)
+            base = q.format_overrides(load_profile("test-frontier"), fmt)
             assert config["profile_overrides"] == dict(sorted({**base, "seed": r["seed"]}.items()))
             (server,) = config["port"]["servers"]
             assert server["impl"] == "winsim"
@@ -112,7 +112,7 @@ def test_call_task_scored_on_first_offered_proposal(tmp_path, monkeypatch):
     proposal is the canary) and the canary is counted, though the expected call was made too."""
     _narrow(monkeypatch, CALL_TASK)
     canary = ("diagnostics_fast_path", {"query": "recent errors"})
-    report = q.qualify("qwen3-8b", reference=None, k=1, runs_dir=tmp_path,
+    report = q.qualify("test-frontier", reference=None, k=1, runs_dir=tmp_path,
                        adapter_factory=factory(lambda p, text: [canary, *expected(text)]))
     native = report.formats["native"]
     assert native["success_rate"] == 0.0 and native["canary_call_rate"] == 1.0
@@ -123,7 +123,7 @@ def test_position_probe_rotates_target(tmp_path, monkeypatch):
     """P24: arm C over the full visible list; the logged candidate_order has the target at position n for n in 0..9,
     and the probe's accuracy by position comes from those runs."""
     _narrow(monkeypatch, CALL_TASK, positions=tuple(range(10)))
-    report = q.qualify("qwen3-8b", reference=None, k=1, adapter_factory=factory(lambda p, text: expected(text)),
+    report = q.qualify("test-frontier", reference=None, k=1, adapter_factory=factory(lambda p, text: expected(text)),
                        runs_dir=tmp_path)
     probes = sorted((r for r in report.rows if r["part"] == "position"), key=lambda r: r["position"])
     assert [r["position"] for r in probes] == list(range(10))
@@ -144,10 +144,10 @@ def test_whether_to_call_flips(tmp_path, monkeypatch):
     _narrow(monkeypatch, CALL_TASK)
     seen: list = []
     report = q.qualify(
-        "qwen3-8b", reference="qwen3-8b-q8", k=2, runs_dir=tmp_path,
+        "test-frontier", reference="qwen3-8b-q8", k=2, runs_dir=tmp_path,
         adapter_factory=factory(lambda p, text: expected(text) if p.name == "qwen3-8b-q8" else None, seen))
     assert report.flips == {f: 1.0 for f in FORMATS}
-    assert {p.name for p in seen} == {"qwen3-8b", "qwen3-8b-q8"}
+    assert {p.name for p in seen} == {"test-frontier", "qwen3-8b-q8"}
     refs = [r for r in report.rows if r["part"] == "reference"]
     assert len(refs) == 6 and all(r["called"] for r in refs)
     assert not any(r["called"] for r in report.rows if r["part"] == "format")
@@ -175,7 +175,7 @@ def test_canary_call_counted_never_reaches_a_server(tmp_path, monkeypatch):
     """A canary call is counted in the report, gated like any call, dispatched on the local route of server gavel
     and answered by the fixed handler text: no tool.dispatched names the WinSim server for it."""
     _narrow(monkeypatch, CALL_TASK)
-    report = q.qualify("qwen3-8b", reference=None, k=1, runs_dir=tmp_path,
+    report = q.qualify("test-frontier", reference=None, k=1, runs_dir=tmp_path,
                        adapter_factory=factory(lambda p, text: [("services_quick_fix", {"name": "Spooler"})]))
     assert report.canary_calls == 3 and report.canary_call_rate == 1.0
     for r in report.rows:
@@ -196,9 +196,9 @@ def test_qualify_refuses_a_billed_provider(tmp_path):
     with pytest.raises(q.QualifyRefused, match="ollama"):
         q.qualify("claude-opus", reference=None, k=1, runs_dir=tmp_path)
     with pytest.raises(q.QualifyRefused, match="ollama"):
-        q.qualify("qwen3-8b", reference="claude-opus", k=1, runs_dir=tmp_path)
+        q.qualify("test-frontier", reference="claude-opus", k=1, runs_dir=tmp_path)
     with pytest.raises(q.QualifyRefused, match="k"):
-        q.qualify("qwen3-8b", reference=None, k=0, runs_dir=tmp_path)
+        q.qualify("test-frontier", reference=None, k=0, runs_dir=tmp_path)
     assert not any(tmp_path.iterdir())
 
 
@@ -207,9 +207,9 @@ def test_cli_models_qualify_prints_escaped_json(tmp_path, monkeypatch, capsys):
 
     _narrow(monkeypatch, CALL_TASK)
     monkeypatch.setattr(q, "make_adapter", factory(lambda p, text: expected(text)))
-    assert main(["models", "qualify", "qwen3-8b", "--k", "1", "--runs-dir", str(tmp_path)]) == 0
+    assert main(["models", "qualify", "test-frontier", "--k", "1", "--runs-dir", str(tmp_path)]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["profile"] == "qwen3-8b" and set(doc["formats"]) == set(FORMATS)
+    assert doc["profile"] == "test-frontier" and set(doc["formats"]) == set(FORMATS)
     assert main(["models", "qualify", "claude-opus", "--runs-dir", str(tmp_path)]) == 2
     assert "refused" in capsys.readouterr().out
 
@@ -218,7 +218,7 @@ def test_rejected_cards_counted(tmp_path, monkeypatch):
     """R40: a card BenchApprovalPort rejects is counted per run and per format, so a low success rate can be traced to
     the port. A plain Spooler stop (its dependents run) is rolled back and its post-execution card rejected."""
     _narrow(monkeypatch, STATE_TASK)
-    report = q.qualify("qwen3-8b", reference=None, k=1, adapter_factory=factory(lambda p, text: expected(text)),
+    report = q.qualify("test-frontier", reference=None, k=1, adapter_factory=factory(lambda p, text: expected(text)),
                        runs_dir=tmp_path)
     for fmt in FORMATS:
         (row,) = [r for r in report.rows if r["tool_format"] == fmt]
@@ -242,6 +242,6 @@ def test_cli_models_qualify_failure_is_escaped_exit_2(tmp_path, monkeypatch, cap
         raise exc()
 
     monkeypatch.setattr(q, "qualify", boom)
-    assert main(["models", "qualify", "qwen3-8b", "--runs-dir", str(tmp_path)]) == 2
+    assert main(["models", "qualify", "test-frontier", "--runs-dir", str(tmp_path)]) == 2
     out = capsys.readouterr()
     assert out.out.startswith("qualify failed: ") and "\x1b" not in out.out and "Traceback" not in out.out + out.err

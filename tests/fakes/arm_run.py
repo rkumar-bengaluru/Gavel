@@ -22,7 +22,7 @@ from gavel.models.profiles import load_profile
 from gavel.tools import TOOLS, local_registry
 from gavel.tools.servers import ServerSpec
 
-PROFILE = "qwen3-8b"
+PROFILE = "test-frontier"
 PRINCIPAL = Principal(user="u", host="h", elevation="standard", session_id="s1")
 
 

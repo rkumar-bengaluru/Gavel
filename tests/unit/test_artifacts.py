@@ -16,7 +16,7 @@ from gavel.tools.host_mode import ARTIFACT_SERVER, ARTIFACT_TOOLS, host_allows
 from gavel.tools.pins import load_pinned_definitions, load_pins
 from gavel.tools.registry import ToolDefinition, pins_from_definitions
 
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 
 
 def _log(tmp_path, results):

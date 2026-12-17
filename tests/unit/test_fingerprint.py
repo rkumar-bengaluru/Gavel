@@ -3,7 +3,7 @@ from pathlib import Path
 from gavel.core.fingerprint import collect_fingerprint
 
 CONFIG = {
-    "profile_name": "qwen3-8b",
+    "profile_name": "test-frontier",
     "profile_hash": "b" * 64,
     "model_id": "claude-opus-5-5",
     "provider": "anthropic",

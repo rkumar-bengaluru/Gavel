@@ -240,7 +240,7 @@ def test_ollama_preflight_posts_show():
         sent.append(request)
         return httpx.Response(status[0], json={} if status[0] == 200 else {"error": "model not found"})
 
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     adapter = ollama_native.OllamaNative(profile, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     assert adapter.preflight() is None
     (req,) = sent

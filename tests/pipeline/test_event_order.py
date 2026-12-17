@@ -94,7 +94,7 @@ def _calls(n):
 
 
 def _record(run_dir, calls, transport, interceptors=()):
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     log = EventLog.create(run_dir, run_dir.name)
     adapter = FakeAdapter(profile, [make_response(tool_calls=calls), make_response("done")])
     budgets = Budgets(tokens=profile.token_budget)
@@ -107,7 +107,7 @@ def _record(run_dir, calls, transport, interceptors=()):
         executor=ex,
     )
     result = asyncio.run(run("count", profile=profile, port=pipeline, log=log, principal="user:t",
-                             extra_fingerprint={"profile_name": "qwen3-8b"}, budgets=budgets, budget_state=state))
+                             extra_fingerprint={"profile_name": "test-frontier"}, budgets=budgets, budget_state=state))
     log.close()
     assert result.status == "completed"
     return log

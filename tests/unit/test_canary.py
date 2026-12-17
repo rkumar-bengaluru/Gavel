@@ -72,7 +72,7 @@ def test_cmd_run_never_defines_canaries(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli_run, "local_registry", spy)
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("Nothing to do.")]))
-    assert cli_run.cmd_run("qwen3-8b", "say hi", str(tmp_path), False) == 0
+    assert cli_run.cmd_run("test-frontier", "say hi", str(tmp_path), False) == 0
     (kw, reg), = built
     assert "qualify" not in kw and _canaries_in(reg) == set()
     (run_dir,) = [p for p in tmp_path.iterdir() if (p / "events.jsonl").is_file()]

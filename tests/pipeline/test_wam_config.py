@@ -98,9 +98,9 @@ def test_winsim_scenario_replays_equal_with_v2_gate(tmp_path, monkeypatch, capsy
     from gavel.core.events import read_events
     from gavel.models.profiles import load_profile
 
-    adapter = FakeAdapter(load_profile("qwen3-8b"), [make_response("ok")])
+    adapter = FakeAdapter(load_profile("test-frontier"), [make_response("ok")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: adapter)
-    argv = ["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "--impl", "winsim", "x"]
+    argv = ["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "--impl", "winsim", "x"]
     assert main(argv) == 0
     (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     events, _ = read_events(run_dir / "events.jsonl")

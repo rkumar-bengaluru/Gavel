@@ -53,9 +53,9 @@ def _only_run(runs: Path) -> Path:
 def _spec(runs, **kw):
     from gavel.study.assemble import RunSpec
 
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     base = {
-        "profile_name": "qwen3-8b", "overrides": {}, "task_text": "count words", "servers": [], "toy": True,
+        "profile_name": "test-frontier", "overrides": {}, "task_text": "count words", "servers": [], "toy": True,
         "runs_dir": str(runs), "approval_port": CLIApprovalPort(Console()),
         "adapter_factory": lambda p: FakeAdapter(p, _script()), "budgets": Budgets(tokens=profile.token_budget),
     }
@@ -73,7 +73,7 @@ def test_cmd_run_behaviour_unchanged_after_extraction(tmp_path, monkeypatch, cap
     assert normalized(run_dir) == ref
 
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: FakeAdapter(p, _script()))
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "cli"), "count words"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path / "cli"), "count words"]) == 0
     cli_run = normalized(_only_run(tmp_path / "cli"))
     assert cli_run == ref and cli_run == normalized(run_dir)  # equivalence holds even if the fixture is regenerated
     assert capsys.readouterr().out.splitlines()[-1] == "done"
@@ -82,7 +82,7 @@ def test_cmd_run_behaviour_unchanged_after_extraction(tmp_path, monkeypatch, cap
 def test_run_once_records_budgets_and_overrides(tmp_path):
     from gavel.study.assemble import run_once
 
-    budgets = Budgets(tokens=load_profile("qwen3-8b").token_budget, steps=7)
+    budgets = Budgets(tokens=load_profile("test-frontier").token_budget, steps=7)
     result, run_dir = run_once(_spec(tmp_path, overrides={"seed": 11}, budgets=budgets, run_id="01TESTRUNID0000000000000A"))
     assert run_dir == tmp_path / "01TESTRUNID0000000000000A" and result.status == "completed"
     fp = read_events(run_dir / "events.jsonl")[0][0].payload["fingerprint"]

@@ -14,7 +14,7 @@ from gavel.models.profiles import load_profile
 
 SELECT_COUNT, SELECT_FINISH = "word_count: YES", "finish: YES"
 ARGS_COUNT, ARGS_FINISH = '{"text": "a b"}', '{"summary": "Two words."}'
-PROFILE_NAME = "qwen3-8b"
+PROFILE_NAME = "test-frontier"
 BUDGET = {"selection": 1024, "arguments": 256}
 
 

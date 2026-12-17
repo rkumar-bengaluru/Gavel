@@ -54,7 +54,7 @@ BACKENDS = ["winsim"]  # M4b-2 adds "hyperv" (R1, R5)
 WAM = "windows-admin-mcp"
 STOP_ARGS = {"name": "Spooler", "force": True}
 APPROVE = ApprovalDecision("approve", "human:env-test")
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 SEED = 7
 
 

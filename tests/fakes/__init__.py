@@ -23,7 +23,7 @@ from typing import Any
 from gavel.models.profiles import ARMS
 from gavel.tools.registry import ToolDefinition, ToolRegistry
 
-# The M6a test profile (Owner answer C): `qwen3-8b` loaded with these overrides. The shipped qwen3 profiles stay
+# The M6a test profile (Owner answer C): `test-frontier` loaded with these overrides. The shipped qwen3 profiles stay
 # frontier, so no test file or recording is touched; replay rebuilds it from the recorded `profile_overrides`.
 SMALL_TEST: dict[str, Any] = {"size_class": "small", "thinking": "off"}
 

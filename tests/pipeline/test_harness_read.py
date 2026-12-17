@@ -310,7 +310,7 @@ async def _registry(spec: ServerSpec) -> ToolRegistry:
 
 
 async def _loop(tmp_path: Path, spec: ServerSpec, script: list, registry: ToolRegistry | None = None, extra=()):
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     reg = registry or await _registry(spec)
     state = BudgetState()
     log = EventLog.create(tmp_path / "run")
@@ -352,7 +352,7 @@ async def test_harness_read_not_rendered(tmp_path):
     assert result.status == "completed"
     read = next(e for e in log.events if e.kind == "tool.result")
     assert read.payload["purpose"] == "harness_read" and "requireConfirmation" in read.payload["text"]
-    profile = load_profile("qwen3-8b")
+    profile = load_profile("test-frontier")
     rendered = render(log.events, profile, p.specs, log.blobs)
     assert [m.role for m in rendered.request.messages] == ["user", "assistant"]  # no tool message
     dumped = json.dumps(rendered.request.model_dump(mode="json"), ensure_ascii=False)

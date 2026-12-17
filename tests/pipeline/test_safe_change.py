@@ -42,7 +42,7 @@ STEP = "step-1"
 PRINCIPAL = Principal(user="tester", host="h", elevation="standard", session_id="s")
 APPROVE = ApprovalDecision("approve", "human:p")
 HALT = ApprovalDecision("reject", "human:p")  # [h]alt on a post-execution escalation card (Task 14)
-PROFILE = load_profile("qwen3-8b")
+PROFILE = load_profile("test-frontier")
 SAFE_CHANGE = ("snapshot@1", "settle_verify@1")
 
 

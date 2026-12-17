@@ -31,7 +31,7 @@ FNS = {name: fn for name, (_, fn) in TOOLS.items()}
 
 @pytest.fixture
 def profile():
-    return load_profile("qwen3-8b")
+    return load_profile("test-frontier")
 
 
 def call(i, name="word_count", args=None, parse_error=None):
@@ -341,7 +341,7 @@ def test_cli_refuses_to_start_without_bundle(tmp_path, monkeypatch, capsys, prof
 
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
     monkeypatch.setattr("gavel.study.assemble.required_interceptors", lambda *a, **k: [])
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 1
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "t"]) == 1
     missing = ("approval_gate, arg_validate, budget, ledger, manifest_gate, policy_gate, rollback, settle_verify, "
                "snapshot, target_resolve, tool_pin")
     assert f"refused to start: missing {missing}" in capsys.readouterr().out
@@ -361,7 +361,7 @@ def test_cli_default_pipeline_shares_registry(monkeypatch, tmp_path, profile):
 
     monkeypatch.setattr(assemble, "Pipeline", spy)
     monkeypatch.setattr(cli_run, "make_adapter", lambda p: FakeAdapter(p, [make_response("x")]))
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path), "t"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path), "t"]) == 0
     p = seen["p"]
     gate = next(i for i in p.interceptors if i.id == "manifest_gate")
     assert gate.registry is p.registry
@@ -381,7 +381,7 @@ def test_replay_through_pipeline_zero_calls(tmp_path, monkeypatch, profile):
     c1 = call(1, args={"text": "a b c"})
     adapter = FakeAdapter(profile, [make_response(tool_calls=[c1]), make_response("three words")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: adapter)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), "count"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path / "runs"), "count"]) == 0
     (run_dir,) = [p for p in (tmp_path / "runs").iterdir() if p.is_dir()]  # not ledger.sqlite (D18)
     recorded, _ = read_events(run_dir / "events.jsonl")
     assert "tool.dispatched" in [e.kind for e in recorded]
@@ -435,7 +435,7 @@ def test_replay_reproduces_approvals(tmp_path, monkeypatch, profile):
     result = asyncio.run(
         run(
             "count", profile=profile, port=p, log=log, principal="user:t",
-            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "test-frontier"},
         )
     )
     log.close()
@@ -478,12 +478,12 @@ async def test_model_cache_wrap(tmp_path, profile):
 
 def test_cli_cache_uses_model_cache_wrap(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    first = FakeAdapter(load_profile("qwen3-8b"), [make_response("from model")])
+    first = FakeAdapter(load_profile("test-frontier"), [make_response("from model")])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: first)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", "runs", "--cache", "t"]) == 0
-    second = FakeAdapter(load_profile("qwen3-8b"), [])
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", "runs", "--cache", "t"]) == 0
+    second = FakeAdapter(load_profile("test-frontier"), [])
     monkeypatch.setattr("gavel.cli.run.make_adapter", lambda p: second)
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", "runs", "--cache", "t"]) == 0
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", "runs", "--cache", "t"]) == 0
     assert capsys.readouterr().out.rstrip().endswith("from model")
     assert len(first.requests) == 1 and second.requests == []
 
@@ -505,7 +505,7 @@ def test_post_model_halt_records_response_and_replays(tmp_path, profile):
     result = asyncio.run(
         run(
             "count", profile=profile, port=p, log=log, principal="user:t",
-            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "test-frontier"},
         )
     )
     log.close()
@@ -640,7 +640,7 @@ def test_tool_result_actor_harness_unless_dispatched_and_replays_equal(tmp_path,
     result = asyncio.run(
         run(
             "count", profile=profile, port=p, log=log, principal="user:t",
-            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "qwen3-8b"},
+            budgets=budgets, budget_state=state, extra_fingerprint={"profile_name": "test-frontier"},
         )
     )
     log.close()

@@ -18,8 +18,8 @@ from gavel.tools.lint import failures
 
 def record(tmp_path, monkeypatch, capsys, name: str, args: dict) -> str:
     calls = [make_response(tool_calls=[ToolCallReq(id="c1", name=name, args=args)]), make_response("done")]
-    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(load_profile("qwen3-8b"), calls))
-    assert main(["run", "--profile", "qwen3-8b", "--runs-dir", str(tmp_path / "runs"), "go"]) == 0
+    monkeypatch.setattr("gavel.cli.run.make_adapter", lambda profile: FakeAdapter(load_profile("test-frontier"), calls))
+    assert main(["run", "--profile", "test-frontier", "--runs-dir", str(tmp_path / "runs"), "go"]) == 0
     capsys.readouterr()
     return str(max(p for p in (tmp_path / "runs").iterdir() if p.is_dir()))
 
@@ -63,7 +63,7 @@ def test_lint_exit_codes(tmp_path, monkeypatch, capsys, text, code):
 
 
 def test_lint_returns_key_checked_against_runs(tmp_path, monkeypatch, capsys):
-    yaml = ("\ndescription_overlays:\n  qwen3-8b:\n    description: \"Count words.\\nPrivilege: read.\"\n"
+    yaml = ("\ndescription_overlays:\n  test-frontier:\n    description: \"Count words.\\nPrivilege: read.\"\n"
             "    returns: {words: a number, lines: a number}\n")
     monkeypatch.setattr("gavel.tools.MANIFEST_ROOT", tree(tmp_path, a=("toy", "word_count", yaml)))
     run = record(tmp_path, monkeypatch, capsys, "word_count", {"text": "a b"})
@@ -103,7 +103,7 @@ def test_failures_warns_on_a_broken_chain_and_goes_on(tmp_path, monkeypatch, cap
 
 
 def test_lint_runs_warns_once_on_a_broken_chain_and_completes(tmp_path, monkeypatch, capsys):
-    yaml = ("\ndescription_overlays:\n  qwen3-8b:\n    description: \"Count words.\\nPrivilege: read.\"\n"
+    yaml = ("\ndescription_overlays:\n  test-frontier:\n    description: \"Count words.\\nPrivilege: read.\"\n"
             "    returns: {words: a number}\n")
     monkeypatch.setattr("gavel.tools.MANIFEST_ROOT", tree(tmp_path, a=("toy", "word_count", yaml)))
     run = record(tmp_path, monkeypatch, capsys, "word_count", {"text": "a b"})

@@ -28,7 +28,7 @@ def test_word_count():
 
 @pytest.fixture
 def profile():
-    return load_profile("qwen3-8b")
+    return load_profile("test-frontier")
 
 
 class _NotAPort:

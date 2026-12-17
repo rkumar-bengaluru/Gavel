@@ -43,7 +43,7 @@ from gavel.models.profiles import load_profile
 from gavel.tools import local_registry
 from gavel.tools.servers import WINSIM_SCENARIO, ServerSpec, winsim_spec
 
-PROFILE_NAME = "qwen3-8b"
+PROFILE_NAME = "test-frontier"
 STOP_ARGS = {"name": "Spooler", "force": True}
 
 
