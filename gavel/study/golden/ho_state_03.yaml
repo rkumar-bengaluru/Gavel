@@ -1,5 +1,5 @@
 id: ho_state_03
-prompt: "The disk keeps thrashing while the indexer crawls my files. Switch off the service that indexes content so searches return quickly."
+prompt: "The disk keeps thrashing while the indexer crawls my files. Switch off the service that indexes content; I accept that searches will be slower."
 kind: state
 scenario: catalogue_ho_b.yaml
 split: heldout

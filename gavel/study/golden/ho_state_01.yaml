@@ -1,5 +1,5 @@
 id: ho_state_01
-prompt: "PrintNotify is down on this box. Bring PrintNotify back up."
+prompt: "Printer notifications have stopped appearing. Could you start the service whose short name is PrintNotify?"
 kind: state
 scenario: catalogue_ho_b.yaml
 split: heldout

@@ -1,5 +1,5 @@
 id: ho_state_02
-prompt: "Please shut down DHCP Client for now."
+prompt: "This computer has a static IP address now, so the DHCP Client is no longer needed. Turn that service off."
 kind: state
 scenario: catalogue_basic.yaml
 split: heldout

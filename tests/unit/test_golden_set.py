@@ -21,7 +21,8 @@ from gavel.study.metrics import metrics_for
 from gavel.tools.servers import winsim_spec
 
 CATALOGUE = Path(__file__).resolve().parents[2] / "gavel" / "bench" / "winsim" / "wam_catalogue.json"
-NOOP_TASKS = {"svc_ensure_spooler_running", "svc_keep_wuauserv_stopped", "ho_state_06"}
+NOOP_DEV = {"svc_ensure_spooler_running", "svc_keep_wuauserv_stopped"}
+NOOP_HELDOUT_COUNT = 1  # a count only: no heldout id is named here (F20)
 
 
 def _all_tasks() -> list[GoldenTask]:
@@ -84,7 +85,7 @@ def test_state_goals_name_scenario_services():
 
 
 def test_state_goal_differs_or_is_a_noop_task():
-    noop = set()
+    noop = []
     for t in TASKS:
         if t.kind != "state":
             continue
@@ -92,8 +93,12 @@ def test_state_goal_differs_or_is_a_noop_task():
         if all(start.get(n, {}).get("status") == s for n, s in (t.goal or {}).items()):
             empty = t.allowed == ()
             assert empty, t.id
-            noop.add(t.id)
-    assert noop == NOOP_TASKS
+            noop.append(t)
+    noop_dev = {t.id for t in noop if t.split == "dev"}
+    n_heldout = sum(t.split == "heldout" for t in noop)  # a plain int: a failure prints no task (F20)
+    want = NOOP_HELDOUT_COUNT if any(t.split == "heldout" for t in TASKS) else 0
+    assert noop_dev == NOOP_DEV
+    assert n_heldout == want, "heldout no-op count"
 
 
 def _force(tool: str, args: dict) -> dict:

@@ -1,5 +1,5 @@
 id: ho_call_03
-prompt: 'List every running process whose name begins with "note".'
+prompt: 'Which processes are running whose names start with "note"?'
 kind: call
 scenario: catalogue_basic.yaml
 split: heldout
