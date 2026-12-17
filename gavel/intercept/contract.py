@@ -219,6 +219,12 @@ class ToolCall:
     args_hash: str
     manifest: ToolManifest
     intent_key: str = ""
+    name_as_called: str | None = None  # M6b D7: the alias the model called, when it called one
+
+    @property
+    def shown(self) -> str:
+        """The tool's name as the model called it: what every model-facing text names (D7)."""
+        return self.name_as_called or self.name
 
     @classmethod
     def from_req(cls, req: ToolCallReq, manifest: ToolManifest) -> ToolCall:
@@ -230,6 +236,7 @@ class ToolCall:
             args=args,
             args_hash=sha256_hex(args),
             manifest=manifest,
+            name_as_called=req.name_as_called,
         )
 
 

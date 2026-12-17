@@ -116,6 +116,7 @@ def render(
     fallback = profile.tool_format == "text_fallback"
     describe = profile.context_policy.failed_call_render == "describe"
     failed, findings = failed_calls(events) if fallback or describe else ({}, {})
+    called = called_names(events)
     later: dict[str | None, list[Message]] = {}  # described lines wait for their step's last tool message (I4)
     limit = (profile.spill_tokens if profile.spill_tokens is not None else SPILL_TOKENS) * 4
     for e in events:
@@ -135,7 +136,8 @@ def render(
             text = _shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor)
             key = (e.step_id, p["call_id"])
             if key in failed:  # rule (b), and every failed fallback result (a user message)
-                line = Message(role="user", text=_described(p, text, failed[key], findings.get(key), limit))
+                line = Message(role="user", text=_described(p, text, failed[key], findings.get(key), limit,
+                                                            called.get(e.seq)))
                 (messages if fallback else later.setdefault(e.step_id, [])).append(line)
             elif fallback:
                 messages.append(Message(role="user", text=FALLBACK_RESULT.format(
@@ -185,6 +187,7 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
     shown = sorted(keep)[-MINIMAL_RESULTS:]
     messages = [Message(role="user", text=first.payload["text"])]
     failed, findings = failed_calls(events)
+    called = called_names(events)
     spill_tokens = profile.spill_tokens if profile is not None and profile.spill_tokens is not None else SPILL_TOKENS
     for e in results:
         if e.seq in shown:
@@ -192,7 +195,8 @@ def minimal_args_view(events: Sequence[Event], step_id: str | None, closure: Seq
             text = (_shown(p, views or {}, artifact_handle(e.step_id, p["call_id"]), profile, e.actor)
                     if profile is not None else p["text"])
             if key in failed:  # F15: server words reach the model quoted, a failure through rule (b)'s lines
-                messages.append(Message(role="user", text=_described(p, text, failed[key], findings.get(key), spill_tokens * 4)))
+                messages.append(Message(role="user", text=_described(p, text, failed[key], findings.get(key),
+                                                                     spill_tokens * 4, called.get(e.seq))))
             else:
                 messages.append(Message(role="user", text=f"Result of {p['name']}:\n{quote_server_text(text, spill_tokens * 4)}"))
     return messages, tuple(shown)
@@ -230,12 +234,32 @@ def failed_calls(events: Sequence[Event]) -> tuple[dict, dict]:
     return failed, found
 
 
-def _described(p: dict, text: str, dispatched: bool, found: tuple[str, dict, bool] | None, limit: int) -> str:
+def called_names(events: Sequence[Event]) -> dict[int, str]:
+    """{tool.result seq: the name the model called}, for the model-call results whose call named an alias (D7): each
+    result joins its tool.proposed by (step_id, call_id), in order, as failed_read_target does (Ollama reuses call_0)."""
+    proposed: dict[tuple, list] = {}
+    served: dict[tuple, int] = {}
+    out: dict[int, str] = {}
+    for e in events:
+        key = (e.step_id, e.payload.get("call_id"))
+        if e.kind == "tool.proposed":
+            proposed.setdefault(key, []).append(e.payload.get("name_as_called"))
+        elif e.kind == "tool.result" and e.payload.get("purpose", "model_call") == "model_call":
+            n = served[key] = served.get(key, -1) + 1
+            rows = proposed.get(key, [])
+            if n < len(rows) and rows[n]:
+                out[e.seq] = rows[n]
+    return out
+
+
+def _described(p: dict, text: str, dispatched: bool, found: tuple[str, dict, bool] | None, limit: int,
+               called: str | None = None) -> str:
     """The user message that stands for a failed call (rule b, D11b, R30). A call that ran is never "not run": it
     failed, the server's words quoted when the server answered and Gavel's when a wrap or the harness did, and a
     finding is ignored. A call that never ran is Gavel's sentence from its finding (field, reason text, candidates
-    quoted), else the result's text quoted as Gavel's (a floor or gate refusal ran no server, P22)."""
-    tool = p["name"]
+    quoted), else the result's text quoted as Gavel's (a floor or gate refusal ran no server, P22). The call is named
+    as the model called it, `called` (its proposal's name_as_called, D7), else by the tool's own name."""
+    tool = called or p["name"]
     if dispatched:
         line = FAILED_DISPATCHED if p.get("origin") == "dispatched" else FAILED_GAVEL
     elif found is None:

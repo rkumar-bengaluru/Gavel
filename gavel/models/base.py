@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from gavel.core.canon import sha256_hex
 from gavel.models.profiles import ModelProfile
@@ -29,6 +29,8 @@ class ToolCallReq(BaseModel):
     args: dict | None = None
     raw_args: str | None = None
     parse_error: str | None = None
+    # M6b D7: the alias the model called, set by the loop when it maps one; never dumped, so no hash changes (F4)
+    name_as_called: str | None = Field(default=None, exclude=True)
 
 
 class Message(BaseModel):
