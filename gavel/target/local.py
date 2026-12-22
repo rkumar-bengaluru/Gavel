@@ -102,7 +102,8 @@ class LocalTarget:
         try:
             done, _ = await asyncio.wait([waiter], timeout=secs)
             timed_out = not done
-            kill()  # at the timeout, and for stragglers left in the group
+            if timed_out:  # a normal call's background jobs keep running (ruling 4); the caller tracks them
+                kill()
             await waiter
             # a descendant that left the group can hold the pipes open: bound the drain
             await asyncio.wait(drains, timeout=_DRAIN_GRACE_S)

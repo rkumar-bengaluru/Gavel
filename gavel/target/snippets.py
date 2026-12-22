@@ -7,7 +7,7 @@ Linux target with GNU coreutils (plan assumption 6); check-then-act races are ac
 
 from __future__ import annotations
 
-from gavel.target.base import ERROR_CODES, TargetError
+from gavel.target.base import ERROR_CODES, KEEP_BYTES, TargetError
 
 # C locale: error messages (no_space) and df's header are matched as English; err CODE DETAIL; dir_of keeps a trailing newline in a folder name; parent_ok: the nearest existing ancestor
 # must be a folder, else a component in the way is not one.
@@ -113,3 +113,78 @@ def parse_status(stdout: bytes) -> tuple[str, list[str], bytes]:
     if sep and words[0] == "err" and len(words) >= 2 and words[1] in ERROR_CODES:
         return "err", [words[1], " ".join(words[2:])], payload
     raise TargetError("io_error", f"unparseable target answer: {line[:200]!r}")
+
+# Shared by the shell wrapper (cwd.py), REAP and KILL; POSIX sh, also valid bash 3.2. `__g_st PID` reads
+# /proc/PID/stat: state, ppid and start time come from the text after the last `)` (a comm may hold spaces).
+PROC_STAT = r"""
+__g_st() {
+  __g_l=; read -r __g_l 2>/dev/null </proc/$1/stat || return 1
+  __g_C=${__g_l#*\(}; __g_C=${__g_C%\)*}
+  case $__g_C in *"
+"*) __g_C='?' ;; esac
+  set -f; set -- ${__g_l##*\)}; set +f
+  __g_S=$1 __g_P=$2 __g_T=${20}
+}
+"""
+
+# `__g_emit NAME FILE`: `NAME <size>` then the whole file when size <= 2*K, else its first and last K bytes.
+EMIT_STREAM = r"""
+__g_emit() {
+  __g_n=0; [ -f "$2" ] && __g_n=$(( $(wc -c <"$2") ))
+  printf '%s %s\n' "$1" "$__g_n"
+  if [ "$__g_n" -le {K2} ]; then [ "$__g_n" -gt 0 ] && head -c "$__g_n" "$2"
+  else head -c {K} "$2"; tail -c {K} "$2"; fi
+}
+""".replace("{K2}", str(2 * KEEP_BYTES)).replace("{K}", str(KEEP_BYTES))
+
+# TERM then, after up to 2 s, KILL every process `__g_pick SIG "$@"` selects (it sets __g_n to the number hit).
+_TERM_THEN_KILL = r"""
+__g_pick TERM "$@"
+__g_i=0
+while [ "$__g_i" -lt 20 ]; do __g_pick 0 "$@"; [ "$__g_n" = 0 ] && break; sleep 0.1; __g_i=$((__g_i + 1)); done
+[ "$__g_n" = 0 ] || __g_pick KILL "$@"
+"""
+
+# $1 call_id, $2 scratch. Prints the call's streams as the wrapper would, kills every process not in the call's
+# `before` list (by pid and start time) other than PID 1 and this snippet's ancestry, then removes the folder.
+# With no `before` file (the call died before writing it) it kills nothing.
+REAP = PROC_STAT + EMIT_STREAM + r"""
+d=$2/.gavel-$1
+__g_emit out "$d/out"
+__g_emit err "$d/err"
+if [ -f "$d/before" ]; then
+  b="
+$(cat "$d/before")
+"
+  a=" 1 $$ "; p=$$
+  while __g_st "$p" && [ "$__g_P" -gt 1 ]; do a="$a$__g_P "; p=$__g_P; done
+  __g_pick() {
+    __g_n=0
+    for f in /proc/[0-9]*; do
+      p=${f#/proc/}
+      case $a in *" $p "*) continue ;; esac
+      __g_st "$p" || continue
+      [ "$__g_S" = Z ] && continue
+      case $b in *"
+$p $__g_T
+"*) continue ;; esac
+      kill -"$1" "$p" 2>/dev/null && __g_n=$((__g_n + 1))
+    done
+  }
+""" + _TERM_THEN_KILL + r"""
+fi
+rm -rf -- "$d"
+"""
+
+# Arguments: pairs `pid start`. Kills each pid whose current start time still matches, so a reused pid is spared.
+KILL = PROC_STAT + r"""
+__g_pick() {
+  __g_n=0; __g_sig=$1; shift
+  while [ $# -ge 2 ]; do
+    if __g_st "$1" && [ "$__g_S" != Z ] && [ "$__g_T" = "$2" ]; then
+      kill -"$__g_sig" "$1" 2>/dev/null && __g_n=$((__g_n + 1))
+    fi
+    shift 2
+  done
+}
+""" + _TERM_THEN_KILL
