@@ -100,7 +100,7 @@ Readable beyond the plan's list, and why:
   stay writable, or anywhere else writable outside these rules) and then renamed into `ROOT` arrives whole,
   `.git`, `HEAD`, config, hooks and all (`test_known_limit_a_tree_moved_in_from_outside_is_not_blocked`
   asserts that it is *not* blocked, so a future OS change shows up). **The guarantee is the controller's:**
-  a host-side git inventory taken before each attempt and checked at its end (Tasks 3 and 5); any new or
+  a host-side git inventory (hashing, among the repository files, `.git/config`, `.git/info/attributes` and `.gitattributes`) taken before each attempt and checked at its end (Tasks 3 and 5); any new or
   changed repository means the attempt is not kept clean. Gavel's own host-side git calls
   (`roots.safe_git_argv`) pin `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit
   -c diff.ignoreSubmodules=all -c submodule.recurse=false` (ruling R8). The profile rules are defence in

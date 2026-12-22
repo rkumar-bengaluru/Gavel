@@ -8,7 +8,8 @@ import subprocess
 from gavel.target.sandbox import SECRET_PATHS
 
 _UNSAFE = re.compile(r'["\\,\x00-\x1f\x7f]')
-_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # so worktree .gitattributes are not read
+_EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"  # so worktree .gitattributes are not read
 _WRITABLE_AREA = "/private/tmp"  # shared and writable: a root inside could be renamed away with its parent
 
 
@@ -75,11 +76,27 @@ def safe_git_argv(root: str, *args: str) -> list[str]:
             "-c", "submodule.recurse=false", "-C", root, *args]
 
 
-def git_warning(root: str) -> str | None:
+def safe_git_run(root: str, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
+    """The one place host-side git runs: pinned argv and a pinned environment (ruling R12)."""
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/var/empty"), "LANG": "en_US.UTF-8",
-           "GIT_ATTR_SOURCE": _EMPTY_TREE, "GIT_CONFIG_NOSYSTEM": "1"}
-    r = subprocess.run(safe_git_argv(root, "status", "--porcelain"), check=False, env=env,
-                       capture_output=True, text=True)
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_SOURCE": _EMPTY_TREE_SHA1}
+
+    def run(*a: str):
+        return subprocess.run(safe_git_argv(root, *a), check=False, env=env, timeout=timeout,
+                              capture_output=True, text=True)
+
+    if args != ("rev-parse", "--show-object-format"):
+        fmt = run("rev-parse", "--show-object-format")
+        if fmt.returncode == 0 and fmt.stdout.strip() == "sha256":
+            env["GIT_ATTR_SOURCE"] = _EMPTY_TREE_SHA256
+    return run(*args)
+
+
+def git_warning(root: str) -> str | None:
+    drivers = safe_git_run(root, "config", "--get-regexp", r"^(filter|diff)\..*\.(clean|smudge|process|textconv|command)$")
+    if drivers.returncode == 0 and drivers.stdout.strip():  # status would run a (possibly planted) driver
+        return "git filters configured; not checked"
+    r = safe_git_run(root, "status", "--porcelain")
     if r.returncode != 0:
         return "not a git repository"
     return "uncommitted changes" if r.stdout.strip() else None

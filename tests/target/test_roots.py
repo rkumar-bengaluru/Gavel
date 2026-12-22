@@ -144,7 +144,7 @@ def test_git_warning_never_runs_clean_filter(tmp_path):
     _git(repo, "commit", "-m", "m")
     _git(repo, "config", "filter.x.clean", f"touch {marker}; cat")
     (repo / "f").write_text("changed")
-    assert git_warning(str(repo)) == "uncommitted changes"
+    assert git_warning(str(repo)) == "git filters configured; not checked"
     assert not marker.exists()
 
 
@@ -171,3 +171,29 @@ def test_case_insensitive_volume_spellings_refused(env, kind):
     finally:
         if d:
             shutil.rmtree(d)
+
+
+def test_info_attributes_filter_not_run(tmp_path):
+    repo, marker = tmp_path / "repo", tmp_path / "info-marker"
+    repo.mkdir()
+    _git(repo, "init")
+    (repo / "f").write_text("x")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "m")
+    (repo / ".git/info/attributes").write_text("* filter=x\n")
+    _git(repo, "config", "filter.x.clean", f"touch {marker}; cat")
+    (repo / "f").write_text("changed")
+    assert git_warning(str(repo)) == "git filters configured; not checked"
+    assert not marker.exists()
+
+
+def test_safe_git_run_is_the_only_host_git(tmp_path):
+    import pathlib
+
+    import gavel.target as t
+    for f in pathlib.Path(t.__file__).parent.glob("*.py"):
+        src = f.read_text()
+        if f.name == "roots.py":
+            assert src.count("subprocess.run(") == 1
+        else:
+            assert '"git"' not in src, f.name
