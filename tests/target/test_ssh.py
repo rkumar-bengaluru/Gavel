@@ -297,6 +297,11 @@ mkdir -p .ssh sub/.ssh .config/gcloud plain real/private
 echo key > .ssh/authorized_keys; echo x > sub/.ssh/x; echo x > sub/.envrc; echo x > .env; echo x > .env.local
 echo x > .config/gcloud/creds; echo x > plain/f; echo x > real/private/k; echo ok > real/ok
 ln -s /etc out; ln -s plain .docker; ln -s real lnk
+mkdir -p .env.d sub/.env.d .SSH; echo x > .env.d/x; echo x > sub/.env.d/secret; echo upper > .SSH/k
+printf 'nl\n' > "a
+b"
+printf 'end\n' > "c
+"
 """
 
 
@@ -370,6 +375,11 @@ async def test_real_refuses_shell_and_writes(real_server, sshd_host):
     ("read_file", "sub/.ssh/x", "permission_denied"),
     ("read_file", ".env", "permission_denied"),
     ("read_file", ".env.local", "permission_denied"),
+    ("read_file", ".env/x", "permission_denied"),             # R5: `.env*` as any component
+    ("read_file", "sub/.env.d/secret", "permission_denied"),
+    ("list_dir", ".env.d", "permission_denied"),
+    ("list_dir", ".ssh/", "permission_denied"),                # a trailing slash changes nothing
+    ("read_file", "lnk/", "is_directory"),
     ("read_file", "sub/.envrc", "permission_denied"),
     ("read_file", ".config/gcloud/creds", "permission_denied"),
     ("read_file", ".docker/f", "permission_denied"),         # a credential name that is a symlink to a plain folder
@@ -377,9 +387,10 @@ async def test_real_refuses_shell_and_writes(real_server, sshd_host):
     ("read_file", "lnk/private/k", "permission_denied"),
     ("read_file", "SRV/app2/x", "permission_denied"),        # a sibling sharing the root's prefix
     ("disk_free", "/", "permission_denied"),
+    ("read_file", "SRVUP/app/f", "permission_denied"),       # Linux: case matters, /SRV/... is not the root
 ])
 async def test_real_refusals(real_server, real_home, tool, path, code):
-    out = await getattr(real_server, tool)(path.replace("SRV", real_home.srv))
+    out = await getattr(real_server, tool)(path.replace("SRVUP", real_home.srv.upper()).replace("SRV", real_home.srv))
     assert out.is_error and _code(out) == code, out.text
 
 
@@ -392,8 +403,17 @@ async def test_real_reads_inside_the_roots(real_server, real_home):
     assert not out.is_error and "app" in out.text
     assert not (await s.stat("f.txt")).is_error and not (await s.disk_free(".")).is_error
     lines = (await s.list_dir(".")).text.splitlines()
-    assert {"denied .ssh", "denied .env", "denied .env.local", "denied .docker"} <= set(lines)
+    assert {"denied .ssh", "denied .env", "denied .env.local", "denied .env.d", "denied .docker"} <= set(lines)
     assert "f 6 f.txt" in lines and not any(".ssh" in x and not x.startswith("denied") for x in lines)
+
+
+@docker
+async def test_real_newline_names_and_case(real_server):
+    s = real_server
+    assert "nl" in (await s.read_file("a\nb")).text      # REALPATH trims exactly one newline
+    assert "end" in (await s.read_file("c\n")).text
+    out = await s.read_file(".SSH/k")                    # named: fold=False on Linux, so .SSH is not .ssh
+    assert not out.is_error and "upper" in out.text
 
 
 @docker

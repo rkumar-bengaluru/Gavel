@@ -220,6 +220,7 @@ class ToolSession:
         """REALPATH at session start (sync: the constructor runs it over the ssh master); ValueError naming `p`."""
         if "," in p:
             raise ValueError(f"',' refused in a root or deny entry: {p}")
+        # owner config, not checked further: a root resolving to / or into a credential folder still meets rule 3
         r = target._run(shlex.join(["/bin/sh", "-c", snippets.REALPATH, "gavel", posixpath.join(target.home, p)]))
         try:  # shortcut: _run decodes with errors=replace, so a non-UTF-8 root is refused; fine for M3
             status, _, payload = snippets.parse_status(r.stdout.encode())
@@ -232,10 +233,11 @@ class ToolSession:
         return real
 
     def _denied(self, p: str) -> bool:
-        """Rule 3 of _resolve: a credential folder at any depth, .config/gcloud, a `.env*` name, or a deny entry."""
+        """Rule 3 of _resolve: a credential folder or a `.env*` component at any depth (R5), .config/gcloud, or a deny
+        entry."""
         parts = (p.casefold() if self._fold else p).split("/")
         return (any(c in _CREDENTIALS for c in parts) or (".config", "gcloud") in itertools.pairwise(parts)
-                or parts[-1].startswith(".env") or any(inside(p, d, fold=self._fold) for d in self._deny))
+                or any(c.startswith(".env") for c in parts) or any(inside(p, d, fold=self._fold) for d in self._deny))
 
     async def _resolve(self, path) -> str:
         """Real mode: the physical path a read tool may use, in this order. (1) Lexical: the path joined to home and
