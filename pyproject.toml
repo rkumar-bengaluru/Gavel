@@ -49,6 +49,7 @@ markers = [
     "live: tests that call real model APIs (deselected by default)",
     "windows_host: tests on this machine's real PowerShell and WAM, read-only (deselected by default)",
     "docker: tests that start Docker containers (deselected by default)",
+    "sandbox: tests under macOS sandbox-exec (run by default; skipped off macOS)",
 ]
 
 [tool.importlinter]
@@ -66,7 +67,7 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "Nothing imports the MCP SDK outside gavel.mcp.dispatch (design 4.10)"
 type = "forbidden"
-source_modules = ["gavel.approval", "gavel.change", "gavel.cli", "gavel.core", "gavel.env", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.study", "gavel.tools", "gavel.verify", "gavel.target.base", "gavel.target.local", "gavel.target.snippets", "gavel.target.docker", "gavel.target.cwd", "gavel.target.tools"]
+source_modules = ["gavel.approval", "gavel.change", "gavel.cli", "gavel.core", "gavel.env", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.study", "gavel.tools", "gavel.verify", "gavel.target.base", "gavel.target.local", "gavel.target.snippets", "gavel.target.docker", "gavel.target.cwd", "gavel.target.tools", "gavel.target.sandbox"]
 forbidden_modules = ["mcp", "mcp_types"]
 allow_indirect_imports = true
 

@@ -1,0 +1,49 @@
+(version 1)
+; Gavel's laptop sandbox (M3 A2, design 4.1). Deny by default; every allow is listed here.
+; Rendered by gavel/target/sandbox.py: the double-brace placeholders take physical paths only, as
+; SBPL literals; a path with " \ , a control character or a newline is refused, never escaped.
+; In SBPL the last matching rule wins, so the denies come after the allows they narrow.
+(deny default)
+
+; Processes: run and fork; signal only this sandbox instance; sysctl-read, without which Python's
+; ctypes import fails. libproc's pid listing needs no rule.
+(allow process-fork)
+(allow process-exec)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+
+; Path lookups (stat) anywhere; contents and listings only where allowed below.
+(allow file-read-metadata)
+
+(allow file-read*
+  ; dyld aborts the process (SIGABRT) without a read of the root folder itself
+  (literal "/")
+  (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library")
+  (subpath "/opt/homebrew") (subpath "/private/etc") (subpath "/dev")
+  {{HOME_READS}}
+  {{READS}})
+
+(allow file-read* file-write*
+  {{WRITE_ROOTS}}
+  (subpath "/private/tmp") (literal "/dev/null") (literal "/dev/tty"))
+
+; Mach lookups: none. No (allow mach-lookup ...) at all: sh, git, python3, node and Gavel need none,
+; so LaunchServices, securityd and launchd job submission are unreachable.
+
+(deny network*)
+(deny appleevent-send)
+
+; The snapshot folder: neither readable nor writable.
+(deny file-read* file-write* (subpath "{{SNAP}}"))
+
+; Each write root, and its .git, cannot be renamed, removed or replaced.
+(deny file-write-unlink
+  {{ROOT_LITERALS}})
+
+; Protected names at the top of every write root: read-only, never created, renamed or deleted.
+(deny file-write*
+  {{PROTECTED}})
+
+; Secrets: no read, no write, even under a granted root. Last, so nothing above outranks it.
+(deny file-read* file-write*
+  {{SECRETS}})

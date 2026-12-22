@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 import uuid
+from pathlib import Path
 
 # One id per pytest session; labels this session's test containers.
 SESSION = uuid.uuid4().hex
@@ -13,6 +14,7 @@ TEST_USER = "1000:1000"
 import pytest
 
 from gavel.target.local import LocalTarget
+from gavel.target.sandbox import SECRET_PATHS, SandboxPaths, render_profile, server_env
 
 
 def _docker(*args: str) -> str:
@@ -118,3 +120,24 @@ def target(request, tmp_path):
 @pytest.fixture
 def docker_target_user(test_container):
     return _docker_target(test_container, TEST_USER)
+
+
+def sandboxed(paths: SandboxPaths, argv: list[str], cwd: str) -> subprocess.CompletedProcess:
+    """Run argv under /usr/bin/sandbox-exec with the rendered profile and the server's four variables."""
+    return subprocess.run(["/usr/bin/sandbox-exec", "-p", render_profile(paths), *argv], check=False,
+                          cwd=cwd,
+                          env=server_env(paths.scratch, paths.home), capture_output=True, text=True, timeout=60)
+
+
+@pytest.fixture
+def fake_home(tmp_path):
+    """A home in tmp_path with a canary under every secret path: secret tests never touch the real home."""
+    home = tmp_path / "home"
+    for rel in (*SECRET_PATHS, "Documents"):
+        (home / rel).mkdir(parents=True)
+        (home / rel / "x").write_text(f"canary {rel}\n")
+    (home / ".zsh_history").write_text("canary history\n")
+    (home / ".gitconfig").write_text("[core]\n\tpager = cat\n")
+    (home / ".config" / "git").mkdir(parents=True, exist_ok=True)
+    (home / ".config" / "git" / "ignore").write_text("*.swp\n")
+    return Path(os.path.realpath(home))

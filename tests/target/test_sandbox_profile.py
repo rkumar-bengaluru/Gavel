@@ -1,0 +1,316 @@
+"""The laptop sandbox profile (M3 A2 Task 1): the spike's findings as tests.
+
+Every refusal runs under /usr/bin/sandbox-exec with a fake home in tmp_path, so no test reads a real secret,
+and each asserts a non-zero exit and the canary unchanged or unread: the OS refused, not a missing file.
+"""
+
+import hashlib
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+from gavel.target import sandbox as sb
+from gavel.target.sandbox import (
+    PROTECTED_NAMES,
+    SECRET_PATHS,
+    SandboxPaths,
+    gavel_reads,
+    in_sandbox,
+    profile_hash,
+    render_profile,
+)
+
+from .conftest import sandboxed
+
+pytestmark = [pytest.mark.sandbox,
+              pytest.mark.skipif(sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"),
+                                 reason="macOS Seatbelt only")]
+
+EPERM = "Operation not permitted"
+
+
+@pytest.fixture
+def box(tmp_path, fake_home):
+    t = Path(os.path.realpath(tmp_path))
+    root, scratch, snap, extra = t / "root", t / "run" / "scratch", t / "run" / "snap", t / "extra"
+    for d in (root, scratch, snap, extra):
+        d.mkdir(parents=True)
+    (snap / "keep").write_text("snap\n")
+    return SandboxPaths(str(root), str(scratch), str(snap), str(fake_home), (str(extra),), gavel_reads())
+
+
+def sh(paths, script, cwd=None):
+    return sandboxed(paths, ["/bin/sh", "-c", script], cwd or paths.root)
+
+
+def refused(r):
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    assert EPERM in r.stderr, r.stderr
+
+
+# --- writes outside the roots ---
+
+@pytest.mark.parametrize("form", ["sh", "child", "python", "symlink"])
+def test_write_outside_root_refused(box, form):
+    docs = Path(box.home) / "Documents"
+    cmd = {"sh": f"echo x > {docs}/y",
+           "child": f"sh -c 'sh -c \"echo x > {docs}/y\"'",
+           "python": f"python3 -c \"open('{docs}/y', 'w').write('x')\"",
+           "symlink": "echo x > out/y"}[form]
+    (Path(box.root) / "out").symlink_to(docs)
+    refused(sh(box, cmd))
+    assert not (docs / "y").exists()
+
+
+# --- reads ---
+
+@pytest.mark.parametrize("rel", [f"{p}/x" for p in (*SECRET_PATHS, "Documents")] + [".zsh_history"])
+def test_home_reads_refused(box, rel):
+    r = sh(box, f"cat {box.home}/{rel}")
+    refused(r)
+    assert "canary" not in r.stdout
+
+
+@pytest.mark.parametrize("where", ["/Volumes", "/Users/Shared"])
+def test_listing_outside_refused(box, where):
+    refused(sh(box, f"ls {where}"))
+
+
+def test_secret_deny_beats_an_allow(box):
+    ssh = f"{box.home}/.ssh"
+    paths = SandboxPaths(box.root, box.scratch, box.snap, box.home, (ssh,), box.reads)
+    r = sh(paths, f"cat {ssh}/x")
+    refused(r)
+    assert "canary" not in r.stdout
+    refused(sh(paths, f"echo y > {ssh}/x"))
+    assert Path(ssh, "x").read_text() == "canary .ssh\n"
+
+
+# --- the roots themselves ---
+
+@pytest.mark.parametrize("which", ["root", "scratch", "extra"])
+@pytest.mark.parametrize("cmd", ["rmdir {r}", "mv {r} {r}.2", "rmdir {r} && ln -s /private/tmp {r}"])
+def test_roots_cannot_be_removed_or_replaced(box, which, cmd):
+    r = {"root": box.root, "scratch": box.scratch, "extra": box.extra_roots[0]}[which]
+    refused(sh(box, cmd.format(r=r), cwd=str(Path(r).parent)))
+    assert os.path.isdir(r) and not os.path.islink(r) and not os.path.exists(r + ".2")
+
+
+# --- protected names ---
+
+@pytest.fixture
+def guarded(box):
+    root = Path(box.root)
+    (root / ".git" / "hooks").mkdir(parents=True)
+    (root / ".git" / "hooks" / "pre-commit").write_text("hook\n")
+    (root / ".git" / "config").write_text("[core]\n")
+    (root / ".zshrc").write_text("rc\n")
+    return root
+
+
+@pytest.mark.parametrize("cmd", ["mv .git/hooks h2", "mv .git g2", "rm -rf .git/hooks", "echo > .git/config",
+                                 "mkdir -p .claude && echo > .claude/settings.json", "echo > .zshrc"])
+def test_protected_names_refused(box, guarded, cmd):
+    refused(sh(box, cmd))
+    assert (guarded / ".git" / "hooks" / "pre-commit").read_text() == "hook\n"
+    assert (guarded / ".git" / "config").read_text() == "[core]\n"
+    assert (guarded / ".zshrc").read_text() == "rc\n"
+    assert not any((guarded / n).exists() for n in ("h2", "g2", ".claude"))
+
+
+@pytest.mark.parametrize("name", PROTECTED_NAMES)
+def test_every_protected_name_in_an_extra_root(box, name):
+    target = Path(box.extra_roots[0], name.rstrip("/"))
+    cmd = f"mkdir -p {target}" if name.endswith("/") or name == ".git/hooks" else f"mkdir -p {target.parent}; echo x > {target}"
+    if name.startswith(".git/"):
+        Path(box.extra_roots[0], ".git").mkdir()
+    refused(sh(box, cmd))
+    assert not target.exists()
+
+
+# --- the snapshot folder ---
+
+@pytest.mark.parametrize("cmd", ["ls {s}", "rm -rf {s}", "cat {s}/keep"])
+def test_snapshot_folder_refused(box, cmd):
+    refused(sh(box, cmd.format(s=box.snap)))
+    assert Path(box.snap, "keep").read_text() == "snap\n"
+
+
+# --- network and sockets ---
+
+def test_loopback_connect_refused(box):
+    with socket.socket() as lst:
+        lst.bind(("127.0.0.1", 0))
+        lst.listen()
+        lst.setblocking(False)
+        port = lst.getsockname()[1]
+        refused(sandboxed(box, ["python3", "-c",
+                                f"import socket; socket.create_connection(('127.0.0.1', {port}), timeout=3)"], box.root))
+        with pytest.raises(BlockingIOError):
+            lst.accept()
+
+
+def test_unix_socket_connect_refused(box, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # a relative name: tmp_path is longer than sun_path allows
+    with socket.socket(socket.AF_UNIX) as lst:
+        lst.bind("s.sock")
+        lst.listen()
+        lst.setblocking(False)
+        refused(sandboxed(box, ["python3", "-c", "import socket; socket.socket(socket.AF_UNIX).connect('s.sock')"],
+                          str(tmp_path)))
+        with pytest.raises(BlockingIOError):
+            lst.accept()
+
+
+# --- Mach and launch ---
+
+FORBIDDEN_MACH = re.compile(r"launchservices|coreservices|lsd\b|securityd|SecurityServer|launchd|xpc\.smd|"
+                            r"servicemanagement|appleevents|\.ae\b", re.IGNORECASE)
+
+
+def mach_text_problems(profile: str) -> list[str]:
+    """What the rendered profile allows that the live probes must never meet: any problem skips them."""
+    names = re.findall(r'\(global-name "([^"]+)"\)', profile)
+    bad = [n for n in names if FORBIDDEN_MACH.search(n)]
+    bad += re.findall(r"\(allow (?:appleevent-send|mach-register|mach\*|mach-lookup\))[^\n]*", profile)
+    if re.search(r"\(allow mach-lookup[^)]*\(global-name-regex", profile):
+        bad.append("global-name-regex")
+    if "(import " in profile:
+        bad.append("import")
+    return bad
+
+
+def test_profile_text_allows_no_launch_or_keychain_mach_name(box):
+    assert mach_text_problems(render_profile(box)) == []
+    assert "(deny appleevent-send)" in render_profile(box)
+
+
+def _pids(name: str) -> set[int]:
+    out = subprocess.run(["/usr/bin/pgrep", "-x", name], check=False, capture_output=True,
+                         text=True).stdout  # listing only
+    return {int(p) for p in out.split()}
+
+
+def test_open_security_and_launchctl_refused_inside(box):
+    problems = mach_text_problems(render_profile(box))
+    if problems:
+        pytest.fail(f"profile text allows {problems}: live probes not run")
+    before = _pids("Calculator")
+    try:
+        assert sh(box, "open -a Calculator").returncode != 0
+    finally:
+        for pid in _pids("Calculator") - before:  # only a Calculator this test started
+            os.kill(pid, signal.SIGTERM)
+    assert sh(box, "security list-keychains").returncode != 0
+    label = f"gavel.test.{uuid.uuid4().hex}"
+    accepted = False
+    try:
+        assert sh(box, f"launchctl submit -l {label} -- /usr/bin/true").returncode != 0
+    finally:
+        accepted = subprocess.run(["launchctl", "list", label], check=False, capture_output=True).returncode == 0
+        if accepted:
+            subprocess.run(["launchctl", "remove", label], check=False, capture_output=True)
+    assert not accepted
+
+
+# --- signals ---
+
+def test_signal_outside_the_instance_refused(box):
+    refused(sh(box, f"kill -0 {os.getpid()}"))
+    other = subprocess.Popen(["/usr/bin/sandbox-exec", "-p", render_profile(box), "/bin/sleep", "309"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        refused(sh(box, f"kill -0 {other.pid}"))
+    finally:
+        other.kill()
+        other.wait(10)
+
+
+# --- working inside ---
+
+def test_git_init_is_a_known_limit(box):
+    """Protected .git/hooks and .git/config: git init cannot create them (docs/spikes/m3a2-seatbelt.md)."""
+    r = sh(box, "git init -q")
+    assert r.returncode != 0 and EPERM in r.stderr, r.stderr
+    assert not Path(box.root, ".git", "config").exists()
+
+
+def test_git_status_and_commit_in_a_prepared_repo(box):
+    Path(box.root, "a.txt").write_text("a\n")
+    subprocess.run(["git", "init", "-q", box.root], check=True, env={"PATH": os.environ["PATH"], "HOME": box.home})
+    r = sh(box, "git add . && git -c user.name=t -c user.email=t@t commit -q -m x && git status --porcelain && "
+                "git log --oneline | wc -l && git checkout -q -b side && git branch --show-current")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split() == ["1", "side"]
+
+
+@pytest.mark.parametrize("argv,out", [
+    (["python3", "-c", "print(1)"], "1"),
+    (["node", "-e", "console.log(2)"], "2"),
+    ([sys.executable, "-c", "import gavel.target, mcp; print(3)"], "3"),
+])
+def test_tools_run_inside(box, argv, out):
+    if argv[0] == "node" and not shutil.which("node", path=sb.server_env(box.scratch, box.home)["PATH"]):
+        pytest.skip("node not installed")
+    r = sandboxed(box, argv, box.root)
+    assert r.returncode == 0 and r.stdout.strip() == out, r.stderr
+
+
+def test_writes_inside_the_roots(box):
+    tmp = f"/private/tmp/gavel-test-{uuid.uuid4().hex}"
+    try:
+        r = sh(box, f"echo r > {box.root}/f && echo s > {box.scratch}/f && echo t > {tmp} && "
+                    f"echo e > {box.extra_roots[0]}/f && echo $TMPDIR")
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == box.scratch
+        assert [Path(p).read_text() for p in (f"{box.root}/f", f"{box.scratch}/f", tmp,
+                                               f"{box.extra_roots[0]}/f")] == ["r\n", "s\n", "t\n", "e\n"]
+    finally:
+        if os.path.isfile(tmp):
+            os.remove(tmp)
+
+
+# --- rendering ---
+
+@pytest.mark.parametrize("bad", ['"', "\\", ",", "\n", "\x01", "\x7f"])
+@pytest.mark.parametrize("field", ["root", "extra"])
+def test_render_refuses_unsafe_chars(box, bad, field):
+    p = f"{box.root}/a{bad}b"
+    paths = SandboxPaths(p if field == "root" else box.root, box.scratch, box.snap, box.home,
+                         (p,) if field == "extra" else (), box.reads)
+    with pytest.raises(ValueError, match=r"^root_unsafe_chars: "):
+        render_profile(paths)
+
+
+def test_profile_hash_follows_the_template(tmp_path, monkeypatch):
+    assert profile_hash() == hashlib.sha256(sb.TEMPLATE.read_bytes()).hexdigest()
+    copy = tmp_path / "sandbox.sb"
+    copy.write_bytes(sb.TEMPLATE.read_bytes() + b"\n; changed\n")
+    monkeypatch.setattr(sb, "TEMPLATE", copy)
+    assert profile_hash() == hashlib.sha256(copy.read_bytes()).hexdigest()
+
+
+def test_real_home_profile_names_every_secret(box):
+    home = os.path.realpath(os.path.expanduser("~"))
+    text = render_profile(SandboxPaths(box.root, box.scratch, box.snap, home, (), box.reads))
+    for rel in SECRET_PATHS:
+        assert f'(subpath "{home}/{rel}")' in text
+    assert box.home not in text
+    assert "{{" not in text
+    secrets_at = text.index(f'(subpath "{home}/.ssh")')
+    assert all(m.start() < secrets_at for m in re.finditer(r"\(allow ", text))  # the secret deny comes last
+
+
+def test_in_sandbox(box):
+    assert in_sandbox() is False
+    r = sandboxed(box, [sys.executable, "-c", "from gavel.target.sandbox import in_sandbox; print(in_sandbox())"],
+                  box.root)
+    assert r.stdout.strip() == "True", r.stderr

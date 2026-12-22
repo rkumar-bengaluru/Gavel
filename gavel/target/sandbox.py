@@ -1,0 +1,110 @@
+"""The laptop sandbox: the Seatbelt profile gavel-target runs inside (M3 A2, design 4.1).
+
+`sandbox.sb` is the template; `render_profile` fills its placeholders with physical paths; its SHA-256 is the
+launch fact `profile_hash`. Findings behind each rule: docs/spikes/m3a2-seatbelt.md.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import hashlib
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+TEMPLATE = Path(__file__).with_name("sandbox.sb")
+_PKG = os.path.realpath(Path(__file__).parent.parent)  # the gavel package folder
+
+# Relative to the home folder: denied for reads and writes, after every allow.
+SECRET_PATHS: tuple[str, ...] = (".ssh", ".aws", ".azure", ".config/gcloud", ".gnupg", ".admin", ".edge0",
+                                 "Library/Keychains", ".docker")
+# At the top of every write root; a trailing "/" marks a folder protected with everything under it.
+PROTECTED_NAMES: tuple[str, ...] = (".git/hooks", ".git/config", ".gitconfig", ".bashrc", ".bash_profile",
+                                    ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".mcp.json",
+                                    ".claude/", ".codex/", ".gavel/")
+_FOLDERS = (".git/hooks",)  # protected names that are folders without a trailing "/"
+
+
+@dataclass(frozen=True)
+class SandboxPaths:
+    """Physical paths (no symlink in them): Seatbelt matches the resolved path."""
+    root: str
+    scratch: str
+    snap: str
+    home: str
+    extra_roots: tuple[str, ...] = ()
+    reads: tuple[str, ...] = ()  # named read-only entries: Gavel's installation, interpreter, developer folder
+
+
+def _lit(path: str) -> str:
+    if any(c in '"\\,' or ord(c) < 32 or ord(c) == 127 for c in path):
+        raise ValueError(f"root_unsafe_chars: {path}")
+    return f'"{path}"'
+
+
+def _rules(kind: str, paths) -> str:
+    return "\n  ".join(f"({kind} {_lit(p)})" for p in paths)
+
+
+def render_profile(paths: SandboxPaths) -> str:
+    roots = (paths.root, paths.scratch, *paths.extra_roots)
+    writable = (paths.root, *paths.extra_roots)
+    home = paths.home
+    reads = [f"(subpath {_lit(r)})" for r in paths.reads]
+    if _PKG in paths.reads:  # the editable install puts the repo on sys.path: Python lists it, never reads it
+        reads.append(f"(literal {_lit(os.path.dirname(_PKG))})")
+    protected = []
+    for r in writable:
+        for name in PROTECTED_NAMES:
+            kind = "subpath" if name.endswith("/") or name in _FOLDERS else "literal"
+            protected.append(f"({kind} {_lit(f'{r}/{name.rstrip("/")}')})")
+    fill = {
+        "HOME_READS": _rules("literal", [f"{home}/.gitconfig"]) + "\n  " + _rules("subpath", [f"{home}/.config/git"]),
+        "READS": "\n  ".join(reads),
+        "WRITE_ROOTS": _rules("subpath", roots),
+        "SNAP": _lit(paths.snap)[1:-1],
+        "ROOT_LITERALS": _rules("literal", [*roots, *(f"{r}/.git" for r in writable)]),
+        "PROTECTED": "\n  ".join(protected),
+        "SECRETS": _rules("subpath", [f"{home}/{s}" for s in SECRET_PATHS]),
+    }
+    text = TEMPLATE.read_text()
+    for key, value in fill.items():
+        text = text.replace("{{" + key + "}}", value)
+    return text
+
+
+def profile_hash() -> str:
+    return hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()
+
+
+@functools.cache
+def developer_dir() -> str:
+    try:
+        out = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, text=True, check=True).stdout
+        if out.strip():
+            return os.path.realpath(out.strip())
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    if os.path.isdir("/Library/Developer/CommandLineTools"):
+        return "/Library/Developer/CommandLineTools"
+    raise RuntimeError("no developer folder: xcode-select -p failed and /Library/Developer/CommandLineTools is absent")
+
+
+@functools.cache
+def gavel_reads() -> tuple[str, ...]:
+    return (os.path.realpath(sys.base_prefix), os.path.realpath(sys.prefix), _PKG, developer_dir())
+
+
+def server_env(scratch: str, home: str) -> dict[str, str]:
+    """Exactly these four names reach the server: the developer folder first, so git and python3 skip xcrun."""
+    return {"PATH": f"{developer_dir()}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+            "HOME": home, "LANG": "en_US.UTF-8", "TMPDIR": scratch}
+
+
+def in_sandbox() -> bool:
+    check = ctypes.CDLL(None).sandbox_check
+    check.argtypes, check.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int], ctypes.c_int
+    return check(os.getpid(), None, 0) == 1
