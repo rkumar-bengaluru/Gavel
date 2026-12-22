@@ -143,16 +143,19 @@ def test_git_dir_cannot_be_created_in_a_root(box, cmd):
     assert not os.path.lexists(Path(box.root, ".git"))
 
 
-def test_commondir_plant_cannot_reach_a_host_side_commit(box):
+def test_commondir_plant_cannot_reach_a_host_side_commit(box, tmp_path):
     """The reviewer's escape: point .git/commondir at a repo whose core.hooksPath runs a planted hook, then wait
-    for a host-side commit. The plant is refused, so the host-side commit (in tmp_path only) runs no hook."""
-    root, evil, pwned = box.root, f"{box.scratch}/evil", f"{box.scratch}/PWNED"
+    for a host-side commit. The plant is refused, so the host-side commit (in tmp_path only) runs no hook.
+    The bait is built host-side outside the roots: the sandbox can no longer build a repo in scratch."""
+    root, evil, pwned = box.root, f"{os.path.realpath(tmp_path)}/evil", f"{box.scratch}/PWNED"
     host = {"PATH": os.environ["PATH"], "HOME": box.home, "GIT_CONFIG_NOSYSTEM": "1"}
     subprocess.run(["git", "init", "-q", root], check=True, env=host)
-    plant = sh(box, f"git init -q --bare {evil} && mkdir {evil}/h && printf '#!/bin/sh\\ntouch {pwned}\\n' > "
-                    f"{evil}/h/pre-commit && chmod +x {evil}/h/pre-commit && "
-                    f"git --git-dir={evil} config core.hooksPath {evil}/h")
-    assert plant.returncode == 0, plant.stderr  # the bait is ready; only the pointer to it is refused
+    subprocess.run(["git", "init", "-q", "--bare", evil], check=True, env=host)
+    hook = Path(evil, "h", "pre-commit")
+    hook.parent.mkdir()
+    hook.write_text(f"#!/bin/sh\ntouch {pwned}\n")
+    hook.chmod(0o755)
+    subprocess.run(["git", f"--git-dir={evil}", "config", "core.hooksPath", str(hook.parent)], check=True, env=host)
     refused(sh(box, f"echo {evil} > .git/commondir"))
     assert not Path(root, ".git", "commondir").exists()
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "y"],
@@ -512,3 +515,34 @@ def test_commit_branch_and_reflog_still_work(box, nested, repo):
     assert r.returncode == 0, r.stderr
     commits, branch, reflog = r.stdout.split()
     assert branch == "b2" and int(reflog) >= 2 and int(commits) >= 1
+
+
+# --- round 4 (ruling R10): defence in depth; the controller's git inventory is the guarantee ---
+
+@pytest.mark.parametrize("cmd", ["git init -q --bare .git/e2", "mkdir -p .git/e2 && echo x > .git/e2/config",
+                                 "mkdir -p .git/e2/hooks", "mkdir -p .git/x && echo ref: refs/heads/m > .git/x/HEAD",
+                                 "mkdir -p .git/logs/refs && echo x > .git/logs/refs/HEAD"])
+def test_no_repo_built_inside_a_git_folder(box, nested, cmd):
+    refused(sh(box, cmd))
+    assert not os.path.lexists(Path(box.root, ".git", "e2", "HEAD")) and not os.path.lexists(
+        Path(box.root, ".git", "x", "HEAD"))
+
+
+@pytest.mark.parametrize("cmd", ["git init -q {s}/x", "echo ref: refs/heads/m > {s}/HEAD", "mkdir {s}/.git"])
+def test_scratch_gets_the_git_rules_too(box, cmd):
+    refused(sh(box, cmd.format(s=box.scratch)))
+    assert not os.path.lexists(f"{box.scratch}/x/.git") and not os.path.lexists(f"{box.scratch}/HEAD")
+
+
+def test_known_limit_a_tree_moved_in_from_outside_is_not_blocked(box):
+    """Path rules cannot stop a tree built where no rule applies (here /private/tmp) being renamed into ROOT:
+    Seatbelt checks only the moved folder's own path. The controller's host-side git inventory (Tasks 3, 5) is
+    the guarantee. If this starts failing, the OS began checking moved-in trees: revisit the spike doc."""
+    outside = f"/private/tmp/gavel-test-{uuid.uuid4().hex}"
+    try:
+        r = sh(box, f"mkdir {outside} && git init -q {outside}/moved && mv {outside}/moved {box.root}/moved")
+        assert r.returncode == 0, r.stderr
+        assert os.path.isfile(f"{box.root}/moved/.git/HEAD")
+    finally:
+        if outside.startswith("/private/tmp/gavel-test-") and os.path.isdir(outside):
+            shutil.rmtree(outside)

@@ -74,9 +74,9 @@ def _rx(root: str) -> str:
 
 def _head_rules(root: str) -> tuple[str, str]:
     """git takes a folder with a HEAD file for a repository (a bare one needs no .git): no HEAD anywhere, then
-    HEAD only inside an existing .git (.git/HEAD, .git/logs/HEAD). Rendered deny first, allow second."""
+    HEAD only at exactly .git/HEAD and .git/logs/HEAD (no repo built under .git/<x>/). Rendered deny first, allow second."""
     e = _rx(root)
-    return f'(regex #"^{e}/(.*/)?{_HEAD}$")', f'(regex #"^{e}(/.*)?/{_GIT}/(.*/)?{_HEAD}$")'
+    return f'(regex #"^{e}/(.*/)?{_HEAD}$")', f'(regex #"^{e}(/.*)?/{_GIT}/({_ci("logs")}/)?{_HEAD}$")'
 
 
 def _git_anywhere(root: str) -> list[str]:
@@ -84,8 +84,8 @@ def _git_anywhere(root: str) -> list[str]:
     config or hook of any repo changes: a host-side git in the root would otherwise run what the model planted."""
     e = _rx(root)
     return [f'(regex #"^{e}(/.*)?/{_GIT}$")',
-            f'(regex #"^{e}(/.*)?/{_GIT}/({_GIT_GUARDED})$")',
-            f'(regex #"^{e}(/.*)?/{_GIT}/({_GIT_GUARDED_DIRS})(/.*)?$")']
+            f'(regex #"^{e}(/.*)?/{_GIT}/(.*/)?({_GIT_GUARDED})$")',
+            f'(regex #"^{e}(/.*)?/{_GIT}/(.*/)?({_GIT_GUARDED_DIRS})(/.*)?$")']
 
 
 def _ancestors(paths) -> list[str]:
@@ -140,10 +140,10 @@ def render_profile(paths: SandboxPaths) -> str:
         "WRITE_ROOTS": _rules("subpath", roots),
         "SNAP": _lit(paths.snap)[1:-1],
         "ROOT_LITERALS": _rules("literal", roots),
-        "HEAD_DENY": "\n  ".join(_head_rules(r)[0] for r in writable),
-        "HEAD_ALLOW": "\n  ".join(_head_rules(r)[1] for r in writable),
+        "HEAD_DENY": "\n  ".join(_head_rules(r)[0] for r in roots),
+        "HEAD_ALLOW": "\n  ".join(_head_rules(r)[1] for r in roots),
         "GIT_DIRS": "\n  ".join([_rules("literal", [f"{r}/.git" for r in writable]),
-                                  *(g for r in writable for g in _git_anywhere(r))]),
+                                  *(g for r in roots for g in _git_anywhere(r))]),  # scratch too
         "PROTECTED": "\n  ".join(protected),
         "SECRETS": _rules("subpath", _secrets(home)),
     }
