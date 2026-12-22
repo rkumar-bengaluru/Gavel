@@ -25,7 +25,8 @@ from .conftest import start_test_container
 
 def test_error_codes_are_fixed():
     assert ERROR_CODES == {"not_found", "permission_denied", "is_directory", "not_a_directory", "symlink_refused",
-                           "no_space", "io_error", "cwd_missing", "cwd_outside_roots", "bad_arg"}
+                           "no_space", "io_error", "cwd_missing", "cwd_outside_roots", "bad_arg",
+                           "sandbox_denied"}
 
 
 def test_target_error_rejects_unknown_code():

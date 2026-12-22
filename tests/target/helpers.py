@@ -9,6 +9,12 @@ _LIST = 'cd /proc && for p in [0-9]*; do cat "$p/cmdline" 2>/dev/null; echo; don
 
 async def _alive(target, name: str) -> int:
     """How many processes have exactly `name` as their command line (docker by /proc, local by ps)."""
+    pids = getattr(target, "pids", None)
+    if pids is not None:  # the laptop leg (ruling 8): only the processes its server reported, listed host-side
+        if not pids:
+            return 0
+        r = await target.exec(["/bin/ps", "-o", "command=", "-p", ",".join(map(str, pids))], cwd="/", timeout_s=10)
+        return [line.strip() for line in r.stdout.head.split(b"\n")].count(name.encode())
     if target.kind == "docker":
         r = await target.exec(["/bin/sh", "-c", _LIST], cwd="/", timeout_s=10, keep_bytes=4 * 1024 * 1024)
         lines = [line.rstrip(b"\0").replace(b"\0", b" ") for line in r.stdout.head.split(b"\n")]

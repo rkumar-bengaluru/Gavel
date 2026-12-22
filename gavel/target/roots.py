@@ -19,7 +19,7 @@ class RootRefused(Exception):
         self.rule, self.path = rule, path
 
 
-def _inside(p: str, base: str) -> bool:
+def inside(p: str, base: str) -> bool:
     # casefolded: macOS volumes are usually case-insensitive (over-refuses on case-sensitive ones)
     p, base = p.casefold(), base.casefold()
     return p == base or p.startswith(base.rstrip("/") + "/")
@@ -37,19 +37,19 @@ def check_root(path: str, *, home: str, court_home: str, gavel_paths: tuple[str,
         refuse("root_unsafe_chars")
     if p == "/":
         refuse("is_filesystem_root")
-    if _inside(home, p):
+    if inside(home, p):
         refuse("is_home_or_ancestor")
-    if _inside(p, f"{home}/Library"):
+    if inside(p, f"{home}/Library"):
         refuse("in_library")
-    if _inside(p, court_home) or _inside(court_home, p):
+    if inside(p, court_home) or inside(court_home, p):
         refuse("court_home")
-    if any(_inside(p, g) or _inside(g, p) for g in map(os.path.realpath, gavel_paths)):
+    if any(inside(p, g) or inside(g, p) for g in map(os.path.realpath, gavel_paths)):
         refuse("contains_gavel")
     for s in SECRET_PATHS:
         sp = os.path.realpath(f"{home}/{s}")
-        if _inside(p, sp) or _inside(sp, p):
+        if inside(p, sp) or inside(sp, p):
             refuse("secret")
-    if _inside(p, _WRITABLE_AREA) or _inside(_WRITABLE_AREA, p):
+    if inside(p, _WRITABLE_AREA) or inside(_WRITABLE_AREA, p):
         refuse("inside_writable_area")
     return p
 
@@ -60,7 +60,7 @@ def check_roots(root: str, extra_roots: tuple[str, ...], **same) -> tuple[str, t
     everything = (top, *extras)
     for i, a in enumerate(everything):
         for b in everything[i + 1:]:
-            if _inside(a, b) or _inside(b, a):
+            if inside(a, b) or inside(b, a):
                 raise RootRefused("overlapping_roots", b)
     return top, extras
 

@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
-from gavel.target.roots import _inside
+from gavel.target.roots import inside
 
 _CP = ("/bin/cp", "-c", "-R", "-p")
 _libc = ctypes.CDLL(None, use_errno=True)
@@ -455,7 +455,7 @@ def git_inventory(roots: tuple[str, ...]) -> GitInventory:
                     continue
                 if is_link:  # R14: owner git run through root/vendor -> outside uses the outside repo's config
                     target = os.path.realpath(de.path)
-                    if not any(_inside(target, rr) for rr in real_roots):
+                    if not any(inside(target, rr) for rr in real_roots):
                         entries[f"symlink-out:{key(r)} -> {target}"] = "l"
                 if cf == ".git":
                     if is_link:

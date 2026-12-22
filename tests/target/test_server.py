@@ -126,10 +126,10 @@ async def test_target_gone_ends_the_run(session, monkeypatch):
     assert "TargetGone" in repr(ei.value) or "TargetGone" in "".join(map(repr, getattr(ei.value, "exceptions", ())))
 
 
-def test_cli_local_refused(tmp_path):
+def test_cli_local_refuses_docker_arguments(tmp_path):
     r = subprocess.run([sys.executable, "-m", "gavel.target", "--kind", "local", "--home", str(tmp_path)],
                        capture_output=True, text=True, check=False)
-    assert r.returncode == 2 and "local needs the sandbox: part A2" in r.stderr
+    assert r.returncode == 2 and "--kind local --root <path>" in r.stderr
 
 
 def test_cli_other_kind_refused(tmp_path):

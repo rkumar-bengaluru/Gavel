@@ -1,4 +1,4 @@
-"""LocalTarget: runs on this machine with no sandbox. Tests only (part A2 adds the sandbox)."""
+"""LocalTarget: runs on this machine, inside the laptop sandbox (M3 A2), or unsandboxed for tests only."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import stat
 import tempfile
 import time
 
+from gavel.target import procs
 from gavel.target.base import (
     KEEP_BYTES,
     Captured,
@@ -20,6 +21,8 @@ from gavel.target.base import (
     check_env,
     check_timeout,
 )
+from gavel.target.roots import inside
+from gavel.target.sandbox import PROTECTED_NAMES, _secrets
 
 _CHUNK = 64 * 1024
 _DRAIN_GRACE_S = 3
@@ -28,6 +31,8 @@ _READ_ERRORS = {errno.ENOENT: "not_found", errno.EACCES: "permission_denied", er
 
 
 def _os_error(e: OSError) -> TargetError:
+    if e.errno == errno.EPERM and procs.confined():  # inside the confirmed sandbox, EPERM is the profile's refusal
+        return TargetError("sandbox_denied", f"{e.filename}: os_denied")
     if e.errno == errno.ENOSPC:
         return TargetError("no_space", str(e))
     return TargetError(_READ_ERRORS.get(e.errno, "io_error"), str(e))
@@ -73,13 +78,37 @@ class _Acc:
 class LocalTarget:
     kind = "local"
 
-    def __init__(self, home: str, *, scratch: str, unsandboxed_for_tests: bool = False):
-        if unsandboxed_for_tests is not True:
-            raise RuntimeError("local target needs its sandbox (part A2)")
+    def __init__(self, home: str, *, scratch: str, unsandboxed_for_tests: bool = False, sandboxed: bool = False,
+                 write_roots: tuple[str, ...] = (), path_check: bool = True, host: str = "local-test"):
+        """Exactly one of the two modes; the test switches are constructor arguments only, never read elsewhere."""
+        sandboxed = sandboxed is True
+        if (unsandboxed_for_tests is True) == sandboxed:
+            raise RuntimeError("local target needs exactly one of sandboxed and unsandboxed_for_tests")
+        if sandboxed:
+            procs.confirm_confined()  # "not inside the sandbox" / "sandbox does not confine signals"
+        self.sandboxed, self.path_check = sandboxed, path_check is not False
         self.home, self.scratch = home, scratch
+        self.write_roots = tuple(os.path.realpath(r) for r in write_roots)
+        # the real home's secrets (HOME is the controller's fact: getpwuid has no Mach service in the sandbox)
+        self._secrets = tuple(_secrets(os.path.expanduser("~"))) if sandboxed else ()
         self._umask = os.umask(0)  # read once, here, not from a worker thread
         os.umask(self._umask)
-        self.identity = {"host": "local-test", "home": home}
+        self.identity = {"host": host, "home": home}
+
+    def check_path(self, path: str, *, write: bool) -> None:
+        """Sandboxed with path_check: the physical path (links followed) against the secret list, and a write
+        against the write roots and the protected names. The OS profile refuses the same; this names the rule."""
+        if not (self.sandboxed and self.path_check):
+            return
+        real = os.path.realpath(path)
+        if any(inside(real, s) for s in self._secrets):
+            raise TargetError("sandbox_denied", f"{path}: secret")
+        if not write:
+            return
+        if not any(inside(real, r) for r in self.write_roots):
+            raise TargetError("sandbox_denied", f"{path}: outside_write_roots")
+        if any(inside(real, f"{r}/{n.rstrip('/')}") for r in self.write_roots for n in PROTECTED_NAMES):
+            raise TargetError("sandbox_denied", f"{path}: protected")
 
     async def exec(self, argv: list[str], *, cwd: str, timeout_s: float, stdin: bytes | None = None,
                    env: dict[str, str] | None = None, keep_bytes: int = KEEP_BYTES) -> ExecResult:
@@ -136,6 +165,7 @@ class LocalTarget:
         return await asyncio.to_thread(self._read, path, max_bytes)
 
     def _read(self, path: str, max_bytes: int) -> ReadResult:
+        self.check_path(path, write=False)
         try:
             fd = open_regular(path)
         except OSError as e:
@@ -158,6 +188,7 @@ class LocalTarget:
         return await asyncio.to_thread(self._write, path, data)
 
     def _write(self, path: str, data: bytes) -> WriteResult:
+        self.check_path(path, write=True)
         try:
             old = os.lstat(path)
         except FileNotFoundError:
