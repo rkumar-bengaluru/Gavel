@@ -322,9 +322,16 @@ def discard(snap: Snapshot, *, dirs: RunDirs) -> None:
     A scratch that is a symlink is unlinked, never listed through; a real folder is renamed to
     <run_dir>/scratch.dead before removal, and scratch is re-created 0o700.
     """
-    scratch = _check_inside(dirs.scratch, dirs.run_dir)
+    _check_inside(dirs.scratch, dirs.run_dir)
     _check_inside(snap.snap_dir, dirs.run_dir)
     _remove(snap.snap_dir, dirs.run_dir)
+    empty_scratch(dirs)
+
+
+def empty_scratch(dirs: RunDirs) -> None:
+    """Empty scratch (refused if not inside dirs.run_dir): a symlink is unlinked, never listed through; a real folder
+    is renamed to <run_dir>/scratch.dead before removal; scratch is re-created 0o700."""
+    scratch = _check_inside(dirs.scratch, dirs.run_dir)
     try:
         st = os.lstat(scratch)
     except FileNotFoundError:

@@ -50,12 +50,14 @@ def _probe_snap(snap: str) -> None:
 def _local_session(a: argparse.Namespace) -> ToolSession:
     keep = ("PATH", "HOME", "LANG", "TMPDIR")  # the SDK merges LOGNAME, SHELL, TERM, USER under the spec's env
     extra = [n for n in os.environ if n not in keep]
+    if a.env_reset and extra:  # the flag only stops a second re-exec; it never skips the reset
+        _refuse("environment not reset")
     for name in extra:
         del os.environ[name]
     if not in_sandbox():
         _refuse("local needs the sandbox")
     if extra:  # re-exec once (the sandbox carries over): the exec-time environment the OS keeps (KERN_PROCARGS2)
-        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], dict(os.environ))  # is then four names
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:], "--env-reset"], dict(os.environ))  # 4 names
     _probe_snap(a.snap)
     roots = (a.root, *a.extra_root)
     try:  # R16: the profile grants scratch writes, so the in-process check does too; cd stays in the roots
@@ -74,13 +76,14 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("--root", "--scratch", "--snap", "--host"):  # local
         p.add_argument(name)
     p.add_argument("--extra-root", action="append", default=[])  # local
+    p.add_argument("--env-reset", action="store_true")  # local: set by the CLI's own re-exec only
     a = p.parse_args(argv)
     if a.kind == "local":
         if not all((a.root, a.scratch, a.snap, a.host)) or a.home or a.container:
             _refuse("--kind local --root <path> --scratch <path> --snap <path> --host <fact> is required")
         session = _local_session(a)
     elif a.kind != "docker" or not a.container or not a.home or a.root or a.scratch or a.snap or a.host \
-            or a.extra_root:
+            or a.extra_root or a.env_reset:
         _refuse("--kind docker --container <id> --home <path> is required")
     else:
         try:

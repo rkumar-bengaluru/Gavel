@@ -24,8 +24,13 @@ def run_layout(court_home: str, run_id: str) -> snap.RunDirs:
     run_dir = os.path.join(os.path.realpath(court_home), "runs", run_id)
     dirs = snap.RunDirs(run_dir, os.path.join(run_dir, "scratch"), os.path.join(run_dir, "snap"))
     for d in (os.path.dirname(os.path.dirname(run_dir)), os.path.dirname(run_dir), *vars(dirs).values()):
-        if not os.path.isdir(d):
+        try:
+            st = os.lstat(d)
+        except FileNotFoundError:
             os.mkdir(d, 0o700)
+            continue
+        if not stat.S_ISDIR(st.st_mode):  # a link or file left there is never used, nor written through
+            raise RuntimeError(f"not a real folder: {d}")
     return dirs
 
 
@@ -63,7 +68,8 @@ class LaptopAttempt:
     def finish(self, clean: bool) -> tuple[str, ...]:
         """clean: discard the snapshot and empty scratch; not clean: keep everything. A root no longer a real folder
         at its physical path (`root_replaced`) or a planted or changed git repository (`planted_git:<paths>`)
-        keeps everything whatever `clean` says. Returns the warnings; () when nothing is wrong."""
+        keeps everything whatever `clean` says; root_replaced skips the git inventory (it would walk the
+        replacement). Returns the warnings; () when nothing is wrong."""
         for r in self.roots:
             try:
                 real = stat.S_ISDIR(os.lstat(r).st_mode) and os.path.realpath(r) == r
@@ -75,6 +81,8 @@ class LaptopAttempt:
             return ("planted_git:" + ",".join(changes),)
         if clean and self.snapshot is not None:
             snap.discard(self.snapshot, dirs=self.dirs)
+        elif clean:
+            snap.empty_scratch(self.dirs)  # R17
         return ()
 
 
@@ -87,7 +95,7 @@ def prepare_laptop_attempt(root: str, *, run_id: str, attempt: int, court_home: 
     top, extras = check_roots(root, tuple(extra_roots), home=real_home(), court_home=court_home,
                               gavel_paths=gavel_reads())
     roots = (top, *extras)
-    warnings = tuple(w for w in (git_warning(top),) if w)  # shortcut: ROOT only; extra roots get no git warning
+    warnings = tuple(f"{r}: {w}" for r in roots if (w := git_warning(r)))  # R18: every root
     git_before = snap.git_inventory(roots)  # before the attempt, with or without a snapshot (R10)
     dirs = run_layout(court_home, run_id)
     taken = snap.take(roots, run_dir=dirs.run_dir, run_id=run_id, attempt=attempt, max_entries=max_entries)

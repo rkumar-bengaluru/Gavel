@@ -324,7 +324,52 @@ def test_prepare_on_a_clean_repo(tmp_path):
 def test_prepare_on_a_plain_folder_warns(tmp_path):
     root = Path(os.path.realpath(tmp_path)) / "plain"
     root.mkdir()
-    assert _prepare(tmp_path, root).warnings == ("not a git repository",)
+    assert _prepare(tmp_path, root).warnings == (f"{root}: not a git repository",)
+
+
+@laptop_only
+def test_prepare_warns_for_a_plain_extra_root(tmp_path):  # R18: every root is checked
+    extra = Path(os.path.realpath(tmp_path)) / "plain-extra"
+    extra.mkdir()
+    a = _prepare(tmp_path, git_root(tmp_path), extra_roots=(str(extra),))
+    assert a.warnings == (f"{extra}: not a git repository",)
+
+
+@laptop_only
+def test_finish_clean_without_snapshot_empties_scratch(tmp_path):  # R17
+    a = _prepare(tmp_path, git_root(tmp_path), max_entries=1)
+    assert a.snapshot is None
+    (Path(a.dirs.scratch) / "tmpfile").write_text("x")
+    assert a.finish(clean=True) == ()
+    assert os.listdir(a.dirs.scratch) == [] and os.stat(a.dirs.scratch).st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("name", ["scratch", "snap", ""])
+def test_run_layout_refuses_a_non_folder(tmp_path, name):
+    from gavel.target.laptop import run_layout
+    court = Path(os.path.realpath(tmp_path)) / "court"
+    run_dir = court / "runs" / "R"
+    run_dir.mkdir(parents=True)
+    canary = tmp_path / "canary"
+    canary.mkdir()
+    target = run_dir / name if name else run_dir
+    if not name:
+        run_dir.rmdir()
+    target.symlink_to(canary)
+    with pytest.raises(RuntimeError, match=str(target)):
+        run_layout(str(court), "R")
+    assert list(canary.iterdir()) == []
+
+
+@pytest.mark.sandbox
+@pytest.mark.skipif(not SANDBOX, reason="macOS Seatbelt only")
+def test_cli_env_reset_flag_never_skips_the_reset(tmp_path, fake_home):
+    """The re-exec's --env-reset only means "do not re-exec again": with an extra name left, the child exits 2."""
+    paths = laptop_paths(tmp_path, fake_home)
+    r = subprocess.run([*laptop_argv(paths), "--env-reset"], cwd=paths.root, capture_output=True, text=True,
+                       env={**server_env(paths.scratch, paths.home), "EXTRA": "1"}, timeout=60,
+                       stdin=subprocess.DEVNULL, check=False)
+    assert r.returncode == 2 and "environment not reset" in r.stderr, r.stderr
 
 
 @laptop_only

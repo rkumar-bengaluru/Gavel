@@ -104,6 +104,9 @@ def target_launch_ok(spec: ServerSpec) -> bool:
         if len(spec.launch) != len(LOCAL_FACTS) or set(launch) != set(LOCAL_FACTS) \
                 or not all(isinstance(v, str) for v in launch.values()) or launch["profile_hash"] != profile_hash():
             return False
+        if not ((launch["undo"] == "snapshot" and launch["snapshot"]) or
+                (launch["undo"].startswith("none:") and launch["snapshot"] == "")):
+            return False
         try:
             want = target_spec("local", **{k: v for k, v in spec.launch if k != "kind"})
         except (RootRefused, ValueError, RuntimeError):  # a refused root, an unsafe path, no developer folder

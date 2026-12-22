@@ -442,11 +442,17 @@ def _bad_local(facts, fake_home, how):
         return dataclasses.replace(spec, launch=tuple({**launch, "root": str(fake_home)}.items()))
     if how == "root_is_secret":
         return dataclasses.replace(spec, launch=tuple({**launch, "root": str(fake_home / ".ssh")}.items()))
+    if how == "env_reset_flag":
+        return dataclasses.replace(spec, argv=(*spec.argv, "--env-reset"))
+    if how == "snapshot_without_id":
+        return target_spec("local", **{**facts, "undo": "snapshot", "snapshot": ""})
+    if how == "none_with_id":
+        return target_spec("local", **{**facts, "undo": "none:too_large", "snapshot": "R1/1"})
     raise AssertionError(how)
 
 
 BAD_LOCAL = ["missing_fact", "tenth_fact", "wrong_profile_hash", "no_sandbox", "edited_argv", "edited_profile",
-             "edited_env", "root_is_home", "root_is_secret"]
+             "edited_env", "root_is_home", "root_is_secret", "env_reset_flag", "snapshot_without_id", "none_with_id"]
 
 
 @pytest.mark.parametrize("how", BAD_LOCAL)
