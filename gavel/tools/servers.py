@@ -90,7 +90,9 @@ class ServerSpec:
 
     def fingerprint(self) -> dict:
         """What run.started records about this server: no executable, argv or other absolute path, except a
-        `local` target's `root`, `run_dir` and `extra_roots` facts (laptop paths, carrying the user name)."""
+        `local` target's `root`, `run_dir` and `extra_roots` facts (laptop paths, carrying the user name) and an
+        `ssh` target's `home`, `allowed_roots` and `deny` facts (paths on the remote host; its control_dir and
+        ssh_config stay in argv)."""
         return {
             "name": self.name,
             "impl": self.impl,
@@ -151,7 +153,9 @@ def _ssh_launch_ok(spec: ServerSpec, launch: dict) -> bool:
 
 def _loopback_host(spec: ServerSpec, config: str, host: str) -> bool:
     """A second line behind SshTarget's marker check: `ssh -F <the spec's config> -G <host>` (never the owner's
-    config) names a loopback host and no proxy. Cached per spec object."""
+    config) names a loopback host and no proxy. Cached per spec object.
+    shortcut: checked when the spec is checked, not when ssh connects; the config is test-owned, so an edit in
+    between is the test's own. Upgrade (check at use, in SshTarget) before a config Gavel does not own is used."""
     if id(spec) not in _SSH_G:
         from gavel.target.ssh import SSH  # here: servers.py is imported on Windows too
         try:

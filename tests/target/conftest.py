@@ -368,13 +368,25 @@ _BAD_ARGV: list[list[str]] = []
 
 
 def _check_argv(args) -> None:
-    """Every ssh carries -F <tmp config> and every ssh-keygen -f <tmp file>: the owner's own setup never runs."""
+    """Every ssh carries -F <tmp config> and every ssh-keygen -f <tmp file> (inside the user temp folder): the
+    owner's own setup never runs."""
     if not isinstance(args, (list, tuple)) or not args:
         return
     argv, name = [str(a) for a in args], os.path.basename(str(args[0]))
-    if (name == "ssh" and "-F" not in argv) or (name == "ssh-keygen" and "-f" not in argv):
+    flag = {"ssh": "-F", "ssh-keygen": "-f"}.get(name)
+    value = argv[argv.index(flag) + 1] if flag is not None and flag in argv[:-1] else ""
+    # ssh-keygen also reads the config's GlobalKnownHostsFile /dev/null; ssh -F /dev/null would use the owner's keys
+    if flag is not None and not (_in_tmp(value) or (name == "ssh-keygen" and value == "/dev/null")):
         _BAD_ARGV.append(argv)
         raise AssertionError(f"refused, would use the owner's own ssh setup: {argv}")
+
+
+_TMP = os.path.realpath(tempfile.gettempdir())  # pytest's tmp_path and mkdtemp both live here
+
+
+def _in_tmp(path: str) -> bool:
+    """The -F config or -f key file is the test's own: a file inside the user temp folder."""
+    return bool(path) and os.path.realpath(path).startswith(_TMP + os.sep)
 
 
 def _master_pid(control: str, config: str) -> int | None:

@@ -312,16 +312,21 @@ def ssh_host(tmp_path, monkeypatch):
     def docker(*args: str) -> str:
         return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout.strip()
 
+    def gone(spec: ServerSpec) -> None:
+        """That launch's master and socket are gone as the run ends, before anything else ends them."""
+        d = spec.argv[spec.argv.index("--control-dir") + 1]
+        assert _master_pid(d, str(host.config)) is None and not os.path.lexists(f"{d}/m"), d
+
     home = "/home/gavel/w/pipe"
-    docker("exec", "-u", "gavel", host.container_id, "sh", "-c", f"mkdir -p {home} && echo hello > {home}/a.txt")
     try:
-        yield SimpleNamespace(host=host, key=key, home=home, control=control, docker=docker)
+        docker("exec", "-u", "gavel", host.container_id, "sh", "-c", f"mkdir -p {home} && echo hello > {home}/a.txt")
+        yield SimpleNamespace(host=host, key=key, home=home, control=control, docker=docker, gone=gone)
     finally:
         cfg = str(host.config)
+        left = [d for d in dirs if _master_pid(d, cfg) is not None]  # before the sweep below ends them
         for d in dirs:
             subprocess.run(["/usr/bin/ssh", "-F", cfg, "-o", f"ControlPath={d}/m", "-O", "exit", "gavel-test"],
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
-        left = [d for d in dirs if _master_pid(d, cfg) is not None]
         for d in dirs:
             shutil.rmtree(d, ignore_errors=True)
         subprocess.run(["docker", "rm", "-f", host.container_id], capture_output=True, check=False)
@@ -342,15 +347,17 @@ async def _live(run_dir: Path, spec: ServerSpec, script: list):
     log = EventLog.create(run_dir, run_dir.name)
     ex = InProcessChangeExecutor(reg)
     approvals = ScriptedApprovalPort([])
-    p = Pipeline(required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
-                 approvals, registry=reg, servers=[spec], adapter=FakeAdapter(profile, script), executor=ex)
-    try:
+    p = None
+    try:  # the log closes on a refused Pipeline too (ReadOnlyHostViolation)
+        p = Pipeline(required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
+                     approvals, registry=reg, servers=[spec], adapter=FakeAdapter(profile, script), executor=ex)
         result = await asyncio.wait_for(
             run("work in the folder", profile=profile, port=p, log=log, principal="u", budget_state=state,
                 extra_fingerprint={"profile_name": PROFILE}), NO_HANG_S)
     finally:
         log.close()
-        await p.aclose()
+        if p is not None:
+            await p.aclose()
     return result, log, approvals, defs
 
 
@@ -376,6 +383,7 @@ async def test_ssh_disposable_spec_through_streams(tmp_path, ssh_host, monkeypat
     assert spec.read_only is False
     run_dir = tmp_path / "01JSSHPIPEREC00000000000T1"
     result, log, _, defs = await _live(run_dir, spec, SSH_SCRIPT)
+    ssh_host.gone(spec)
     assert result.status == "completed"
     assert _pins(log)["read_file"] == "ok" and _dispatched(log) == ["c1"]
     assert "hello" in _result(log, "c1")["text"] and not _result(log, "c1")["is_error"]
@@ -402,11 +410,12 @@ async def test_ssh_real_spec_through_streams(tmp_path, ssh_host, monkeypatch):
     from gavel.intercept.pipeline import Pipeline as P
     from gavel.tools.host_mode import ReadOnlyHostViolation
     from gavel.windows import host as windows_host
-    spec = _ssh_spec(ssh_host, mode="real")
-    assert spec.read_only is True
-    listed = await P.list_definitions(spec)
+    listing = _ssh_spec(ssh_host, mode="real")
+    assert listing.read_only is True
+    listed = await P.list_definitions(listing)
+    ssh_host.gone(listing)
     assert [d.name for d in listed] == ["read_file", "list_dir", "stat", "disk_free"]
-    reg = _registry([spec], await asyncio.to_thread(listed_definitions))
+    reg = _registry([listing], await asyncio.to_thread(listed_definitions))
     reg.set_definitions(TARGET_SERVER_NAME, listed, impl="target")
     assert {d.name: reg.pin_status((TARGET_SERVER_NAME, d.name)) for d in listed} == dict.fromkeys(
         ["read_file", "list_dir", "stat", "disk_free"], "ok")
@@ -415,9 +424,11 @@ async def test_ssh_real_spec_through_streams(tmp_path, ssh_host, monkeypatch):
               make_response("done")]
     if sys.platform != "win32":
         with pytest.raises(ReadOnlyHostViolation, match="elevated"):
-            await _live(tmp_path / "01JSSHPIPEREAL0000000000T0", spec, script)
+            await _live(tmp_path / "01JSSHPIPEREAL0000000000T0", _ssh_spec(ssh_host, mode="real"), script)
     monkeypatch.setattr(windows_host, "is_elevated", lambda: False)
+    spec = _ssh_spec(ssh_host, mode="real")  # its own control folder
     result, log, _, _ = await _live(tmp_path / "01JSSHPIPEREAL0000000000T1", spec, script)
+    ssh_host.gone(spec)
     assert _pins(log)["read_file"] == "ok" and _dispatched(log) == []
     for call_id, tool in (("c1", "read_file"), ("c2", "shell")):
         (gate,) = [e.payload for e in log.events if e.kind == kinds.DECISION_MADE and e.payload.get("tool") == tool
@@ -429,13 +440,10 @@ async def test_ssh_real_spec_through_streams(tmp_path, ssh_host, monkeypatch):
 
 @pytest.mark.docker
 async def test_ssh_wrong_host_key_is_server_exited(ssh_host):
-    from target.conftest import _master_pid
-
     from gavel.mcp.dispatch import McpTransport, ServerError
     spec = _ssh_spec(ssh_host, host_key="SHA256:" + "A" * 43)
     t = McpTransport()
     with pytest.raises(ServerError, match="server failed to start"):
         await t.open([spec])
     assert t.exited(TARGET_SERVER_NAME)
-    d = spec.argv[spec.argv.index("--control-dir") + 1]
-    assert _master_pid(d, str(ssh_host.host.config)) is None and not os.path.lexists(f"{d}/m")
+    ssh_host.gone(spec)

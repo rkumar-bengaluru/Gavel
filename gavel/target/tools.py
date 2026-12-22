@@ -198,6 +198,8 @@ class ToolSession:
             raise ValueError("real=True is allowed only on an ssh target")
         if not real and (allowed_roots or deny):
             raise ValueError("allowed_roots and deny are for real mode only")
+        if target.kind == "ssh" and not real and not target.disposable:
+            raise ValueError("ssh needs real=True or a proven-disposable target")
         if roots is None and target.kind not in REMOTE:
             raise ValueError("roots=None is allowed only on a remote target")
         self.real = real

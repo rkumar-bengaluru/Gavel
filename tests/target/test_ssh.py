@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -259,6 +260,44 @@ async def test_killed_write_leaves_old_file_and_no_temp(ssh_target, sshd_host):
                           capture_output=True, check=True).stdout == b"old"
 
 
+def test_control_dir_holding_a_socket_refused():
+    """A stale or concurrent master would run the new target's commands on another host: refused, never removed."""
+    base = tempfile.mkdtemp(prefix="gt-")
+    try:
+        Path(base, "m").write_text("")
+        with pytest.raises(ValueError, match="control_dir already holds a control socket"):
+            SshTarget("gavel-test", None, control_dir=base)
+        assert os.path.lexists(f"{base}/m")
+    finally:
+        shutil.rmtree(base)
+
+
+def test_known_key_two_keys_of_one_type_refused(tmp_path):
+    k = _keys(tmp_path, "ed1", "ed2")
+    a = tmp_path / "a"
+    a.write_text(f"[127.0.0.1]:2222 {k['ed1']}\n[127.0.0.1]:2222 {k['ed2']}\n")
+    with pytest.raises(TargetGone, match="more than one known host key"):
+        ssh._known_key(_g_text(a))
+    a.write_text(f"[127.0.0.1]:2222 {k['ed1']}\n[127.0.0.1]:2222 {k['ed1']}\n")  # the same key twice is one key
+    assert ssh._known_key(_g_text(a)) == _fp(tmp_path, "ed1")
+
+
+def test_second_probe_failure_has_its_own_message():
+    t = object.__new__(SshTarget)
+    t.host, t.identity = "gavel-test", {}
+    answers = iter([SimpleNamespace(stdout="/bin/bash\n", returncode=0),
+                    SimpleNamespace(stdout="", returncode=127)])
+    t._run = lambda remote: next(answers)
+    with pytest.raises(TargetGone, match="remote start-up probe failed: exit 127"):
+        t._start(None, False)
+
+
+def test_ssh_session_needs_real_or_disposable():
+    target = SimpleNamespace(kind="ssh", home="/home/gavel", disposable=False, identity={"uname": "Linux x"})
+    with pytest.raises(ValueError, match="ssh needs real=True or a proven-disposable target"):
+        ToolSession(target, None)
+
+
 def test_bad_alias_refused():
     with pytest.raises(ValueError):
         SshTarget("-oProxyCommand=x", None, control_dir=f"/nonexistent/{uuid.uuid4().hex}")
@@ -483,3 +522,17 @@ async def test_real_reads_write_nothing(sshd_host, real_home):
         await s.close()
         shutil.rmtree(t.control_dir, ignore_errors=True)
     assert await asyncio.to_thread(snap) == before
+
+
+def test_guard_needs_a_tmp_config(tmp_path):
+    from . import conftest
+    before = list(conftest._BAD_ARGV)
+    try:
+        for argv in (["/usr/bin/ssh", "-G", "h"], ["/usr/bin/ssh", "-F", os.path.expanduser("~/.ssh/config"), "-G", "h"],
+                     ["/usr/bin/ssh", "-G", "h", "-F"], ["/usr/bin/ssh", "-F", "/dev/null", "-G", "h"],
+                     ["/usr/bin/ssh-keygen", "-l", "-f", "/etc/ssh/x.pub"]):
+            with pytest.raises(AssertionError, match="refused"):
+                conftest._check_argv(argv)
+        conftest._check_argv(["/usr/bin/ssh", "-F", str(tmp_path / "cfg"), "-G", "h"])  # never run: checked only
+    finally:
+        conftest._BAD_ARGV[:] = before  # the refusals above were the test's own

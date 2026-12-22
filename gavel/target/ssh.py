@@ -33,6 +33,8 @@ def _check_control_dir(d: str) -> None:
         raise ValueError(f"control_dir must be a real folder of mode 0700 owned by you: {d}")
     if "%" in d:
         raise ValueError(f"control_dir must not contain %: {d}")
+    if os.path.lexists(f"{d}/m"):  # a stale or concurrent master would act on another host under the new identity
+        raise ValueError(f"control_dir already holds a control socket: {d}")
     # ssh binds <ControlPath>.<16 random chars> first, then links it to <dir>/m
     if len(os.fsencode(d)) + 2 + 17 > _SUN_PATH - 1:
         raise ValueError(f"control_dir too long for the {_SUN_PATH}-byte socket path limit: {d}")
@@ -66,7 +68,11 @@ def _known_key(g_output: str) -> str:
                 found.append((fields[1], fields[2]))
     if not found:
         raise TargetGone("host not in known_hosts")
-    return next((fp for kt, fp in found if kt == "ED25519"), found[0][1])
+    kind = "ED25519" if any(kt == "ED25519" for kt, _ in found) else found[0][0]
+    fps = {fp for kt, fp in found if kt == kind}
+    if len(fps) > 1:  # which one the connection is checked against is ssh's choice, not one identity
+        raise TargetGone("more than one known host key")
+    return fps.pop()
 
 
 class SshTarget(RemoteTarget):
@@ -93,7 +99,10 @@ class SshTarget(RemoteTarget):
         if not _posix_shell(shell):
             raise TargetGone(f"remote login shell is not POSIX: {shell}")
         script = '[ -d "${1:-$HOME}" ] && readlink -f -- "${1:-$HOME}" || echo; uname -a'
-        lines = self._run(shlex.join(["/bin/sh", "-c", script, "gavel", home or ""])).stdout.split("\n")
+        r = self._run(shlex.join(["/bin/sh", "-c", script, "gavel", home or ""]))
+        if r.returncode != 0:
+            raise TargetGone(f"remote start-up probe failed: exit {r.returncode}")
+        lines = r.stdout.split("\n")
         if len(lines) != 3 or lines[2] or (lines[0] and not lines[0].startswith("/")):
             raise TargetGone("remote start-up files print output")  # would corrupt every snippet's status line
         if not lines[0]:

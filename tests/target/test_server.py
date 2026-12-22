@@ -549,7 +549,7 @@ def ssh_g(monkeypatch):
 
 def test_ssh_disposable_spec_is_writable(tmp_path, ssh_g):
     spec = _ssh_spec(_ssh_cfg(tmp_path))
-    assert spec.read_only is False and spec.read_only is False and spec.impl == "target"
+    assert spec.read_only is False and spec.read_only is False and spec.impl == "target"  # twice: the cache
     assert ssh_g == [["/usr/bin/ssh", "-F", str(tmp_path / "ssh_config"), "-G", "gavel-test"]]  # cached per spec
     assert spec.executable == sys.executable and spec.call_timeout_s == 1830 and spec.env == (("PYTHONUTF8", "1"),)
     assert spec.launch == (("kind", "ssh"), ("host", "gavel-test"), ("host_key", HOST_KEY),
@@ -613,12 +613,23 @@ async def test_other_ssh_specs_are_read_only_and_never_launch(tmp_path, ssh_g, h
     with pytest.raises(ServerError, match="impl 'target'"):
         async with _streams(spec):
             pass
-    assert all(r[:2] == ["/usr/bin/ssh", "-F"] and r[3] == "-G" for r in ssh_g)
+    assert all(r == ["/usr/bin/ssh", "-F", str(tmp_path / "ssh_config"), "-G", "gavel-test"] for r in ssh_g)
 
 
 def _cli(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "gavel.target", "--kind", "ssh", *args], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=120, check=False)
+
+
+@pytest.mark.parametrize("kind, args, usage", [
+    ("docker", ("--container", "c", "--home", "/work", "--ssh-config", "/c"), "--kind docker --container"),
+    ("local", ("--root", "/r", "--scratch", "/s", "--snap", "/n", "--host", "mac:x", "--mode", "real"),
+     "--kind local --root"),
+])
+def test_cli_other_kinds_refuse_ssh_flags(kind, args, usage):
+    r = subprocess.run([sys.executable, "-m", "gavel.target", "--kind", kind, *args], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 2 and usage in r.stderr, r.stderr
 
 
 @pytest.mark.parametrize("args", [
