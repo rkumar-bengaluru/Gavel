@@ -23,13 +23,13 @@ _REAP_TIMEOUT_S = 30
 
 # INNER (bash): its stdout is $d/report (OUTER's redirect), never the pipe back to the controller, so a job that
 # inherits bash's saved descriptors cannot hold the call. The report runs from the EXIT trap, so it also runs when
-# the command calls `exit`; the folder line is printed only when the command ran to its end.
+# the command calls `exit`; a command that ran to its end is reported directly, so a `trap ... EXIT` of its own
+# cannot take the report away. The folder line is printed only then.
 _INNER_HEAD = r"""
 __g_cwd=$1 __g_m=$2 __g_d=$3 __g_x=$4
 set --
-__g_fin= __g_missing=
+__g_fin= __g_missing= __g_done=
 __g_report() {
-  __g_rc=$?
   set +eufC; set +o pipefail; trap - ERR; IFS=$' \t\n'; PATH=/usr/bin:/bin:$PATH
   unset -f cat head tail wc ps printf read kill pwd 2>/dev/null
   exec >|"$__g_d/report" 2>/dev/null </dev/null
@@ -41,15 +41,15 @@ _INNER_DOCKER = r"""
     __g_b="
 $(cat "$__g_d/before" 2>/dev/null)
 "
+    __g_o=$PPID
     for __g_f in /proc/[0-9]*; do
       __g_p=${__g_f#/proc/}
       [ "$__g_p" = "$$" ] || [ "$__g_p" = "$PPID" ] && continue
       __g_st "$__g_p" || continue
       [ "$__g_S" = Z ] && continue
-      case $__g_b in *"
-$__g_p $__g_T
-"*) continue ;; esac
-      printf 's %s %s %s\n' "$__g_p" "$__g_T" "$__g_C"
+      __g_t=$__g_T __g_c=$__g_C
+      __g_ours "$__g_p" || continue
+      printf 's %s %s %s\n' "$__g_p" "$__g_t" "$__g_c"
     done
 """
 _INNER_LOCAL = r"""
@@ -60,22 +60,25 @@ _INNER_TAIL = r"""
   fi
   printf '\ndone %s\n' "$__g_rc"
 }
-trap __g_report EXIT
+trap '__g_rc=$?; [ -n "$__g_done" ] || __g_report' EXIT
 cd -- "$__g_cwd" 2>/dev/null || { __g_missing=1; exit 1; }
 { eval "$__g_x"; } >"$__g_d/out" 2>"$__g_d/err" </dev/null
 __g_rc=$?
 __g_fin=1
+__g_report
+__g_done=1
+exec >/dev/null 2>&1
 exit $__g_rc
 """
 
 # OUTER (/bin/sh): owns the call's folder; on docker it first lists the processes alive now (`pid start`),
-# excluding itself. It removes the folder only when INNER finished its report; otherwise REAP does.
+# excluding itself, written whole or not at all (REAP may read it at any moment), after its own pid. It removes the folder only when INNER finished its report; otherwise REAP does.
 _BEFORE = r"""
 for f in /proc/[0-9]*; do
   p=${f#/proc/}
   [ "$p" = $$ ] && continue
   __g_st "$p" && printf '%s %s\n' "$p" "$__g_T"
-done >"$d/before"
+done >"$d/before.tmp" && mv -- "$d/before.tmp" "$d/before"
 """
 
 
@@ -83,7 +86,7 @@ def _outer(kind: str) -> str:
     inner = snippets.PROC_STAT + snippets.EMIT_STREAM + _INNER_HEAD \
         + (_INNER_DOCKER if kind == "docker" else _INNER_LOCAL) + _INNER_TAIL
     return (snippets.PROC_STAT + 'd=$4/.gavel-$3\nmkdir -m 700 -- "$d" || exit 125\n'
-            + (_BEFORE if kind == "docker" else 'echo $$ >"$d/pgid"\n')
+            + (('echo $$ >"$d/outer"\n' + _BEFORE) if kind == "docker" else 'echo $$ >"$d/pgid"\n')
             + f'/bin/bash --noprofile --norc -c {shlex.quote(inner)} gavel "$1" "$2" "$d" "$5" '
             + '>"$d/report" 2>/dev/null </dev/null\n'
             + 'rc=$?\ncat "$d/report"\n'

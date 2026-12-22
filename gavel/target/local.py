@@ -68,6 +68,7 @@ class LocalTarget:
 
     async def exec(self, argv: list[str], *, cwd: str, timeout_s: float, stdin: bytes | None = None,
                    env: dict[str, str] | None = None, keep_bytes: int = KEEP_BYTES) -> ExecResult:
+        """A normal exit no longer kills the process group: callers that background processes own them."""
         secs = check_timeout(timeout_s)
         env = check_env(env)
         start = time.monotonic()

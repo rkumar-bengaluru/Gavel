@@ -182,3 +182,30 @@ async def test_long_output_is_head_and_tail(target):
 def test_parse_takes_the_last_marker():
     # two marker lines: only the last one is the folder
     assert parse(_wrapper_output(folder_lines=["MK/x", "MK/y"]), "MK").folder == "/y"
+
+
+async def test_user_exit_trap_keeps_the_report(target):
+    f = _f(target)
+    await target.exec(["mkdir", "-p", f"{target.home}/sub"], cwd=target.home, timeout_s=5)
+    o = await run_shell(target, f, "trap 'echo bye' EXIT; sleep 3012 & cd sub; echo hi", 20)
+    try:
+        assert o.out.head.strip() == b"hi" and o.cwd_after.endswith("/sub") and len(o.survivors) == 1
+        assert await _alive(target, "sleep 3012") == 1
+    finally:
+        await kill_survivors(target, o.survivors)
+    assert await _alive(target, "sleep 3012") == 0
+
+
+@pytest.mark.docker
+async def test_killed_call_spares_children_of_earlier_jobs(target):
+    if target.kind != "docker":
+        pytest.skip("docker")
+    first = await run_shell(target, _f(target), "while :; do sleep 1; done & echo hi", 20)
+    try:
+        await run_shell(target, _f(target), "sleep 60", 2)
+        (loop,) = [s for s in first.survivors if s.comm == "bash"]
+        r = await target.exec(["/bin/sh", "-c", f"kill -0 {loop.pid}"], cwd="/", timeout_s=5)
+        assert r.exit_code == 0       # the earlier call's loop and its later `sleep 1` children were not reaped
+    finally:
+        await kill_survivors(target, first.survivors)
+    assert await _alive(target, "sleep 1") == 0
