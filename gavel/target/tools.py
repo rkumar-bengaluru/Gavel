@@ -248,7 +248,7 @@ class ToolSession:
         if binary:
             return _out(f"binary file ({size} bytes): not shown", True, size=size, binary=True)
         text, facts = _render_lines(offset, total, lines)
-        if self._sandboxed and posixpath.basename(p).startswith(".env"):
+        if self._sandboxed and posixpath.basename(p).casefold().startswith(".env"):
             facts["possibly_secret"] = True
         return _out(text, False, size=size, **facts)
 
@@ -375,13 +375,15 @@ class ToolSession:
         alive before the session's first shell call (R14), so a job's child left behind when its parent exited
         between calls goes too; local kills the survivors' process groups only (accepted A1 limit, ruling R6); the
         sandboxed laptop KILLs every sandbox peer until none is left, for at most 3 s (M3 A2 ruling 3)."""
+        if self._sandboxed:  # first, before any reap's 2 s TERM grace: the SDK TERMs the server 2 s after stdin closes
+            await kill_every_peer()
         tasks = list(self._tasks)
         for t in tasks:
             if not t.cancelling():
                 t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         async with self._lock:
-            if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes
+            if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes, again
                 self._survivors = []
                 await kill_every_peer()
                 return

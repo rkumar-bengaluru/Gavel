@@ -55,8 +55,9 @@ def _local_session(a: argparse.Namespace) -> ToolSession:
         _refuse("local needs the sandbox")
     _probe_snap(a.snap)
     roots = (a.root, *a.extra_root)
-    try:
-        target = LocalTarget(a.root, scratch=a.scratch, sandboxed=True, write_roots=roots, host=a.host)
+    try:  # R16: the profile grants scratch writes, so the in-process check does too; cd stays in the roots
+        target = LocalTarget(a.root, scratch=a.scratch, sandboxed=True, write_roots=(a.root, a.scratch, *a.extra_root),
+                             host=a.host)
     except RuntimeError as exc:
         _refuse(str(exc))
     return ToolSession(target, roots)

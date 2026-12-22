@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -49,6 +51,43 @@ async def _gone(pred, secs: float = 5) -> bool:
             return True
         await asyncio.sleep(0.1)
     return pred()
+
+
+# a TERM-ignoring job in its own session; the calls also run `trap '' TERM`, so the call's own process group
+# outlives its 2 s TERM grace too (the slowest reap)
+ESCAPEE = "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' bash -c \"trap '' TERM; sleep %d\""
+
+
+# well inside the SDK's TERM, 2 s after it closes stdin: a close that waits out a 2 s TERM grace first races it
+_CLOSE_S = 1.5
+
+
+@asynccontextmanager
+async def _sdk_server(tmp_path, fake_home):
+    """The laptop server launched and stopped by the SDK's stdio_client, through Gavel's _streams."""
+    from mcp import ClientSession
+
+    from gavel.mcp.dispatch import _streams
+    from gavel.tools.servers import ServerSpec
+    paths = laptop_paths(tmp_path, fake_home)
+    argv = laptop_argv(paths)
+    spec = ServerSpec(name="laptop-test", impl="test", executable=argv[0], argv=tuple(argv[1:]),
+                      package="gavel.target", commit=None, launch=(),
+                      env=tuple(server_env(paths.scratch, paths.home).items()))
+    async with _streams(spec) as (read, write), ClientSession(read, write) as c:
+        await c.initialize()
+        # the server is the process whose command line holds this test's own ROOT: record it at once
+        [pid] = [p for p, (_, cmd) in _ps().items() if f"--root {paths.root} " in cmd and "-m gavel.target" in cmd]
+        record(pid)
+        yield c, pid
+
+
+async def _until_gone(n: int, limit: float = 10) -> float:
+    """Seconds until no `sleep n` of this session is left (polled host-side)."""
+    start = time.monotonic()
+    while _sleeps(n) and time.monotonic() - start < limit:
+        await asyncio.sleep(0.05)
+    return time.monotonic() - start
 
 
 def _sleeps(n: int) -> list[int]:
@@ -113,20 +152,7 @@ class TestSandboxed:
         assert await _gone(lambda: not _sleeps(3093), 5)
 
     async def test_job_ignoring_term_dies_when_the_sdk_stops_the_server(self, tmp_path, fake_home):
-        from mcp import ClientSession
-
-        from gavel.mcp.dispatch import _streams
-        from gavel.tools.servers import ServerSpec
-        paths = laptop_paths(tmp_path, fake_home)
-        argv = laptop_argv(paths)
-        spec = ServerSpec(name="laptop-test", impl="test", executable=argv[0], argv=tuple(argv[1:]),
-                          package="gavel.target", commit=None, launch=(),
-                          env=tuple(server_env(paths.scratch, paths.home).items()))
-        async with _streams(spec) as (read, write), ClientSession(read, write) as c:
-            await c.initialize()
-            # the server is the process whose command line holds this test's own ROOT: record it at once
-            [pid] = [p for p, (_, cmd) in _ps().items() if f"--root {paths.root} " in cmd and "-m gavel.target" in cmd]
-            record(pid)
+        async with _sdk_server(tmp_path, fake_home) as (c, pid):
             r = await c.call_tool("shell", {"command": "bash -c \"trap '' TERM; sleep 3094\" & env | sort"})
             text = r.content[0].text
             assert await _gone(lambda: bool(_sleeps(3094)))
@@ -137,14 +163,42 @@ class TestSandboxed:
         assert await _gone(lambda: not _sleeps(3094), 5)
         assert await _gone(lambda: procs.start_time(pid) is None, 5)
 
+    async def test_escapee_of_a_call_in_flight_dies_with_close(self, laptop):  # review fix 2
+        call = asyncio.ensure_future(laptop.shell(f"trap '' TERM; {ESCAPEE % 3095} & sleep 60"))
+        try:
+            assert await _gone(lambda: bool(_sleeps(3095)))
+            watch = asyncio.ensure_future(_until_gone(3095))
+            await laptop.close()  # closing stdin with the call still running
+            assert await watch < _CLOSE_S
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+    async def test_escapee_of_a_call_in_flight_dies_when_the_sdk_stops_the_server(self, tmp_path, fake_home):
+        async with _sdk_server(tmp_path, fake_home) as (c, pid):
+            call = asyncio.ensure_future(c.call_tool("shell", {"command": f"trap '' TERM; {ESCAPEE % 3096} & sleep 60"}))
+            assert await _gone(lambda: bool(_sleeps(3096)))
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            watch = asyncio.ensure_future(_until_gone(3096))
+        assert await watch < _CLOSE_S
+        assert await _gone(lambda: procs.start_time(pid) is None, 5)
+
+    async def test_write_file_into_scratch(self, laptop):  # review fix 1 (R16): the profile grants scratch
+        out = await laptop.write_file(f"{laptop.paths.scratch}/x", "1")
+        assert not out.is_error, out.text
+        assert (Path(laptop.paths.scratch) / "x").read_text() == "1"
+
     async def test_signals_outside_are_refused(self, laptop):
         out = await laptop.shell(f"kill -0 {os.getpid()}")
         assert out.facts["exit_code"] != 0 and EPERM in out.text and out.facts["sandbox_denied"] is True
 
     async def test_dot_env_is_flagged(self, laptop):
-        (Path(laptop.paths.root) / ".env").write_text("TOKEN=fake\n")
-        out = await laptop.read_file(".env")
-        assert not out.is_error and out.facts["possibly_secret"] is True
+        for name in (".env", ".ENV", ".Env.local"):
+            (Path(laptop.paths.root) / f"d{len(name)}").mkdir(exist_ok=True)
+            (Path(laptop.paths.root) / f"d{len(name)}" / name).write_text("TOKEN=fake\n")
+            out = await laptop.read_file(f"d{len(name)}/{name}")
+            assert not out.is_error and out.facts["possibly_secret"] is True, name
         assert "possibly_secret" not in (await laptop.write_file("a.txt", "x")).facts
 
     @pytest.mark.parametrize("edit, why", [

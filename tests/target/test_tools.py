@@ -173,6 +173,8 @@ async def test_close_ends_every_job_of_the_session(session):
     s, target = session, session.target
     await s.shell("sleep 305 & echo a")
     await s.shell("sleep 305 & echo b")
+    if isinstance(s, StdioSession):  # the laptop leg counts only the survivors its server reported
+        assert len(target.pids) >= 2 and await _alive(target, "sleep 305") == 2
     await s.close()
     await s.close()  # safe twice
     assert await _alive(target, "sleep 305") == 0     # _alive from tests/target/helpers.py
