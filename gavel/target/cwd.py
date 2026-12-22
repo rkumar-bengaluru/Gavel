@@ -3,6 +3,9 @@
 A background job lives as long as its parent (owner's ruling 4): it keeps running after a normal call and is
 reported as a survivor; it is killed with the call when the call is killed (timeout, backstop, cancel); the
 session kills the survivors when it ends (`kill_survivors`). Processes get TERM, then KILL after 2 s.
+
+On the sandboxed laptop (M3 A2 ruling 3) a call's processes are the sandbox peers that did not exist before it
+(`procs.sandbox_peers`, pid and start time): its survivors, and what a killed call kills.
 """
 
 from __future__ import annotations
@@ -13,9 +16,10 @@ import secrets
 import shlex
 import shutil
 import signal
+import time
 from dataclasses import dataclass
 
-from gavel.target import snippets
+from gavel.target import procs, snippets
 from gavel.target.base import KEEP_BYTES, Captured, Target, TargetError
 
 _KEEP = 4 * KEEP_BYTES + 64 * 1024  # two streams' head and tail plus the status lines: never cut
@@ -108,8 +112,9 @@ mv -- "$d/before.tmp" "$d/before" || __g_fail "$d/before"
 
 
 def _outer(kind: str) -> str:
+    # "sandbox": the local wrapper without its `ps` line (ps cannot run inside); survivors come from the peers
     inner = snippets.PROC_STAT + snippets.EMIT_STREAM + _INNER_HEAD \
-        + (_SCAN if kind == "docker" else _INNER_LOCAL) + _INNER_TAIL
+        + {"docker": _SCAN, "local": _INNER_LOCAL}.get(kind, "") + _INNER_TAIL
     me = "outer" if kind == "docker" else "pgid"
     return (snippets.PROC_STAT + _SCRATCH_FAIL + 'd=$4/.gavel-$3\nmkdir -m 700 -- "$d" 2>/dev/null || __g_fail "$d"\n'
             + f'echo $$ >"$d/{me}" 2>/dev/null || __g_fail "$d/{me}"\n'
@@ -121,7 +126,7 @@ def _outer(kind: str) -> str:
 
 
 def wrap(command: str, cwd: str, marker: str, call_id: str, scratch: str, *, kind: str = "docker") -> list[str]:
-    """kind "docker" tracks processes by /proc; anything else (local) by the call's process group."""
+    """kind "docker" tracks processes by /proc; "local" by the call's process group; "sandbox" not at all."""
     return ["/bin/sh", "-c", _outer(kind), "gavel", cwd, marker, call_id, scratch, command]
 
 
@@ -300,24 +305,61 @@ async def _reap(target: Target, call_id: str) -> tuple[Captured, Captured]:
     return out, err
 
 
+def _peer_alive(pid: int, start: int) -> bool:
+    return procs.start_time(pid) == start
+
+
+async def kill_new_peers(old: set[tuple[int, int]]) -> None:
+    """Sandboxed laptop: TERMs every peer not in `old`, then KILLs what is left after 2 s."""
+    new = [p for p in procs.sandbox_peers() if p not in old]
+    procs.kill_peers(new, signal.SIGTERM)
+    for _ in range(20):
+        if not (new := [p for p in new if _peer_alive(*p)]):
+            return
+        await asyncio.sleep(0.1)
+    procs.kill_peers(new, signal.SIGKILL)
+
+
+async def kill_every_peer(limit_s: float = 3) -> int:
+    """Sandboxed laptop, session end: KILL to every peer at once until none is left, for at most `limit_s` (the
+    SDK TERMs the server 2 s after closing stdin: a slower close would orphan processes nobody outside can list).
+    Returns how many peers are still left."""
+    end = time.monotonic() + limit_s
+    while (peers := procs.sandbox_peers()) and time.monotonic() < end:
+        procs.kill_peers(peers, signal.SIGKILL)
+        await asyncio.sleep(0.05)
+    return len(procs.sandbox_peers()) if peers else 0
+
+
 async def run_shell(target: Target, folder: Folder, command: str, timeout_s: float) -> ShellOutcome:
     marker, call_id = secrets.token_hex(16), secrets.token_hex(8)
     before = folder.current
-    argv = wrap(command, before, marker, call_id, target.scratch, kind=target.kind)
+    sandboxed = getattr(target, "sandboxed", False)
+    old = set(procs.sandbox_peers()) if sandboxed else set()
+    argv = wrap(command, before, marker, call_id, target.scratch, kind="sandbox" if sandboxed else target.kind)
+
+    async def reap():
+        out_err = await _reap(target, call_id)
+        if sandboxed:
+            await kill_new_peers(old)
+        return out_err
+
     try:
         r = await target.exec(argv, cwd="/", timeout_s=timeout_s, keep_bytes=_KEEP)
     except asyncio.CancelledError:
-        await asyncio.shield(_reap(target, call_id))
+        await asyncio.shield(reap())
         raise
     if r.stdout.head.startswith(b"scratch ") and not r.timed_out:
         code = "no_space" if r.stdout.head.startswith(b"scratch no_space") else "io_error"
         raise TargetError(code, f"cannot write the call's folder under {target.scratch}")
     p = parse(r.stdout.head, marker)
     if r.timed_out or p.done is None:
-        out, err = await _reap(target, call_id)
+        out, err = await reap()
         return ShellOutcome(124 if r.timed_out else r.exit_code, out, err, r.timed_out, [], before, before, None)
     survivors = p.survivors
-    if target.kind != "docker":  # a group with nobody left is dropped now, so a reused id is never killed later
+    if sandboxed:
+        survivors = [Survivor(pid, start, "peer") for pid, start in procs.sandbox_peers() if (pid, start) not in old]
+    elif target.kind != "docker":  # a group with nobody left is dropped now, so a reused id is never killed later
         survivors = [s for s in survivors if _group_alive(s.pid)]
     error = folder.next(p.folder, p.cwd_missing)
     return ShellOutcome(p.done, p.out, p.err, False, survivors, before, folder.current, error, p.baseline)

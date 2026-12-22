@@ -1,0 +1,70 @@
+(version 1)
+; Gavel's laptop sandbox (M3 A2, design 4.1). Deny by default; every allow is listed here.
+; Rendered by gavel/target/sandbox.py: the double-brace placeholders take physical paths only, as
+; SBPL literals; a path with " \ , a control character or a newline is refused, never escaped.
+; In SBPL the last matching rule wins, so the denies come after the allows they narrow.
+(deny default)
+
+; Processes: run and fork; signal only this sandbox instance; sysctl-read, without which Python's
+; ctypes import fails. libproc's pid listing needs no rule.
+(allow process-fork)
+(allow process-exec)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+
+; Path lookups (stat) of the folders above each allowed path, and of the system's top-level links;
+; inside the allowed folders below, file-read* covers it.
+(allow file-read-metadata
+  (literal "/tmp") (literal "/var") (literal "/etc")
+  {{LOOKUPS}})
+
+(allow file-read*
+  ; dyld aborts the process (SIGABRT) without a read of the root folder itself
+  (literal "/")
+  (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library")
+  (subpath "/opt/homebrew") (subpath "/private/etc") (subpath "/dev")
+  ; the /bin/sh trampoline reads which shell to run (a noisy error on every sh without it)
+  (literal "/private/var/select/sh")
+  {{HOME_READS}}
+  {{READS}})
+
+(allow file-read* file-write*
+  {{WRITE_ROOTS}}
+  ; no /private/tmp (owner, 2026-12-22): TMPDIR is the per-run scratch, under the git and HEAD rules
+  (literal "/dev/null") (literal "/dev/tty"))
+
+; Mach lookups: none. No (allow mach-lookup ...) at all: sh, git, python3, node and Gavel need none,
+; so LaunchServices, securityd and launchd job submission are unreachable.
+
+(deny network*)
+(deny appleevent-send)
+
+; The snapshot folder: neither readable nor writable.
+(deny file-read* file-write* (subpath "{{SNAP}}"))
+
+; Each write root cannot be renamed, removed or replaced.
+(deny file-write-unlink
+  {{ROOT_LITERALS}})
+
+; No new git directory anywhere in a write root: git needs a HEAD file to take a folder for one, so no
+; entry named HEAD (any case) is written, except inside an existing .git. The order matters: the deny,
+; then the re-allow, then the .git denies below, which outrank the re-allow (last match wins).
+(deny file-write*
+  {{HEAD_DENY}})
+(allow file-write*
+  {{HEAD_ALLOW}})
+
+; In each write root, at any depth and in any letter case: no .git entry is created, renamed, removed or
+; replaced (folder, symlink or gitdir: file), and no repo's config, commondir, hooks, worktrees or modules
+; change, nor any rebase-merge, rebase-apply or sequencer state; git still writes inside an existing .git
+; (index, HEAD, refs, objects).
+(deny file-write*
+  {{GIT_DIRS}})
+
+; Protected names at the top of every write root: read-only, never created, renamed or deleted.
+(deny file-write*
+  {{PROTECTED}})
+
+; Secrets: no read, no write, even under a granted root. Last, so nothing above outranks it.
+(deny file-read* file-write*
+  {{SECRETS}})

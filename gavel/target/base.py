@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 ERROR_CODES = frozenset({"not_found", "permission_denied", "is_directory", "not_a_directory", "symlink_refused",
-                         "no_space", "io_error", "cwd_missing", "cwd_outside_roots", "bad_arg"})
+                         "no_space", "io_error", "cwd_missing", "cwd_outside_roots", "bad_arg",
+                         "sandbox_denied"})
 
 KEEP_BYTES = 16 * 1024  # head and tail each; the one source of this value
 MAX_TIMEOUT_S = 1800

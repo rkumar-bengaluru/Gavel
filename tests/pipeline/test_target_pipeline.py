@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 
+import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
 from target.helpers import listed_definitions
 
@@ -155,3 +157,119 @@ def _escalated(log: EventLog, approvals: ScriptedApprovalPort, result, tool: str
     (req,) = [e.payload for e in log.events if e.kind == kinds.APPROVAL_REQUESTED]
     assert (req["tool"], req["response"]) == (tool, "ledger_escalate") and len(approvals.cards) == 1
     assert result.status == "halted"
+
+
+# --- M3 A2 Task 5: the sandboxed laptop spec, launched for real through _streams under the real Pipeline ----------
+
+def _exec_env_names(pid: int) -> list[str]:
+    """The names in a process's exec-time environment (sysctl KERN_PROCARGS2), read host-side."""
+    import ctypes
+    import struct
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    assert libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) == 0, ctypes.get_errno()
+    buf = ctypes.create_string_buffer(size.value)
+    assert libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0, ctypes.get_errno()
+    (argc,) = struct.unpack_from("i", buf.raw)
+    parts = buf.raw[4:size.value].split(b"\0")
+    i = 1  # the exec path, then NUL padding, then argc arguments, then the environment up to an empty string
+    while parts[i] == b"":
+        i += 1
+    env = []
+    for p in parts[i + argc:]:
+        if not p:
+            break
+        env.append(p.split(b"=", 1)[0].decode())
+    return env
+
+
+def _committed_repo(root: Path) -> Path:
+    import subprocess
+    root.mkdir(parents=True)
+    (root / "a.txt").write_text("hello\n")
+    git = ["git", "-C", str(root), "-c", "user.email=a@b", "-c", "user.name=n"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "m"]):
+        subprocess.run([*git, *args], check=True, capture_output=True, env=env)
+    return root
+
+
+FOUR = ["HOME", "LANG", "PATH", "TMPDIR"]
+LAPTOP_SCRIPT = [
+    make_response(tool_calls=[ToolCallReq(id="c1", name="read_file", args={"path": "a.txt"}),
+                              ToolCallReq(id="c2", name="shell", args={"command": "env"})]),
+    WRITE, make_response("done")]
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"), reason="macOS only")
+async def test_laptop_spec_through_streams(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from target.conftest import _stop_recorded, record, server_pid
+
+    from gavel.mcp import dispatch
+    from gavel.target import procs
+    from gavel.target.laptop import prepare_laptop_attempt
+    t = Path(os.path.realpath(tmp_path))
+    root = _committed_repo(t / "work" / "root")
+    a = prepare_laptop_attempt(str(root), run_id="01JLAPTOPPIPE0000000000001", attempt=1, court_home=str(t / "court"))
+    assert a.spec.read_only is False and a.spec.impl == "target"
+
+    seen: dict[str, object] = {}
+    real = dispatch._streams
+
+    @asynccontextmanager
+    async def watched(spec):
+        async with real(spec) as streams:
+            if spec is a.spec:
+                pid = server_pid(str(root))
+                record(pid)
+                seen["pid"], seen["start"] = pid, procs.start_time(pid)
+                for _ in range(100):  # the CLI re-execs itself at start with the four names: read after that
+                    if sorted(seen.setdefault("env", _exec_env_names(pid))) == FOUR:
+                        break
+                    await asyncio.sleep(0.1)
+                    seen["env"] = _exec_env_names(pid)
+            yield streams
+
+    monkeypatch.setattr(dispatch, "_streams", watched)
+    defs = await asyncio.to_thread(listed_definitions)
+    reg = _registry([a.spec], defs)
+    profile = load_profile(PROFILE)
+    state = BudgetState()
+    run_dir = t / "01JLAPTOPREC000000000000T1"
+    log = EventLog.create(run_dir, run_dir.name)
+    ex = InProcessChangeExecutor(reg)
+    approvals = ScriptedApprovalPort([])
+    p = Pipeline(required_interceptors(reg, Budgets(tokens=profile.token_budget), state, ex), log, PRINCIPAL,
+                 approvals, registry=reg, servers=[a.spec], adapter=FakeAdapter(profile, LAPTOP_SCRIPT), executor=ex)
+    try:
+        result = await asyncio.wait_for(
+            run("work in the folder", profile=profile, port=p, log=log, principal="u", budget_state=state,
+                extra_fingerprint={"profile_name": PROFILE}), NO_HANG_S)
+    finally:
+        log.close()
+        await p.aclose()  # idempotent: run() already closed it
+        if "pid" in seen and procs.start_time(seen["pid"]) == seen["start"]:
+            for _ in range(50):
+                if procs.start_time(seen["pid"]) is None:
+                    break
+                await asyncio.sleep(0.1)
+            assert not _stop_recorded([(seen["pid"], seen["start"])]), "laptop server outlived the run"
+    assert result.status == "completed"
+    assert sorted(seen["env"]) == FOUR, seen["env"]
+    dispatched = [e.payload["call_id"] for e in log.events if e.kind == kinds.TOOL_DISPATCHED
+                  and e.payload.get("purpose") == "model_call"]
+    assert dispatched == ["c1"]
+    assert "hello" in _result(log, "c1")["text"] and not _result(log, "c1")["is_error"]
+    for call_id, tool in (("c2", "shell"), ("c3", "write_file")):
+        assert _gate(log, tool)["reason"] == "policy:not_elevated" and _result(log, call_id)["is_error"]
+    assert not (root / "b.txt").exists() and not approvals.cards
+    src = prepare(run_dir)
+    assert [(s.name, s.impl, s.replayed) for s in src.servers] == [(TARGET_SERVER_NAME, "target", True)]
+    out = await asyncio.to_thread(run_replay, src, t / "replay", _registry(src.servers, defs), run_id="R2")
+    assert out.divergence is None
+    report = compare_events(log.events, out.events)
+    assert report.equal, report.first_diff
+    assert a.finish(clean=True) == ()

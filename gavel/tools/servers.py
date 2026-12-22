@@ -11,12 +11,15 @@ import shutil
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from os import path as _path  # `os` is also a launch fact name
 from pathlib import Path
 from typing import Literal
 
 from gavel.bench.winsim.faults import FAULTS as WINSIM_FAULTS  # no MCP SDK behind it
 from gavel.bench.winsim.state import reads_sha256  # no MCP SDK behind it either
 from gavel.core.canon import sha256_hex
+from gavel.target.roots import RootRefused, check_roots  # no MCP SDK behind either
+from gavel.target.sandbox import SandboxPaths, gavel_reads, profile_hash, render_profile, server_env
 from gavel.tools import wam
 from gavel.windows.ps import (  # hashlib over the shipped .ps1 files: runs no PowerShell
     ACTION_SCRIPTS_ROOT,
@@ -28,6 +31,8 @@ PROBES_SERVER_NAME = "gavel-probes"
 ACTIONS_SERVER_NAME = "gavel-actions"
 TARGET_SERVER_NAME = "gavel-target"
 TARGET_ARGV = ("-m", "gavel.target", "--kind", "docker")
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+LOCAL_FACTS = ("kind", "host", "root", "run_dir", "extra_roots", "os", "profile_hash", "undo", "snapshot")
 # A real machine behind them: read-only host mode (M4a C1). `actions` too (M4b-1 F11): gavel-actions changes the
 # machine it runs on, so any configuration with it on this laptop is read-only and refuses every one of its tools.
 READ_ONLY_IMPLS = frozenset({"wam", "probes", "actions"})
@@ -78,7 +83,8 @@ class ServerSpec:
                     and self.argv[0].endswith(".py"))
 
     def fingerprint(self) -> dict:
-        """What run.started records about this server: no executable, argv or other absolute path."""
+        """What run.started records about this server: no executable, argv or other absolute path, except a
+        `local` target's `root`, `run_dir` and `extra_roots` facts (laptop paths, carrying the user name)."""
         return {
             "name": self.name,
             "impl": self.impl,
@@ -89,8 +95,23 @@ class ServerSpec:
 
 
 def target_launch_ok(spec: ServerSpec) -> bool:
-    """Impl `target` is writable, and launches, only as a well-formed docker spec: what target_spec builds."""
+    """Impl `target` is writable, and launches, only as what target_spec builds: a well-formed docker spec, or the
+    exact sandboxed local spec (M3 A2 amendment of read-only host mode): its nine facts, today's profile hash, and
+    the executable, argv and env that target_spec("local", **facts) builds from the same facts."""
     launch = dict(spec.launch)
+    if launch.get("kind") == "local":
+        if len(spec.launch) != len(LOCAL_FACTS) or set(launch) != set(LOCAL_FACTS) \
+                or not all(isinstance(v, str) for v in launch.values()) or launch["profile_hash"] != profile_hash():
+            return False
+        if not ((launch["undo"] == "snapshot" and launch["snapshot"]) or
+                (launch["undo"].startswith("none:") and launch["snapshot"] == "")):
+            return False
+        try:
+            want = target_spec("local", **{k: v for k, v in spec.launch if k != "kind"})
+        except (RootRefused, ValueError, RuntimeError):  # a refused root, an unsafe path, no developer folder
+            return False
+        return (spec.executable, spec.argv, spec.env, spec.launch) == (want.executable, want.argv, want.env,
+                                                                       want.launch)
     return (len(spec.launch) == 4 and set(launch) == {"kind", "container", "image_digest", "home"}
             and launch["kind"] == "docker"
             and all(isinstance(launch[k], str) and launch[k] for k in ("container", "image_digest", "home"))
@@ -98,12 +119,52 @@ def target_launch_ok(spec: ServerSpec) -> bool:
             and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
 
 
-def target_spec(kind: Literal["docker"], *, container_id: str, home: str, image_digest: str) -> ServerSpec:
-    """The gavel-target server on one docker container, launched as `python -m gavel.target`. The container is a
-    launch fact, so the server fingerprint (which ledger inheritance matches) changes with every container (design
-    4.5). The call timeout is the shell maximum (1,800 s) plus the backstop and a margin."""
+def real_home() -> str:
+    import pwd  # here, not at the top: Windows has no pwd, and servers.py is imported there
+    return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)  # the account's home, whatever HOME says
+
+
+def target_spec(kind: Literal["docker", "local"], **facts) -> ServerSpec:
+    """The gavel-target server, launched as `python -m gavel.target`: on one docker container (container_id, home,
+    image_digest), or on this laptop in its sandbox (local: parameters named as its launch facts). The call
+    timeout is the shell maximum (1,800 s) plus the backstop and a margin."""
+    if kind == "local":
+        return _local_spec(**facts)
     if kind != "docker":
-        raise ValueError(f"unknown target kind {kind!r}; expected docker")
+        raise ValueError(f"unknown target kind {kind!r}; expected docker or local")
+    return _docker_spec(**facts)
+
+
+def _local_spec(*, root: str, run_dir: str, extra_roots: tuple[str, ...] | str, host: str, os: str,
+                profile_hash: str, undo: str, snapshot: str) -> ServerSpec:
+    """The laptop target in its Seatbelt sandbox (M3 A2). It runs check_roots itself, so no spec exists for a refused
+    root; court_home is run_dir's grandparent (run_dir = <court_home>/runs/<run_id>, ruling P2). Paths are physical."""
+    if isinstance(extra_roots, str):  # the launch fact is comma-joined (a root holding "," is refused)
+        extra_roots = tuple(r for r in extra_roots.split(",") if r)
+    home, run_dir = real_home(), _path.realpath(run_dir)
+    root, extras = check_roots(root, tuple(extra_roots), home=home, court_home=_path.dirname(_path.dirname(run_dir)),
+                               gavel_paths=gavel_reads())
+    scratch, snap = _path.join(run_dir, "scratch"), _path.join(run_dir, "snap")
+    return ServerSpec(
+        name=TARGET_SERVER_NAME,
+        impl="target",
+        executable=SANDBOX_EXEC,
+        argv=("-p", render_profile(SandboxPaths(root, scratch, snap, home, extras, gavel_reads())), sys.executable,
+              "-m", "gavel.target", "--kind", "local", "--root", root, "--scratch", scratch, "--snap", snap,
+              "--host", host, *(a for r in extras for a in ("--extra-root", r))),
+        package="gavel.target",
+        commit=None,
+        launch=(("kind", "local"), ("host", host), ("root", root), ("run_dir", run_dir),
+                ("extra_roots", ",".join(extras)), ("os", os), ("profile_hash", profile_hash), ("undo", undo),
+                ("snapshot", snapshot)),
+        env=tuple(server_env(scratch, home).items()),
+        call_timeout_s=1830,
+    )
+
+
+def _docker_spec(*, container_id: str, home: str, image_digest: str) -> ServerSpec:
+    """On one docker container. The container is a launch fact, so the server fingerprint (which ledger inheritance
+    matches) changes with every container (design 4.5)."""
     for label, value in (("container_id", container_id), ("home", home), ("image_digest", image_digest)):
         if not value:
             raise ValueError(f"target_spec needs a non-empty {label}")

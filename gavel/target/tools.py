@@ -13,12 +13,22 @@ import os
 import posixpath
 import shutil
 import stat as st
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from gavel.target import snippets
 from gavel.target.base import EDIT_MAX_BYTES, Captured, Target, TargetError, check_timeout
-from gavel.target.cwd import Folder, Survivor, _group_alive, kill_all_but, kill_survivors, run_shell
+from gavel.target.cwd import (
+    Folder,
+    Survivor,
+    _group_alive,
+    _peer_alive,
+    kill_all_but,
+    kill_every_peer,
+    kill_survivors,
+    run_shell,
+)
 from gavel.target.local import _os_error, open_regular
 
 READ_CAP_BYTES = 256 * 1024
@@ -178,6 +188,7 @@ class ToolSession:
         if target.kind == "local":
             home, roots = os.path.realpath(home), tuple(os.path.realpath(r) for r in roots)
         self.target, self.folder = target, Folder(home, roots, home)
+        self._sandboxed = getattr(target, "sandboxed", False)
         self._survivors: list[Survivor] = []
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
@@ -186,10 +197,15 @@ class ToolSession:
     def _path(self, path) -> str:
         if not isinstance(path, str) or not path or "\0" in path:
             raise TargetError("bad_arg", f"bad path: {path!r}")
-        return posixpath.join(self.folder.current, path)
+        p = posixpath.join(self.folder.current, path)
+        if self._sandboxed:  # reads: the secret list; write_bytes checks writes itself
+            self.target.check_path(p, write=False)
+        return p
 
     def _prune(self) -> None:
-        if self.target.kind != "docker":  # a group with nobody left is dropped, so a reused id is never killed
+        if self._sandboxed:
+            self._survivors = [s for s in self._survivors if _peer_alive(s.pid, s.start)]
+        elif self.target.kind != "docker":  # a group with nobody left is dropped, so a reused id is never killed
             self._survivors = [s for s in self._survivors if _group_alive(s.pid)]
 
     async def _run(self, fn, *args) -> ToolOutput:
@@ -233,6 +249,8 @@ class ToolSession:
         if binary:
             return _out(f"binary file ({size} bytes): not shown", True, size=size, binary=True)
         text, facts = _render_lines(offset, total, lines)
+        if self._sandboxed and posixpath.basename(p).casefold().startswith(".env"):
+            facts["possibly_secret"] = True
         return _out(text, False, size=size, **facts)
 
     # write_file
@@ -281,9 +299,12 @@ class ToolSession:
             body += ("" if body.endswith("\n") else "\n") + "stderr:\n" + _show(o.err)
         if o.error:
             body += ("" if body.endswith("\n") else "\n") + f"[{o.error}: the folder is now {o.cwd_after}]"
+        hint = {}
+        if self._sandboxed and b"Operation not permitted" in o.err.head + o.err.tail:  # ruling 6: a hint only
+            hint["sandbox_denied"] = True
         return _out(body, o.error is not None, exit_code=o.exit_code, timed_out=o.timed_out,
                     cwd_before=o.cwd_before, cwd_after=o.cwd_after, stdout_bytes=o.out.total,
-                    stderr_bytes=o.err.total, survivors=[s.pid for s in o.survivors], error_code=o.error)
+                    stderr_bytes=o.err.total, survivors=[s.pid for s in o.survivors], error_code=o.error, **hint)
 
     # list_dir
     async def list_dir(self, path: str = ".") -> ToolOutput:
@@ -353,13 +374,22 @@ class ToolSession:
         """Ends every background job the session's shell calls left (ruling 4); safe to call twice. Calls in flight
         or queued are cancelled first (each REAPs its own processes). Docker then kills every process that was not
         alive before the session's first shell call (R14), so a job's child left behind when its parent exited
-        between calls goes too; local kills the survivors' process groups only (accepted A1 limit, ruling R6)."""
+        between calls goes too; local kills the survivors' process groups only (accepted A1 limit, ruling R6); the
+        sandboxed laptop KILLs every sandbox peer until none is left, for at most 3 s (M3 A2 ruling 3)."""
+        if self._sandboxed:  # first, before any reap's 2 s TERM grace: the SDK TERMs the server 2 s after stdin closes
+            await kill_every_peer()
         tasks = list(self._tasks)
         for t in tasks:
             if not t.cancelling():
                 t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         async with self._lock:
+            if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes, again
+                self._survivors = []
+                if left := await kill_every_peer():  # nobody outside can list them: say so and fail the server
+                    print(f"sandbox peers left: {left}", file=sys.stderr, flush=True)
+                    os._exit(3)
+                return
             self._prune()
             survivors, self._survivors = self._survivors, []
             await kill_survivors(self.target, survivors)

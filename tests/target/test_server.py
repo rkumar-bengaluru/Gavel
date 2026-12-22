@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import anyio
 import pytest
@@ -126,10 +128,10 @@ async def test_target_gone_ends_the_run(session, monkeypatch):
     assert "TargetGone" in repr(ei.value) or "TargetGone" in "".join(map(repr, getattr(ei.value, "exceptions", ())))
 
 
-def test_cli_local_refused(tmp_path):
+def test_cli_local_refuses_docker_arguments(tmp_path):
     r = subprocess.run([sys.executable, "-m", "gavel.target", "--kind", "local", "--home", str(tmp_path)],
                        capture_output=True, text=True, check=False)
-    assert r.returncode == 2 and "local needs the sandbox: part A2" in r.stderr
+    assert r.returncode == 2 and "--kind local --root <path>" in r.stderr
 
 
 def test_cli_other_kind_refused(tmp_path):
@@ -391,3 +393,121 @@ async def test_docker_sigterm_during_close_still_exits_zero(test_container):
         assert await _wait_gone(test_container, "sleep 3086")
     finally:
         await _stop(proc, test_container, "sleep 3086")
+
+
+# --- M3 A2 Task 5: the sandboxed local spec is the only writable, launchable local form ---------------------------
+
+@pytest.fixture
+def local_facts(tmp_path, fake_home, monkeypatch):
+    from gavel.target.sandbox import profile_hash
+    from gavel.tools import servers
+    monkeypatch.setattr(servers, "real_home", lambda: str(fake_home))  # never the real home in these tests
+    t = Path(os.path.realpath(tmp_path))
+    (t / "root").mkdir()
+    return {"root": str(t / "root"), "run_dir": str(t / "court" / "runs" / "R1"), "extra_roots": "",
+            "host": "mac:0123456789abcdef", "os": "15.0", "profile_hash": profile_hash(), "undo": "snapshot",
+            "snapshot": "R1/1"}
+
+
+def test_local_spec_is_writable(local_facts):
+    from gavel.tools.servers import target_spec
+    spec = target_spec("local", **local_facts)
+    assert spec.read_only is False and spec.executable == "/usr/bin/sandbox-exec" and spec.call_timeout_s == 1830
+    assert spec.argv[0] == "-p" and spec.argv[2:6] == (sys.executable, "-m", "gavel.target", "--kind")
+    assert dict(spec.launch) == {"kind": "local", **local_facts}
+    assert [k for k, _ in spec.env] == ["PATH", "HOME", "LANG", "TMPDIR"]
+
+
+def _bad_local(facts, fake_home, how):
+    import dataclasses
+
+    from gavel.tools.servers import target_spec
+    spec = target_spec("local", **facts)
+    launch = dict(spec.launch)
+    if how == "missing_fact":
+        return dataclasses.replace(spec, launch=tuple((k, v) for k, v in spec.launch if k != "os"))
+    if how == "tenth_fact":
+        return dataclasses.replace(spec, launch=(*spec.launch, ("extra", "x")))
+    if how == "wrong_profile_hash":
+        return dataclasses.replace(spec, launch=tuple({**launch, "profile_hash": "0" * 64}.items()))
+    if how == "no_sandbox":
+        return dataclasses.replace(spec, executable=sys.executable, argv=spec.argv[2:])
+    if how == "edited_argv":
+        return dataclasses.replace(spec, argv=(*spec.argv, "--extra-root", "/"))
+    if how == "edited_profile":
+        return dataclasses.replace(spec, argv=("-p", spec.argv[1].replace("(deny network*)", ""), *spec.argv[2:]))
+    if how == "edited_env":
+        return dataclasses.replace(spec, env=(*spec.env, ("PYTHONPATH", "/x")))
+    if how == "root_is_home":
+        return dataclasses.replace(spec, launch=tuple({**launch, "root": str(fake_home)}.items()))
+    if how == "root_is_secret":
+        return dataclasses.replace(spec, launch=tuple({**launch, "root": str(fake_home / ".ssh")}.items()))
+    if how == "env_reset_flag":
+        return dataclasses.replace(spec, argv=(*spec.argv, "--env-reset"))
+    if how == "snapshot_without_id":
+        return target_spec("local", **{**facts, "undo": "snapshot", "snapshot": ""})
+    if how == "none_with_id":
+        return target_spec("local", **{**facts, "undo": "none:too_large", "snapshot": "R1/1"})
+    raise AssertionError(how)
+
+
+BAD_LOCAL = ["missing_fact", "tenth_fact", "wrong_profile_hash", "no_sandbox", "edited_argv", "edited_profile",
+             "edited_env", "root_is_home", "root_is_secret", "env_reset_flag", "snapshot_without_id", "none_with_id"]
+
+
+@pytest.mark.parametrize("how", BAD_LOCAL)
+def test_other_local_specs_are_read_only(local_facts, fake_home, how):
+    assert _bad_local(local_facts, fake_home, how).read_only is True
+
+
+@pytest.mark.parametrize("how", BAD_LOCAL)
+async def test_other_local_specs_never_launch(local_facts, fake_home, how):
+    from gavel.mcp.dispatch import ServerError, _streams
+    with pytest.raises(ServerError, match="impl 'target'"):
+        async with _streams(_bad_local(local_facts, fake_home, how)):
+            pass
+
+
+@pytest.mark.parametrize("rule, root", [("is_home_or_ancestor", "home"), ("secret", "home/.ssh")])
+def test_local_spec_refuses_a_refused_root(local_facts, fake_home, rule, root):
+    from gavel.target.roots import RootRefused
+    from gavel.tools.servers import target_spec
+    with pytest.raises(RootRefused) as e:
+        target_spec("local", **{**local_facts, "root": str(fake_home.parent / root)})
+    assert e.value.rule == rule
+
+
+# --- final review: imports stay portable; the close sweep reports what it could not kill ---------------------------
+
+def _py(code: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_servers_imports_without_pwd():  # Windows has no pwd module
+    r = _py("import sys; sys.modules['pwd'] = None; import gavel.tools.servers")
+    assert r.returncode == 0, r.stderr
+
+
+def test_target_modules_import_without_libproc():  # --kind docker on Linux
+    r = _py("""
+import ctypes
+class _NoSymbols:
+    def __getattr__(self, name):
+        raise AttributeError(name)
+ctypes.CDLL = lambda *a, **k: _NoSymbols()
+import gavel.target.procs as procs, gavel.target.local, gavel.target.cwd, gavel.target.snapshot, gavel.target.docker
+try:
+    procs.sandbox_peers()
+except AttributeError:
+    print("raised")
+""")
+    assert r.returncode == 0 and r.stdout.strip() == "raised", r.stderr
+
+
+async def test_close_sweep_returns_the_peers_left(monkeypatch):
+    from gavel.target import cwd, procs
+    monkeypatch.setattr(procs, "sandbox_peers", lambda: [(999_999, 1)])
+    monkeypatch.setattr(procs, "kill_peers", lambda peers, sig: None)
+    assert await cwd.kill_every_peer(0.2) == 1
+    monkeypatch.setattr(procs, "sandbox_peers", list)
+    assert await cwd.kill_every_peer(0.2) == 0
