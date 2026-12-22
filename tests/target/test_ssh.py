@@ -240,10 +240,12 @@ async def test_killed_write_leaves_old_file_and_no_temp(ssh_target, sshd_host):
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
     proc.stdin.write(b"x" * 1_000_000)
     await proc.stdin.drain()
+    ls = ["docker", "exec", "-u", "gavel", sshd_host.container_id, "ls", "-A", t.home]
+    names = lambda: subprocess.run(ls, capture_output=True, text=True, check=False).stdout.split()
+    assert await asyncio.to_thread(_until, lambda: any(n.startswith(".gavel.") for n in names()), 50)  # mid-write
     proc.kill()                                             # the ssh client dies mid-stream: stdin ends short
     await proc.wait()
-    ls = ["docker", "exec", "-u", "gavel", sshd_host.container_id, "ls", "-A", t.home]
-    assert _until(lambda: subprocess.run(ls, capture_output=True, text=True, check=False).stdout.split() == ["k"], 50)
+    assert _until(lambda: names() == ["k"], 50)
     assert subprocess.run(["docker", "exec", sshd_host.container_id, "cat", path],  # noqa: ASYNC221
                           capture_output=True, check=True).stdout == b"old"
 

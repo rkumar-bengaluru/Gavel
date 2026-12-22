@@ -1,6 +1,6 @@
 """ToolSession: the seven tools (read_file, write_file, edit_file, shell, list_dir, stat, disk_free) on any Target.
 
-One lock per session (ruling R10): calls of a session never overlap, so on docker no exec of another tool can be
+One lock per session (ruling R10): calls of a session never overlap, so on a remote target no exec of another tool can be
 taken for a shell call's survivor. The current folder and the roots are physical paths (the wrapper reports
 `pwd -P`): local roots and home go through os.path.realpath; docker roots and home must be given physical.
 """
@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import posixpath
+import re
 import shutil
 import stat as st
 import sys
@@ -30,6 +31,7 @@ from gavel.target.cwd import (
     run_shell,
 )
 from gavel.target.local import _os_error, open_regular
+from gavel.target.remote import REMOTE
 
 READ_CAP_BYTES = 256 * 1024
 DEFAULT_LIMIT = 2000
@@ -39,6 +41,7 @@ FACTS_MAX = 1024
 _SURVIVORS_MAX = 20
 _STR_MAX = 200
 _SLACK = 64 * 1024
+_SUDO = re.compile(r"(^|[^A-Za-z0-9_-])sudo([^A-Za-z0-9_-]|$)")
 _TYPES = {"regular file": "file", "regular empty file": "file", "directory": "dir", "symbolic link": "symlink"}
 
 
@@ -182,8 +185,8 @@ def _local_check(path: str, follow: bool) -> os.stat_result:
 
 class ToolSession:
     def __init__(self, target: Target, roots: tuple[str, ...] | None):
-        if roots is None and target.kind != "docker":
-            raise ValueError("roots=None is allowed only on a docker target")
+        if roots is None and target.kind not in REMOTE:
+            raise ValueError("roots=None is allowed only on a remote target")
         home = target.home
         if target.kind == "local":
             home, roots = os.path.realpath(home), tuple(os.path.realpath(r) for r in roots)
@@ -205,7 +208,7 @@ class ToolSession:
     def _prune(self) -> None:
         if self._sandboxed:
             self._survivors = [s for s in self._survivors if _peer_alive(s.pid, s.start)]
-        elif self.target.kind != "docker":  # a group with nobody left is dropped, so a reused id is never killed
+        elif self.target.kind not in REMOTE:  # a group with nobody left is dropped, so a reused id is never killed
             self._survivors = [s for s in self._survivors if _group_alive(s.pid)]
 
     async def _run(self, fn, *args) -> ToolOutput:
@@ -238,7 +241,7 @@ class ToolSession:
 
     async def _read_file(self, path, offset, limit) -> ToolOutput:
         p, offset, limit = self._path(path), _pos_int("offset", offset), _pos_int("limit", limit)
-        if self.target.kind == "docker":
+        if self.target.kind in REMOTE:
             f, data = await self._snippet(snippets.READ_LINES, p, str(offset), str(limit), str(READ_CAP_BYTES),
                                           n_fields=3, keep_bytes=READ_CAP_BYTES + _SLACK)
             size, total, binary = int(f[0]), int(f[1]), f[2] == "1"
@@ -283,6 +286,8 @@ class ToolSession:
 
     # shell
     async def shell(self, command: str, timeout_s: float = SHELL_DEFAULT_S) -> ToolOutput:
+        """Refuses a command with `sudo` as a word on every target: it catches accidents, not a determined command
+        (`s\\udo`, `$(printf sudo)`), the caveat of spec 4.4."""
         return await self._run(self._shell, command, timeout_s)
 
     async def _shell(self, command, timeout_s) -> ToolOutput:
@@ -290,6 +295,8 @@ class ToolSession:
         _utf8("command", command)
         if "\0" in command:
             raise TargetError("bad_arg", "command contains a NUL byte")
+        if _SUDO.search(command):
+            raise TargetError("bad_arg", "sudo is refused in M3")
         o = await run_shell(self.target, self.folder, command, secs)
         self._survivors += o.survivors
         self._baseline = self._baseline or o.baseline
@@ -312,7 +319,7 @@ class ToolSession:
 
     async def _list_dir(self, path) -> ToolOutput:
         p = self._path(path)
-        if self.target.kind == "docker":
+        if self.target.kind in REMOTE:
             _, data = await self._snippet(snippets.LIST_DIR, p, keep_bytes=64 * 1024 * 1024)
             rows = []
             # shortcut: a listing over 64 MiB loses its cut last record, fine for one folder
@@ -334,7 +341,7 @@ class ToolSession:
 
     async def _stat(self, path) -> ToolOutput:
         p = self._path(path)
-        if self.target.kind == "docker":
+        if self.target.kind in REMOTE:
             _, data = await self._snippet(snippets.STAT, p)
             try:
                 kind, size, mode, mtime = data.decode("utf-8", "replace").strip().rsplit("|", 3)
@@ -356,7 +363,7 @@ class ToolSession:
 
     async def _disk_free(self, path) -> ToolOutput:
         p = self._path(path)
-        if self.target.kind == "docker":
+        if self.target.kind in REMOTE:
             _, data = await self._snippet(snippets.DISK_FREE, p)
             try:
                 total, used, free = (int(v) for v in data.decode().splitlines()[1].split())
@@ -375,7 +382,8 @@ class ToolSession:
         or queued are cancelled first (each REAPs its own processes). Docker then kills every process that was not
         alive before the session's first shell call (R14), so a job's child left behind when its parent exited
         between calls goes too; local kills the survivors' process groups only (accepted A1 limit, ruling R6); the
-        sandboxed laptop KILLs every sandbox peer until none is left, for at most 3 s (M3 A2 ruling 3)."""
+        sandboxed laptop KILLs every sandbox peer until none is left, for at most 3 s (M3 A2 ruling 3). Last, a target
+        with a close() is closed (ssh: `ssh -O exit`)."""
         if self._sandboxed:  # first, before any reap's 2 s TERM grace: the SDK TERMs the server 2 s after stdin closes
             await kill_every_peer()
         tasks = list(self._tasks)
@@ -383,15 +391,21 @@ class ToolSession:
             if not t.cancelling():
                 t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        async with self._lock:
-            if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes, again
-                self._survivors = []
-                if left := await kill_every_peer():  # nobody outside can list them: say so and fail the server
-                    print(f"sandbox peers left: {left}", file=sys.stderr, flush=True)
-                    os._exit(3)
-                return
-            self._prune()
-            survivors, self._survivors = self._survivors, []
-            await kill_survivors(self.target, survivors)
-            if self._baseline:  # docker only; local keeps today's limit (process groups only, ruling R6 / ruling 4)
-                await kill_all_but(self.target, self._baseline)
+        try:
+            async with self._lock:
+                if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes, again
+                    self._survivors = []
+                    if left := await kill_every_peer():  # nobody outside can list them: say so and fail the server
+                        print(f"sandbox peers left: {left}", file=sys.stderr, flush=True)
+                        os._exit(3)
+                    return
+                self._prune()
+                survivors, self._survivors = self._survivors, []
+                await kill_survivors(self.target, survivors)
+                # remote only (local keeps today's limit: process groups only, ruling R6 / ruling 4); on ssh only a
+                # disposable host is swept, since there it reaches every process of the login user
+                if self._baseline and (self.target.kind != "ssh" or self.target.disposable):
+                    await kill_all_but(self.target, self._baseline)
+        finally:  # a failed sweep still ends the connection
+            if (close := getattr(self.target, "close", None)) is not None:
+                await close()

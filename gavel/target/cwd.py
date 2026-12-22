@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 from gavel.target import procs, snippets
 from gavel.target.base import KEEP_BYTES, Captured, Target, TargetError
+from gavel.target.remote import REMOTE
 
 _KEEP = 4 * KEEP_BYTES + 64 * 1024  # two streams' head and tail plus the status lines: never cut
 _REAP_TIMEOUT_S = 30
@@ -291,7 +292,7 @@ def _read_pgid(path: str) -> int | None:
 
 async def _reap(target: Target, call_id: str) -> tuple[Captured, Captured]:
     """Kills what the call started and returns what it wrote; removes its folder."""
-    if target.kind == "docker":
+    if target.kind in REMOTE:
         r = await target.exec(["/bin/sh", "-c", snippets.REAP, "gavel", call_id, target.scratch], cwd="/",
                               timeout_s=_REAP_TIMEOUT_S, keep_bytes=_KEEP)
         p = parse(r.stdout.head, secrets.token_hex(16))
@@ -336,7 +337,8 @@ async def run_shell(target: Target, folder: Folder, command: str, timeout_s: flo
     before = folder.current
     sandboxed = getattr(target, "sandboxed", False)
     old = set(procs.sandbox_peers()) if sandboxed else set()
-    argv = wrap(command, before, marker, call_id, target.scratch, kind="sandbox" if sandboxed else target.kind)
+    kind = "sandbox" if sandboxed else "docker" if target.kind in REMOTE else target.kind
+    argv = wrap(command, before, marker, call_id, target.scratch, kind=kind)
 
     async def reap():
         out_err = await _reap(target, call_id)
@@ -359,7 +361,7 @@ async def run_shell(target: Target, folder: Folder, command: str, timeout_s: flo
     survivors = p.survivors
     if sandboxed:
         survivors = [Survivor(pid, start, "peer") for pid, start in procs.sandbox_peers() if (pid, start) not in old]
-    elif target.kind != "docker":  # a group with nobody left is dropped now, so a reused id is never killed later
+    elif target.kind not in REMOTE:  # a group with nobody left is dropped now, so a reused id is never killed later
         survivors = [s for s in survivors if _group_alive(s.pid)]
     error = folder.next(p.folder, p.cwd_missing)
     return ShellOutcome(p.done, p.out, p.err, False, survivors, before, folder.current, error, p.baseline)
@@ -368,7 +370,7 @@ async def run_shell(target: Target, folder: Folder, command: str, timeout_s: flo
 async def kill_survivors(target: Target, survivors: list[Survivor]) -> None:
     if not survivors:
         return
-    if target.kind == "docker":
+    if target.kind in REMOTE:
         await target.exec(["/bin/sh", "-c", snippets.KILL, "gavel", *[str(v) for s in survivors
                                                                        for v in (s.pid, s.start)]],
                           cwd="/", timeout_s=_REAP_TIMEOUT_S)
@@ -377,7 +379,9 @@ async def kill_survivors(target: Target, survivors: list[Survivor]) -> None:
 
 
 async def kill_all_but(target: Target, baseline: tuple[tuple[int, int], ...]) -> None:
-    """Docker, at session end (R14): kills every process not in `baseline` (pid and start time), so a job's child
-    that outlived its parent between calls goes too; never PID 1 or this exec's own ancestry."""
+    """Remote, at session end (R14): kills every process not in `baseline` (pid and start time), so a job's child
+    that outlived its parent between calls goes too; never PID 1 or this exec's own ancestry. Over SSH it signals
+    every process the login user may signal that started after the baseline and is not its own ancestor, other
+    logins of the account included, so it must be replaced before any non-disposable host gets `shell`."""
     await target.exec(["/bin/sh", "-c", snippets.KILL_ALL_BUT, "gavel", *[str(v) for b in baseline for v in b]],
                       cwd="/", timeout_s=_REAP_TIMEOUT_S)

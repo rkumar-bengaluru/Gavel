@@ -9,7 +9,16 @@ from gavel.target.base import EDIT_MAX_BYTES
 from gavel.target.local import LocalTarget
 from gavel.target.tools import ToolSession
 
-from .conftest import StdioSession, _docker_target, laptop_server, sandbox_only
+from .conftest import (
+    StdioSession,
+    _docker_target,
+    _master_pid,
+    close_ssh,
+    laptop_server,
+    new_ssh_target,
+    open_ssh,
+    sandbox_only,
+)
 from .helpers import _alive
 
 
@@ -22,15 +31,17 @@ def facts(out):
 
 
 @pytest.fixture(params=["local", pytest.param("docker", marks=pytest.mark.docker),
-                        pytest.param("laptop", marks=sandbox_only)])
+                        pytest.param("ssh", marks=pytest.mark.docker), pytest.param("laptop", marks=sandbox_only)])
 async def session(request, tmp_path):
-    """The shared suite on three targets; `laptop` is the real sandboxed server over stdio (ruling 8). Not run on
+    """The shared suite on four targets; `laptop` is the real sandboxed server over stdio (ruling 8). Not run on
     laptop (in process only): test_roots_none_only_on_docker, test_facts_line_is_capped,
     test_roots_apply_on_docker_too."""
     if request.param == "laptop":
         s = await laptop_server(tmp_path, request.getfixturevalue("fake_home"))
     elif request.param == "docker":
         s = S(_docker_target(request.getfixturevalue("test_container"), None))
+    elif request.param == "ssh":
+        s = ToolSession(new_ssh_target(request.getfixturevalue("sshd_host")), None)
     else:
         home, scratch = tmp_path / "home", tmp_path / "scratch"
         home.mkdir()
@@ -38,6 +49,8 @@ async def session(request, tmp_path):
         s = S(LocalTarget(str(home), scratch=str(scratch), unsandboxed_for_tests=True))
     yield s
     await s.close()
+    if request.param == "ssh":
+        await close_ssh(s.target)
 
 
 async def test_read_file_numbers_lines_and_pages(session):
@@ -239,3 +252,34 @@ async def test_nul_in_command_is_bad_arg(session):
     s = session
     out = await s.shell("echo a\0b")
     assert out.is_error and facts(out)["error_code"] == "bad_arg"
+
+
+async def test_sudo_refused(session):
+    s = session
+    for cmd in ("sudo true", "echo x; sudo -n id"):
+        out = await s.shell(cmd)
+        assert out.is_error and facts(out)["error_code"] == "bad_arg" and "sudo is refused in M3" in out.text
+    for cmd in ("echo pseudo", "echo sudoers"):
+        assert not (await s.shell(cmd)).is_error
+
+
+@pytest.mark.docker
+async def test_close_on_ssh_spares_the_connection(ssh_target, sshd_host):
+    s = ToolSession(ssh_target, None)
+    await s.shell("sleep 3013 & echo a")
+    await s.close()  # kills every new process of the login user: no other SshTarget may be open now
+    other = open_ssh(sshd_host, ssh_target.home)
+    try:
+        assert await _alive(other, "sleep 3013") == 0
+    finally:
+        await close_ssh(other)
+
+
+@pytest.mark.docker
+async def test_close_runs_ssh_exit(ssh_target, sshd_host):
+    s = ToolSession(ssh_target, None)
+    assert not (await s.shell("echo a")).is_error
+    assert _master_pid(ssh_target.control_dir, str(sshd_host.config)) is not None
+    await s.close()
+    assert _master_pid(ssh_target.control_dir, str(sshd_host.config)) is None
+    assert not os.path.lexists(f"{ssh_target.control_dir}/m")

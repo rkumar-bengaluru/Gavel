@@ -516,11 +516,16 @@ async def close_ssh(t) -> None:
     shutil.rmtree(t.control_dir, ignore_errors=True)
 
 
+def new_ssh_target(host: SshHost):
+    """A disposable SshTarget with a fresh home on the session's sshd; the caller ends it with close_ssh."""
+    home = f"/home/gavel/w/{uuid.uuid4().hex}"
+    _docker("exec", "-u", "gavel", host.container_id, "mkdir", "-p", home)
+    return open_ssh(host, home, disposable=True)
+
+
 @pytest.fixture
 async def ssh_target(sshd_host):
-    home = f"/home/gavel/w/{uuid.uuid4().hex}"
-    _docker("exec", "-u", "gavel", sshd_host.container_id, "mkdir", "-p", home)
-    t = open_ssh(sshd_host, home, disposable=True)
+    t = new_ssh_target(sshd_host)
     try:
         yield t
     finally:

@@ -179,21 +179,25 @@ async def test_timeout_keeps_output_already_produced(target):
 
 
 async def test_escaped_descendant_cannot_hang_exec(target):
-    if target.kind == "ssh":
-        pytest.skip("sshd keeps the channel open while an escaped descendant holds its output: ends at N + 10 s")
     pidfile = f"{target.scratch}/orphan.pid"
     try:
         r = await target.exec(["/bin/sh", "-c", f"setsid sleep 30 & echo $! > '{pidfile}'; sleep 60"],
                               cwd=target.home, timeout_s=1)
         assert r.timed_out and r.duration_s < 10
+        quick = f"setsid sleep 30 & echo $! >> '{pidfile}'; echo out; echo err >&2; exit 3"
+        r = await target.exec(["/bin/sh", "-c", quick], cwd=target.home, timeout_s=20)
+        # stderr also has "setsid: not found" on macOS
+        assert (r.exit_code, r.stdout.head, r.timed_out) == (3, b"out\n", False) \
+            and r.stderr.head.startswith(b"err\n") and r.duration_s < 5
     finally:
-        if target.kind == "docker":  # the pidfile and the orphan live in the container, never a host pid
+        if target.kind in REMOTE:  # the pidfile and the orphans live on the target, never a host pid
             await target.exec(["/bin/sh", "-c", f"kill -9 $(cat '{pidfile}')"], cwd="/", timeout_s=5)
         else:
-            try:
-                os.kill(int(pathlib.Path(pidfile).read_text()), 9)
-            except (OSError, ValueError):
-                pass
+            for pid in (pathlib.Path(pidfile).read_text().split() if os.path.exists(pidfile) else []):
+                try:
+                    os.kill(int(pid), 9)
+                except (OSError, ValueError):
+                    pass
 
 
 async def test_write_survives_listxattr_failure(target, monkeypatch):
