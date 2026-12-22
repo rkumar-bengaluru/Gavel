@@ -93,15 +93,16 @@ Readable beyond the plan's list, and why:
   `.git/sequencer/` at any depth are denied. `git init --bare` now fails `error: couldn't set 'HEAD'`.
   Commit, `checkout -b`, `log` and the reflog still work in the top repo and in an existing nested repo.
   **Known limits:** no file named `HEAD` can be created in the roots on the laptop (outside a `.git`), and
-  interactive rebase, cherry-pick and revert sequences cannot run inside the sandbox.
+  no rebase of any kind, and no multi-commit cherry-pick or revert, can run inside the sandbox; and
+  `refs/remotes/<r>/HEAD` cannot be created or changed.
 - **Round 4 (review R10): path rules cannot stop a moved-in tree.** Seatbelt checks only the moved
   folder's own path, so a repository built where no rule applies (in `/private/tmp`, which is shared and must
   stay writable, or anywhere else writable outside these rules) and then renamed into `ROOT` arrives whole,
   `.git`, `HEAD`, config, hooks and all (`test_known_limit_a_tree_moved_in_from_outside_is_not_blocked`
   asserts that it is *not* blocked, so a future OS change shows up). **The guarantee is the controller's:**
   a host-side git inventory taken before each attempt and checked at its end (Tasks 3 and 5); any new or
-  changed repository means the attempt is not kept clean. Gavel's own host-side git calls pin
-  `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit
+  changed repository means the attempt is not kept clean. Gavel's own host-side git calls
+  (`roots.safe_git_argv`) pin `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit
   -c diff.ignoreSubmodules=all -c submodule.recurse=false` (ruling R8). The profile rules are defence in
   depth, tightened in this round:
   - `HEAD` is re-allowed only at exactly `.git/HEAD` and `.git/logs/HEAD` (in any repo at any depth), so no
