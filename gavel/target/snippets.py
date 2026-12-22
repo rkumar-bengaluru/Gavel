@@ -26,15 +26,16 @@ _SYMLINK = '[ -L "$1" ] && err symlink_refused path\n'
 _EXISTS = '[ -e "$1" ] || { parent_ok "$1"; err not_found path; }\n'
 _FILE = '[ -d "$1" ] && err is_directory path\n'
 _READABLE = '[ -r "$1" ] || err permission_denied path\n'
+_REGULAR = '[ -f "$1" ] || err bad_arg "not a regular file"\n'
 _SIZE = 's=$(stat -c %s -- "$1") || err io_error stat\n'
 
-READ = _PRE + _SYMLINK + _EXISTS + _FILE + _READABLE + _SIZE + r"""
+READ = _PRE + _SYMLINK + _EXISTS + _FILE + _READABLE + _REGULAR + _SIZE + r"""
 printf 'ok %s\n' "$s"
 exec head -c $(( $2 + 1 )) -- "$1"
 """
 
 # ok <size> <total lines> <binary 0|1>; no payload for a binary file
-READ_LINES = _PRE + _SYMLINK + _EXISTS + _FILE + _READABLE + _SIZE + r"""
+READ_LINES = _PRE + _SYMLINK + _EXISTS + _FILE + _READABLE + _REGULAR + _SIZE + r"""
 n=$(awk 'END { print NR }' < "$1") || err io_error count
 b=0
 [ "$(head -c 8192 -- "$1" | tr -dc '\000' | wc -c)" -gt 0 ] && b=1

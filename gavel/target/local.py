@@ -33,6 +33,21 @@ def _os_error(e: OSError) -> TargetError:
     return TargetError(_READ_ERRORS.get(e.errno, "io_error"), str(e))
 
 
+def open_regular(path: str) -> int:
+    """O_NONBLOCK, so a FIFO cannot block the open; anything but a regular file is refused before any read."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            raise TargetError("is_directory", path)
+        if not stat.S_ISREG(mode):
+            raise TargetError("bad_arg", f"{path}: not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 class _Acc:
     """One stream's head, rolling tail and total; survives a cancelled reader."""
 
@@ -122,12 +137,10 @@ class LocalTarget:
 
     def _read(self, path: str, max_bytes: int) -> ReadResult:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = open_regular(path)
         except OSError as e:
             raise _os_error(e) from e
         try:
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
-                raise TargetError("is_directory", path)
             data = b""
             while len(data) < max_bytes + 1:
                 chunk = os.read(fd, max_bytes + 1 - len(data))

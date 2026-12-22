@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -185,3 +186,19 @@ def test_facts_line_is_capped():
     f = facts(out)
     assert len(out.text.rsplit("\n", 1)[-1].encode()) <= 1024
     assert len(f["survivors"]) == 20 and f["survivors_more"] == 80 and f["cwd_after"].endswith("\u2026")
+
+
+async def test_fifo_is_refused_fast_and_the_session_still_answers(target):
+    s = S(target)
+    await target.exec(["mkfifo", f"{target.home}/p"], cwd=target.home, timeout_s=5)
+    for call in (s.read_file("p"), s.edit_file("p", "a", "b")):
+        out = await asyncio.wait_for(call, 5)
+        assert out.is_error and "not a regular file" in out.text
+    assert "ok" in (await asyncio.wait_for(s.shell("echo ok"), 10)).text
+
+
+async def test_list_dir_escapes_newlines_in_names(target):
+    s = S(target)
+    await s.write_file("a\nb", "1")
+    await s.write_file("c\\d", "1")
+    assert (await s.list_dir(".")).text.splitlines()[:-1] == ["f 1 a\\nb", "f 1 c\\\\d"]

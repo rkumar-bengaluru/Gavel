@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from gavel.target import snippets
 from gavel.target.base import EDIT_MAX_BYTES, Captured, Target, TargetError, check_timeout
 from gavel.target.cwd import Folder, Survivor, _group_alive, kill_survivors, run_shell
-from gavel.target.local import _os_error
+from gavel.target.local import _os_error, open_regular
 
 READ_CAP_BYTES = 256 * 1024
 DEFAULT_LIMIT = 2000
@@ -83,6 +83,11 @@ def _name(b: bytes) -> str:
     return b.decode("utf-8", "replace")
 
 
+def _entry(b: bytes) -> str:
+    """One listing line per entry: a newline in a name is shown as \\n, a backslash as \\\\."""
+    return _name(b).replace("\\", "\\\\").replace("\n", "\\n")
+
+
 def _show(c: Captured) -> str:
     return _name(c.head) + (f"\n[... {c.omitted} bytes omitted ...]\n" + _name(c.tail) if c.tail else "")
 
@@ -90,14 +95,12 @@ def _show(c: Captured) -> str:
 def _local_read_lines(path: str, offset: int, limit: int) -> tuple[int, int, list[bytes], bool]:
     """(size, lines seen, lines from offset (the last may be cut at READ_CAP_BYTES + 1), binary); streams."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_regular(path)
     except OSError as e:
         raise _os_error(e) from e
     try:
         with os.fdopen(fd, "rb") as f:
             info = os.fstat(f.fileno())
-            if st.S_ISDIR(info.st_mode):
-                raise TargetError("is_directory", path)
             if b"\0" in f.read(8192):
                 return info.st_size, 0, [], True
             f.seek(0)
@@ -281,7 +284,7 @@ class ToolSession:
         else:
             rows = await asyncio.to_thread(_local_list, p)
         rows.sort()
-        lines = [f"{t} {size} {_name(name)}" for name, t, size in rows[:LIST_MAX]]
+        lines = [f"{t} {size} {_entry(name)}" for name, t, size in rows[:LIST_MAX]]
         if len(rows) > LIST_MAX:
             lines.append(f"[{len(rows) - LIST_MAX} more entries]")
         return _out("\n".join(lines), False, entries=len(rows), shown=min(len(rows), LIST_MAX))
@@ -294,8 +297,11 @@ class ToolSession:
         p = self._path(path)
         if self.target.kind == "docker":
             _, data = await self._snippet(snippets.STAT, p)
-            kind, size, mode, mtime = data.decode("utf-8", "replace").strip().rsplit("|", 3)
-            t, size, mode, mtime = _TYPES.get(kind, "other"), int(size), f"{int(mode, 8):03o}", int(mtime)
+            try:
+                kind, size, mode, mtime = data.decode("utf-8", "replace").strip().rsplit("|", 3)
+                t, size, mode, mtime = _TYPES.get(kind, "other"), int(size), f"{int(mode, 8):03o}", int(mtime)
+            except ValueError:
+                raise TargetError("io_error", f"{p}: unparseable stat output") from None
         else:
             m = await asyncio.to_thread(_local_check, p, True)
             t = "symlink" if st.S_ISLNK(m.st_mode) else "dir" if st.S_ISDIR(m.st_mode) else \
