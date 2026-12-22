@@ -30,7 +30,8 @@
 
 (allow file-read* file-write*
   {{WRITE_ROOTS}}
-  (subpath "/private/tmp") (literal "/dev/null") (literal "/dev/tty"))
+  ; no /private/tmp (owner, 2026-12-22): TMPDIR is the per-run scratch, under the git and HEAD rules
+  (literal "/dev/null") (literal "/dev/tty"))
 
 ; Mach lookups: none. No (allow mach-lookup ...) at all: sh, git, python3, node and Gavel need none,
 ; so LaunchServices, securityd and launchd job submission are unreachable.

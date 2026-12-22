@@ -316,17 +316,59 @@ def test_tools_run_inside(box, argv, out):
 
 
 def test_writes_inside_the_roots(box):
-    tmp = f"/private/tmp/gavel-test-{uuid.uuid4().hex}"
+    r = sh(box, f"echo r > {box.root}/f && echo s > {box.scratch}/f && echo e > {box.extra_roots[0]}/f && echo $TMPDIR")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == box.scratch
+    assert [Path(p).read_text() for p in (f"{box.root}/f", f"{box.scratch}/f", f"{box.extra_roots[0]}/f")] == [
+        "r\n", "s\n", "e\n"]
+
+
+def test_the_write_list_is_the_roots_scratch_and_two_devices(box):  # what R20's writable set derives from
+    text = render_profile(box)
+    block = text[text.index("(allow file-read* file-write*\n"):]
+    block = block[:block.index("))") + 2]
+    grants = re.findall(r'\((subpath|literal) "([^"]+)"\)', block)
+    assert grants == [("subpath", box.root), ("subpath", box.scratch), ("subpath", box.extra_roots[0]),
+                      ("literal", "/dev/null"), ("literal", "/dev/tty")]
+    assert '"/private/tmp"' not in block and '"/tmp"' not in block
+
+
+def _gavel_tmp() -> str:
+    return f"/private/tmp/gavel-test-{uuid.uuid4().hex}"
+
+
+def _remove_gavel_tmp(*paths: str) -> None:
+    for p in paths:
+        assert p.startswith(("/private/tmp/gavel-test-", "/tmp/gavel-test-")), p
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        elif os.path.lexists(p):
+            os.remove(p)
+
+
+def test_shared_tmp_is_not_writable(box):  # owner, 2026-12-22: no shared /private/tmp writes
+    made, folder = _gavel_tmp(), _gavel_tmp()
+    dash = "/tmp/" + os.path.basename(_gavel_tmp())
+    os.mkdir(folder)  # host-made, so only the write into it is tested
     try:
-        r = sh(box, f"echo r > {box.root}/f && echo s > {box.scratch}/f && echo t > {tmp} && "
-                    f"echo e > {box.extra_roots[0]}/f && echo $TMPDIR")
-        assert r.returncode == 0, r.stderr
-        assert r.stdout.strip() == box.scratch
-        assert [Path(p).read_text() for p in (f"{box.root}/f", f"{box.scratch}/f", tmp,
-                                               f"{box.extra_roots[0]}/f")] == ["r\n", "s\n", "t\n", "e\n"]
+        for cmd in (f"touch {made}", f"mkdir {dash}", f"echo x > {folder}/f"):
+            refused(sh(box, cmd))
+        assert not os.path.lexists(made) and not os.path.lexists(dash) and os.listdir(folder) == []
     finally:
-        if os.path.isfile(tmp):
-            os.remove(tmp)
+        _remove_gavel_tmp(made, dash, folder)
+
+
+@pytest.mark.parametrize("argv", [
+    ["python3", "-c", "import os, tempfile; fd, p = tempfile.mkstemp(); os.write(fd, b'x'); print(p)"],
+    ["node", "-e", ("const fs = require('fs'), p = require('os').tmpdir() + '/n'; fs.writeFileSync(p, 'x');"
+                    " console.log(p)")],
+])
+def test_temp_files_go_to_scratch(box, argv):
+    if argv[0] == "node" and not shutil.which("node", path=sb.server_env(box.scratch, box.home)["PATH"]):
+        pytest.skip("node not installed")
+    r = sandboxed(box, argv, box.root)
+    assert r.returncode == 0 and r.stdout.strip().startswith(box.scratch + "/"), r.stderr
+    assert Path(r.stdout.strip()).read_text() == "x"
 
 
 # --- rendering ---
@@ -534,15 +576,18 @@ def test_scratch_gets_the_git_rules_too(box, cmd):
     assert not os.path.lexists(f"{box.scratch}/x/.git") and not os.path.lexists(f"{box.scratch}/HEAD")
 
 
-def test_known_limit_a_tree_moved_in_from_outside_is_not_blocked(box):
-    """Path rules cannot stop a tree built where no rule applies (here /private/tmp) being renamed into ROOT:
-    Seatbelt checks only the moved folder's own path. The controller's host-side git inventory (Tasks 3, 5) is
-    the guarantee. If this starts failing, the OS began checking moved-in trees: revisit the spike doc."""
-    outside = f"/private/tmp/gavel-test-{uuid.uuid4().hex}"
+def test_a_tree_from_private_tmp_cannot_be_moved_in(box):
+    """No writable place outside the rules is left (owner, 2026-12-22): a repository cannot be built in
+    /private/tmp from inside, and one built there host-side cannot be renamed into ROOT (its source folder is not
+    writable from inside). The controller's git inventory stays the second line."""
+    outside = _gavel_tmp()
     try:
-        r = sh(box, f"mkdir {outside} && git init -q {outside}/moved && mv {outside}/moved {box.root}/moved")
-        assert r.returncode == 0, r.stderr
-        assert os.path.isfile(f"{box.root}/moved/.git/HEAD")
+        refused(sh(box, f"git init -q {outside}"))
+        assert not os.path.lexists(outside)
+        os.mkdir(outside)
+        subprocess.run(["git", "init", "-q", f"{outside}/moved"], check=True, capture_output=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        refused(sh(box, f"mv {outside}/moved {box.root}/moved"))
+        assert not os.path.lexists(f"{box.root}/moved") and os.path.isfile(f"{outside}/moved/.git/HEAD")
     finally:
-        if outside.startswith("/private/tmp/gavel-test-") and os.path.isdir(outside):
-            shutil.rmtree(outside)
+        _remove_gavel_tmp(outside)

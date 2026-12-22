@@ -29,7 +29,7 @@ PROTECTED_NAMES: tuple[str, ...] = (".git/hooks", ".git/config", ".gitconfig", "
                                     ".git/worktrees/", ".git/modules/")
 _FOLDERS = (".git/hooks",)  # protected names that are folders without a trailing "/"
 # Readable folders the template names itself; their ancestors need a path lookup (stat) too.
-_SYSTEM_READS = ("/opt/homebrew", "/private/etc", "/private/tmp", "/private/var/select/sh")
+_SYSTEM_READS = ("/opt/homebrew", "/private/etc", "/private/var/select/sh")
 
 
 @dataclass(frozen=True)

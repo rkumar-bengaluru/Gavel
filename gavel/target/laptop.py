@@ -110,6 +110,7 @@ def prepare_laptop_attempt(root: str, *, run_id: str, attempt: int, court_home: 
     host, os_version = host_fact(), os_fact()  # before any snapshot: a late failure strands no snap/<attempt>
     dirs = run_layout(court_home, run_id)
     git_before = os.path.join(dirs.run_dir, f"git-before-{attempt}.json")  # outside snap/, never in the sandbox
+    # the profile writes only the roots, scratch, /dev/null and /dev/tty: scratch is its one writable non-root folder
     # before the attempt, with or without a snapshot (R10), persisted (R19)
     snap.save_git_inventory(snap.git_inventory(roots, writable=(dirs.scratch,)), git_before)
     taken = snap.take(roots, run_dir=dirs.run_dir, run_id=run_id, attempt=attempt, max_entries=max_entries)

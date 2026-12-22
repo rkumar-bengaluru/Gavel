@@ -527,7 +527,7 @@ def test_inward_venv_link_to_system_python_is_clean(tmp_path):
 
 
 @laptop_only
-def test_symlink_into_private_tmp_is_flagged(tmp_path):
+def test_symlink_into_private_tmp_is_clean(tmp_path):  # the sandbox can no longer write there (owner, 2026-12-22)
     import shutil
     import uuid
     root = git_root(tmp_path)
@@ -536,9 +536,7 @@ def test_symlink_into_private_tmp_is_flagged(tmp_path):
     try:
         (outside / "repo").mkdir(parents=True)
         (root / "vendor").symlink_to(outside / "repo")
-        [w] = a.finish(clean=True)
-        assert w == f"symlink_out:vendor -> {outside / 'repo'}", w
-        assert os.path.isdir(a.snapshot.snap_dir)
+        assert a.finish(clean=True) == ()
     finally:
         assert str(outside).startswith("/private/tmp/gavel-test-")
         shutil.rmtree(outside)

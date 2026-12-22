@@ -52,6 +52,17 @@ Readable beyond the plan's list, and why:
 
 ## Other findings
 
+- **No shared `/private/tmp` writes (owner decision, 2026-12-22).** The sandbox gets an isolated temp path of its
+  own instead of the shared `/private/tmp`: the per-run scratch `<court_home>/runs/<id>/scratch`, which is already
+  `TMPDIR` and already under the `.git`/`HEAD` rules. The profile grants no write (and no read) of `/private/tmp`,
+  `/tmp` or `/private/var/tmp`; `touch /private/tmp/x`, `mkdir /tmp/x` and a write into an existing
+  host-made `/private/tmp` folder are refused `Operation not permitted` and create nothing
+  (`test_shared_tmp_is_not_writable`). git, `tempfile.mkstemp()` and node's `os.tmpdir()` write to scratch
+  (`test_temp_files_go_to_scratch`); nothing the server, its tools or the tests run needed another grant.
+  **Known limit:** tools that write to `/tmp` by a fixed path fail inside the sandbox (operation not permitted);
+  `TMPDIR` is the per-run scratch. The write list is now exactly the roots, scratch, `/dev/null` and `/dev/tty`
+  (`test_the_write_list_is_the_roots_scratch_and_two_devices`), so R20's "writable non-root places" for
+  `symlink_out` is scratch alone.
 - `ps` and `top` do **not** work for the model: `/bin/sh: /bin/ps: Operation not permitted` (exit 126; setuid
   root, refused at exec). Same for `/usr/bin/top`.
 - Signals: `kill -0 <pytest's pid>` and `kill -0` of a process in a second `sandbox-exec` instance of the same
@@ -96,10 +107,12 @@ Readable beyond the plan's list, and why:
   no rebase of any kind, and no multi-commit cherry-pick or revert, can run inside the sandbox; and
   `refs/remotes/<r>/HEAD` cannot be created or changed.
 - **Round 4 (review R10): path rules cannot stop a moved-in tree.** Seatbelt checks only the moved
-  folder's own path, so a repository built where no rule applies (in `/private/tmp`, which is shared and must
-  stay writable, or anywhere else writable outside these rules) and then renamed into `ROOT` arrives whole,
-  `.git`, `HEAD`, config, hooks and all (`test_known_limit_a_tree_moved_in_from_outside_is_not_blocked`
-  asserts that it is *not* blocked, so a future OS change shows up). **The guarantee is the controller's:**
+  folder's own path, so a repository built where no rule applies and then renamed into `ROOT` would arrive
+  whole, `.git`, `HEAD`, config, hooks and all. **Since the owner's 2026-12-22 decision this escape is blocked
+  by the OS:** no writable place outside the git/HEAD rules is left (`/private/tmp` is no longer writable, and
+  scratch carries the rules), so `git init` in `/private/tmp` fails and a repository built there host-side
+  cannot be renamed into `ROOT` from inside, its source folder not being writable
+  (`test_a_tree_from_private_tmp_cannot_be_moved_in`). **The controller's inventory stays the second line:**
   a host-side git inventory (hashing, among the repository files, `.git/config`, `.git/info/attributes` and `.gitattributes`) taken before each attempt and checked at its end (Tasks 3 and 5); any new or
   changed repository means the attempt is not kept clean (`snapshot.git_inventory` / `git_changes`: they
   read files and never run git, ruling R11). Every host-side git call Gavel makes goes through one helper,
@@ -116,7 +129,7 @@ Readable beyond the plan's list, and why:
   - `config`, `config.worktree`, `commondir`, `hooks/`, `worktrees/`, `modules/`, `rebase-merge/`,
     `rebase-apply/`, `sequencer/` are guarded at any depth inside a `.git` (known limit: a branch or ref
     named after one of them, such as `refs/heads/hooks/x`, cannot be written);
-  - the `.git` and `HEAD` rules apply to the scratch folder too (not `/private/tmp`): `git init` in scratch
+  - the `.git` and `HEAD` rules apply to the scratch folder too: `git init` in scratch
     is refused, so a tool that clones a repository into `TMPDIR` fails inside the sandbox.
 - Protected names are written as `literal` (files) or `subpath` (`.git/hooks`, `.claude/`, `.codex/`, `.gavel/`)
   under every write root (`ROOT` and extra roots; not scratch). A `mkdir -p` of any of them, or a write to any, is
@@ -132,8 +145,8 @@ Readable beyond the plan's list, and why:
   the manifest but not restored (`not_restored`).
 - **Known limits of the git inventory (Task 3, R10/R14):** it records every `.git`, every folder holding a
   `HEAD`, their config/hooks/modules/worktrees hashes, every `.gitattributes`, and every symlink pointing
-  outside the roots (`symlink-out:`; owner git run through `root/vendor -> /private/tmp/evilrepo` would use
-  the outside repository's config). Special files (FIFO, device) are recorded as `o` and never opened;
+  into a place the sandbox can write that is not a root (R20: today scratch alone; `symlink-out:`, reported
+  `symlink_out:`; owner git run through `root/vendor -> <scratch>/evilrepo` would use that repository's config). Special files (FIFO, device) are recorded as `o` and never opened;
   symlinks are recorded as `l:<target>` and never followed. (a) It does not walk inside a `.git`, so a bare
   repository built under `.git/x` is unseen; git uses it only when run inside it. (b) Owner hooks that live in
   the working tree through `core.hooksPath` (husky's `.husky/`, for example) can be edited by the model and

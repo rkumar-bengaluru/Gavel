@@ -442,17 +442,14 @@ def _gitdir(entries: dict, d: str, key: str) -> None:
         entries[f"{key}/{t}"] = _tree_sha(os.path.join(d, t))
 
 
-_SANDBOX_WRITABLE = ("/private/tmp",)  # what the profile lets the sandbox write besides the roots and scratch
-
-
 def git_inventory(roots: tuple[str, ...], *, writable: tuple[str, ...] = ()) -> GitInventory:
     """Every `.git` (any case, depth, type), every folder holding a HEAD outside a .git, the hashes of each git
     folder's config files and hooks/modules/worktrees trees, and of every .gitattributes, plus every symlink into a
-    place the sandbox can write that is not a root (`/private/tmp`, and `writable`: scratch). Reads files only:
+    place the sandbox can write that is not a root (`writable`: the profile's write list minus the roots). Reads files only:
     never runs git, never follows a symlink, never raises on an unreadable entry."""
     entries: dict = {}
     real_roots = [os.path.realpath(r) for r in roots]
-    open_areas = [os.path.realpath(w) for w in (*_SANDBOX_WRITABLE, *writable)]
+    open_areas = [os.path.realpath(w) for w in writable]
     for n, root in enumerate(roots):
         prefix = "" if n == 0 else f"{n}:"
 
