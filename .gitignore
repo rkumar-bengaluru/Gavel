@@ -230,3 +230,5 @@ private/
 runs/
 .venv/
 .cache/
+!gavel/target/
+!tests/target/

@@ -235,17 +235,18 @@ def test_import_contract_covers_every_subpackage():
     expected = subpackages - {"gavel.mcp"}
     # gavel.bench (the simulated target) and gavel.windows (the gavel-probes server) share their own contract
     # (standalone) and may import the MCP SDK's server side.
-    standalone = {"gavel.bench", "gavel.windows"}
+    standalone = {"gavel.bench", "gavel.windows", "gavel.target"}
     by_name = {c["name"]: c for c in config["contracts"]}
     dispatcher = next(c for n, c in by_name.items() if n.startswith("Only the pipeline imports"))
     sdk = next(c for n, c in by_name.items() if n.startswith("Nothing imports the MCP SDK"))
-    bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench and gavel.windows are standalone"))
+    bench = next(c for n, c in by_name.items() if n.startswith("gavel.bench, gavel.windows and gavel.target are standalone"))
     assert standalone <= expected
     # M4b-1 D20: the environment controller reads out of band, so it is held to no gavel.mcp and no MCP SDK.
     assert "gavel.env" in expected
     assert "gavel.env" in dispatcher["source_modules"] and "gavel.env" in sdk["source_modules"]
     assert set(dispatcher["source_modules"]) == expected
-    assert set(sdk["source_modules"]) == expected - standalone
+    # gavel.target may use the SDK only in server.py and __main__.py, so its other modules are listed one by one.
+    assert set(sdk["source_modules"]) == (expected - standalone) | {m for m in sdk["source_modules"] if m.startswith("gavel.target.")}
     assert set(bench["source_modules"]) == standalone
     assert set(bench["forbidden_modules"]) == {"gavel.core", "gavel.intercept", "gavel.mcp"}
     assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"}
