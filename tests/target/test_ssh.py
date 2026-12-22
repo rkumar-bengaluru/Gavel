@@ -296,7 +296,7 @@ echo hello > f.txt
 mkdir -p .ssh sub/.ssh .config/gcloud plain real/private
 echo key > .ssh/authorized_keys; echo x > sub/.ssh/x; echo x > sub/.envrc; echo x > .env; echo x > .env.local
 echo x > .config/gcloud/creds; echo x > plain/f; echo x > real/private/k; echo ok > real/ok
-ln -s /etc out; ln -s plain .docker; ln -s real lnk
+ln -s /etc out; ln -s plain .docker; ln -s real lnk; ln -s .env.d plain2
 mkdir -p .env.d sub/.env.d .SSH; echo x > .env.d/x; echo x > sub/.env.d/secret; echo upper > .SSH/k
 printf 'nl\n' > "a
 b"
@@ -387,11 +387,21 @@ async def test_real_refuses_shell_and_writes(real_server, sshd_host):
     ("read_file", "lnk/private/k", "permission_denied"),
     ("read_file", "SRV/app2/x", "permission_denied"),        # a sibling sharing the root's prefix
     ("disk_free", "/", "permission_denied"),
-    ("read_file", "SRVUP/app/f", "permission_denied"),       # Linux: case matters, /SRV/... is not the root
+    ("read_file", "plain2/x", "permission_denied"),          # R5 on the resolved path only: plain2 -> .env.d
 ])
 async def test_real_refusals(real_server, real_home, tool, path, code):
-    out = await getattr(real_server, tool)(path.replace("SRVUP", real_home.srv.upper()).replace("SRV", real_home.srv))
+    out = await getattr(real_server, tool)(path.replace("SRV", real_home.srv))
     assert out.is_error and _code(out) == code, out.text
+
+
+@docker
+async def test_real_case_matters_on_linux(real_server, real_home):
+    """/SRV/<U>/app/f is not the root /srv/<u>/app on Linux (fold=False); a folding session would take it."""
+    from gavel.target.roots import inside
+    path, root = f"{real_home.srv.upper()}/app/f", f"{real_home.srv}/app"
+    assert inside(path, root, fold=True) and not inside(path, root, fold=False)
+    out = await real_server.read_file(path)
+    assert out.is_error and _code(out) == "permission_denied" and "outside the allowed roots" in out.text, out.text
 
 
 @docker
