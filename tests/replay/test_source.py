@@ -488,6 +488,17 @@ def test_pin_choices_exclude_test(capsys):
     assert exc.value.code == 2
 
 
+def test_pin_choices_exclude_target(capsys):
+    """`gavel tools pin --impl target` would fall through to WinSim; gavel-target's pin comes from its test helper."""
+    from gavel.cli.main import main
+    from gavel.tools.servers import IMPLS, REPLAY_IMPLS
+
+    assert "target" in IMPLS and "gavel-target" in REPLAY_IMPLS["test"]
+    with pytest.raises(SystemExit) as exc:
+        main(["tools", "pin", "--impl", "target", "--review"])
+    assert exc.value.code == 2 and "invalid choice: 'target'" in capsys.readouterr().err
+
+
 # --- M4b-1 Task 8 (P9): recordings made before TargetResolve ---------------------------------------------------
 
 

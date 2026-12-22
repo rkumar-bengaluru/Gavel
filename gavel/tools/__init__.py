@@ -52,7 +52,11 @@ def local_registry(
         manifests = {**manifests, **policy.manifests}
     # a manifest that governs no tool in the run stays out of its trust hash (F9, P2)
     absent = {(ARTIFACT_SERVER, s.name) for s in (*(() if core else CORE_SPECS), *(() if qualify else CANARY_SPECS))}
-    manifests = {k: m for k, m in manifests.items() if k not in absent}
+    # not at import time: gavel.tools.servers imports gavel.tools.wam, a cycle
+    from gavel.tools.servers import TARGET_SERVER_NAME
+
+    target = any(s.name == TARGET_SERVER_NAME for s in servers)
+    manifests = {k: m for k, m in manifests.items() if k not in absent and (target or k[0] != TARGET_SERVER_NAME)}
     registry = ToolRegistry(
         manifests, pins, policy.lists if policy is not None else None, policy.rules if policy is not None else None
     )

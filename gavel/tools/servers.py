@@ -26,6 +26,8 @@ from gavel.windows.ps import (  # hashlib over the shipped .ps1 files: runs no P
 WINSIM_SCENARIO = Path(__file__).resolve().parents[1] / "bench" / "winsim" / "scenarios" / "basic.yaml"  # packaged
 PROBES_SERVER_NAME = "gavel-probes"
 ACTIONS_SERVER_NAME = "gavel-actions"
+TARGET_SERVER_NAME = "gavel-target"
+TARGET_ARGV = ("-m", "gavel.target", "--kind", "docker")
 # A real machine behind them: read-only host mode (M4a C1). `actions` too (M4b-1 F11): gavel-actions changes the
 # machine it runs on, so any configuration with it on this laptop is read-only and refuses every one of its tools.
 READ_ONLY_IMPLS = frozenset({"wam", "probes", "actions"})
@@ -69,6 +71,8 @@ class ServerSpec:
             return False
         if self.impl == "winsim" and self.executable == sys.executable and self.argv[:2] == ("-m", WINSIM_MODULE):
             return False
+        if self.impl == "target":
+            return not target_launch_ok(self)
         python = (sys.executable, getattr(sys, "_base_executable", sys.executable))
         return not (self.impl == "test" and self.executable in python and self.argv[:1] != ()
                     and self.argv[0].endswith(".py"))
@@ -82,6 +86,37 @@ class ServerSpec:
             "commit": self.commit,
             "launch": dict(self.launch),
         }
+
+
+def target_launch_ok(spec: ServerSpec) -> bool:
+    """Impl `target` is writable, and launches, only as a well-formed docker spec: what target_spec builds."""
+    launch = dict(spec.launch)
+    return (len(spec.launch) == 4 and set(launch) == {"kind", "container", "image_digest", "home"}
+            and launch["kind"] == "docker"
+            and all(isinstance(launch[k], str) and launch[k] for k in ("container", "image_digest", "home"))
+            and spec.executable == sys.executable
+            and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
+
+
+def target_spec(kind: Literal["docker"], *, container_id: str, home: str, image_digest: str) -> ServerSpec:
+    """The gavel-target server on one docker container, launched as `python -m gavel.target`. The container is a
+    launch fact, so the server fingerprint (which ledger inheritance matches) changes with every container (design
+    4.5). The call timeout is the shell maximum (1,800 s) plus the backstop and a margin."""
+    if kind != "docker":
+        raise ValueError(f"unknown target kind {kind!r}; expected docker")
+    for label, value in (("container_id", container_id), ("home", home), ("image_digest", image_digest)):
+        if not value:
+            raise ValueError(f"target_spec needs a non-empty {label}")
+    return ServerSpec(
+        name=TARGET_SERVER_NAME,
+        impl="target",
+        executable=sys.executable,
+        argv=(*TARGET_ARGV, "--container", container_id, "--home", home),
+        package="gavel.target",
+        commit=None,
+        launch=(("kind", "docker"), ("container", container_id), ("image_digest", image_digest), ("home", home)),
+        call_timeout_s=1830,
+    )
 
 
 def server_fp(spec: ServerSpec) -> str:
@@ -273,10 +308,11 @@ IMPLS: dict[str, tuple[str, Callable[..., ServerSpec]]] = {
     "probes": (PROBES_SERVER_NAME, probes_spec),
     "wam": ("windows-admin-mcp", wam_spec),  # `gavel tools pin` only; `gavel run --impl wam` waits for M4a Task 6b
     "actions": (ACTIONS_SERVER_NAME, actions_spec),  # `gavel tools pin` only, and only --list-only (F11)
+    "target": (TARGET_SERVER_NAME, target_spec),  # never `gavel tools pin`: its pin comes from tests/target/helpers
 }
 # D27: replay only. Each IMPLS entry with its one server name, plus the test fake's impl (tests/fakes), which may serve
 # any of these names. "test" is never in IMPLS, which feeds the `gavel tools pin --impl` and `gavel run` choices.
 REPLAY_IMPLS: dict[str, frozenset[str]] = {
     **{impl: frozenset({name}) for impl, (name, _) in IMPLS.items()},
-    "test": frozenset({"windows-admin-mcp", PROBES_SERVER_NAME, ACTIONS_SERVER_NAME}),
+    "test": frozenset({"windows-admin-mcp", PROBES_SERVER_NAME, ACTIONS_SERVER_NAME, TARGET_SERVER_NAME}),
 }

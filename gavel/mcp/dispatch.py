@@ -51,7 +51,7 @@ from gavel.mcp.transports import (  # noqa: F401 - re-export
 from gavel.tools.host_mode import host_args_ok, sendable
 from gavel.tools.manifest import ToolKey
 from gavel.tools.registry import ToolDefinition
-from gavel.tools.servers import ARG_GUARDED_IMPLS, WINSIM_MODULE
+from gavel.tools.servers import ARG_GUARDED_IMPLS, WINSIM_MODULE, target_launch_ok
 
 if TYPE_CHECKING:
     from gavel.core.blobs import BlobStore
@@ -316,6 +316,8 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
     if spec.impl == "actions" and not (spec.executable == sys.executable and spec.argv[:2] == (
             "-m", "gavel.windows.actions") and spec.argv[-1:] == ("--list-only",)):  # F11: here it only ever lists
         raise ServerError("impl 'actions' launches only as -m gavel.windows.actions ... --list-only")
+    if spec.impl == "target" and not target_launch_ok(spec):
+        raise ServerError("impl 'target' launches only a well-formed docker spec (-m gavel.target --kind docker)")
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
     async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams

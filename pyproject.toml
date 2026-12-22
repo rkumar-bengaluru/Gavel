@@ -43,11 +43,12 @@ target-version = "py312"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = '-m "not live and not windows_host"'
+addopts = '-m "not live and not windows_host and not docker"'
 testpaths = ["tests"]
 markers = [
     "live: tests that call real model APIs (deselected by default)",
     "windows_host: tests on this machine's real PowerShell and WAM, read-only (deselected by default)",
+    "docker: tests that start Docker containers (deselected by default)",
 ]
 
 [tool.importlinter]
@@ -57,7 +58,7 @@ include_external_packages = true
 [[tool.importlinter.contracts]]
 name = "Only the pipeline imports the dispatcher, directly or via gavel.mcp (design 4.10)"
 type = "forbidden"
-source_modules = ["gavel.approval", "gavel.bench", "gavel.change", "gavel.cli", "gavel.core", "gavel.env", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.study", "gavel.tools", "gavel.verify", "gavel.windows"]
+source_modules = ["gavel.approval", "gavel.bench", "gavel.change", "gavel.cli", "gavel.core", "gavel.env", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.study", "gavel.target", "gavel.tools", "gavel.verify", "gavel.windows"]
 forbidden_modules = ["gavel.mcp"]
 ignore_imports = ["gavel.intercept.pipeline -> gavel.mcp.dispatch"]
 allow_indirect_imports = true
@@ -65,13 +66,13 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "Nothing imports the MCP SDK outside gavel.mcp.dispatch (design 4.10)"
 type = "forbidden"
-source_modules = ["gavel.approval", "gavel.change", "gavel.cli", "gavel.core", "gavel.env", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.study", "gavel.tools", "gavel.verify"]
+source_modules = ["gavel.approval", "gavel.change", "gavel.cli", "gavel.core", "gavel.env", "gavel.intercept", "gavel.models", "gavel.policies", "gavel.profiles", "gavel.prompts", "gavel.replay", "gavel.study", "gavel.tools", "gavel.verify", "gavel.target.base", "gavel.target.local", "gavel.target.snippets", "gavel.target.docker", "gavel.target.cwd", "gavel.target.tools"]
 forbidden_modules = ["mcp", "mcp_types"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
-name = "gavel.bench and gavel.windows are standalone: they import nothing from core, intercept or mcp"
+name = "gavel.bench, gavel.windows and gavel.target are standalone: they import nothing from core, intercept or mcp"
 type = "forbidden"
-source_modules = ["gavel.bench", "gavel.windows"]
+source_modules = ["gavel.bench", "gavel.windows", "gavel.target"]
 forbidden_modules = ["gavel.core", "gavel.intercept", "gavel.mcp"]
 allow_indirect_imports = true
