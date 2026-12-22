@@ -65,6 +65,20 @@ Readable beyond the plan's list, and why:
   repo whose `core.hooksPath` held a planted hook, and a later **host-side** `git commit` ran it outside the
   sandbox (`test_commondir_plant_cannot_reach_a_host_side_commit`). **Known limit:** `git worktree add` and
   submodule updates (`git submodule update`, which writes `.git/modules/`) cannot work from inside.
+- **Nested repositories (review R7).** Escape found by the reviewer: inside the sandbox, `mkdir sub && cd sub
+  && git init && git commit && git config core.fsmonitor 'touch PWNED; false'`, then `git add sub` at `ROOT`
+  (a gitlink in the writable `.git/index`). A later **host-side** `git status`, `git diff` or `git add -A` in
+  `ROOT` ran the command outside the sandbox. Protected names covered only the top of each root.
+  Rule: in every write root, at any depth and in any letter case (APFS is case-insensitive; the regex uses
+  `[Gg][Ii][Tt]` classes), `(deny file-write* (regex ...))` on (1) any entry named `.git` (folder, `gitdir:`
+  file or symlink: no create, rename, remove or replace) and (2) inside any `.git`, `config`,
+  `config.worktree`, `commondir` and everything under `hooks/`, `worktrees/`, `modules/`. The root path is
+  regex-escaped when rendered (`.`, `+`, `(`, `[` and the other metacharacters; tested with a root named
+  `r.o+o(t[x`). Writes inside an existing `.git` (index, HEAD, refs, objects) still work, so `git add` and
+  `git commit` work in the top repo and in a nested repo made before the session. `rm -rf sub/.git` can still
+  empty such a `.git` of its objects, but not of its config or hooks.
+  **Known limit: the model cannot create git repositories inside its roots on the laptop** (nested `git init`
+  fails `Operation not permitted` on `<dir>/.git`), nor change any repo's config or hooks.
 - Protected names are written as `literal` (files) or `subpath` (`.git/hooks`, `.claude/`, `.codex/`, `.gavel/`)
   under every write root (`ROOT` and extra roots; not scratch). A `mkdir -p` of any of them, or a write to any, is
   refused in an extra root as well as in `ROOT`.

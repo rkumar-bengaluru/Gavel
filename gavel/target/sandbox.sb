@@ -45,8 +45,9 @@
 (deny file-write-unlink
   {{ROOT_LITERALS}})
 
-; Each write root's .git cannot be created, renamed, removed, or replaced by a symlink or a gitdir: file;
-; git still writes inside it.
+; In each write root, at any depth and in any letter case: no .git entry is created, renamed, removed or
+; replaced (folder, symlink or gitdir: file), and no repo's config, commondir, hooks, worktrees or modules
+; change; git still writes inside an existing .git (index, HEAD, refs, objects).
 (deny file-write*
   {{GIT_DIRS}})
 

@@ -53,6 +53,27 @@ def _rules(kind: str, paths) -> str:
     return "\n  ".join(f"({kind} {_lit(p)})" for p in paths)
 
 
+def _ci(word: str) -> str:
+    """Case-insensitive SBPL regex for a fixed word (APFS is case-insensitive): .git -> \\.[Gg][Ii][Tt]."""
+    return "".join(f"[{c.upper()}{c.lower()}]" if c.isalpha() else re.escape(c) for c in word)
+
+
+_GIT = _ci(".git")
+# inside any .git, at any depth: read-only
+_GIT_GUARDED = "|".join(_ci(n) for n in ("config", "config.worktree", "commondir"))
+_GIT_GUARDED_DIRS = "|".join(_ci(n) for n in ("hooks", "worktrees", "modules"))
+
+
+def _git_anywhere(root: str) -> list[str]:
+    """No .git entry (folder, gitdir: file or link) is created, replaced or removed at any depth, and no git
+    config or hook of any repo changes: a host-side git in the root would otherwise run what the model planted."""
+    _lit(root)
+    e = re.sub(r"([.+*?()\[\]|^$])", r"\\\1", root)  # every regex metacharacter a safe path can hold
+    return [f'(regex #"^{e}(/.*)?/{_GIT}$")',
+            f'(regex #"^{e}(/.*)?/{_GIT}/({_GIT_GUARDED})$")',
+            f'(regex #"^{e}(/.*)?/{_GIT}/({_GIT_GUARDED_DIRS})(/.*)?$")']
+
+
 def _ancestors(paths) -> list[str]:
     """Every folder above an allowed path, for stat and path lookup only (no listing, no contents)."""
     out = set()
@@ -105,7 +126,8 @@ def render_profile(paths: SandboxPaths) -> str:
         "WRITE_ROOTS": _rules("subpath", roots),
         "SNAP": _lit(paths.snap)[1:-1],
         "ROOT_LITERALS": _rules("literal", roots),
-        "GIT_DIRS": _rules("literal", [f"{r}/.git" for r in writable]),
+        "GIT_DIRS": "\n  ".join([_rules("literal", [f"{r}/.git" for r in writable]),
+                                  *(g for r in writable for g in _git_anywhere(r))]),
         "PROTECTED": "\n  ".join(protected),
         "SECRETS": _rules("subpath", _secrets(home)),
     }

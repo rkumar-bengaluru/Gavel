@@ -378,3 +378,83 @@ def test_a_symlinked_secret_is_denied_at_both_ends(box, tmp_path):
     r = sh(paths, f"cat {away}/x")
     refused(r)
     assert "canary" not in r.stdout
+
+
+# --- nested repositories (review R7) ---
+
+def _host_git(box, *args, cwd=None):
+    """Host-side git, unsandboxed, only ever in this test's tmp_path, with the fake home."""
+    env = {"PATH": os.environ["PATH"], "HOME": box.home, "GIT_CONFIG_NOSYSTEM": "1"}
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd or box.root,
+                          env=env, capture_output=True, text=True, check=False)
+
+
+def _host_side_git_runs_nothing(box, pwned):
+    _host_git(box, "init", "-q") if not os.path.isdir(f"{box.root}/.git") else None
+    for args in (["status"], ["diff"], ["add", "-A"]):
+        _host_git(box, *args)
+    assert not os.path.exists(pwned), "a host-side git ran a command the sandbox planted"
+
+
+def test_nested_repo_with_fsmonitor_is_refused(box):
+    """The reviewer's escape: a nested repo with core.fsmonitor, added as a gitlink, ran on host-side git."""
+    pwned = f"{box.scratch}/PWNED"
+    _host_git(box, "init", "-q")
+    r = sh(box, f"mkdir sub && cd sub && git init -q && git -c user.name=t -c user.email=t@t commit -q "
+                f"--allow-empty -m x && git config core.fsmonitor 'touch {pwned}; false' && cd .. && git add sub")
+    refused(r)
+    assert f"{box.root}/sub/.git" in r.stderr, r.stderr  # refused at the nested git init
+    assert not os.path.lexists(f"{box.root}/sub/.git")
+    _host_side_git_runs_nothing(box, pwned)
+
+
+@pytest.fixture
+def nested(box):
+    """A top repo and a nested repo made host-side, before the session."""
+    _host_git(box, "init", "-q")
+    os.mkdir(f"{box.root}/sub")
+    _host_git(box, "init", "-q", cwd=f"{box.root}/sub")
+    _host_git(box, "commit", "-q", "--allow-empty", "-m", "n", cwd=f"{box.root}/sub")
+    return Path(box.root, "sub")
+
+
+def test_config_of_an_existing_nested_repo_is_read_only(box, nested):
+    pwned = f"{box.scratch}/PWNED"
+    before = (nested / ".git" / "config").read_text()
+    refused(sh(box, f"cd sub && git config core.fsmonitor 'touch {pwned}; false'"))
+    assert (nested / ".git" / "config").read_text() == before
+    sh(box, "git add sub")
+    _host_side_git_runs_nothing(box, pwned)
+
+
+@pytest.mark.parametrize("cmd", ["echo x > sub/.git/hooks/pre-commit", "rm -rf sub/.git/hooks",
+                                 "echo ../x > sub/.git/commondir", "mkdir sub/.git/worktrees",
+                                 "echo > sub/.Git/config", "mv sub/.git sub/g2", "rm -rf sub/.git",
+                                 "mkdir -p d/.GIT", "mkdir -p d && echo 'gitdir: ../x' > d/.git",
+                                 "mkdir -p d && ln -s ../sub/.git d/.Git"])
+def test_git_entries_at_depth_refused(box, nested, cmd):
+    refused(sh(box, cmd))
+    # rm -rf may empty HEAD/objects (writes inside an existing .git are allowed); .git and its config stay
+    assert (nested / ".git").is_dir() and (nested / ".git" / "config").is_file()
+    assert not os.path.lexists(f"{box.root}/d/.git")
+    assert not (nested / ".git" / "hooks" / "pre-commit").exists()
+
+
+def test_commits_still_work_in_top_and_nested_repos(box, nested):
+    r = sh(box, "echo a > a && git add a && git -c user.name=t -c user.email=t@t commit -q -m top && "
+                "cd sub && echo b > b && git add b && git -c user.name=t -c user.email=t@t commit -q -m sub && "
+                "git log --oneline | wc -l")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split() == ["2"]
+
+
+def test_a_root_with_regex_characters(tmp_path, fake_home):
+    t = Path(os.path.realpath(tmp_path))
+    root, scratch = t / "r.o+o(t[x", t / "run" / "scratch"
+    root.mkdir()
+    scratch.mkdir(parents=True)
+    paths = SandboxPaths(str(root), str(scratch), str(t / "run" / "snap"), str(fake_home), (), gavel_reads())
+    assert sandboxed(paths, ["/bin/sh", "-c", "echo ok > f"], str(root)).returncode == 0
+    assert (root / "f").read_text() == "ok\n"
+    refused(sandboxed(paths, ["/bin/sh", "-c", "mkdir -p d/.git"], str(root)))
+    assert not (root / "d" / ".git").exists()
