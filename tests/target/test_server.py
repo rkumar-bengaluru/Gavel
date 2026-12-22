@@ -1,0 +1,178 @@
+"""The gavel-target MCP server: in process over memory streams, plus the real process on docker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+
+import anyio
+import pytest
+from mcp import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
+
+from gavel.target.base import TargetGone
+from gavel.target.local import LocalTarget
+from gavel.target.server import TOOLS, build_server, init_options
+from gavel.target.tools import ToolSession
+
+from .conftest import _docker, start_test_container
+from .helpers import _alive
+
+
+@asynccontextmanager
+async def _connect(session):
+    server = build_server(session)
+    async with create_client_server_memory_streams() as (client, srv), anyio.create_task_group() as tg:
+        tg.start_soon(lambda: server.run(srv[0], srv[1], init_options(server), raise_exceptions=True))
+        async with ClientSession(client[0], client[1]) as s:
+            await s.initialize()
+            yield s
+        tg.cancel_scope.cancel()
+
+
+@pytest.fixture
+async def session(tmp_path):
+    target = LocalTarget(str(tmp_path), scratch=str(tmp_path / "scratch"), unsandboxed_for_tests=True)
+    (tmp_path / "scratch").mkdir()
+    s = ToolSession(target, (str(tmp_path),))
+    yield s
+    await s.close()
+
+
+async def test_list_tools(session):
+    async with _connect(session) as c:
+        tools = (await c.list_tools()).tools
+    assert tuple(t.name for t in tools) == TOOLS
+    assert all(t.input_schema["additionalProperties"] is False for t in tools)
+    assert [t.name for t in tools if t.annotations.read_only_hint] == ["read_file", "list_dir", "stat", "disk_free"]
+
+
+async def test_write_read_roundtrip_text_only(session):
+    async with _connect(session) as c:
+        w = await c.call_tool("write_file", {"path": "a.txt", "content": "hello\n"})
+        r = await c.call_tool("read_file", {"path": "a.txt"})
+    assert not w.is_error and "hello" in r.content[0].text
+    assert w.structured_content is None and r.structured_content is None
+
+
+async def test_unknown_argument_refused(session):
+    async with _connect(session) as c:
+        r = await c.call_tool("read_file", {"path": "a.txt", "bogus": 1})
+    assert r.is_error
+
+
+async def test_session_end_kills_background_job(tmp_path):
+    target = LocalTarget(str(tmp_path), scratch=str(tmp_path / "scratch"), unsandboxed_for_tests=True)
+    (tmp_path / "scratch").mkdir()
+    s = ToolSession(target, (str(tmp_path),))
+    try:
+        async with _connect(s) as c:
+            await c.call_tool("shell", {"command": "sleep 3010 &"})
+            assert await _alive(target, "sleep 3010") == 1
+        await s.close()
+        assert await _alive(target, "sleep 3010") == 0
+    finally:
+        await s.close()
+
+
+async def test_target_gone_ends_the_run(session, monkeypatch):
+    async def gone(*a, **k):
+        raise TargetGone("container x is not running")
+
+    monkeypatch.setattr(session, "stat", gone)
+    with pytest.raises(BaseException) as ei:
+        async with _connect(session) as c:
+            await asyncio.wait_for(c.call_tool("stat", {"path": "."}), 10)
+    assert "TargetGone" in repr(ei.value) or "TargetGone" in "".join(map(repr, getattr(ei.value, "exceptions", ())))
+
+
+def test_cli_local_refused(tmp_path):
+    r = subprocess.run([sys.executable, "-m", "gavel.target", "--kind", "local", "--home", str(tmp_path)],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 2 and "local needs the sandbox: part A2" in r.stderr
+
+
+def test_cli_other_kind_refused(tmp_path):
+    r = subprocess.run([sys.executable, "-m", "gavel.target", "--kind", "ssh", "--home", str(tmp_path)],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 2
+
+
+async def _docker_alive(cid, name):
+    from gavel.target.docker import DockerTarget
+    return await _alive(DockerTarget(cid, "/work"), name)
+
+
+async def _wait_gone(cid, name):
+    for _ in range(50):
+        if await _docker_alive(cid, name) == 0:
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def _start(cid):
+    """The real server process, initialised; returns (proc, call) where call(command) sends a shell call."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "gavel.target", "--kind", "docker", "--container", cid, "--home", "/work",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None)
+    n = 0
+
+    async def send(m):
+        proc.stdin.write((json.dumps(m) + "\n").encode())
+        await proc.stdin.drain()
+
+    async def call(command):
+        nonlocal n
+        n += 1
+        await send({"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                    "params": {"name": "shell", "arguments": {"command": command}}})
+        return await asyncio.wait_for(proc.stdout.readline(), 30)
+
+    await send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}})
+    await proc.stdout.readline()
+    await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return proc, call
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("how", ["stdin", "sigterm"])
+async def test_docker_stdio_stop_kills_jobs(test_container, how):
+    proc, call = await _start(test_container)
+    try:
+        assert b"hi" in await call("sleep 3014 & echo hi")
+        assert await _docker_alive(test_container, "sleep 3014") == 1
+        if how == "stdin":
+            proc.stdin.close()
+        else:
+            proc.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(proc.wait(), 5)
+        assert await _wait_gone(test_container, "sleep 3014")
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        await asyncio.to_thread(subprocess.run, ["docker", "exec", test_container, "pkill", "-f", "sleep 3014"],
+                                check=False, capture_output=True)
+
+
+@pytest.mark.docker
+async def test_docker_target_gone_exits_nonzero():
+    cid = await asyncio.to_thread(start_test_container)
+    await asyncio.to_thread(_docker, "exec", cid, "mkdir", "-p", "/work")
+    proc, call = await _start(cid)
+    try:
+        assert b'"isError":false' in await call("true")
+        await asyncio.to_thread(_docker, "rm", "-f", cid)
+        await call("true")
+        assert await asyncio.wait_for(proc.wait(), 30) != 0
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        await asyncio.to_thread(subprocess.run, ["docker", "rm", "-f", cid], check=False, capture_output=True)
