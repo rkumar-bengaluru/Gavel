@@ -206,7 +206,7 @@ LAPTOP_SCRIPT = [
 async def test_laptop_spec_through_streams(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
 
-    from target.conftest import _ps, _stop_recorded, record
+    from target.conftest import _stop_recorded, record, server_pid
 
     from gavel.mcp import dispatch
     from gavel.target import procs
@@ -223,7 +223,7 @@ async def test_laptop_spec_through_streams(tmp_path, monkeypatch):
     async def watched(spec):
         async with real(spec) as streams:
             if spec is a.spec:
-                [pid] = [p for p, (_, cmd) in _ps().items() if f"--root {root} " in cmd and "-m gavel.target" in cmd]
+                pid = server_pid(str(root))
                 record(pid)
                 seen["pid"], seen["start"] = pid, procs.start_time(pid)
                 for _ in range(100):  # the CLI re-execs itself at start with the four names: read after that

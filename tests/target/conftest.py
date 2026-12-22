@@ -316,6 +316,17 @@ def laptop_argv(paths: SandboxPaths, *, nocheck: bool = False, profile: str | No
             "--host", "mac:test"]
 
 
+def server_pid(root: str) -> int:
+    """The laptop server's pid, found by its own ROOT in its command line; polled, since `ps` may catch it while
+    sandbox-exec (whose long profile argument it may truncate) has not yet exec'd Python."""
+    for _ in range(100):
+        found = [p for p, (_, cmd) in _ps().items() if f"--root {root} " in cmd and "-m gavel.target" in cmd]
+        if len(found) == 1:
+            return found[0]
+        time.sleep(0.05)
+    raise AssertionError(f"no single laptop server for {root}")
+
+
 def record(pid: int) -> None:
     _LAUNCHED.append((pid, procs.start_time(pid)))
 

@@ -9,6 +9,7 @@ confined (`confirm_confined`).
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 
 from gavel.target.sandbox import in_sandbox
@@ -27,16 +28,24 @@ class _BsdInfo(ctypes.Structure):  # struct proc_bsdinfo, <sys/proc_info.h>
 
 
 assert ctypes.sizeof(_BsdInfo) == 136
-_lib = ctypes.CDLL(None)
-_lib.proc_listallpids.argtypes, _lib.proc_listallpids.restype = [ctypes.c_void_p, ctypes.c_int], ctypes.c_int
-_lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-_lib.proc_pidinfo.restype = ctypes.c_int
+
+
+@functools.cache
+def _lib():
+    """libproc, bound on first use: `--kind docker` imports this module on Linux, which has no libproc."""
+    lib = ctypes.CDLL(None)
+    lib.proc_listallpids.argtypes, lib.proc_listallpids.restype = [ctypes.c_void_p, ctypes.c_int], ctypes.c_int
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    return lib
+
+
 _confined = False  # set only by confirm_confined
 
 
 def _info(pid: int) -> _BsdInfo | None:
     info = _BsdInfo()
-    n = _lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info))
+    n = _lib().proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info))
     return info if n == ctypes.sizeof(info) else None
 
 
@@ -47,10 +56,10 @@ def start_time(pid: int) -> int | None:
 
 
 def _all_pids() -> list[int]:
-    n = _lib.proc_listallpids(None, 0) + 64
+    n = _lib().proc_listallpids(None, 0) + 64
     while True:
         buf = (ctypes.c_int * n)()
-        got = _lib.proc_listallpids(buf, ctypes.sizeof(buf))
+        got = _lib().proc_listallpids(buf, ctypes.sizeof(buf))
         if got < n:
             return [p for p in buf[:max(got, 0)] if p > 0]
         n *= 2

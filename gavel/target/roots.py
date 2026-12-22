@@ -73,13 +73,14 @@ def safe_git_argv(root: str, *args: str) -> list[str]:
     """
     return ["git", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", "-c", "core.hooksPath=/dev/null",
             "-c", "safe.bareRepository=explicit", "-c", "diff.ignoreSubmodules=all",
-            "-c", "submodule.recurse=false", "-C", root, *args]
+            "-c", "submodule.recurse=false", "-c", "protocol.allow=never", "-C", root, *args]
 
 
 def safe_git_run(root: str, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
     """The one place host-side git runs: pinned argv and a pinned environment (ruling R12)."""
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/var/empty"), "LANG": "en_US.UTF-8",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_SOURCE": _EMPTY_TREE_SHA1}
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_SOURCE": _EMPTY_TREE_SHA1,
+           "GIT_OPTIONAL_LOCKS": "0"}  # status never refreshes (rewrites) the owner's index
 
     def run(*a: str):
         return subprocess.run(safe_git_argv(root, *a), check=False, env=env, timeout=timeout,
@@ -102,5 +103,5 @@ def git_warning(root: str) -> str | None:
     except subprocess.TimeoutExpired:
         return "git timed out; not checked"
     if r.returncode != 0:
-        return "not a git repository"
+        return "not a git repository" if "not a git repository" in r.stderr else "git status failed; not checked"
     return "uncommitted changes" if r.stdout.strip() else None

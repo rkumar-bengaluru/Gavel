@@ -224,15 +224,17 @@ def test_odd_folder_modes_kept(lay):
         os.mkdir(d)
         _w(os.path.join(d, "f"), name)
         os.chmod(d, mode)
-    snap = _take(lay)
-    os.chmod(os.path.join(lay["root"], "ro"), 0o755)
-    os.chmod(os.path.join(lay["root"], "open"), 0o700)
-    assert restore(snap).ok
-    assert os.stat(os.path.join(lay["root"], "open")).st_mode & 0o777 == 0o777
-    assert os.stat(os.path.join(lay["root"], "ro")).st_mode & 0o777 == 0o555
-    discard(snap, dirs=lay["dirs"])  # a 0555 folder in the snapshot does not stop removal
-    assert not os.path.lexists(snap.snap_dir)
-    os.chmod(os.path.join(lay["root"], "ro"), 0o755)
+    try:
+        snap = _take(lay)
+        os.chmod(os.path.join(lay["root"], "ro"), 0o755)
+        os.chmod(os.path.join(lay["root"], "open"), 0o700)
+        assert restore(snap).ok
+        assert os.stat(os.path.join(lay["root"], "open")).st_mode & 0o777 == 0o777
+        assert os.stat(os.path.join(lay["root"], "ro")).st_mode & 0o777 == 0o555
+        discard(snap, dirs=lay["dirs"])  # a 0555 folder in the snapshot does not stop removal
+        assert not os.path.lexists(snap.snap_dir)
+    finally:  # pytest must be able to remove tmp_path
+        os.chmod(os.path.join(lay["root"], "ro"), 0o755)
 
 
 def test_file_acl_reported(lay):
@@ -378,9 +380,10 @@ def test_inventory_symlink_named_git_not_followed(tmp_path, repo):
     (canary / ".gitattributes").write_text("* filter=x\n")
     before = _files(canary)
     (repo / "s").mkdir()
-    out = f"symlink-out:s/.git -> {canary.resolve()}"  # R14: it points outside every root
-    assert _changes(repo, lambda: (repo / "s" / ".git").symlink_to(canary)) == ("s/.git", out)
-    inv = git_inventory((str(repo),))
+    # R20: tmp_path is no area the sandbox may write, so only the .git link itself is recorded
+    assert _changes(repo, lambda: (repo / "s" / ".git").symlink_to(canary)) == ("s/.git",)
+    out = f"symlink-out:s/.git -> {canary.resolve()}"
+    inv = git_inventory((str(repo),), writable=(str(tmp_path),))
     assert sorted(k for k in inv.entries if "s/" in k) == sorted(["s/.git", out])
     assert inv.entries["s/.git"] == "l:" + str(canary)
     assert _files(canary) == before
@@ -466,7 +469,14 @@ def test_inventory_outward_symlinks(tmp_path, repo):
     before = git_inventory((str(repo),))
     (repo / "vendor").symlink_to(evil)
     (repo / "inward").symlink_to(repo / "pkg")
-    assert git_changes(before, git_inventory((str(repo),))) == (f"symlink-out:vendor -> {evil.resolve()}",)
+    assert git_changes(before, git_inventory((str(repo),))) == ()  # R20: not a sandbox-writable place
+    before = git_inventory((str(repo),), writable=(str(tmp_path),))
+    assert git_inventory((str(repo),), writable=(str(tmp_path),)).entries.keys() - before.entries.keys() == set()
+    (repo / "vendor").unlink()
+    before = git_inventory((str(repo),), writable=(str(tmp_path),))
+    (repo / "vendor").symlink_to(evil)
+    assert git_changes(before, git_inventory((str(repo),), writable=(str(tmp_path),))) == (
+        f"symlink-out:vendor -> {evil.resolve()}",)
 
 
 def test_take_removes_snap_dir_on_any_exception(lay, monkeypatch):
@@ -500,5 +510,5 @@ def test_acl_read_error_is_fail_safe(monkeypatch):
         def acl_get_link_np(self, path, kind):
             ctypes.set_errno(13)
 
-    monkeypatch.setattr(sn, "_libc", FakeLibc())
+    monkeypatch.setattr(sn, "_libc", FakeLibc)
     assert sn._has_acl("/nonexistent-for-test") is True

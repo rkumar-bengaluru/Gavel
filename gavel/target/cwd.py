@@ -320,13 +320,15 @@ async def kill_new_peers(old: set[tuple[int, int]]) -> None:
     procs.kill_peers(new, signal.SIGKILL)
 
 
-async def kill_every_peer(limit_s: float = 3) -> None:
+async def kill_every_peer(limit_s: float = 3) -> int:
     """Sandboxed laptop, session end: KILL to every peer at once until none is left, for at most `limit_s` (the
-    SDK TERMs the server 2 s after closing stdin: a slower close would orphan processes nobody outside can list)."""
+    SDK TERMs the server 2 s after closing stdin: a slower close would orphan processes nobody outside can list).
+    Returns how many peers are still left."""
     end = time.monotonic() + limit_s
     while (peers := procs.sandbox_peers()) and time.monotonic() < end:
         procs.kill_peers(peers, signal.SIGKILL)
         await asyncio.sleep(0.05)
+    return len(procs.sandbox_peers()) if peers else 0
 
 
 async def run_shell(target: Target, folder: Folder, command: str, timeout_s: float) -> ShellOutcome:

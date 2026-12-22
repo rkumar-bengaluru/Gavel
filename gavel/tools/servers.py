@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import pwd
 import shutil
 import sys
 from collections.abc import Callable
@@ -121,6 +120,7 @@ def target_launch_ok(spec: ServerSpec) -> bool:
 
 
 def real_home() -> str:
+    import pwd  # here, not at the top: Windows has no pwd, and servers.py is imported there
     return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)  # the account's home, whatever HOME says
 
 

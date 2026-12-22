@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -23,14 +24,20 @@ from typing import Literal
 from gavel.target.roots import inside
 
 _CP = ("/bin/cp", "-c", "-R", "-p")
-_libc = ctypes.CDLL(None, use_errno=True)
 _XATTR_NOFOLLOW = 0x0001
 _ACL_TYPE_EXTENDED = 0x00000100
-_libc.acl_get_link_np.restype = ctypes.c_void_p
-_libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
-_libc.acl_free.argtypes = (ctypes.c_void_p,)
-_libc.listxattr.restype = ctypes.c_ssize_t
-_libc.listxattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int)
+
+
+@functools.cache
+def _libc():
+    """macOS libc, bound on first use (the module imports anywhere; only the laptop calls it)."""
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.acl_get_link_np.restype = ctypes.c_void_p
+    lib.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    lib.acl_free.argtypes = (ctypes.c_void_p,)
+    lib.listxattr.restype = ctypes.c_ssize_t
+    lib.listxattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int)
+    return lib
 
 
 class _Statfs(ctypes.Structure):  # <sys/mount.h>, 64-bit inode layout (the only one on arm64)
@@ -43,7 +50,9 @@ class _Statfs(ctypes.Structure):  # <sys/mount.h>, 64-bit inode layout (the only
                 ("f_reserved", ctypes.c_uint32 * 7)]
 
 
-_statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs  # x86_64 exports the 64-bit layout under $INODE64
+def _statfs(path: bytes, buf) -> int:
+    lib = _libc()
+    return (getattr(lib, "statfs$INODE64", None) or lib.statfs)(path, buf)  # x86_64: the 64-bit layout is $INODE64
 
 
 @dataclass(frozen=True)
@@ -84,9 +93,9 @@ def _volume(path: str) -> tuple[str, int]:
 
 def _xattrs(path: str) -> list[str]:
     p = os.fsencode(path)
-    n = _libc.listxattr(p, None, 0, _XATTR_NOFOLLOW)
+    n = _libc().listxattr(p, None, 0, _XATTR_NOFOLLOW)
     buf = ctypes.create_string_buffer(max(n, 1))
-    if n < 0 or _libc.listxattr(p, buf, n, _XATTR_NOFOLLOW) < 0:
+    if n < 0 or _libc().listxattr(p, buf, n, _XATTR_NOFOLLOW) < 0:
         e = ctypes.get_errno()
         raise OSError(e, os.strerror(e), path)
     return sorted(x.decode() for x in buf.raw[:n].split(b"\0") if x)
@@ -95,9 +104,9 @@ def _xattrs(path: str) -> list[str]:
 def _has_acl(path: str) -> bool:
     """True when path has an ACL, or when it cannot be read (fail safe: reported at restore)."""
     ctypes.set_errno(0)
-    acl = _libc.acl_get_link_np(os.fsencode(path), _ACL_TYPE_EXTENDED)
+    acl = _libc().acl_get_link_np(os.fsencode(path), _ACL_TYPE_EXTENDED)
     if acl:
-        _libc.acl_free(acl)
+        _libc().acl_free(acl)
         return True
     return ctypes.get_errno() != errno.ENOENT  # ENOENT: no ACL
 
@@ -433,12 +442,17 @@ def _gitdir(entries: dict, d: str, key: str) -> None:
         entries[f"{key}/{t}"] = _tree_sha(os.path.join(d, t))
 
 
-def git_inventory(roots: tuple[str, ...]) -> GitInventory:
+_SANDBOX_WRITABLE = ("/private/tmp",)  # what the profile lets the sandbox write besides the roots and scratch
+
+
+def git_inventory(roots: tuple[str, ...], *, writable: tuple[str, ...] = ()) -> GitInventory:
     """Every `.git` (any case, depth, type), every folder holding a HEAD outside a .git, the hashes of each git
-    folder's config files and hooks/modules/worktrees trees, and of every .gitattributes. Reads files only:
+    folder's config files and hooks/modules/worktrees trees, and of every .gitattributes, plus every symlink into a
+    place the sandbox can write that is not a root (`/private/tmp`, and `writable`: scratch). Reads files only:
     never runs git, never follows a symlink, never raises on an unreadable entry."""
     entries: dict = {}
     real_roots = [os.path.realpath(r) for r in roots]
+    open_areas = [os.path.realpath(w) for w in (*_SANDBOX_WRITABLE, *writable)]
     for n, root in enumerate(roots):
         prefix = "" if n == 0 else f"{n}:"
 
@@ -460,9 +474,9 @@ def git_inventory(roots: tuple[str, ...]) -> GitInventory:
                 except OSError:
                     entries[key(r)] = "unreadable"
                     continue
-                if is_link:  # R14: owner git run through root/vendor -> outside uses the outside repo's config
+                if is_link:  # R14/R20: owner git run through root/vendor -> a repo the model could have built
                     target = os.path.realpath(de.path)
-                    if not any(inside(target, rr) for rr in real_roots):
+                    if not any(inside(target, rr) for rr in real_roots) and any(inside(target, w) for w in open_areas):
                         entries[f"symlink-out:{key(r)} -> {target}"] = "l"
                 if cf == ".git":
                     if is_link:
@@ -488,6 +502,21 @@ def git_inventory(roots: tuple[str, ...]) -> GitInventory:
                 _gitdir(entries, d, key(rel.rstrip("/")))
 
         walk(root, "")
+    return GitInventory(entries=entries)
+
+
+def save_git_inventory(inv: GitInventory, path: str) -> None:
+    """Write inv as JSON, 0o600; an existing file is never overwritten (FileExistsError), as for a snapshot."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(inv.entries, f, sort_keys=True)
+
+
+def load_git_inventory(path: str) -> GitInventory:
+    with open(path) as f:
+        entries = json.load(f)
+    if not isinstance(entries, dict):
+        raise TypeError(f"not a git inventory: {path}")
     return GitInventory(entries=entries)
 
 

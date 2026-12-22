@@ -13,6 +13,7 @@ import os
 import posixpath
 import shutil
 import stat as st
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -385,7 +386,9 @@ class ToolSession:
         async with self._lock:
             if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes, again
                 self._survivors = []
-                await kill_every_peer()
+                if left := await kill_every_peer():  # nobody outside can list them: say so and fail the server
+                    print(f"sandbox peers left: {left}", file=sys.stderr, flush=True)
+                    os._exit(3)
                 return
             self._prune()
             survivors, self._survivors = self._survivors, []

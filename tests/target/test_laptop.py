@@ -24,6 +24,7 @@ from .conftest import (
     laptop_paths,
     laptop_server,
     record,
+    server_pid,
     stray_sleeps,
 )
 
@@ -77,7 +78,7 @@ async def _sdk_server(tmp_path, fake_home):
     async with _streams(spec) as (read, write), ClientSession(read, write) as c:
         await c.initialize()
         # the server is the process whose command line holds this test's own ROOT: record it at once
-        [pid] = [p for p, (_, cmd) in _ps().items() if f"--root {paths.root} " in cmd and "-m gavel.target" in cmd]
+        pid = server_pid(paths.root)
         record(pid)
         yield c, pid
 
@@ -432,12 +433,15 @@ def test_finish_planted_repo_keeps_everything(tmp_path):
 
 
 @laptop_only
-def test_finish_outward_symlink_is_planted_git(tmp_path):
+def test_finish_symlink_into_scratch_is_flagged(tmp_path):
     root = git_root(tmp_path)
     a = _prepare(tmp_path, root)
-    (root / "vendor").symlink_to(_prebuilt_repo(tmp_path))
+    evil = Path(a.dirs.scratch) / "evil"  # scratch: the sandbox may build a repo there (R20)
+    evil.mkdir()
+    _git(evil, "init", "-q")
+    (root / "vendor").symlink_to(evil)
     [w] = a.finish(clean=True)
-    assert w.startswith("planted_git:") and "vendor" in w, w
+    assert w == f"symlink_out:vendor -> {evil}", w
     assert os.path.isdir(a.snapshot.snap_dir)
 
 
@@ -474,7 +478,7 @@ async def test_end_to_end_rm_restore_finish(tmp_path):
     a = _prepare(tmp_path, root)
     async with _streams(a.spec) as (read, write), ClientSession(read, write) as c:
         await c.initialize()
-        [pid] = [p for p, (_, cmd) in _ps().items() if f"--root {root} " in cmd and "-m gavel.target" in cmd]
+        pid = server_pid(str(root))
         record(pid)
         r = await c.call_tool("shell", {"command": "rm -rf sub; pwd"})
         assert not r.is_error and r.content[0].text.splitlines()[1] == str(root), r.content[0].text
@@ -486,3 +490,55 @@ async def test_end_to_end_rm_restore_finish(tmp_path):
     (Path(a.dirs.scratch) / "tmpfile").write_text("x")
     assert a.finish(clean=True) == ()
     assert not os.path.lexists(os.path.join(a.dirs.snap, "1")) and os.listdir(a.dirs.scratch) == []
+
+
+# --- final review: R19 (persisted git baseline), R20 (outward symlinks into sandbox-writable places) ----------------
+
+@laptop_only
+def test_git_baseline_survives_a_controller_restart(tmp_path):
+    import dataclasses
+
+    from gavel.target.laptop import LaptopAttempt
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    path = Path(a.git_before)
+    assert path.parent == Path(a.dirs.run_dir) and path.name == "git-before-1.json"
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    _prebuilt_repo(tmp_path).rename(root / "sub" / "evil")
+    again = LaptopAttempt(**{f.name: getattr(a, f.name) for f in dataclasses.fields(a)})  # rebuilt from facts only
+    [w] = again.finish(clean=True)
+    assert w.startswith("planted_git:") and "sub/evil" in w, w
+    assert path.exists() and os.path.isdir(a.snapshot.snap_dir)
+
+
+@laptop_only
+def test_clean_finish_removes_the_git_baseline(tmp_path):
+    a = _prepare(tmp_path, git_root(tmp_path))
+    assert a.finish(clean=True) == () and not os.path.lexists(a.git_before)
+
+
+@laptop_only
+def test_inward_venv_link_to_system_python_is_clean(tmp_path):
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "bin" / "python").symlink_to("/usr/bin/python3")
+    assert a.finish(clean=True) == ()
+
+
+@laptop_only
+def test_symlink_into_private_tmp_is_flagged(tmp_path):
+    import shutil
+    import uuid
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    outside = Path(f"/private/tmp/gavel-test-{uuid.uuid4().hex}")  # the one named write outside tmp_path
+    try:
+        (outside / "repo").mkdir(parents=True)
+        (root / "vendor").symlink_to(outside / "repo")
+        [w] = a.finish(clean=True)
+        assert w == f"symlink_out:vendor -> {outside / 'repo'}", w
+        assert os.path.isdir(a.snapshot.snap_dir)
+    finally:
+        assert str(outside).startswith("/private/tmp/gavel-test-")
+        shutil.rmtree(outside)

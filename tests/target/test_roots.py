@@ -108,7 +108,7 @@ def test_safe_git_argv_pinned(tmp_path):
     argv = safe_git_argv("/r", "status")
     assert argv[0] == "git" and argv[-3:] == ["-C", "/r", "status"]
     for flag in ("core.fsmonitor=false", "core.hooksPath=/dev/null", "safe.bareRepository=explicit",
-                 "diff.ignoreSubmodules=all", "submodule.recurse=false"):
+                 "diff.ignoreSubmodules=all", "submodule.recurse=false", "protocol.allow=never"):
         assert flag in argv
 
 
@@ -218,3 +218,27 @@ def test_git_warning_external_diff(tmp_path, key):
     _git(repo, "init")
     _git(repo, "config", key, "touch PWNED")
     assert git_warning(str(repo)) == "git filters configured; not checked"
+
+
+def _committed(repo):
+    repo.mkdir()
+    _git(repo, "init")
+    (repo / "f").write_text("x")
+    _git(repo, "add", "f")
+    _git(repo, "commit", "-m", "m")
+
+
+def test_git_warning_never_refreshes_the_index(tmp_path):  # GIT_OPTIONAL_LOCKS=0
+    repo = tmp_path / "repo"
+    _committed(repo)
+    os.utime(repo / "f", (2_000_000_000, 2_000_000_000))  # stat-dirty: plain `git status` would rewrite the index
+    before = os.stat(repo / ".git" / "index").st_mtime_ns
+    assert git_warning(str(repo)) is None
+    assert os.stat(repo / ".git" / "index").st_mtime_ns == before
+
+
+def test_git_status_failure_is_not_called_not_a_repo(tmp_path):
+    repo = tmp_path / "repo"
+    _committed(repo)
+    (repo / ".git" / "index").write_bytes(b"garbage, not an index")
+    assert git_warning(str(repo)) == "git status failed; not checked"

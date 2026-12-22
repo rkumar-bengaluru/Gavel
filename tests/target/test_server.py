@@ -475,3 +475,39 @@ def test_local_spec_refuses_a_refused_root(local_facts, fake_home, rule, root):
     with pytest.raises(RootRefused) as e:
         target_spec("local", **{**local_facts, "root": str(fake_home.parent / root)})
     assert e.value.rule == rule
+
+
+# --- final review: imports stay portable; the close sweep reports what it could not kill ---------------------------
+
+def _py(code: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_servers_imports_without_pwd():  # Windows has no pwd module
+    r = _py("import sys; sys.modules['pwd'] = None; import gavel.tools.servers")
+    assert r.returncode == 0, r.stderr
+
+
+def test_target_modules_import_without_libproc():  # --kind docker on Linux
+    r = _py("""
+import ctypes
+class _NoSymbols:
+    def __getattr__(self, name):
+        raise AttributeError(name)
+ctypes.CDLL = lambda *a, **k: _NoSymbols()
+import gavel.target.procs as procs, gavel.target.local, gavel.target.cwd, gavel.target.snapshot, gavel.target.docker
+try:
+    procs.sandbox_peers()
+except AttributeError:
+    print("raised")
+""")
+    assert r.returncode == 0 and r.stdout.strip() == "raised", r.stderr
+
+
+async def test_close_sweep_returns_the_peers_left(monkeypatch):
+    from gavel.target import cwd, procs
+    monkeypatch.setattr(procs, "sandbox_peers", lambda: [(999_999, 1)])
+    monkeypatch.setattr(procs, "kill_peers", lambda peers, sig: None)
+    assert await cwd.kill_every_peer(0.2) == 1
+    monkeypatch.setattr(procs, "sandbox_peers", list)
+    assert await cwd.kill_every_peer(0.2) == 0

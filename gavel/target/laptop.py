@@ -57,19 +57,21 @@ class LaptopAttempt:
     warnings: tuple[str, ...]
     dirs: snap.RunDirs
     roots: tuple[str, ...]
-    git_before: snap.GitInventory
+    git_before: str  # <run_dir>/git-before-<attempt>.json: the baseline survives a controller restart (R19)
 
     def restore(self) -> snap.RestoreResult:
-        """Put the roots back from the snapshot; the caller has stopped the server first."""
+        """Put the roots back from the snapshot; the caller has stopped the server first. Scratch is emptied only
+        by finish: part C calls restore() and then finish(clean=True)."""
         if self.snapshot is None:
             raise RuntimeError(f"no snapshot to restore ({self.undo})")
         return snap.restore(self.snapshot)
 
     def finish(self, clean: bool) -> tuple[str, ...]:
-        """clean: discard the snapshot and empty scratch; not clean: keep everything. A root no longer a real folder
-        at its physical path (`root_replaced`) or a planted or changed git repository (`planted_git:<paths>`)
-        keeps everything whatever `clean` says; root_replaced skips the git inventory (it would walk the
-        replacement). Returns the warnings; () when nothing is wrong."""
+        """clean: discard the snapshot, empty scratch and remove the git baseline; not clean: keep everything. These
+        keep everything whatever `clean` says: a root no longer a real folder at its physical path
+        (`root_replaced`; the git inventory is skipped, it would walk the replacement), an unreadable baseline
+        (`git_baseline_unreadable`), a planted or changed git repository (`planted_git:<paths>`), a new symlink
+        into a sandbox-writable place (`symlink_out:<rel> -> <target>`). Returns the warnings; () when none."""
         for r in self.roots:
             try:
                 real = stat.S_ISDIR(os.lstat(r).st_mode) and os.path.realpath(r) == r
@@ -77,8 +79,17 @@ class LaptopAttempt:
                 real = False
             if not real:
                 return ("root_replaced",)
-        if changes := snap.git_changes(self.git_before, snap.git_inventory(self.roots)):
-            return ("planted_git:" + ",".join(changes),)
+        try:
+            before = snap.load_git_inventory(self.git_before)
+        except (OSError, ValueError, TypeError):
+            return ("git_baseline_unreadable",)
+        changes = snap.git_changes(before, snap.git_inventory(self.roots, writable=(self.dirs.scratch,)))
+        links = [c.removeprefix("symlink-out:") for c in changes if c.startswith("symlink-out:")]
+        planted = [c for c in changes if not c.startswith("symlink-out:")]
+        if changes:
+            return (*(("planted_git:" + ",".join(planted),) if planted else ()), *(f"symlink_out:{x}" for x in links))
+        if clean:
+            os.unlink(self.git_before)
         if clean and self.snapshot is not None:
             snap.discard(self.snapshot, dirs=self.dirs)
         elif clean:
@@ -96,11 +107,14 @@ def prepare_laptop_attempt(root: str, *, run_id: str, attempt: int, court_home: 
                               gavel_paths=gavel_reads())
     roots = (top, *extras)
     warnings = tuple(f"{r}: {w}" for r in roots if (w := git_warning(r)))  # R18: every root
-    git_before = snap.git_inventory(roots)  # before the attempt, with or without a snapshot (R10)
+    host, os_version = host_fact(), os_fact()  # before any snapshot: a late failure strands no snap/<attempt>
     dirs = run_layout(court_home, run_id)
+    git_before = os.path.join(dirs.run_dir, f"git-before-{attempt}.json")  # outside snap/, never in the sandbox
+    # before the attempt, with or without a snapshot (R10), persisted (R19)
+    snap.save_git_inventory(snap.git_inventory(roots, writable=(dirs.scratch,)), git_before)
     taken = snap.take(roots, run_dir=dirs.run_dir, run_id=run_id, attempt=attempt, max_entries=max_entries)
     s = taken if isinstance(taken, snap.Snapshot) else None
     undo = "snapshot" if s else f"none:{taken.reason}"
-    spec = target_spec("local", root=top, run_dir=dirs.run_dir, extra_roots=extras, host=host_fact(), os=os_fact(),
+    spec = target_spec("local", root=top, run_dir=dirs.run_dir, extra_roots=extras, host=host, os=os_version,
                        profile_hash=profile_hash(), undo=undo, snapshot=s.id if s else "")
     return LaptopAttempt(spec, s, undo, warnings, dirs, roots, git_before)
