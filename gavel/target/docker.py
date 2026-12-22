@@ -62,6 +62,8 @@ class DockerTarget:
                    env: dict[str, str] | None = None, keep_bytes: int = KEEP_BYTES) -> ExecResult:
         secs = check_timeout(timeout_s)
         env = check_env(env)
+        if any(name.startswith("DOCKER_") for name in env):  # would reconfigure the client (TLS, config)
+            raise TargetError("bad_arg", "DOCKER_* variables cannot be passed to a docker target")
         cmd = [*self._docker, "exec", "-i", *(["-u", self._user] if self._user else []), "-w", cwd,
                *[a for name in env for a in ("-e", name)],  # values only in the client's own environment
                self._id, "timeout", "-k", "5s", f"{secs}s", *argv]
@@ -109,7 +111,7 @@ class DockerTarget:
             raise TargetGone(f"container {self._id} is not running")
         return ExecResult(124 if timed_out else code, out, err, timed_out, duration)
 
-    async def _snippet(self, script: str, path: str, *args: str, stdin: bytes | None = None,
+    async def _snippet(self, script: str, path: str, *args: str, n_fields: int, stdin: bytes | None = None,
                        keep_bytes: int = KEEP_BYTES) -> tuple[list[str], bytes]:
         r = await self.exec(["/bin/sh", "-c", script, "gavel", path, *args], cwd="/", timeout_s=_FILE_TIMEOUT_S,
                             stdin=stdin, keep_bytes=keep_bytes)
@@ -125,12 +127,14 @@ class DockerTarget:
             raise TargetError(fields[0], f"{path}: {fields[1]}")
         if r.exit_code != 0:  # the payload command failed after the checks passed
             raise TargetError("io_error", f"{path}: {r.stderr.head[-500:].decode('utf-8', 'replace')}")
+        if len(fields) < n_fields:
+            raise TargetError("io_error", f"{path}: short status line {fields!r}")
         return fields, payload
 
     async def read_bytes(self, path: str, *, max_bytes: int) -> ReadResult:
-        fields, data = await self._snippet(snippets.READ, path, str(max_bytes), keep_bytes=max_bytes + _SLACK)
+        fields, data = await self._snippet(snippets.READ, path, str(max_bytes), n_fields=1, keep_bytes=max_bytes + _SLACK)
         return ReadResult(data[:max_bytes], int(fields[0]), len(data) > max_bytes)
 
     async def write_bytes(self, path: str, data: bytes) -> WriteResult:
-        fields, _ = await self._snippet(snippets.WRITE, path, str(len(data)), stdin=data)
+        fields, _ = await self._snippet(snippets.WRITE, path, str(len(data)), n_fields=2, stdin=data)
         return WriteResult(fields[0] == "1", () if fields[1] == "-" else tuple(fields[1].split(",")))

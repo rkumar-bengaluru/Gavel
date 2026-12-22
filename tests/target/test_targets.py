@@ -10,6 +10,7 @@ from gavel.target.base import (
     ERROR_CODES,
     KEEP_BYTES,
     Captured,
+    ExecResult,
     ReadResult,
     TargetError,
     TargetGone,
@@ -256,9 +257,13 @@ async def test_killed_write_leaves_old_file_and_no_temp(target):
     await proc.stdin.drain()
     proc.kill()                                             # the client dies mid-stream: stdin ends short
     await proc.wait()
-    await asyncio.sleep(1)
+    for _ in range(50):                                     # the snippet sees EOF and cleans up shortly after
+        names = (await target.exec(["ls", "-A", target.home], cwd=target.home, timeout_s=5)).stdout.head.split()
+        if names == [b"k"]:
+            break
+        await asyncio.sleep(0.2)
+    assert names == [b"k"]
     assert (await target.read_bytes(f"{target.home}/k", max_bytes=10)).content == b"old"
-    assert (await target.exec(["ls", "-A", target.home], cwd=target.home, timeout_s=5)).stdout.head.split() == [b"k"]
 
 
 @pytest.mark.docker
@@ -322,6 +327,41 @@ async def test_removed_container_raises_target_gone():
 async def test_env_cannot_redirect_the_docker_client(target):
     if target.kind != "docker":
         pytest.skip("docker client")
-    env = {"HOME": "/nonexistent", "PATH": "/usr/bin:/bin", "DOCKER_HOST": "tcp://127.0.0.1:1"}
-    r = await target.exec(["/bin/sh", "-c", 'printf %s "$HOME $DOCKER_HOST"'], cwd="/", timeout_s=5, env=env)
-    assert r.stdout.head == b"/nonexistent tcp://127.0.0.1:1"
+    env = {"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"}
+    r = await target.exec(["/bin/sh", "-c", 'printf %s "$HOME"'], cwd="/", timeout_s=5, env=env)
+    assert r.stdout.head == b"/nonexistent"
+    with pytest.raises(TargetError) as e:
+        await target.exec(["true"], cwd="/", timeout_s=5, env={"DOCKER_HOST": "tcp://127.0.0.1:1"})
+    assert e.value.code == "bad_arg"
+
+
+@pytest.mark.docker
+async def test_no_space_under_a_foreign_locale(target):
+    if target.kind != "docker":
+        pytest.skip("tmpfs only in the container")
+    loc = {"LANG": "fr_FR.UTF-8", "LC_ALL": "fr_FR.UTF-8"}
+    r = await target.exec(["/bin/sh", "-c", WRITE, "gavel", "/small/fr", str(2 * 1024 * 1024)], cwd="/",
+                          timeout_s=30, stdin=b"x" * (2 * 1024 * 1024), env=loc)
+    assert r.stdout.head.startswith(b"err no_space")
+    assert parse_status((await target.exec(["/bin/sh", "-c", DISK_FREE, "gavel", "/small"], cwd="/", timeout_s=5,
+                                           env=loc)).stdout.head)[2].split()[:3] == [b"1B-blocks", b"Used", b"Avail"]
+
+
+@pytest.mark.docker
+async def test_unsearchable_parent_is_permission_denied(docker_target_user):
+    with pytest.raises(TargetError) as e:
+        await docker_target_user.read_bytes("/root/x", max_bytes=10)
+    assert e.value.code == "permission_denied"
+
+
+async def test_short_ok_status_is_io_error():
+    from gavel.target.docker import DockerTarget
+    t = DockerTarget.__new__(DockerTarget)
+
+    async def fake_exec(argv, **kw):
+        return ExecResult(0, Captured(b"ok\n", b"", 3), Captured(b"", b"", 0), False, 0.0)
+    t.exec = fake_exec
+    for call in (t.read_bytes("/x", max_bytes=1), t.write_bytes("/x", b"")):
+        with pytest.raises(TargetError) as e:
+            await call
+        assert e.value.code == "io_error"

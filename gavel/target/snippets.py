@@ -9,15 +9,17 @@ from __future__ import annotations
 
 from gavel.target.base import ERROR_CODES, TargetError
 
-# err CODE DETAIL; dir_of keeps a trailing newline in a folder name; parent_ok: the nearest existing ancestor
+# C locale: error messages (no_space) and df's header are matched as English; err CODE DETAIL; dir_of keeps a trailing newline in a folder name; parent_ok: the nearest existing ancestor
 # must be a folder, else a component in the way is not one.
 _PRE = r"""
+export LC_ALL=C
 err() { printf 'err %s %s\n' "$1" "$2"; exit 0; }
 dir_of() { d=$(dirname -- "$1"; echo x); d=${d%??}; }
 parent_ok() {
   dir_of "$1"
   while [ ! -e "$d" ] && [ ! -L "$d" ]; do dir_of "$d"; done
   [ -d "$d" ] || err not_a_directory path
+  [ -x "$d" ] || err permission_denied path
 }
 """
 _SYMLINK = '[ -L "$1" ] && err symlink_refused path\n'

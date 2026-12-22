@@ -1,4 +1,5 @@
 import subprocess
+import time
 import uuid
 
 # One id per pytest session; labels this session's test containers.
@@ -33,8 +34,12 @@ def test_container():
         yield cid
     finally:
         left = _session_containers().split()
-        if left:
-            _docker("rm", "-f", *left)
+        if left:  # a --rm container may already be removing itself: tolerate that, then re-list
+            subprocess.run(["docker", "rm", "-f", *left], check=False, capture_output=True)
+            for _ in range(20):
+                if not _session_containers():
+                    break
+                time.sleep(0.5)
         assert not _session_containers(), "test containers left behind"
 
 
