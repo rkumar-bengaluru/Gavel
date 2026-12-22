@@ -93,10 +93,14 @@ def safe_git_run(root: str, *args: str, timeout: float = 30) -> subprocess.Compl
 
 
 def git_warning(root: str) -> str | None:
-    drivers = safe_git_run(root, "config", "--get-regexp", r"^(filter|diff)\..*\.(clean|smudge|process|textconv|command)$")
-    if drivers.returncode == 0 and drivers.stdout.strip():  # status would run a (possibly planted) driver
-        return "git filters configured; not checked"
-    r = safe_git_run(root, "status", "--porcelain")
+    try:
+        drivers = safe_git_run(root, "config", "--get-regexp",
+                               r"^(filter|diff)\.(.*\.)?(clean|smudge|process|textconv|command|external)$")
+        if drivers.returncode == 0 and drivers.stdout.strip():  # status would run a (possibly planted) driver
+            return "git filters configured; not checked"
+        r = safe_git_run(root, "status", "--porcelain")
+    except subprocess.TimeoutExpired:
+        return "git timed out; not checked"
     if r.returncode != 0:
         return "not a git repository"
     return "uncommitted changes" if r.stdout.strip() else None

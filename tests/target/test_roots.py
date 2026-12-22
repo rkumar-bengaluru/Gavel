@@ -195,5 +195,26 @@ def test_safe_git_run_is_the_only_host_git(tmp_path):
         src = f.read_text()
         if f.name == "roots.py":
             assert src.count("subprocess.run(") == 1
+            for other in ("Popen", "check_output", "check_call", "os.system", "os.exec", "os.spawn"):
+                assert other not in src, other
         else:
-            assert '"git"' not in src, f.name
+            assert '"git"' not in src and "'git'" not in src, f.name
+
+
+def test_git_warning_timeout(monkeypatch, tmp_path):
+    from gavel.target import roots
+
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired("git", 30)
+
+    monkeypatch.setattr(roots, "safe_git_run", slow)
+    assert git_warning(str(tmp_path)) == "git timed out; not checked"
+
+
+@pytest.mark.parametrize("key", ["diff.external", "diff.x.external", "diff.x.textconv", "filter.x.process"])
+def test_git_warning_external_diff(tmp_path, key):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", key, "touch PWNED")
+    assert git_warning(str(repo)) == "git filters configured; not checked"

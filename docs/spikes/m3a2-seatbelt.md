@@ -101,10 +101,16 @@ Readable beyond the plan's list, and why:
   `.git`, `HEAD`, config, hooks and all (`test_known_limit_a_tree_moved_in_from_outside_is_not_blocked`
   asserts that it is *not* blocked, so a future OS change shows up). **The guarantee is the controller's:**
   a host-side git inventory (hashing, among the repository files, `.git/config`, `.git/info/attributes` and `.gitattributes`) taken before each attempt and checked at its end (Tasks 3 and 5); any new or
-  changed repository means the attempt is not kept clean. Gavel's own host-side git calls
-  (`roots.safe_git_argv`) pin `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c safe.bareRepository=explicit
-  -c diff.ignoreSubmodules=all -c submodule.recurse=false` (ruling R8). The profile rules are defence in
-  depth, tightened in this round:
+  changed repository means the attempt is not kept clean (`snapshot.git_inventory` / `git_changes`: they
+  read files and never run git, ruling R11). Every host-side git call Gavel makes goes through one helper,
+  `roots.safe_git_run`, and only over the owner's trusted state before an attempt; it pins
+  `-c core.fsmonitor=false -c core.attributesFile=/dev/null -c core.hooksPath=/dev/null
+  -c safe.bareRepository=explicit -c diff.ignoreSubmodules=all -c submodule.recurse=false`,
+  `GIT_ATTR_SOURCE` set to the empty tree (for the repository's object format), `GIT_CONFIG_NOSYSTEM=1` and a
+  plain environment (`PATH`, `HOME`, `LANG` only) (rulings R8, R11, R12). **Known limit (R13):** a filter or
+  diff driver in the owner's global `~/.gitconfig` (git-lfs, for example) makes `git_warning` report
+  `git filters configured; not checked`: no code runs, but such a repository gets no dirty-state warning at
+  prepare. The profile rules are defence in depth, tightened in this round:
   - `HEAD` is re-allowed only at exactly `.git/HEAD` and `.git/logs/HEAD` (in any repo at any depth), so no
     repository can be built under `.git/<x>/` (`git init --bare .git/e2` is refused);
   - `config`, `config.worktree`, `commondir`, `hooks/`, `worktrees/`, `modules/`, `rebase-merge/`,
@@ -120,6 +126,9 @@ Readable beyond the plan's list, and why:
 - The secret deny wins over a granted root: rendered with `extra_roots=(<home>/.ssh,)`, a read and a write of the
   canary are still refused (Task 2 refuses such a root at start-up anyway).
 - `cp -c -R` does **not** keep ACLs (neither on files nor folders); `cp -c -R -p` keeps folder ACLs, file ACLs
-  are still lost (checked again on this laptop in the scratchpad, matching Fable's probe). Task 3 reports them.
+  are still lost (checked again on this laptop in the scratchpad, matching Fable's probe). **Known limits of
+  the snapshot (Task 3):** a file with an ACL is reported in `restore`'s differences (the restore is then not
+  ok and keeps everything); hard links come back as separate files; sockets, FIFOs and devices are listed in
+  the manifest but not restored (`not_restored`).
 - `sandbox_check(getpid(), NULL, 0)` through `ctypes.CDLL(None)`: 0 in pytest, 1 inside (`in_sandbox()`).
 - `sandbox.sb` ships in the wheel without a package-data rule (hatch includes every file under `gavel/`).
