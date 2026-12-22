@@ -60,7 +60,7 @@ def _out(body: str, is_error: bool, **facts) -> ToolOutput:
     return ToolOutput(body + ("" if not body or body.endswith("\n") else "\n") + line, is_error, facts)
 
 
-def _err(e: TargetError) -> ToolOutput:
+def error_output(e: TargetError) -> ToolOutput:
     return _out(f"error: {e.code}: {e.detail}", True, error_code=e.code)
 
 
@@ -180,6 +180,7 @@ class ToolSession:
         self.target, self.folder = target, Folder(home, roots, home)
         self._survivors: list[Survivor] = []
         self._lock = asyncio.Lock()
+        self._inflight: asyncio.Future | None = None
 
     def _path(self, path) -> str:
         if not isinstance(path, str) or not path or "\0" in path:
@@ -193,10 +194,12 @@ class ToolSession:
     async def _run(self, fn, *args) -> ToolOutput:
         async with self._lock:
             self._prune()
+            # its own task, so close() can cancel the call in flight (its cancel path reaps the call's processes)
+            self._inflight = task = asyncio.ensure_future(fn(*args))
             try:
-                return await fn(*args)
+                return await task
             except TargetError as e:
-                return _err(e)
+                return error_output(e)
 
     async def _snippet(self, script: str, path: str, *args: str, n_fields: int = 0, keep_bytes: int = _SLACK):
         return await self.target._snippet(script, path, *args, n_fields=n_fields, keep_bytes=keep_bytes)
@@ -333,6 +336,9 @@ class ToolSession:
 
     async def close(self) -> None:
         """Ends every background job the session's shell calls left (ruling 4); safe to call twice."""
+        if (task := self._inflight) is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         async with self._lock:
             self._prune()
             survivors, self._survivors = self._survivors, []

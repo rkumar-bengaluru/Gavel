@@ -7,6 +7,8 @@ on_gone it propagates out of the handler.
 
 from __future__ import annotations
 
+import sys
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -21,8 +23,8 @@ from mcp.types import (
     ToolAnnotations,
 )
 
-from gavel.target.base import TargetGone
-from gavel.target.tools import ToolSession
+from gavel.target.base import TargetError, TargetGone
+from gavel.target.tools import ToolOutput, ToolSession, error_output
 
 SERVER_NAME = "gavel-target"
 SERVER_VERSION = "m3a1"
@@ -67,15 +69,19 @@ def build_server(session: ToolSession, on_gone: Callable[[TargetGone], None] | N
     async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
         spec = _SPECS.get(params.name)
         args = params.arguments or {}
+        out: ToolOutput
         if spec is None or not set(args) <= set(spec[1]) or not set(spec[2]) <= set(args):
-            return CallToolResult(content=[TextContent(type="text", text=f"error: bad_arg: arguments do not match "
-                                                       f"the schema of {params.name!r}")], is_error=True)
-        try:
-            out = await getattr(session, params.name)(**args)
-        except TargetGone as exc:
-            if on_gone is not None:
-                on_gone(exc)
-            raise
+            out = error_output(TargetError("bad_arg", f"arguments do not match the schema of {params.name!r}"))
+        else:
+            try:
+                out = await getattr(session, params.name)(**args)
+            except TargetGone as exc:
+                if on_gone is not None:
+                    on_gone(exc)
+                raise
+            except Exception:  # noqa: BLE001 - a bug in a tool: log it, answer the call, keep serving; no exception text to the model
+                traceback.print_exc(file=sys.stderr)
+                out = error_output(TargetError("io_error", "internal error"))
         return CallToolResult(content=[TextContent(type="text", text=out.text)], is_error=out.is_error)
 
     return Server(SERVER_NAME, version=SERVER_VERSION, on_list_tools=on_list_tools, on_call_tool=on_call_tool)

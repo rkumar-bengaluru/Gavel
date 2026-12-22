@@ -65,6 +65,42 @@ async def test_unknown_argument_refused(session):
     assert r.is_error
 
 
+@pytest.mark.parametrize("name, args", [("read_file", {"path": "a", "bogus": 1}), ("write_file", {"path": "a"}),
+                                        ("nope", {})])
+async def test_refusals_end_with_facts_line(session, name, args):
+    async with _connect(session) as c:
+        r = await c.call_tool(name, args)
+    assert r.is_error and r.content[0].text.splitlines()[-1].startswith('{"facts": {')
+
+
+async def test_tool_bug_is_an_error_result_and_serving_continues(session, monkeypatch):
+    async def boom(*a, **k):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(session, "stat", boom)
+    async with _connect(session) as c:
+        r = await c.call_tool("stat", {"path": "."})
+        assert r.is_error and r.content[0].text.startswith("error: io_error: internal error")
+        assert "secret" not in r.content[0].text
+        assert r.content[0].text.splitlines()[-1].startswith('{"facts": {')
+        assert not (await c.call_tool("list_dir", {})).is_error
+
+
+async def test_close_cancels_the_call_in_flight(tmp_path):
+    target = LocalTarget(str(tmp_path), scratch=str(tmp_path / "scratch"), unsandboxed_for_tests=True)
+    (tmp_path / "scratch").mkdir()
+    s = ToolSession(target, (str(tmp_path),))
+    call = asyncio.ensure_future(s.shell("sleep 3016"))
+    for _ in range(50):
+        if await _alive(target, "sleep 3016"):
+            break
+        await asyncio.sleep(0.1)
+    assert await _alive(target, "sleep 3016") == 1
+    await asyncio.wait_for(s.close(), 10)
+    assert await _alive(target, "sleep 3016") == 0
+    await asyncio.gather(call, return_exceptions=True)
+
+
 async def test_session_end_kills_background_job(tmp_path):
     target = LocalTarget(str(tmp_path), scratch=str(tmp_path / "scratch"), unsandboxed_for_tests=True)
     (tmp_path / "scratch").mkdir()
@@ -143,8 +179,9 @@ async def _start(cid):
 @pytest.mark.docker
 @pytest.mark.parametrize("how", ["stdin", "sigterm"])
 async def test_docker_stdio_stop_kills_jobs(test_container, how):
-    proc, call = await _start(test_container)
+    proc = None
     try:
+        proc, call = await _start(test_container)
         assert b"hi" in await call("sleep 3014 & echo hi")
         assert await _docker_alive(test_container, "sleep 3014") == 1
         if how == "stdin":
@@ -154,7 +191,7 @@ async def test_docker_stdio_stop_kills_jobs(test_container, how):
         await asyncio.wait_for(proc.wait(), 5)
         assert await _wait_gone(test_container, "sleep 3014")
     finally:
-        if proc.returncode is None:
+        if proc is not None and proc.returncode is None:
             proc.kill()
             await proc.wait()
         await asyncio.to_thread(subprocess.run, ["docker", "exec", test_container, "pkill", "-f", "sleep 3014"],
@@ -165,14 +202,36 @@ async def test_docker_stdio_stop_kills_jobs(test_container, how):
 async def test_docker_target_gone_exits_nonzero():
     cid = await asyncio.to_thread(start_test_container)
     await asyncio.to_thread(_docker, "exec", cid, "mkdir", "-p", "/work")
-    proc, call = await _start(cid)
+    proc = None
     try:
+        proc, call = await _start(cid)
         assert b'"isError":false' in await call("true")
         await asyncio.to_thread(_docker, "rm", "-f", cid)
         await call("true")
         assert await asyncio.wait_for(proc.wait(), 30) != 0
     finally:
-        if proc.returncode is None:
+        if proc is not None and proc.returncode is None:
             proc.kill()
             await proc.wait()
         await asyncio.to_thread(subprocess.run, ["docker", "rm", "-f", cid], check=False, capture_output=True)
+
+
+@pytest.mark.docker
+async def test_docker_sigterm_during_a_call_kills_its_jobs(test_container):
+    proc = None
+    try:
+        proc, call = await _start(test_container)
+        task = asyncio.ensure_future(call("sleep 3015 & sleep 600"))
+        await asyncio.sleep(1)
+        assert await _docker_alive(test_container, "sleep 3015") == 1
+        proc.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(proc.wait(), 10)
+        assert await _wait_gone(test_container, "sleep 3015") and await _wait_gone(test_container, "sleep 600")
+        task.cancel()
+    finally:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        for n in ("sleep 3015", "sleep 600"):
+            await asyncio.to_thread(subprocess.run, ["docker", "exec", test_container, "pkill", "-f", n],
+                                    check=False, capture_output=True)
