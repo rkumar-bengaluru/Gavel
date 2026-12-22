@@ -22,6 +22,7 @@ from gavel.target.base import (
 )
 
 _CHUNK = 64 * 1024
+_DRAIN_GRACE_S = 3
 _READ_ERRORS = {errno.ENOENT: "not_found", errno.EACCES: "permission_denied", errno.EPERM: "permission_denied",
                 errno.EISDIR: "is_directory", errno.ENOTDIR: "not_a_directory", errno.ELOOP: "symlink_refused"}
 
@@ -32,19 +33,26 @@ def _os_error(e: OSError) -> TargetError:
     return TargetError(_READ_ERRORS.get(e.errno, "io_error"), str(e))
 
 
-async def _drain(stream, keep: int) -> Captured:
-    head, tail, total = bytearray(), b"", 0
-    while chunk := await stream.read(_CHUNK):
-        total += len(chunk)
-        room = keep - len(head)
-        if room > 0:
-            head += chunk[:room]
-            chunk = chunk[room:]
-        if chunk:
-            tail = (tail + chunk)[-keep:]  # rolling: never more than keep bytes held
-    if total <= 2 * keep:  # whole stream lives in head
-        return Captured(bytes(head) + tail, b"", total)
-    return Captured(bytes(head), tail, total)
+class _Acc:
+    """One stream's head, rolling tail and total; survives a cancelled reader."""
+
+    def __init__(self, keep: int):
+        self.keep, self.head, self.tail, self.total = keep, bytearray(), b"", 0
+
+    async def drain(self, stream) -> None:
+        while chunk := await stream.read(_CHUNK):
+            self.total += len(chunk)
+            room = self.keep - len(self.head)
+            if room > 0:
+                self.head += chunk[:room]
+                chunk = chunk[room:]
+            if chunk:
+                self.tail = (self.tail + chunk)[-self.keep:]  # rolling: never more than keep bytes held
+
+    def result(self) -> Captured:
+        if self.total <= 2 * self.keep:  # whole stream lives in head
+            return Captured(bytes(self.head) + self.tail, b"", self.total)
+        return Captured(bytes(self.head), self.tail, self.total)
 
 
 class LocalTarget:
@@ -54,6 +62,8 @@ class LocalTarget:
         if unsandboxed_for_tests is not True:
             raise RuntimeError("local target needs its sandbox (part A2)")
         self.home, self.scratch = home, scratch
+        self._umask = os.umask(0)  # read once, here, not from a worker thread
+        os.umask(self._umask)
         self.identity = {"host": "local-test", "home": home}
 
     async def exec(self, argv: list[str], *, cwd: str, timeout_s: float, stdin: bytes | None = None,
@@ -85,26 +95,25 @@ class LocalTarget:
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        async def run():
-            tasks = [_drain(proc.stdout, keep_bytes), _drain(proc.stderr, keep_bytes), proc.wait()]
-            if stdin is not None:
-                tasks.append(feed())
-            return await asyncio.gather(*tasks)
-
+        acc_out, acc_err = _Acc(keep_bytes), _Acc(keep_bytes)
+        drains = [asyncio.ensure_future(acc_out.drain(proc.stdout)), asyncio.ensure_future(acc_err.drain(proc.stderr))]
+        feeder = asyncio.ensure_future(feed()) if stdin is not None else None
+        waiter = asyncio.ensure_future(proc.wait())
         try:
-            out, err, code, *_ = await asyncio.wait_for(run(), secs)
-            timed_out = False
-        except TimeoutError:
-            kill()
-            out, err, _ = await asyncio.gather(_drain(proc.stdout, keep_bytes), _drain(proc.stderr, keep_bytes),
-                                               proc.wait())
-            code, timed_out = 124, True
+            done, _ = await asyncio.wait([waiter], timeout=secs)
+            timed_out = not done
+            kill()  # at the timeout, and for stragglers left in the group
+            await waiter
+            # a descendant that left the group can hold the pipes open: bound the drain
+            await asyncio.wait(drains, timeout=_DRAIN_GRACE_S)
         except BaseException:  # includes cancel
             kill()
-            await proc.wait()
             raise
-        kill()  # stragglers in the group
-        return ExecResult(code, out, err, timed_out, time.monotonic() - start)
+        finally:
+            for t in [*drains, waiter, *([feeder] if feeder else [])]:
+                t.cancel()
+        code = 124 if timed_out else proc.returncode
+        return ExecResult(code, acc_out.result(), acc_err.result(), timed_out, time.monotonic() - start)
 
     async def read_bytes(self, path: str, *, max_bytes: int) -> ReadResult:
         return await asyncio.to_thread(self._read, path, max_bytes)
@@ -123,12 +132,12 @@ class LocalTarget:
                 if not chunk:
                     break
                 data += chunk
+            size = len(data) if len(data) <= max_bytes else os.fstat(fd).st_size
         except OSError as e:
             raise _os_error(e) from e
         finally:
             os.close(fd)
-        return ReadResult(data[:max_bytes], len(data) if len(data) <= max_bytes else os.stat(path).st_size,
-                          len(data) > max_bytes)
+        return ReadResult(data[:max_bytes], size, len(data) > max_bytes)
 
     async def write_bytes(self, path: str, data: bytes) -> WriteResult:
         return await asyncio.to_thread(self._write, path, data)
@@ -156,16 +165,17 @@ class LocalTarget:
                 dropped.append("hardlink")
             # shortcut: no xattr/ACL report on macOS, A2 decides
             if hasattr(os, "listxattr"):
-                names = os.listxattr(path)
+                try:
+                    names = os.listxattr(path)
+                except OSError:  # filesystem without xattr support
+                    names = []
                 if names:
                     dropped.append("xattr")
                 if "system.posix_acl_access" in names:
                     dropped.append("acl")
             mode = stat.S_IMODE(old.st_mode)
         else:
-            umask = os.umask(0)
-            os.umask(umask)
-            mode = 0o666 & ~umask
+            mode = 0o666 & ~self._umask
         parent = os.path.dirname(path) or "."
         tmp = None
         try:

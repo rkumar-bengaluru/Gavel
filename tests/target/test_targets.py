@@ -1,6 +1,7 @@
 import dataclasses
 import inspect
 import os
+import pathlib
 
 import pytest
 
@@ -153,3 +154,30 @@ def test_local_refuses_without_the_test_switch(tmp_path):
 def test_no_env_or_config_reaches_the_test_switch():
     src = inspect.getsource(LocalTarget.__init__)
     assert "os.environ" not in src and "getenv" not in src
+
+
+async def test_timeout_keeps_output_already_produced(target):
+    r = await target.exec(["/bin/sh", "-c", "head -c 5000 /dev/zero | tr '\\0' a; sleep 30"],
+                          cwd=target.home, timeout_s=1)
+    assert r.timed_out and r.stdout.total == 5000 and r.stdout.head == b"a" * 5000
+
+
+async def test_escaped_descendant_cannot_hang_exec(target):
+    pidfile = f"{target.scratch}/orphan.pid"
+    try:
+        r = await target.exec(["/bin/sh", "-c", f"setsid sleep 30 & echo $! > '{pidfile}'; sleep 60"],
+                              cwd=target.home, timeout_s=1)
+        assert r.timed_out and r.duration_s < 10
+    finally:
+        try:
+            os.kill(int(pathlib.Path(pidfile).read_text()), 9)
+        except (OSError, ValueError):
+            pass
+
+
+async def test_write_survives_listxattr_failure(target, monkeypatch):
+    def boom(path):
+        raise OSError(95, "not supported")
+    await target.write_bytes(f"{target.home}/f", b"1")
+    monkeypatch.setattr(os, "listxattr", boom, raising=False)
+    assert not (await target.write_bytes(f"{target.home}/f", b"2")).created
