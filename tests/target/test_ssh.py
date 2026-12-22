@@ -3,24 +3,33 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
 from gavel.target import ssh
 from gavel.target.base import TargetError, TargetGone
+from gavel.target.local import LocalTarget
 from gavel.target.snippets import STAT, WRITE
 from gavel.target.ssh import SshTarget
+from gavel.target.tools import ToolSession
 
 from .conftest import (
+    _TESTS,
     SSH,
+    StdioSession,
     _docker,
     _stray_sleeps,
     _until,
     close_ssh,
+    control_dir,
     open_ssh,
+    record,
+    record_master,
     refused_ssh,
     start_sshd,
     write_ssh_config,
@@ -276,3 +285,171 @@ async def test_ssh_exec_writes_nothing_to_tmp(ssh_target, sshd_host):
     await t._snippet(STAT, f"{t.home}/f", n_fields=0)
     r = await t.exec(["ls", "-A", "/tmp"], cwd=t.home, timeout_s=10)  # nothing in /tmp while it runs either
     assert r.stdout.head.decode().strip() == before and await asyncio.to_thread(ls) == before
+
+
+# --- real-server mode (Task 3) ---------------------------------------------------------------------------------------
+
+_REAL_SETUP = r"""
+set -e
+mkdir -p "$1" && cd "$1"
+echo hello > f.txt
+mkdir -p .ssh sub/.ssh .config/gcloud plain real/private
+echo key > .ssh/authorized_keys; echo x > sub/.ssh/x; echo x > sub/.envrc; echo x > .env; echo x > .env.local
+echo x > .config/gcloud/creds; echo x > plain/f; echo x > real/private/k; echo ok > real/ok
+ln -s /etc out; ln -s plain .docker; ln -s real lnk
+"""
+
+
+@pytest.fixture
+def real_home(sshd_host):
+    """A fresh home with credential folders, symlinks and an outside root /srv/<u>/app (and its sibling app2)."""
+    u = uuid.uuid4().hex
+    home, srv = f"/home/gavel/w/{u}", f"/srv/{u}"
+    cid = sshd_host.container_id
+    _docker("exec", "-u", "root", cid, "sh", "-c",
+            f"mkdir -p {srv}/app {srv}/app2 && echo app > {srv}/app/f && echo x > {srv}/app2/x && chown -R gavel {srv}")
+    _docker("exec", "-u", "gavel", cid, "sh", "-c", _REAL_SETUP, "gavel", home)
+    return SimpleNamespace(home=home, srv=srv)
+
+
+async def _real_server(host, home, *, allow=(), deny=()) -> StdioSession:
+    d = control_dir(host.config)
+    argv = [sys.executable, f"{_TESTS}/ssh_real_server.py", str(host.config), d, home,
+            *[x for r in allow for x in ("--allow", r)], *[x for r in deny for x in ("--deny", r)]]
+    err = host.config.parent / f"real-{uuid.uuid4().hex}.err"
+    with open(err, "wb") as f:  # noqa: ASYNC230 - a local file opened once, before the server starts
+        proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=f)
+    record(proc.pid)
+    s = await StdioSession(proc, SimpleNamespace(pids=[], home=home), None, err).start()
+    record_master(d, str(host.config))
+    return s
+
+
+@pytest.fixture
+async def real_server(sshd_host, real_home):
+    h = real_home
+    s = await _real_server(sshd_host, h.home, allow=(f"{h.srv}/app",), deny=(f"{h.home}/lnk/private",))
+    try:
+        yield s
+    finally:
+        await s.close()
+
+
+def _code(out) -> str | None:
+    return out.facts.get("error_code")
+
+
+@docker
+async def test_real_lists_only_the_four_read_tools(real_server):
+    await real_server._send({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})
+    m = await real_server._answer(99, 30)
+    assert [t["name"] for t in m["result"]["tools"]] == ["read_file", "list_dir", "stat", "disk_free"]
+
+
+@docker
+async def test_real_refuses_shell_and_writes(real_server, sshd_host):
+    s, home = real_server, real_server.home
+    for out in (await s.shell("touch made"), await s.write_file("made", "x"),
+                await s.edit_file("f.txt", "hello", "bye")):
+        assert out.is_error and "do not match the schema" in out.text  # unlisted: today's schema error
+    ls = _docker("exec", "-u", "gavel", sshd_host.container_id, "ls", "-A", home).split()
+    assert "made" not in ls
+    assert _docker("exec", sshd_host.container_id, "cat", f"{home}/f.txt") == "hello"
+
+
+@docker
+@pytest.mark.parametrize(("tool", "path", "code"), [
+    ("read_file", "/etc/hostname", "permission_denied"),
+    ("read_file", "../../etc/passwd", "permission_denied"),
+    ("read_file", "/nonexistent/x", "permission_denied"),
+    ("read_file", "out/hostname", "symlink_refused"),
+    ("stat", ".ssh", "permission_denied"),
+    ("read_file", ".ssh/authorized_keys", "permission_denied"),
+    ("list_dir", ".ssh", "permission_denied"),
+    ("read_file", "sub/.ssh/x", "permission_denied"),
+    ("read_file", ".env", "permission_denied"),
+    ("read_file", ".env.local", "permission_denied"),
+    ("read_file", "sub/.envrc", "permission_denied"),
+    ("read_file", ".config/gcloud/creds", "permission_denied"),
+    ("read_file", ".docker/f", "permission_denied"),         # a credential name that is a symlink to a plain folder
+    ("read_file", "real/private/k", "permission_denied"),    # a deny entry given through the symlink lnk
+    ("read_file", "lnk/private/k", "permission_denied"),
+    ("read_file", "SRV/app2/x", "permission_denied"),        # a sibling sharing the root's prefix
+    ("disk_free", "/", "permission_denied"),
+])
+async def test_real_refusals(real_server, real_home, tool, path, code):
+    out = await getattr(real_server, tool)(path.replace("SRV", real_home.srv))
+    assert out.is_error and _code(out) == code, out.text
+
+
+@docker
+async def test_real_reads_inside_the_roots(real_server, real_home):
+    s = real_server
+    assert "hello" in (await s.read_file("f.txt")).text
+    assert "ok" in (await s.read_file("lnk/ok")).text                 # an in-root symlink is followed
+    out = await s.read_file(f"{real_home.srv}/app/f")                   # an allowed root outside home
+    assert not out.is_error and "app" in out.text
+    assert not (await s.stat("f.txt")).is_error and not (await s.disk_free(".")).is_error
+    lines = (await s.list_dir(".")).text.splitlines()
+    assert {"denied .ssh", "denied .env", "denied .env.local", "denied .docker"} <= set(lines)
+    assert "f 6 f.txt" in lines and not any(".ssh" in x and not x.startswith("denied") for x in lines)
+
+
+@docker
+async def test_real_session_start_refusals(sshd_host, real_home):
+    t = open_ssh(sshd_host, real_home.home)
+    try:
+        for kw, match in [({"allowed_roots": ("/nonexistent",)}, "/nonexistent"),
+                          ({"deny": (f"{real_home.home}/nope",)}, "nope"),
+                          ({"allowed_roots": ("/srv/a,b",)}, ",")]:
+            with pytest.raises(ValueError, match=match):
+                ToolSession(t, None, real=True, **kw)
+    finally:
+        await close_ssh(t)
+
+
+def test_real_only_on_ssh(tmp_path):
+    local = LocalTarget(str(tmp_path), scratch=str(tmp_path), unsandboxed_for_tests=True)
+    for target in (local, SimpleNamespace(kind="docker", home="/work")):
+        with pytest.raises(ValueError):
+            ToolSession(target, (str(tmp_path),) if target is local else None, real=True)
+
+
+@docker
+async def test_real_close_makes_no_target_exec_and_ends_the_master(sshd_host, real_home):
+    t = open_ssh(sshd_host, real_home.home)
+    s = ToolSession(t, None, real=True)
+    assert not (await s.read_file("f.txt")).is_error
+    calls = []
+    real_exec = t.exec
+
+    async def counting(*a, **kw):
+        calls.append(a)
+        return await real_exec(*a, **kw)
+
+    t.exec = counting
+    await s.close()
+    assert calls == [] and not os.path.lexists(f"{t.control_dir}/m")
+    shutil.rmtree(t.control_dir, ignore_errors=True)
+
+
+@docker
+async def test_real_reads_write_nothing(sshd_host, real_home):
+    snap = lambda: _docker("exec", sshd_host.container_id, "sh", "-c",
+                           f"find /tmp {real_home.home} -printf '%p %y %s %T@\\n' | sort")
+    before = await asyncio.to_thread(snap)
+    t = open_ssh(sshd_host, real_home.home)
+    s = ToolSession(t, None, real=True, allowed_roots=(f"{real_home.srv}/app",))
+    try:
+        for out in (await s.read_file("f.txt"), await s.list_dir("."), await s.stat("f.txt"),
+                    await s.disk_free("."), await s.read_file(f"{real_home.srv}/app/f")):
+            assert not out.is_error, out.text
+        await s.read_file(".ssh/authorized_keys")
+        for name, out in [("shell", await s.shell("touch made")), ("write_file", await s.write_file("made", "x")),
+                          ("edit_file", await s.edit_file("f.txt", "hello", "bye"))]:
+            assert out.is_error and f"{name} is not available on a real server in M3" in out.text
+    finally:
+        await s.close()
+        shutil.rmtree(t.control_dir, ignore_errors=True)
+    assert await asyncio.to_thread(snap) == before

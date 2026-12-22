@@ -105,6 +105,13 @@ exec df -B1 --output=size,used,avail -- "$1"
 """
 
 
+# payload: the physical path, then one newline (the caller trims it; a name may itself end in a newline)
+REALPATH = _PRE + _EXISTS + r"""
+printf 'ok\n'
+exec realpath -e -- "$1"
+"""
+
+
 def parse_status(stdout: bytes) -> tuple[str, list[str], bytes]:
     """("ok", fields, payload) or ("err", [code, detail], payload); an unparseable answer is io_error."""
     line, sep, payload = stdout.partition(b"\n")

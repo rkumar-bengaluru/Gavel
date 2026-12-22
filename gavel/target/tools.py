@@ -8,10 +8,12 @@ taken for a shell call's survivor. The current folder and the roots are physical
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import stat as st
 import sys
@@ -32,6 +34,7 @@ from gavel.target.cwd import (
 )
 from gavel.target.local import _os_error, open_regular
 from gavel.target.remote import REMOTE
+from gavel.target.roots import inside
 
 READ_CAP_BYTES = 256 * 1024
 DEFAULT_LIMIT = 2000
@@ -42,6 +45,8 @@ _SURVIVORS_MAX = 20
 _STR_MAX = 200
 _SLACK = 64 * 1024
 _SUDO = re.compile(r"(^|[^A-Za-z0-9_-])sudo([^A-Za-z0-9_-]|$)")
+REAL_TOOLS = ("read_file", "list_dir", "stat", "disk_free")
+_CREDENTIALS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".docker"})
 _TYPES = {"regular file": "file", "regular empty file": "file", "directory": "dir", "symbolic link": "symlink"}
 
 
@@ -184,9 +189,22 @@ def _local_check(path: str, follow: bool) -> os.stat_result:
 
 
 class ToolSession:
-    def __init__(self, target: Target, roots: tuple[str, ...] | None):
+    """`real=True` (ssh only) is real-server mode: REAL_TOOLS only, every path confined by _resolve to home and
+    `allowed_roots`, credential folders and `deny` refused; no shell, so close() makes no target exec."""
+
+    def __init__(self, target: Target, roots: tuple[str, ...] | None, *, real: bool = False,
+                 allowed_roots: tuple[str, ...] = (), deny: tuple[str, ...] = ()):
+        if real and target.kind != "ssh":
+            raise ValueError("real=True is allowed only on an ssh target")
+        if not real and (allowed_roots or deny):
+            raise ValueError("allowed_roots and deny are for real mode only")
         if roots is None and target.kind not in REMOTE:
             raise ValueError("roots=None is allowed only on a remote target")
+        self.real = real
+        if real:  # resolved once, on the host; Linux paths are case-sensitive
+            self._fold = not target.identity["uname"].startswith("Linux ")
+            self._roots = (target.home, *(self._host_realpath(target, r) for r in allowed_roots))
+            self._deny = tuple(self._host_realpath(target, d) for d in deny)
         home = target.home
         if target.kind == "local":
             home, roots = os.path.realpath(home), tuple(os.path.realpath(r) for r in roots)
@@ -196,6 +214,57 @@ class ToolSession:
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._baseline: tuple[tuple[int, int], ...] = ()  # docker: processes alive before the first shell call
+
+    @staticmethod
+    def _host_realpath(target, p: str) -> str:
+        """REALPATH at session start (sync: the constructor runs it over the ssh master); ValueError naming `p`."""
+        if "," in p:
+            raise ValueError(f"',' refused in a root or deny entry: {p}")
+        r = target._run(shlex.join(["/bin/sh", "-c", snippets.REALPATH, "gavel", posixpath.join(target.home, p)]))
+        try:  # shortcut: _run decodes with errors=replace, so a non-UTF-8 root is refused; fine for M3
+            status, _, payload = snippets.parse_status(r.stdout.encode())
+        except TargetError:
+            status = "err"
+        if status != "ok" or r.returncode != 0:
+            raise ValueError(f"not found on the host: {p}")
+        if "," in (real := payload.decode().removesuffix("\n")):
+            raise ValueError(f"',' refused in a root or deny entry: {p} ({real})")
+        return real
+
+    def _denied(self, p: str) -> bool:
+        """Rule 3 of _resolve: a credential folder at any depth, .config/gcloud, a `.env*` name, or a deny entry."""
+        parts = (p.casefold() if self._fold else p).split("/")
+        return (any(c in _CREDENTIALS for c in parts) or (".config", "gcloud") in itertools.pairwise(parts)
+                or parts[-1].startswith(".env") or any(inside(p, d, fold=self._fold) for d in self._deny))
+
+    async def _resolve(self, path) -> str:
+        """Real mode: the physical path a read tool may use, in this order. (1) Lexical: the path joined to home and
+        normalised must be inside home or an allowed root, else permission_denied without touching the host (so
+        not_found cannot probe outside). (2) REALPATH on the host; a result outside every root is symlink_refused.
+        (3) Rule 3 (_denied), on the lexical path and on the result: permission_denied. (4) The read snippet gets the
+        result. So stat reports a symlink's target (never type=symlink); one leading out is symlink_refused.
+        Accepted: the gap between this check and the read is a race only another user of the host could use, and a
+        not_found through an in-root symlink to outside tells whether the outside path exists."""
+        self._path(path)  # bad_arg checks only
+        n = posixpath.normpath(posixpath.join(self.target.home, path))
+        if not any(inside(n, r, fold=self._fold) for r in self._roots):
+            raise TargetError("permission_denied", f"{path}: outside the allowed roots")
+        if self._denied(n):
+            raise TargetError("permission_denied", f"{path}: denied on a real server")
+        _, data = await self._snippet(snippets.REALPATH, n)
+        r = os.fsdecode(data.removesuffix(b"\n"))
+        if not any(inside(r, root, fold=self._fold) for root in self._roots):
+            raise TargetError("symlink_refused", f"{path}: leads outside the allowed roots")
+        if self._denied(r):
+            raise TargetError("permission_denied", f"{path}: denied on a real server")
+        return r
+
+    async def _p(self, path) -> str:
+        return await self._resolve(path) if self.real else self._path(path)
+
+    def _not_real(self, tool: str) -> None:
+        if self.real:
+            raise TargetError("bad_arg", f"{tool} is not available on a real server in M3")
 
     def _path(self, path) -> str:
         if not isinstance(path, str) or not path or "\0" in path:
@@ -240,7 +309,8 @@ class ToolSession:
         return await self._run(self._read_file, path, offset, limit)
 
     async def _read_file(self, path, offset, limit) -> ToolOutput:
-        p, offset, limit = self._path(path), _pos_int("offset", offset), _pos_int("limit", limit)
+        offset, limit = _pos_int("offset", offset), _pos_int("limit", limit)
+        p = await self._p(path)
         if self.target.kind in REMOTE:
             f, data = await self._snippet(snippets.READ_LINES, p, str(offset), str(limit), str(READ_CAP_BYTES),
                                           n_fields=3, keep_bytes=READ_CAP_BYTES + _SLACK)
@@ -261,6 +331,7 @@ class ToolSession:
         return await self._run(self._write_file, path, content)
 
     async def _write_file(self, path, content) -> ToolOutput:
+        self._not_real("write_file")
         p, data = self._path(path), _utf8("content", content)
         w = await self.target.write_bytes(p, data)
         return _out(f"wrote {len(data)} bytes to {p}" + (" (new file)" if w.created else ""), False,
@@ -271,6 +342,7 @@ class ToolSession:
         return await self._run(self._edit_file, path, old_text, new_text)
 
     async def _edit_file(self, path, old_text, new_text) -> ToolOutput:
+        self._not_real("edit_file")
         p, old, new = self._path(path), _utf8("old_text", old_text), _utf8("new_text", new_text)
         if not old.strip():
             raise TargetError("bad_arg", "old_text is empty")
@@ -291,6 +363,7 @@ class ToolSession:
         return await self._run(self._shell, command, timeout_s)
 
     async def _shell(self, command, timeout_s) -> ToolOutput:
+        self._not_real("shell")
         secs = check_timeout(timeout_s)
         _utf8("command", command)
         if "\0" in command:
@@ -318,7 +391,8 @@ class ToolSession:
         return await self._run(self._list_dir, path)
 
     async def _list_dir(self, path) -> ToolOutput:
-        p = self._path(path)
+        """Real mode shows an entry that rule 3 denies as `denied <name>`, without its size."""
+        p = await self._p(path)
         if self.target.kind in REMOTE:
             _, data = await self._snippet(snippets.LIST_DIR, p, keep_bytes=64 * 1024 * 1024)
             rows = []
@@ -330,7 +404,8 @@ class ToolSession:
         else:
             rows = await asyncio.to_thread(_local_list, p)
         rows.sort()
-        lines = [f"{t} {size} {_entry(name)}" for name, t, size in rows[:LIST_MAX]]
+        lines = [f"denied {_entry(name)}" if self.real and self._denied(posixpath.join(p, os.fsdecode(name)))
+                 else f"{t} {size} {_entry(name)}" for name, t, size in rows[:LIST_MAX]]
         if len(rows) > LIST_MAX:
             lines.append(f"[{len(rows) - LIST_MAX} more entries]")
         return _out("\n".join(lines), False, entries=len(rows), shown=min(len(rows), LIST_MAX))
@@ -340,7 +415,7 @@ class ToolSession:
         return await self._run(self._stat, path)
 
     async def _stat(self, path) -> ToolOutput:
-        p = self._path(path)
+        p = await self._p(path)
         if self.target.kind in REMOTE:
             _, data = await self._snippet(snippets.STAT, p)
             try:
@@ -362,7 +437,7 @@ class ToolSession:
         return await self._run(self._disk_free, path)
 
     async def _disk_free(self, path) -> ToolOutput:
-        p = self._path(path)
+        p = await self._p(path)
         if self.target.kind in REMOTE:
             _, data = await self._snippet(snippets.DISK_FREE, p)
             try:
@@ -382,8 +457,8 @@ class ToolSession:
         or queued are cancelled first (each REAPs its own processes). Docker then kills every process that was not
         alive before the session's first shell call (R14), so a job's child left behind when its parent exited
         between calls goes too; local kills the survivors' process groups only (accepted A1 limit, ruling R6); the
-        sandboxed laptop KILLs every sandbox peer until none is left, for at most 3 s (M3 A2 ruling 3). Last, a target
-        with a close() is closed (ssh: `ssh -O exit`)."""
+        sandboxed laptop KILLs every sandbox peer until none is left, for at most 3 s (M3 A2 ruling 3); real mode
+        makes no target exec. Last, a target with a close() is closed (ssh: `ssh -O exit`)."""
         if self._sandboxed:  # first, before any reap's 2 s TERM grace: the SDK TERMs the server 2 s after stdin closes
             await kill_every_peer()
         tasks = list(self._tasks)
@@ -393,6 +468,8 @@ class ToolSession:
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
             async with self._lock:
+                if self.real:  # no shell, so nothing to reap or sweep: zero target execs
+                    return
                 if self._sandboxed:  # ruling 3: every process of this sandbox instance but the server goes, again
                     self._survivors = []
                     if left := await kill_every_peer():  # nobody outside can list them: say so and fail the server
