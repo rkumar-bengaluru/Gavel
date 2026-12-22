@@ -1,0 +1,5 @@
+tool: disk_free
+server: gavel-target
+category: workspace
+model_visible: true
+risk: read

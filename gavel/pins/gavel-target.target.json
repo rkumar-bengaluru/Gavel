@@ -1,0 +1,200 @@
+{
+  "impl": "target",
+  "server": "gavel-target",
+  "tools": {
+    "disk_free": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Free space of the filesystem holding a path.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "disk_free"
+      },
+      "hash": "3c6b77e14007d81bd7c5ef0d17b43c66637bc096f49821d257a5f09d33ac4a67"
+    },
+    "edit_file": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Replace one exact occurrence of old_text with new_text in a file.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "new_text": {
+              "type": "string"
+            },
+            "old_text": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "old_text",
+            "new_text"
+          ],
+          "type": "object"
+        },
+        "name": "edit_file"
+      },
+      "hash": "a0858dec150246a306022b94f54e9e3b0a9f30174cde73e62ce0e8236b0788f8"
+    },
+    "list_dir": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "List a folder.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "list_dir"
+      },
+      "hash": "317ad9eaf46c59d15683c2cc6e4a346b6e9686609b6934218928fe7411383568"
+    },
+    "read_file": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Read a text file, numbered lines from `offset` (1-based), at most `limit` lines.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "limit": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "offset": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "read_file"
+      },
+      "hash": "d9b9cf0fd31213d6697ac28ad3f699e2fb4dbbb5aea64ba264b96011d17d217d"
+    },
+    "shell": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Run a command with /bin/bash -c; the current folder carries over between calls.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "timeout_s": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        "name": "shell"
+      },
+      "hash": "ee6fb0ec7e47d42819fb0aaa43fda67f6e4751fe0a148e908d6bf0e0975a9d55"
+    },
+    "stat": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Type, size, mode and times of a path.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "stat"
+      },
+      "hash": "d78085b25161a3af6b18e1e414c900a6b830b6a162ff10ff9cf826f7c053c2f0"
+    },
+    "write_file": {
+      "definition": {
+        "annotations": {
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Write a whole file atomically (creates or replaces it).",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        "name": "write_file"
+      },
+      "hash": "c6b511b5721bdf1ff3d24ec560bca2f267917cbfb916a08438b36f1c99afbd22"
+    }
+  }
+}

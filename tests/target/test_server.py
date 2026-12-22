@@ -235,3 +235,61 @@ async def test_docker_sigterm_during_a_call_kills_its_jobs(test_container):
         for n in ("sleep 3015", "sleep 600"):
             await asyncio.to_thread(subprocess.run, ["docker", "exec", test_container, "pkill", "-f", n],
                                     check=False, capture_output=True)
+
+
+# --- Task 7: the server registered in Gavel ---------------------------------------------------------------------
+
+
+def test_target_spec_is_writable():
+    from gavel.tools.servers import target_spec
+    spec = target_spec("docker", container_id="c1", home="/work/h", image_digest="sha256:ab")
+    assert spec.read_only is False and spec.name == "gavel-target" and spec.impl == "target"
+    assert spec.call_timeout_s == 1830 and spec.executable == sys.executable
+    assert dict(spec.launch) == {"kind": "docker", "container": "c1", "image_digest": "sha256:ab", "home": "/work/h"}
+
+
+@pytest.mark.parametrize("change", [
+    {"launch": (("kind", "local"),)},
+    {"launch": (("kind", "docker"), ("image_digest", "sha256:ab"), ("home", "/work/h"))},
+    {"launch": (("kind", "docker"), ("container", "c1"), ("image_digest", "sha256:ab"), ("home", ""))},
+    {"argv": ("-m", "gavel.target", "--kind", "local", "--container", "c1", "--home", "/work/h")},
+    {"executable": "/usr/bin/python3-other"},
+])
+def test_other_target_specs_are_read_only(change):
+    import dataclasses
+
+    from gavel.tools.servers import target_spec
+    spec = dataclasses.replace(target_spec("docker", container_id="c1", home="/work/h", image_digest="sha256:ab"),
+                               **change)
+    assert spec.read_only is True
+
+
+@pytest.mark.parametrize("field", ["container_id", "home", "image_digest"])
+def test_target_spec_refuses_empty_facts(field):
+    from gavel.tools.servers import target_spec
+    kw = {"container_id": "c1", "home": "/work/h", "image_digest": "sha256:ab", field: ""}
+    with pytest.raises(ValueError):
+        target_spec("docker", **kw)
+
+
+async def test_malformed_target_spec_never_launches():
+    import dataclasses
+
+    from gavel.mcp.dispatch import ServerError, _streams
+    from gavel.tools.servers import target_spec
+    spec = dataclasses.replace(target_spec("docker", container_id="c1", home="/h", image_digest="sha256:ab"),
+                               argv=("-c", "print(1)"))
+    with pytest.raises(ServerError, match="impl 'target'"):
+        async with _streams(spec):
+            pass
+
+
+def test_committed_pin_matches_the_server():
+    from gavel.tools.pins import load_pins
+    from gavel.tools.registry import pins_from_definitions
+
+    from .helpers import listed_definitions
+    defs = listed_definitions()
+    assert [d.name for d in defs] == list(TOOLS)
+    assert load_pins("gavel-target", "target") == pins_from_definitions(defs)
+

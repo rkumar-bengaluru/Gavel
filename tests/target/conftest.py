@@ -1,3 +1,6 @@
+import asyncio
+import os
+import re
 import subprocess
 import time
 import uuid
@@ -26,6 +29,55 @@ def _session_containers() -> str:
     return _docker("ps", "-aq", "--filter", f"label=gavel.test={SESSION}")
 
 
+_SLEEP_30 = re.compile(rb"^sleep 30[0-9]*$")
+_PROCS = 'cd /proc && for p in [0-9]*; do cat "$p/cmdline" 2>/dev/null; echo; done'
+
+
+def _stray_sleeps(cid: str) -> list[bytes]:
+    out = subprocess.run(["docker", "exec", cid, "/bin/sh", "-c", _PROCS], check=False, capture_output=True).stdout
+    lines = (line.rstrip(b"\0").replace(b"\0", b" ") for line in out.split(b"\n"))
+    return [line for line in lines if _SLEEP_30.match(line)]
+
+
+def _until(cond, tries: int = 20) -> bool:
+    """A killed job may take a moment to be reaped: poll before calling it a leftover."""
+    for _ in range(tries):
+        if cond():
+            return True
+        time.sleep(0.25)
+    return cond()
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # a group of another user now holds the id: not ours, and not gone either
+        return True
+    return True
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_process_left():
+    """Done when (A1): every process group the suite started on the laptop (LocalTarget: start_new_session) is gone
+    at the end, checked by its recorded pgid rather than the laptop's whole process list."""
+    pgids: list[int] = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def recording(*args, **kw):
+        proc = await spawn(*args, **kw)
+        if kw.get("start_new_session"):
+            pgids.append(proc.pid)
+        return proc
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(asyncio, "create_subprocess_exec", recording)
+        yield
+    assert _until(lambda: not any(_group_alive(g) for g in pgids)), \
+        f"laptop process groups left: {[g for g in pgids if _group_alive(g)]}"
+
+
 @pytest.fixture(scope="session")
 def test_container():
     cid = start_test_container()
@@ -33,6 +85,8 @@ def test_container():
         _docker("exec", cid, "sh", "-c", f"mkdir -p /work && chown {TEST_USER} /work")
         yield cid
     finally:
+        stray = {c: _stray_sleeps(c) for c in _session_containers().split()}
+        stray = {c: s for c, s in stray.items() if s and not _until(lambda c=c: not _stray_sleeps(c))}
         left = _session_containers().split()
         if left:  # a --rm container may already be removing itself: tolerate that, then re-list
             subprocess.run(["docker", "rm", "-f", *left], check=False, capture_output=True)
@@ -41,6 +95,7 @@ def test_container():
                     break
                 time.sleep(0.5)
         assert not _session_containers(), "test containers left behind"
+        assert not stray, f"sleep 30* left in this session's containers: {stray}"
 
 
 def _docker_target(cid: str, user: str | None):

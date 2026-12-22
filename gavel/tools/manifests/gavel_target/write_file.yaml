@@ -1,0 +1,5 @@
+tool: write_file
+server: gavel-target
+category: workspace
+model_visible: true
+risk: write  # no reversibility, no snapshot (M3 A1 rulings 2, 3): a forced write ends ledger_escalate

@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     tl = sub.add_parser("tools", help="manage tool definition pins")
     tl_sub = tl.add_subparsers(dest="tools_command", metavar="<subcommand>", required=True)
     tp = tl_sub.add_parser("pin", help="review a server's live tools/list against its pin file")
-    tp.add_argument("--impl", required=True, choices=sorted(IMPLS))
+    tp.add_argument("--impl", required=True, choices=sorted(set(IMPLS) - {"target"}))
     tp.add_argument("--scenario", default=None, help="WinSim scenario (default: the packaged basic.yaml)")
     tp.add_argument("--seed", type=int, default=7)
     tp.add_argument("--review", action="store_true", required=True, help="show the diff and ask before writing")

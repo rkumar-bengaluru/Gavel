@@ -131,6 +131,7 @@ def test_no_foreign_access_to_dispatch_path_privates():
 
 WINSIM = "gavel/bench/winsim/"
 WINDOWS = "gavel/windows/"  # gavel/windows/server.py (the gavel-probes MCP server) has the same allowance
+TARGET_SERVER = ("gavel/target/server.py", "gavel/target/__main__.py")  # gavel-target (M3 A1); lint-imports keeps the rest of gavel/target SDK-free
 
 
 def _winsim_may_import(name: str) -> bool:
@@ -158,7 +159,7 @@ def test_no_dispatch_or_mcp_import_outside_allowed_files():
                 names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
             for name in names:
                 sdk = name in ("mcp", "mcp_types") or name.startswith(("mcp.", "mcp_types."))
-                if rel.startswith((WINSIM, WINDOWS)) and _winsim_may_import(name):
+                if (rel.startswith((WINSIM, WINDOWS)) or rel in TARGET_SERVER) and _winsim_may_import(name):
                     continue
                 # the whole gavel.mcp package: a re-export from gavel/mcp/__init__.py must not open a side door
                 dispatch = name == "gavel.mcp" or name.startswith("gavel.mcp.")
