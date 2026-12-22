@@ -269,3 +269,175 @@ def test_test_switches_reach_no_cli_env_or_config():
             assert not re.search(r"unsandboxed_for_tests|path_check", text), path
     src = inspect.getsource(LocalTarget.__init__)
     assert not re.search(r"os\.environ|getenv|sys\.argv|argparse|open\(", src)
+
+
+# --- Task 5: the controller (prepare_laptop_attempt, LaptopAttempt) -------------------------------------------
+
+def _clean_git_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", "-C", str(cwd), "-c", "user.email=a@b", "-c", "user.name=n", *args],
+                   check=True, capture_output=True, env=_clean_git_env())
+
+
+def git_root(tmp_path) -> Path:
+    """A clean, committed git repository in tmp_path with a `sub` folder (the owner's trusted state)."""
+    root = Path(os.path.realpath(tmp_path)) / "work" / "root"
+    (root / "sub" / "deep").mkdir(parents=True)
+    (root / "sub" / "deep" / "f.txt").write_text("deep\n")
+    (root / "sub" / "g.sh").write_text("#!/bin/sh\n")
+    (root / "sub" / "g.sh").chmod(0o755)
+    (root / "a.txt").write_text("hello\n")
+    _git(root, "init", "-q")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "m")
+    return root
+
+
+def _prepare(tmp_path, root, **kw):
+    from gavel.target.laptop import prepare_laptop_attempt
+    court = Path(os.path.realpath(tmp_path)) / "court"
+    return prepare_laptop_attempt(str(root), run_id="01JLAPTOP000000000000000001", attempt=1, court_home=str(court),
+                                  **kw)
+
+
+laptop_only = pytest.mark.skipif(not SANDBOX, reason="macOS Seatbelt only")
+
+
+@laptop_only
+def test_prepare_on_a_clean_repo(tmp_path):
+    a = _prepare(tmp_path, git_root(tmp_path))
+    assert a.undo == "snapshot" and a.warnings == () and a.snapshot is not None
+    assert a.spec.read_only is False and a.spec.executable == "/usr/bin/sandbox-exec"
+    facts = dict(a.spec.launch)
+    assert (facts["undo"], facts["snapshot"]) == ("snapshot", a.snapshot.id)
+    assert facts["host"].startswith("mac:") and len(facts["host"]) == 20 and facts["os"]
+    court = Path(os.path.realpath(tmp_path)) / "court"
+    assert a.dirs.run_dir == str(court / "runs" / "01JLAPTOP000000000000000001")
+    for d in (court, court / "runs", a.dirs.run_dir, a.dirs.scratch, a.dirs.snap):
+        assert os.stat(d).st_mode & 0o777 == 0o700, d
+
+
+@laptop_only
+def test_prepare_on_a_plain_folder_warns(tmp_path):
+    root = Path(os.path.realpath(tmp_path)) / "plain"
+    root.mkdir()
+    assert _prepare(tmp_path, root).warnings == ("not a git repository",)
+
+
+@laptop_only
+def test_prepare_too_large_has_no_snapshot(tmp_path):
+    a = _prepare(tmp_path, git_root(tmp_path), max_entries=1)
+    assert (a.undo, a.snapshot) == ("none:too_large", None)
+    assert dict(a.spec.launch)["undo"] == "none:too_large" and dict(a.spec.launch)["snapshot"] == ""
+    assert a.spec.read_only is False
+
+
+@laptop_only
+def test_prepare_refused_root_creates_nothing(tmp_path):
+    from gavel.target.roots import RootRefused
+    top = Path(os.path.realpath(tmp_path)) / "top"
+    top.mkdir()
+    from gavel.target.laptop import prepare_laptop_attempt
+    with pytest.raises(RootRefused) as e:  # court_home inside the root
+        prepare_laptop_attempt(str(top), run_id="R", attempt=1, court_home=str(top / "court"))
+    assert e.value.rule == "court_home" and list(top.iterdir()) == []
+
+
+def test_prepare_without_sandbox_exec_creates_nothing(tmp_path, monkeypatch):
+    from gavel.target import laptop
+    from gavel.target.roots import RootRefused
+    monkeypatch.setattr(laptop, "SANDBOX_EXEC", str(tmp_path / "no-sandbox-exec"))
+    root = tmp_path / "root"
+    root.mkdir()
+    with pytest.raises(RootRefused) as e:
+        laptop.prepare_laptop_attempt(str(root), run_id="R", attempt=1, court_home=str(tmp_path / "court"))
+    assert e.value.rule == "sandbox_missing" and not (tmp_path / "court").exists()
+
+
+@laptop_only
+def test_finish_after_root_replaced_by_a_symlink(tmp_path):
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    moved = root.parent / "moved"
+    root.rename(moved)
+    root.symlink_to(moved)
+    assert a.finish(clean=True) == ("root_replaced",)
+    assert os.path.isdir(a.snapshot.snap_dir)
+
+
+def _prebuilt_repo(tmp_path) -> Path:
+    other = Path(os.path.realpath(tmp_path)) / "elsewhere" / "evil"
+    other.mkdir(parents=True)
+    _git(other, "init", "-q")
+    return other
+
+
+@laptop_only
+def test_finish_planted_repo_keeps_everything(tmp_path):
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    (Path(a.dirs.scratch) / "tmpfile").write_text("x")
+    _prebuilt_repo(tmp_path).rename(root / "sub" / "evil")  # host-side move: what a model could do from scratch
+    [w] = a.finish(clean=True)
+    assert w.startswith("planted_git:") and "sub/evil" in w, w
+    assert os.path.isdir(a.snapshot.snap_dir) and (Path(a.dirs.scratch) / "tmpfile").exists()
+
+
+@laptop_only
+def test_finish_outward_symlink_is_planted_git(tmp_path):
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    (root / "vendor").symlink_to(_prebuilt_repo(tmp_path))
+    [w] = a.finish(clean=True)
+    assert w.startswith("planted_git:") and "vendor" in w, w
+    assert os.path.isdir(a.snapshot.snap_dir)
+
+
+@laptop_only
+def test_finish_clean_after_an_ordinary_edit(tmp_path):
+    root = git_root(tmp_path)
+    a = _prepare(tmp_path, root)
+    (Path(a.dirs.scratch) / "tmpfile").write_text("x")
+    (root / "a.txt").write_text("edited\n")
+    assert a.finish(clean=True) == ()
+    assert not os.path.lexists(a.snapshot.snap_dir) and os.listdir(a.dirs.scratch) == []
+
+
+@laptop_only
+def test_finish_not_clean_keeps_everything(tmp_path):
+    a = _prepare(tmp_path, git_root(tmp_path))
+    (Path(a.dirs.scratch) / "tmpfile").write_text("x")
+    assert a.finish(clean=False) == ()
+    assert os.path.isdir(a.snapshot.snap_dir) and os.listdir(a.dirs.scratch) == ["tmpfile"]
+
+
+def _tree(root: Path) -> dict:
+    return {str(p.relative_to(root)): (p.is_dir(), p.stat().st_mode & 0o777, None if p.is_dir() else p.read_bytes())
+            for p in root.rglob("*") if ".git" not in p.parts}
+
+
+@laptop_only
+async def test_end_to_end_rm_restore_finish(tmp_path):
+    from mcp import ClientSession
+
+    from gavel.mcp.dispatch import _streams
+    root = git_root(tmp_path)
+    before = _tree(root)
+    a = _prepare(tmp_path, root)
+    async with _streams(a.spec) as (read, write), ClientSession(read, write) as c:
+        await c.initialize()
+        [pid] = [p for p, (_, cmd) in _ps().items() if f"--root {root} " in cmd and "-m gavel.target" in cmd]
+        record(pid)
+        r = await c.call_tool("shell", {"command": "rm -rf sub; pwd"})
+        assert not r.is_error and r.content[0].text.splitlines()[1] == str(root), r.content[0].text
+    assert await _gone(lambda: procs.start_time(pid) is None, 5)
+    assert not (root / "sub").exists()
+    res = a.restore()
+    assert res.ok, res
+    assert _tree(root) == before
+    (Path(a.dirs.scratch) / "tmpfile").write_text("x")
+    assert a.finish(clean=True) == ()
+    assert not os.path.lexists(os.path.join(a.dirs.snap, "1")) and os.listdir(a.dirs.scratch) == []

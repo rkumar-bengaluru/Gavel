@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import anyio
 import pytest
@@ -391,3 +393,79 @@ async def test_docker_sigterm_during_close_still_exits_zero(test_container):
         assert await _wait_gone(test_container, "sleep 3086")
     finally:
         await _stop(proc, test_container, "sleep 3086")
+
+
+# --- M3 A2 Task 5: the sandboxed local spec is the only writable, launchable local form ---------------------------
+
+@pytest.fixture
+def local_facts(tmp_path, fake_home, monkeypatch):
+    from gavel.target.sandbox import profile_hash
+    from gavel.tools import servers
+    monkeypatch.setattr(servers, "real_home", lambda: str(fake_home))  # never the real home in these tests
+    t = Path(os.path.realpath(tmp_path))
+    (t / "root").mkdir()
+    return {"root": str(t / "root"), "run_dir": str(t / "court" / "runs" / "R1"), "extra_roots": "",
+            "host": "mac:0123456789abcdef", "os": "15.0", "profile_hash": profile_hash(), "undo": "snapshot",
+            "snapshot": "R1/1"}
+
+
+def test_local_spec_is_writable(local_facts):
+    from gavel.tools.servers import target_spec
+    spec = target_spec("local", **local_facts)
+    assert spec.read_only is False and spec.executable == "/usr/bin/sandbox-exec" and spec.call_timeout_s == 1830
+    assert spec.argv[0] == "-p" and spec.argv[2:6] == (sys.executable, "-m", "gavel.target", "--kind")
+    assert dict(spec.launch) == {"kind": "local", **local_facts}
+    assert [k for k, _ in spec.env] == ["PATH", "HOME", "LANG", "TMPDIR"]
+
+
+def _bad_local(facts, fake_home, how):
+    import dataclasses
+
+    from gavel.tools.servers import target_spec
+    spec = target_spec("local", **facts)
+    launch = dict(spec.launch)
+    if how == "missing_fact":
+        return dataclasses.replace(spec, launch=tuple((k, v) for k, v in spec.launch if k != "os"))
+    if how == "tenth_fact":
+        return dataclasses.replace(spec, launch=(*spec.launch, ("extra", "x")))
+    if how == "wrong_profile_hash":
+        return dataclasses.replace(spec, launch=tuple({**launch, "profile_hash": "0" * 64}.items()))
+    if how == "no_sandbox":
+        return dataclasses.replace(spec, executable=sys.executable, argv=spec.argv[2:])
+    if how == "edited_argv":
+        return dataclasses.replace(spec, argv=(*spec.argv, "--extra-root", "/"))
+    if how == "edited_profile":
+        return dataclasses.replace(spec, argv=("-p", spec.argv[1].replace("(deny network*)", ""), *spec.argv[2:]))
+    if how == "edited_env":
+        return dataclasses.replace(spec, env=(*spec.env, ("PYTHONPATH", "/x")))
+    if how == "root_is_home":
+        return dataclasses.replace(spec, launch=tuple({**launch, "root": str(fake_home)}.items()))
+    if how == "root_is_secret":
+        return dataclasses.replace(spec, launch=tuple({**launch, "root": str(fake_home / ".ssh")}.items()))
+    raise AssertionError(how)
+
+
+BAD_LOCAL = ["missing_fact", "tenth_fact", "wrong_profile_hash", "no_sandbox", "edited_argv", "edited_profile",
+             "edited_env", "root_is_home", "root_is_secret"]
+
+
+@pytest.mark.parametrize("how", BAD_LOCAL)
+def test_other_local_specs_are_read_only(local_facts, fake_home, how):
+    assert _bad_local(local_facts, fake_home, how).read_only is True
+
+
+@pytest.mark.parametrize("how", BAD_LOCAL)
+async def test_other_local_specs_never_launch(local_facts, fake_home, how):
+    from gavel.mcp.dispatch import ServerError, _streams
+    with pytest.raises(ServerError, match="impl 'target'"):
+        async with _streams(_bad_local(local_facts, fake_home, how)):
+            pass
+
+
+@pytest.mark.parametrize("rule, root", [("is_home_or_ancestor", "home"), ("secret", "home/.ssh")])
+def test_local_spec_refuses_a_refused_root(local_facts, fake_home, rule, root):
+    from gavel.target.roots import RootRefused
+    from gavel.tools.servers import target_spec
+    with pytest.raises(RootRefused) as e:
+        target_spec("local", **{**local_facts, "root": str(fake_home.parent / root)})
+    assert e.value.rule == rule

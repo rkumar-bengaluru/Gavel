@@ -49,10 +49,13 @@ def _probe_snap(snap: str) -> None:
 
 def _local_session(a: argparse.Namespace) -> ToolSession:
     keep = ("PATH", "HOME", "LANG", "TMPDIR")  # the SDK merges LOGNAME, SHELL, TERM, USER under the spec's env
-    for name in [n for n in os.environ if n not in keep]:
+    extra = [n for n in os.environ if n not in keep]
+    for name in extra:
         del os.environ[name]
     if not in_sandbox():
         _refuse("local needs the sandbox")
+    if extra:  # re-exec once (the sandbox carries over): the exec-time environment the OS keeps (KERN_PROCARGS2)
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], dict(os.environ))  # is then four names
     _probe_snap(a.snap)
     roots = (a.root, *a.extra_root)
     try:  # R16: the profile grants scratch writes, so the in-process check does too; cd stays in the roots

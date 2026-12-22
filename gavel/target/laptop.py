@@ -1,0 +1,98 @@
+"""The laptop controller (M3 A2): refusals, snapshot and spec before an attempt; restore or discard after it.
+
+Host-side git runs only in prepare (roots.git_warning, over the owner's trusted state). finish never runs git: it
+compares the git inventory taken before the attempt with one read now (rulings R10, R11).
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import os
+import stat
+import subprocess
+from dataclasses import dataclass
+
+from gavel.target import snapshot as snap
+from gavel.target.roots import RootRefused, check_roots, git_warning
+from gavel.target.sandbox import gavel_reads, profile_hash
+from gavel.tools.servers import SANDBOX_EXEC, ServerSpec, real_home, target_spec
+
+
+def run_layout(court_home: str, run_id: str) -> snap.RunDirs:
+    """<court_home>/runs/<run_id> with scratch/ and snap/, every folder created 0o700; physical paths."""
+    run_dir = os.path.join(os.path.realpath(court_home), "runs", run_id)
+    dirs = snap.RunDirs(run_dir, os.path.join(run_dir, "scratch"), os.path.join(run_dir, "snap"))
+    for d in (os.path.dirname(os.path.dirname(run_dir)), os.path.dirname(run_dir), *vars(dirs).values()):
+        if not os.path.isdir(d):
+            os.mkdir(d, 0o700)
+    return dirs
+
+
+@functools.cache
+def host_fact() -> str:
+    """`mac:` + the first 16 hex of SHA-256 of the IOPlatformUUID (plan ruling 7)."""
+    out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True,
+                         check=True, timeout=30).stdout
+    [uuid] = [line.split('"')[-2] for line in out.splitlines() if '"IOPlatformUUID"' in line]
+    return "mac:" + hashlib.sha256(uuid.encode()).hexdigest()[:16]
+
+
+@functools.cache
+def os_fact() -> str:
+    return subprocess.run(["/usr/bin/sw_vers", "-productVersion"], capture_output=True, text=True, check=True,
+                          timeout=30).stdout.strip()
+
+
+@dataclass(frozen=True)
+class LaptopAttempt:
+    spec: ServerSpec
+    snapshot: snap.Snapshot | None
+    undo: str
+    warnings: tuple[str, ...]
+    dirs: snap.RunDirs
+    roots: tuple[str, ...]
+    git_before: snap.GitInventory
+
+    def restore(self) -> snap.RestoreResult:
+        """Put the roots back from the snapshot; the caller has stopped the server first."""
+        if self.snapshot is None:
+            raise RuntimeError(f"no snapshot to restore ({self.undo})")
+        return snap.restore(self.snapshot)
+
+    def finish(self, clean: bool) -> tuple[str, ...]:
+        """clean: discard the snapshot and empty scratch; not clean: keep everything. A root no longer a real folder
+        at its physical path (`root_replaced`) or a planted or changed git repository (`planted_git:<paths>`)
+        keeps everything whatever `clean` says. Returns the warnings; () when nothing is wrong."""
+        for r in self.roots:
+            try:
+                real = stat.S_ISDIR(os.lstat(r).st_mode) and os.path.realpath(r) == r
+            except OSError:
+                real = False
+            if not real:
+                return ("root_replaced",)
+        if changes := snap.git_changes(self.git_before, snap.git_inventory(self.roots)):
+            return ("planted_git:" + ",".join(changes),)
+        if clean and self.snapshot is not None:
+            snap.discard(self.snapshot, dirs=self.dirs)
+        return ()
+
+
+def prepare_laptop_attempt(root: str, *, run_id: str, attempt: int, court_home: str,
+                           extra_roots: tuple[str, ...] = (), max_entries: int = 500_000) -> LaptopAttempt:
+    """Refuse (sandbox_missing, then check_roots) before any folder exists; then git_warning, the git inventory,
+    the snapshot and the spec."""
+    if not os.path.isfile(SANDBOX_EXEC):
+        raise RootRefused("sandbox_missing", SANDBOX_EXEC)
+    top, extras = check_roots(root, tuple(extra_roots), home=real_home(), court_home=court_home,
+                              gavel_paths=gavel_reads())
+    roots = (top, *extras)
+    warnings = tuple(w for w in (git_warning(top),) if w)  # shortcut: ROOT only; extra roots get no git warning
+    git_before = snap.git_inventory(roots)  # before the attempt, with or without a snapshot (R10)
+    dirs = run_layout(court_home, run_id)
+    taken = snap.take(roots, run_dir=dirs.run_dir, run_id=run_id, attempt=attempt, max_entries=max_entries)
+    s = taken if isinstance(taken, snap.Snapshot) else None
+    undo = "snapshot" if s else f"none:{taken.reason}"
+    spec = target_spec("local", root=top, run_dir=dirs.run_dir, extra_roots=extras, host=host_fact(), os=os_fact(),
+                       profile_hash=profile_hash(), undo=undo, snapshot=s.id if s else "")
+    return LaptopAttempt(spec, s, undo, warnings, dirs, roots, git_before)
