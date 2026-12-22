@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import inspect
 import os
@@ -11,10 +12,14 @@ from gavel.target.base import (
     Captured,
     ReadResult,
     TargetError,
+    TargetGone,
     check_env,
     check_timeout,
 )
 from gavel.target.local import LocalTarget
+from gavel.target.snippets import DISK_FREE, LIST_DIR, READ_LINES, STAT, WRITE, parse_status
+
+from .conftest import start_test_container
 
 
 def test_error_codes_are_fixed():
@@ -169,10 +174,13 @@ async def test_escaped_descendant_cannot_hang_exec(target):
                               cwd=target.home, timeout_s=1)
         assert r.timed_out and r.duration_s < 10
     finally:
-        try:
-            os.kill(int(pathlib.Path(pidfile).read_text()), 9)
-        except (OSError, ValueError):
-            pass
+        if target.kind == "docker":  # the pidfile and the orphan live in the container, never a host pid
+            await target.exec(["/bin/sh", "-c", f"kill -9 $(cat '{pidfile}')"], cwd="/", timeout_s=5)
+        else:
+            try:
+                os.kill(int(pathlib.Path(pidfile).read_text()), 9)
+            except (OSError, ValueError):
+                pass
 
 
 async def test_write_survives_listxattr_failure(target, monkeypatch):
@@ -181,3 +189,139 @@ async def test_write_survives_listxattr_failure(target, monkeypatch):
     await target.write_bytes(f"{target.home}/f", b"1")
     monkeypatch.setattr(os, "listxattr", boom, raising=False)
     assert not (await target.write_bytes(f"{target.home}/f", b"2")).created
+
+
+@pytest.mark.parametrize("name", ["with space.txt", "quo'te\".txt", "-dash.txt", "ünï.txt", "new\nline.txt"])
+async def test_awkward_paths_round_trip(target, name):                      # Review Focus 2
+    p = f"{target.home}/{name}"
+    await target.write_bytes(p, b"ok")
+    assert (await target.read_bytes(p, max_bytes=10)).content == b"ok"
+
+
+@pytest.mark.docker
+async def test_permission_denied_as_non_root(docker_target_user):
+    t = docker_target_user
+    await t.exec(["/bin/sh", "-c", "echo x > ro; chmod 444 ro"], cwd=t.home, timeout_s=5)
+    for call in (t.write_bytes(f"{t.home}/ro", b"y"), t.read_bytes("/etc/shadow", max_bytes=10)):
+        with pytest.raises(TargetError) as e:
+            await call
+        assert e.value.code == "permission_denied"
+    assert (await t.read_bytes(f"{t.home}/ro", max_bytes=10)).content == b"x\n"
+
+
+@pytest.mark.docker
+async def test_disk_full_leaves_old_file_and_no_temp(target):
+    if target.kind != "docker":
+        pytest.skip("tmpfs only in the container")
+    await target.write_bytes("/small/f", b"old")
+    with pytest.raises(TargetError) as e:
+        await target.write_bytes("/small/f", b"x" * (2 * 1024 * 1024))
+    assert e.value.code == "no_space"
+    assert (await target.read_bytes("/small/f", max_bytes=10)).content == b"old"
+    assert (await target.exec(["ls", "-A", "/small"], cwd="/", timeout_s=5)).stdout.head.split() == [b"f"]
+
+
+def test_write_snippet_refuses_short_stdin():
+    # the parser maps the snippet's "err io_error short stdin" status; the snippet test itself runs on docker below
+    assert parse_status(b"err io_error short stdin\n")[0] == "err"
+
+
+def test_parse_status_refuses_garbage():
+    for bad in (b"", b"hello\n", b"err nope x\n"):
+        with pytest.raises(TargetError) as e:
+            parse_status(bad)
+        assert e.value.code == "io_error"
+    assert parse_status(b"ok 3 1\npayload\n") == ("ok", ["3", "1"], b"payload\n")
+
+
+@pytest.mark.docker
+async def test_short_stdin_is_io_error(target):
+    if target.kind != "docker":
+        pytest.skip("snippet")
+    r = await target.exec(["/bin/sh", "-c", WRITE, "gavel", f"{target.home}/s", "10"], cwd=target.home,
+                          timeout_s=10, stdin=b"abc")
+    assert r.stdout.head.startswith(b"err io_error")
+    assert (await target.exec(["ls", "-A", target.home], cwd=target.home, timeout_s=5)).stdout.head == b""
+
+
+@pytest.mark.docker
+async def test_killed_write_leaves_old_file_and_no_temp(target):
+    if target.kind != "docker":
+        pytest.skip("snippet")
+    await target.write_bytes(f"{target.home}/k", b"old")
+    proc = await asyncio.create_subprocess_exec("docker", "exec", "-i", target.identity["container_id"], "/bin/sh",
+                                                "-c", WRITE, "gavel", f"{target.home}/k", "1000000",
+                                                stdin=asyncio.subprocess.PIPE)
+    proc.stdin.write(b"x" * 1000)
+    await proc.stdin.drain()
+    proc.kill()                                             # the client dies mid-stream: stdin ends short
+    await proc.wait()
+    await asyncio.sleep(1)
+    assert (await target.read_bytes(f"{target.home}/k", max_bytes=10)).content == b"old"
+    assert (await target.exec(["ls", "-A", target.home], cwd=target.home, timeout_s=5)).stdout.head.split() == [b"k"]
+
+
+@pytest.mark.docker
+async def test_env_values_round_trip(target):
+    if target.kind != "docker":
+        pytest.skip("docker -e")
+    v = "a b\nc=d"
+    r = await target.exec(["/bin/sh", "-c", 'printf %s "$GAVEL_T"'], cwd="/", timeout_s=5, env={"GAVEL_T": v})
+    assert r.stdout.head == v.encode()
+
+
+@pytest.mark.docker
+async def test_exec_backstop_and_kill_after_count_as_timeout(target):
+    if target.kind != "docker":
+        pytest.skip("timeout -k")
+    r = await target.exec(["/bin/sh", "-c", "trap '' TERM; sleep 30"], cwd="/", timeout_s=1)
+    assert r.timed_out and r.exit_code == 124 and r.duration_s < 15
+
+
+@pytest.mark.docker
+async def test_other_snippets(target):
+    if target.kind != "docker":
+        pytest.skip("snippet")
+    h = target.home
+    await target.write_bytes(f"{h}/t", b"a\nb\nc")
+    await target.write_bytes(f"{h}/bin", b"x\0y")
+    await target.exec(["ln", "-s", "t", f"{h}/l"], cwd=h, timeout_s=5)
+
+    async def run(snippet, *args):
+        r = await target.exec(["/bin/sh", "-c", snippet, "gavel", *args], cwd="/", timeout_s=10)
+        return parse_status(r.stdout.head)
+    assert await run(READ_LINES, f"{h}/t", "2", "1", "100") == ("ok", ["5", "3", "0"], b"b\n")
+    assert (await run(READ_LINES, f"{h}/bin", "1", "10", "100"))[1][2] == "1"
+    assert (await run(READ_LINES, f"{h}/l", "1", "1", "10"))[1][0] == "symlink_refused"
+    st, _, payload = await run(LIST_DIR, h)
+    assert st == "ok" and sorted(payload.split(b"\0")[:-1]) == [b"f 3 bin", b"f 5 t", b"l 1 l"]
+    assert (await run(LIST_DIR, f"{h}/t"))[1][0] == "not_a_directory"
+    assert (await run(LIST_DIR, f"{h}/t/x"))[1][0] == "not_a_directory"
+    assert (await run(LIST_DIR, f"{h}/nope"))[1][0] == "not_found"
+    assert (await run(STAT, f"{h}/l"))[2].startswith(b"symbolic link|")
+    assert (await run(STAT, f"{h}/t"))[2].startswith(b"regular file|5|644|")
+    assert (await run(DISK_FREE, h))[0] == "ok"
+
+
+@pytest.mark.docker
+async def test_removed_container_raises_target_gone():
+    from gavel.target.docker import DockerTarget
+    cid = start_test_container()                            # a throwaway one, not the shared fixture container
+    try:
+        t = DockerTarget(cid, "/tmp")
+        await t.write_bytes("/tmp/f", b"1")
+    finally:
+        await (await asyncio.create_subprocess_exec("docker", "rm", "-f", cid,
+                                                    stdout=asyncio.subprocess.DEVNULL)).wait()
+    for call in (t.read_bytes("/tmp/f", max_bytes=10), t.exec(["true"], cwd="/", timeout_s=5)):
+        with pytest.raises(TargetGone):
+            await call
+
+
+@pytest.mark.docker
+async def test_env_cannot_redirect_the_docker_client(target):
+    if target.kind != "docker":
+        pytest.skip("docker client")
+    env = {"HOME": "/nonexistent", "PATH": "/usr/bin:/bin", "DOCKER_HOST": "tcp://127.0.0.1:1"}
+    r = await target.exec(["/bin/sh", "-c", 'printf %s "$HOME $DOCKER_HOST"'], cwd="/", timeout_s=5, env=env)
+    assert r.stdout.head == b"/nonexistent tcp://127.0.0.1:1"
