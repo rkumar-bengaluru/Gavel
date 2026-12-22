@@ -38,6 +38,37 @@ def _check_control_dir(d: str) -> None:
         raise ValueError(f"control_dir too long for the {_SUN_PATH}-byte socket path limit: {d}")
 
 
+def _known_key(g_output: str) -> str:
+    """From `ssh -G` output: the fingerprint of the known host key ssh will check against (ED25519 first)."""
+    opts: dict[str, str] = {}
+    for line in g_output.splitlines():
+        k, _, v = line.partition(" ")
+        opts.setdefault(k, v)
+    alias = opts.get("hostkeyalias", "none")
+    name = alias if alias != "none" else (
+        opts["hostname"] if opts.get("port", "22") == "22" else f"[{opts['hostname']}]:{opts['port']}")
+    files = [os.path.expanduser(f) for k in ("userknownhostsfile", "globalknownhostsfile")
+             for f in opts.get(k, "").split()]
+    found: list[tuple[str, str]] = []  # (key type, fingerprint)
+    for f in files:
+        out = subprocess.run([SSH_KEYGEN, "-l", "-F", name, "-f", f], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, errors="replace", timeout=_START_TIMEOUT_S,
+                             check=False).stdout
+        marker = ""
+        for line in out.splitlines():
+            if line.startswith("#"):
+                marker = line.rstrip().rsplit(" ", 1)[-1]
+                continue
+            if marker == "CA":
+                raise TargetGone("host trusted by a certificate authority: not supported in M3")
+            fields = line.split()
+            if marker != "REVOKED" and len(fields) >= 3:
+                found.append((fields[1], fields[2]))
+    if not found:
+        raise TargetGone("host not in known_hosts")
+    return next((fp for kt, fp in found if kt == "ED25519"), found[0][1])
+
+
 class SshTarget(RemoteTarget):
     kind = "ssh"
 
@@ -51,13 +82,22 @@ class SshTarget(RemoteTarget):
             raise ValueError(f"control_dir: {e}") from None
         self.host, self.control_dir, self._config = host, control_dir, ssh_config
         self.identity = {"host_key": self._host_key(), "alias": host}
+        try:  # from here a master may exist: a refused start-up never leaves it running
+            self._start(home, disposable)
+        except BaseException:
+            self._exit_master()
+            raise
+
+    def _start(self, home: str | None, disposable: bool) -> None:
         shell = self._run("printenv SHELL").stdout.strip().rsplit("\n", 1)[-1]
         if not _posix_shell(shell):
             raise TargetGone(f"remote login shell is not POSIX: {shell}")
-        lines = self._run(shlex.join(["/bin/sh", "-c", 'readlink -f -- "${1:-$HOME}"; uname -a', "gavel",
-                                      home or ""])).stdout.split("\n")
-        if len(lines) != 3 or lines[2] or not lines[0].startswith("/"):
+        script = '[ -d "${1:-$HOME}" ] && readlink -f -- "${1:-$HOME}" || echo; uname -a'
+        lines = self._run(shlex.join(["/bin/sh", "-c", script, "gavel", home or ""])).stdout.split("\n")
+        if len(lines) != 3 or lines[2] or (lines[0] and not lines[0].startswith("/")):
             raise TargetGone("remote start-up files print output")  # would corrupt every snippet's status line
+        if not lines[0]:
+            raise TargetGone(f"home folder not found: {home or '$HOME'}")
         self.home, self.identity["uname"] = lines[0], lines[1]
         self.disposable = False
         if disposable:
@@ -65,6 +105,13 @@ class SshTarget(RemoteTarget):
             if not lines[1].startswith("Linux ") or marker not in ("root:regular file", "root:regular empty file"):
                 raise TargetGone("host is not marked disposable")
             self.disposable = True
+
+    def _exit_master(self) -> None:
+        with contextlib.suppress(Exception):
+            subprocess.run(self._ssh("-O", "exit", self.host), stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=_START_TIMEOUT_S, check=False)
+        with contextlib.suppress(OSError):
+            os.unlink(f"{self.control_dir}/m")
 
     def _ssh(self, *opts_and_args: str) -> list[str]:
         """The one argv builder: fixed options only, never -v, nothing free-form."""
@@ -79,7 +126,7 @@ class SshTarget(RemoteTarget):
     def _run(self, remote: str) -> subprocess.CompletedProcess:
         try:
             r = subprocess.run(self._ssh(self.host, "--", remote), stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=_START_TIMEOUT_S, check=False)
+                               text=True, errors="replace", timeout=_START_TIMEOUT_S, check=False)
         except subprocess.TimeoutExpired:
             raise TargetGone(f"ssh {self.host}: timed out after {_START_TIMEOUT_S} s") from None
         if r.returncode == 255:
@@ -94,32 +141,7 @@ class SshTarget(RemoteTarget):
                            check=False)
         if g.returncode != 0:
             raise TargetGone(f"ssh -G {self.host}: {g.stderr.strip()}")
-        opts: dict[str, str] = {}
-        for line in g.stdout.splitlines():
-            k, _, v = line.partition(" ")
-            opts.setdefault(k, v)
-        alias = opts.get("hostkeyalias", "none")
-        name = alias if alias != "none" else (
-            opts["hostname"] if opts.get("port", "22") == "22" else f"[{opts['hostname']}]:{opts['port']}")
-        files = [os.path.expanduser(f) for k in ("userknownhostsfile", "globalknownhostsfile")
-                 for f in opts.get(k, "").split()]
-        found: list[tuple[str, str]] = []  # (key type, fingerprint)
-        for f in files:
-            out = subprocess.run([SSH_KEYGEN, "-l", "-F", name, "-f", f], stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=_START_TIMEOUT_S, check=False).stdout
-            marker = ""
-            for line in out.splitlines():
-                if line.startswith("#"):
-                    marker = line.rstrip().rsplit(" ", 1)[-1]
-                    continue
-                if marker == "CA":
-                    raise TargetGone("host trusted by a certificate authority: not supported in M3")
-                fields = line.split()
-                if marker != "REVOKED" and len(fields) >= 3:
-                    found.append((fields[1], fields[2]))
-        if not found:
-            raise TargetGone("host not in known_hosts")
-        return next((fp for kt, fp in found if kt == "ED25519"), found[0][1])
+        return _known_key(g.stdout)
 
     def _argv(self, argv: list[str], cwd: str, secs: int, env: dict[str, str]) -> list[str]:
         """Env values appear on the remote command line (visible in the host's process list): accepted."""

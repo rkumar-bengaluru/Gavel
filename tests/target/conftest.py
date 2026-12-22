@@ -498,6 +498,19 @@ def open_ssh(host: SshHost, home: str | None, *, config: Path | None = None, **k
     return t
 
 
+def refused_ssh(host: SshHost, home: str | None, match: str, **kw) -> None:
+    """Constructing fails with TargetGone(match), and no master is left behind on that control folder."""
+    from gavel.target.base import TargetGone
+    from gavel.target.ssh import SshTarget
+    d = control_dir(host.config)
+    with pytest.raises(TargetGone, match=match):
+        SshTarget("gavel-test", home, control_dir=d, ssh_config=str(host.config), **kw)
+    assert _master_pid(d, str(host.config)) is None, "a refused start-up left its master running"
+    assert _until(lambda: not [p for p, (_, cmd) in _ps().items() if f"ControlPath={d}/m" in cmd]), \
+        "an ssh of the refused start-up is still running"
+    assert not os.path.lexists(f"{d}/m")
+
+
 async def close_ssh(t) -> None:
     await t.close()
     shutil.rmtree(t.control_dir, ignore_errors=True)

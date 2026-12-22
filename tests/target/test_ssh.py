@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ import pytest
 
 from gavel.target import ssh
 from gavel.target.base import TargetError, TargetGone
+from gavel.target.snippets import WRITE
 from gavel.target.ssh import SshTarget
 
 from .conftest import (
@@ -19,6 +21,7 @@ from .conftest import (
     _until,
     close_ssh,
     open_ssh,
+    refused_ssh,
     start_sshd,
     write_ssh_config,
 )
@@ -108,14 +111,19 @@ def test_unknown_host_key_refused(sshd_host, tmp_path):
 
 
 @docker
-def test_startup_output_refused(sshd_host):
+@pytest.mark.parametrize("line", ["echo hello", "printf '\\377\\n'"], ids=["text", "not_utf8"])
+def test_startup_output_refused(sshd_host, line):
     cid = sshd_host.container_id
-    _docker("exec", "-u", "gavel", cid, "sh", "-c", "printf 'echo hello\\n' > ~/.bashrc")
+    _docker("exec", "-u", "gavel", cid, "sh", "-c", f"printf '%s\\n' {shlex.quote(line)} > ~/.bashrc")
     try:
-        with pytest.raises(TargetGone, match="remote start-up files print output"):
-            open_ssh(sshd_host, None)
+        refused_ssh(sshd_host, None, "remote start-up files print output")
     finally:
         _docker("exec", "-u", "gavel", cid, "sh", "-c", "cp /etc/skel/.bashrc ~/.bashrc")
+
+
+@docker
+def test_missing_home_refused(sshd_host):
+    refused_ssh(sshd_host, "/home/gavel/nope", "home folder not found: /home/gavel/nope")
 
 
 def test_posix_shell():
@@ -126,8 +134,7 @@ def test_posix_shell():
 @docker
 def test_non_posix_login_shell_refused(sshd_host, monkeypatch):
     monkeypatch.setattr(ssh, "_posix_shell", lambda name: False)
-    with pytest.raises(TargetGone, match="remote login shell is not POSIX: /bin/bash"):
-        open_ssh(sshd_host, None)
+    refused_ssh(sshd_host, None, "remote login shell is not POSIX: /bin/bash")
 
 
 @docker
@@ -146,8 +153,7 @@ async def test_disposable_needs_the_marker(sshd_host, tmp_path):
     other = start_sshd(tmp_path, sshd_host.key)
     try:
         _docker("exec", "-u", "root", other.container_id, "rm", "/etc/gavel-disposable")
-        with pytest.raises(TargetGone, match="host is not marked disposable"):
-            open_ssh(other, None, disposable=True)
+        refused_ssh(other, None, "host is not marked disposable", disposable=True)
         t = open_ssh(other, None)
         assert not t.disposable and t.home == "/home/gavel"
         await close_ssh(t)
@@ -174,6 +180,72 @@ def test_control_dir_too_long_refused():
             SshTarget("gavel-test", None, control_dir=long)
     finally:
         shutil.rmtree(base)
+
+
+def test_control_dir_of_84_bytes_accepted():
+    base = tempfile.mkdtemp(prefix="gt-")
+    try:
+        ok = os.path.join(base, "x" * (84 - len(os.fsencode(base)) - 1))
+        os.mkdir(ok, 0o700)
+        assert len(os.fsencode(ok)) == 84
+        ssh._check_control_dir(ok)
+    finally:
+        shutil.rmtree(base)
+
+
+def _keys(tmp_path, *names):
+    for n in names:
+        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "rsa" if n.startswith("rsa") else "ed25519", "-N", "",
+                        "-C", n, "-f", str(tmp_path / n)], check=True, capture_output=True)
+    return {n: " ".join((tmp_path / f"{n}.pub").read_text().split()[:2]) for n in names}
+
+
+def _fp(tmp_path, name):
+    return subprocess.run(["/usr/bin/ssh-keygen", "-l", "-f", str(tmp_path / f"{name}.pub")], check=True,
+                          capture_output=True, text=True).stdout.split()[1]
+
+
+def _g_text(*files, port="2222"):
+    return (f"hostname 127.0.0.1\nport {port}\nuserknownhostsfile {' '.join(map(str, files))}\n"
+            "globalknownhostsfile /dev/null\n")
+
+
+def test_known_key_prefers_ed25519_and_skips_revoked(tmp_path):
+    k = _keys(tmp_path, "ed_revoked", "rsa", "ed")
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_text(f"@revoked [127.0.0.1]:2222 {k['ed_revoked']}\n[127.0.0.1]:2222 {k['rsa']}\n")
+    b.write_text(f"[127.0.0.1]:2222 {k['ed']}\n")
+    assert ssh._known_key(_g_text(a)) == _fp(tmp_path, "rsa")             # revoked never chosen, RSA the fallback
+    assert ssh._known_key(_g_text(a, b)) == _fp(tmp_path, "ed")           # ED25519 wins over an earlier RSA
+
+
+def test_known_key_refusals(tmp_path):
+    k = _keys(tmp_path, "ca")
+    ca, other = tmp_path / "ca_hosts", tmp_path / "other"
+    ca.write_text(f"@cert-authority [127.0.0.1]:2222 {k['ca']}\n")
+    other.write_text(f"[127.0.0.9]:2222 {k['ca']}\n127.0.0.1 {k['ca']}\n")  # wrong host; port 22 form
+    with pytest.raises(TargetGone, match="certificate authority"):
+        ssh._known_key(_g_text(ca))
+    with pytest.raises(TargetGone, match="host not in known_hosts"):
+        ssh._known_key(_g_text(other))
+    assert ssh._known_key(_g_text(other, port="22")) == _fp(tmp_path, "ca")
+
+
+@docker
+async def test_killed_write_leaves_old_file_and_no_temp(ssh_target, sshd_host):
+    t, path = ssh_target, f"{ssh_target.home}/k"
+    await t.write_bytes(path, b"old")
+    proc = await asyncio.create_subprocess_exec(
+        *t._ssh(t.host, "--", shlex.join(["/bin/sh", "-c", WRITE, "gavel", path, "10000000"])),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    proc.stdin.write(b"x" * 1_000_000)
+    await proc.stdin.drain()
+    proc.kill()                                             # the ssh client dies mid-stream: stdin ends short
+    await proc.wait()
+    ls = ["docker", "exec", "-u", "gavel", sshd_host.container_id, "ls", "-A", t.home]
+    assert _until(lambda: subprocess.run(ls, capture_output=True, text=True, check=False).stdout.split() == ["k"], 50)
+    assert subprocess.run(["docker", "exec", sshd_host.container_id, "cat", path],  # noqa: ASYNC221
+                          capture_output=True, check=True).stdout == b"old"
 
 
 def test_bad_alias_refused():
