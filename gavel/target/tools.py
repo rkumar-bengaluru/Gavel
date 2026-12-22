@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 
 from gavel.target import snippets
 from gavel.target.base import EDIT_MAX_BYTES, Captured, Target, TargetError, check_timeout
-from gavel.target.cwd import Folder, Survivor, _group_alive, kill_survivors, run_shell
+from gavel.target.cwd import Folder, Survivor, _group_alive, kill_all_but, kill_survivors, run_shell
 from gavel.target.local import _os_error, open_regular
 
 READ_CAP_BYTES = 256 * 1024
@@ -180,7 +180,8 @@ class ToolSession:
         self.target, self.folder = target, Folder(home, roots, home)
         self._survivors: list[Survivor] = []
         self._lock = asyncio.Lock()
-        self._inflight: asyncio.Future | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._baseline: tuple[tuple[int, int], ...] = ()  # docker: processes alive before the first shell call
 
     def _path(self, path) -> str:
         if not isinstance(path, str) or not path or "\0" in path:
@@ -192,12 +193,23 @@ class ToolSession:
             self._survivors = [s for s in self._survivors if _group_alive(s.pid)]
 
     async def _run(self, fn, *args) -> ToolOutput:
+        # the call runs in a task the session owns: an anyio scope re-delivers cancel on every loop pass, and only
+        # the first may reach the call, or the shielded REAP breaks and the lock is freed while it runs
+        task = asyncio.ensure_future(self._locked(fn, *args))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelling():
+                task.cancel()
+            raise
+
+    async def _locked(self, fn, *args) -> ToolOutput:
         async with self._lock:
             self._prune()
-            # its own task, so close() can cancel the call in flight (its cancel path reaps the call's processes)
-            self._inflight = task = asyncio.ensure_future(fn(*args))
             try:
-                return await task
+                return await fn(*args)
             except TargetError as e:
                 return error_output(e)
 
@@ -258,8 +270,11 @@ class ToolSession:
     async def _shell(self, command, timeout_s) -> ToolOutput:
         secs = check_timeout(timeout_s)
         _utf8("command", command)
+        if "\0" in command:
+            raise TargetError("bad_arg", "command contains a NUL byte")
         o = await run_shell(self.target, self.folder, command, secs)
         self._survivors += o.survivors
+        self._baseline = self._baseline or o.baseline
         body = f"exit {o.exit_code}" + (f" (timed out after {secs} s)" if o.timed_out else "") + "\n"
         body += _show(o.out)
         if o.err.total:
@@ -335,11 +350,18 @@ class ToolSession:
         return _out(f"total={total} used={used} free={free}", False, total=total, used=used, free=free)
 
     async def close(self) -> None:
-        """Ends every background job the session's shell calls left (ruling 4); safe to call twice."""
-        if (task := self._inflight) is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        """Ends every background job the session's shell calls left (ruling 4); safe to call twice. Calls in flight
+        or queued are cancelled first (each REAPs its own processes). Docker then kills every process that was not
+        alive before the session's first shell call (R14), so a job's child left behind when its parent exited
+        between calls goes too; local kills the survivors' process groups only (accepted A1 limit, ruling R6)."""
+        tasks = list(self._tasks)
+        for t in tasks:
+            if not t.cancelling():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         async with self._lock:
             self._prune()
             survivors, self._survivors = self._survivors, []
             await kill_survivors(self.target, survivors)
+            if self._baseline:  # docker only; local keeps today's limit (process groups only, ruling R6 / ruling 4)
+                await kill_all_but(self.target, self._baseline)

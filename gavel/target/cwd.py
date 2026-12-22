@@ -16,7 +16,7 @@ import signal
 from dataclasses import dataclass
 
 from gavel.target import snippets
-from gavel.target.base import KEEP_BYTES, Captured, Target
+from gavel.target.base import KEEP_BYTES, Captured, Target, TargetError
 
 _KEEP = 4 * KEEP_BYTES + 64 * 1024  # two streams' head and tail plus the status lines: never cut
 _REAP_TIMEOUT_S = 30
@@ -38,9 +38,9 @@ __g_report() {
     __g_emit err "$__g_d/err"
 """
 # The docker survivor scan: with no `before` list it lists nothing (fail safe); PID 1 and INNER's own ancestry are
-# never listed, whatever `before` says.
+# never listed, whatever `before` says. It then echoes `before` as `b pid start` lines (the session baseline, R14).
 _SCAN = r"""
-    if [ -f "$__g_d/before" ]; then
+    if [ "$(tail -n 1 "$__g_d/before" 2>/dev/null)" = end ]; then
       __g_b="
 $(cat "$__g_d/before")
 "
@@ -56,6 +56,8 @@ $(cat "$__g_d/before")
         __g_ours "$__g_p" || continue
         printf 's %s %s %s\n' "$__g_p" "$__g_t" "$__g_c"
       done
+      while read -r __g_p __g_t; do [ "$__g_p" = end ] || printf 'b %s %s\n' "$__g_p" "$__g_t"; done \
+        <"$__g_d/before"
     fi
 """
 _INNER_LOCAL = r"""
@@ -78,22 +80,40 @@ exit $__g_rc
 """
 
 # OUTER (/bin/sh): owns the call's folder; on docker it first lists the processes alive now (`pid start`),
-# excluding itself, written whole or not at all (REAP may read it at any moment), after its own pid. It removes the folder only when INNER finished its report; otherwise REAP does.
+# excluding itself, then a last line `end`: a list without it (scratch full) is never promoted, and REAP and the scan
+# take a `before` without it as absent. A scratch write that fails ends the call as `scratch <code>` (dash says
+# "I/O error" for ENOSPC, so GNU head's message tells no_space). It removes the folder only when INNER finished its
+# report; otherwise REAP does.
+_SCRATCH_FAIL = r"""
+__g_fail() {
+  case $(head -c 1 /dev/zero 2>&1 >>"$1") in
+    *"No space left"*) echo 'scratch no_space' ;;
+    *) echo 'scratch io_error' ;;
+  esac
+  rm -rf -- "$d"; exit 125
+}
+"""
 _BEFORE = r"""
-for f in /proc/[0-9]*; do
-  p=${f#/proc/}
-  [ "$p" = $$ ] && continue
-  __g_st "$p" && printf '%s %s\n' "$p" "$__g_T"
-done >"$d/before.tmp"
-mv -- "$d/before.tmp" "$d/before"
+{
+  for f in /proc/[0-9]*; do
+    p=${f#/proc/}
+    [ "$p" = $$ ] && continue
+    __g_st "$p" && printf '%s %s\n' "$p" "$__g_T"
+  done
+  echo end
+} >"$d/before.tmp" 2>/dev/null
+[ "$(tail -n 1 "$d/before.tmp" 2>/dev/null)" = end ] || __g_fail "$d/before.tmp"
+mv -- "$d/before.tmp" "$d/before" || __g_fail "$d/before"
 """
 
 
 def _outer(kind: str) -> str:
     inner = snippets.PROC_STAT + snippets.EMIT_STREAM + _INNER_HEAD \
         + (_SCAN if kind == "docker" else _INNER_LOCAL) + _INNER_TAIL
-    return (snippets.PROC_STAT + 'd=$4/.gavel-$3\nmkdir -m 700 -- "$d" || exit 125\n'
-            + (('echo $$ >"$d/outer"\n' + _BEFORE) if kind == "docker" else 'echo $$ >"$d/pgid"\n')
+    me = "outer" if kind == "docker" else "pgid"
+    return (snippets.PROC_STAT + _SCRATCH_FAIL + 'd=$4/.gavel-$3\nmkdir -m 700 -- "$d" 2>/dev/null || __g_fail "$d"\n'
+            + f'echo $$ >"$d/{me}" 2>/dev/null || __g_fail "$d/{me}"\n'
+            + (_BEFORE if kind == "docker" else "")
             + f'/bin/bash --noprofile --norc -c {shlex.quote(inner)} gavel "$1" "$2" "$d" "$5" '
             + '>"$d/report" 2>/dev/null </dev/null\n'
             + 'rc=$?\ncat "$d/report"\n'
@@ -120,6 +140,7 @@ class Parsed:
     folder: str | None
     done: int | None = None  # the command's exit code; None when the answer has no `done` line
     cwd_missing: bool = False
+    baseline: tuple[tuple[int, int], ...] = ()  # docker: the call's `before` list, (pid, start) pairs
 
 
 _EMPTY = Captured(b"", b"", 0)
@@ -161,14 +182,16 @@ def parse(stdout: bytes, marker: str) -> Parsed:
     if at >= 0:
         folder = rest[at + 1 + len(marker):].decode("utf-8", "surrogateescape")
         rest = rest[:at]
-    survivors = []
+    survivors, baseline = [], []
     for line in rest.split(b"\n"):
         f = line.decode("utf-8", "replace").split(" ", 3)
         if f[0] == "s" and len(f) == 4 and f[1].isdigit() and f[2].isdigit():
             survivors.append(Survivor(int(f[1]), int(f[2]), f[3]))
         elif f[0] == "g" and len(f) == 2 and f[1].isdigit():
             survivors.append(Survivor(int(f[1]), 0, "group"))
-    return Parsed(out, err, survivors, folder, code)
+        elif f[0] == "b" and len(f) == 3 and f[1].isdigit() and f[2].isdigit():
+            baseline.append((int(f[1]), int(f[2])))
+    return Parsed(out, err, survivors, folder, code, baseline=tuple(baseline))
 
 
 def _done(buf: bytes) -> int | None:
@@ -210,6 +233,7 @@ class ShellOutcome:
     cwd_before: str
     cwd_after: str
     error: str | None
+    baseline: tuple[tuple[int, int], ...] = ()
 
 
 def _group_alive(pgid: int) -> bool:
@@ -285,6 +309,9 @@ async def run_shell(target: Target, folder: Folder, command: str, timeout_s: flo
     except asyncio.CancelledError:
         await asyncio.shield(_reap(target, call_id))
         raise
+    if r.stdout.head.startswith(b"scratch ") and not r.timed_out:
+        code = "no_space" if r.stdout.head.startswith(b"scratch no_space") else "io_error"
+        raise TargetError(code, f"cannot write the call's folder under {target.scratch}")
     p = parse(r.stdout.head, marker)
     if r.timed_out or p.done is None:
         out, err = await _reap(target, call_id)
@@ -293,7 +320,7 @@ async def run_shell(target: Target, folder: Folder, command: str, timeout_s: flo
     if target.kind != "docker":  # a group with nobody left is dropped now, so a reused id is never killed later
         survivors = [s for s in survivors if _group_alive(s.pid)]
     error = folder.next(p.folder, p.cwd_missing)
-    return ShellOutcome(p.done, p.out, p.err, False, survivors, before, folder.current, error)
+    return ShellOutcome(p.done, p.out, p.err, False, survivors, before, folder.current, error, p.baseline)
 
 
 async def kill_survivors(target: Target, survivors: list[Survivor]) -> None:
@@ -305,3 +332,10 @@ async def kill_survivors(target: Target, survivors: list[Survivor]) -> None:
                           cwd="/", timeout_s=_REAP_TIMEOUT_S)
     else:
         await _kill_groups([s.pid for s in survivors if _group_alive(s.pid)])
+
+
+async def kill_all_but(target: Target, baseline: tuple[tuple[int, int], ...]) -> None:
+    """Docker, at session end (R14): kills every process not in `baseline` (pid and start time), so a job's child
+    that outlived its parent between calls goes too; never PID 1 or this exec's own ancestry."""
+    await target.exec(["/bin/sh", "-c", snippets.KILL_ALL_BUT, "gavel", *[str(v) for b in baseline for v in b]],
+                      cwd="/", timeout_s=_REAP_TIMEOUT_S)

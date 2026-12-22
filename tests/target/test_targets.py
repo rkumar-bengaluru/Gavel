@@ -52,6 +52,8 @@ def test_check_timeout_rounds_up():
 def test_check_env_refuses_bad_names():
     with pytest.raises(TargetError):
         check_env({"a-b": "x"})
+    with pytest.raises(TargetError):
+        check_env({"lower": "x"})  # the plan's rule: ^[A-Z_][A-Z0-9_]*$
     assert check_env({"LANG": "C"}) == {"LANG": "C"}
 
 

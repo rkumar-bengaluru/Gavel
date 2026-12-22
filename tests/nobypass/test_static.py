@@ -247,7 +247,8 @@ def test_import_contract_covers_every_subpackage():
     assert "gavel.env" in dispatcher["source_modules"] and "gavel.env" in sdk["source_modules"]
     assert set(dispatcher["source_modules"]) == expected
     # gavel.target may use the SDK only in server.py and __main__.py, so its other modules are listed one by one.
-    assert set(sdk["source_modules"]) == (expected - standalone) | {m for m in sdk["source_modules"] if m.startswith("gavel.target.")}
+    target_sdk_free = {f"gavel.target.{m}" for m in ("base", "local", "snippets", "docker", "cwd", "tools")}
+    assert set(sdk["source_modules"]) == (expected - standalone) | target_sdk_free
     assert set(bench["source_modules"]) == standalone
     assert set(bench["forbidden_modules"]) == {"gavel.core", "gavel.intercept", "gavel.mcp"}
     assert set(dispatcher["forbidden_modules"]) == {"gavel.mcp"}

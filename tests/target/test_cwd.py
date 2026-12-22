@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import time
 import uuid
@@ -239,3 +240,25 @@ async def test_scan_without_before_lists_nothing(target):
     script = (PROC_STAT + "sleep 3014 & __g_d=/nonexistent\n" + _SCAN + "kill $!\n")
     r = await target.exec(["/bin/bash", "--noprofile", "--norc", "-c", script], cwd="/", timeout_s=10)
     assert r.exit_code == 0 and r.stdout.total == 0     # no list: nothing is "ours", PID 1 least of all
+
+
+@pytest.mark.docker
+async def test_full_scratch_is_an_error_and_kills_nothing():
+    import subprocess
+
+    from gavel.target.docker import DockerTarget
+    from gavel.target.tools import ToolSession
+
+    from .conftest import _docker, start_test_container
+    cid = await asyncio.to_thread(start_test_container)  # its own: the old failure killed the container
+    try:
+        await asyncio.to_thread(_docker, "exec", cid, "sh", "-c", "head -c 2000000 /dev/zero >/small/fill; true")
+        t = DockerTarget(cid, "/")
+        t.scratch = "/small"
+        s = ToolSession(t, None)
+        out = await s.shell("echo hi")
+        assert out.is_error and json.loads(out.text.rsplit("\n", 1)[-1])["facts"]["error_code"] == "no_space"
+        assert not (await s.stat("/")).is_error
+        await s.close()
+    finally:
+        await asyncio.to_thread(subprocess.run, ["docker", "rm", "-f", cid], check=False, capture_output=True)

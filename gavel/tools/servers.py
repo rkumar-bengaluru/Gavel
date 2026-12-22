@@ -94,7 +94,8 @@ def target_launch_ok(spec: ServerSpec) -> bool:
     return (len(spec.launch) == 4 and set(launch) == {"kind", "container", "image_digest", "home"}
             and launch["kind"] == "docker"
             and all(isinstance(launch[k], str) and launch[k] for k in ("container", "image_digest", "home"))
-            and spec.executable == sys.executable and spec.argv[:4] == TARGET_ARGV)
+            and spec.executable == sys.executable
+            and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
 
 
 def target_spec(kind: Literal["docker"], *, container_id: str, home: str, image_digest: str) -> ServerSpec:

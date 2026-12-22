@@ -202,3 +202,8 @@ async def test_list_dir_escapes_newlines_in_names(target):
     await s.write_file("a\nb", "1")
     await s.write_file("c\\d", "1")
     assert (await s.list_dir(".")).text.splitlines()[:-1] == ["f 1 a\\nb", "f 1 c\\\\d"]
+
+
+async def test_nul_in_command_is_bad_arg(target):
+    out = await S(target).shell("echo a\0b")
+    assert out.is_error and facts(out)["error_code"] == "bad_arg"

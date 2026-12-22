@@ -57,6 +57,7 @@ def main(argv: list[str] | None = None) -> None:
                     await server.run(read, write, init_options(server), raise_exceptions=True)
                 tg.cancel_scope.cancel()
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a client's TERM after closing stdin must not cut close()
             with anyio.CancelScope(shield=True):
                 await session.close()
 

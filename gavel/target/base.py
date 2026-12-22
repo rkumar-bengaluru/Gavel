@@ -14,7 +14,7 @@ KEEP_BYTES = 16 * 1024  # head and tail each; the one source of this value
 MAX_TIMEOUT_S = 1800
 EDIT_MAX_BYTES = 10 * 1024 * 1024
 
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*\Z")  # the plan's ^[A-Z_][A-Z0-9_]*$
 
 
 class TargetError(Exception):

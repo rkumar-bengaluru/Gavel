@@ -162,12 +162,15 @@ async def _start(cid):
         proc.stdin.write((json.dumps(m) + "\n").encode())
         await proc.stdin.drain()
 
-    async def call(command):
+    async def call(command, wait=True):
+        """Sends a shell call; with wait, returns the next line the server writes (its answer)."""
         nonlocal n
         n += 1
         await send({"jsonrpc": "2.0", "id": n, "method": "tools/call",
                     "params": {"name": "shell", "arguments": {"command": command}}})
-        return await asyncio.wait_for(proc.stdout.readline(), 30)
+        return await asyncio.wait_for(proc.stdout.readline(), 30) if wait else n
+
+    call.send = send
 
     await send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}})
@@ -254,6 +257,8 @@ def test_target_spec_is_writable():
     {"launch": (("kind", "docker"), ("container", "c1"), ("image_digest", "sha256:ab"), ("home", ""))},
     {"argv": ("-m", "gavel.target", "--kind", "local", "--container", "c1", "--home", "/work/h")},
     {"executable": "/usr/bin/python3-other"},
+    {"argv": ("-m", "gavel.target", "--kind", "docker", "--container", "other", "--home", "/work/h")},
+    {"argv": ("-m", "gavel.target", "--kind", "docker", "--container", "c1", "--home", "/work/h", "--x")},
 ])
 def test_other_target_specs_are_read_only(change):
     import dataclasses
@@ -293,3 +298,96 @@ def test_committed_pin_matches_the_server():
     assert [d.name for d in defs] == list(TOOLS)
     assert load_pins("gavel-target", "target") == pins_from_definitions(defs)
 
+
+
+# --- final review fixes -----------------------------------------------------------------------------------------
+
+
+async def _stop(proc, cid, *names):
+    if proc is not None and proc.returncode is None:
+        proc.kill()
+        await proc.wait()
+    for n in names:
+        await asyncio.to_thread(subprocess.run, ["docker", "exec", cid, "pkill", "-f", n], check=False,
+                                capture_output=True)
+
+
+async def _until_alive(cid, name):
+    for _ in range(50):
+        if await _docker_alive(cid, name):
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+@pytest.mark.docker
+async def test_docker_stdin_eof_mid_call_kills_the_call(test_container):
+    names = ("sleep 3081", "sleep 3082", "sleep 600")
+    proc = None
+    try:
+        proc, call = await _start(test_container)
+        await call("setsid sleep 3081 & sleep 3082 & sleep 600", wait=False)
+        assert all([await _until_alive(test_container, n) for n in names])
+        proc.stdin.close()
+        await asyncio.wait_for(proc.wait(), 10)
+        assert [n for n in names if not await _wait_gone(test_container, n)] == []
+    finally:
+        await _stop(proc, test_container, *names)
+
+
+@pytest.mark.docker
+async def test_docker_cancel_then_next_call_keeps_the_next_calls_job(test_container):
+    names = ("sleep 3083", "sleep 3084", "sleep 601", "sleep 3085")
+    proc = None
+    try:
+        proc, call = await _start(test_container)
+        first = await call("setsid sleep 3083 & sleep 3084 & sleep 601", wait=False)
+        assert await _until_alive(test_container, "sleep 601")
+        await call.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})
+        second = await call("sleep 3085 & echo second", wait=False)
+        while (m := json.loads(await asyncio.wait_for(proc.stdout.readline(), 30))).get("id") != second:
+            pass
+        text = m["result"]["content"][0]["text"]
+        f = json.loads(text.rsplit("\n", 1)[-1])["facts"]
+        assert text.startswith("exit 0\nsecond") and f["exit_code"] == 0 and len(f["survivors"]) == 1
+        await asyncio.sleep(3)  # an old REAP still running would claim it now
+        assert await _docker_alive(test_container, "sleep 3085") == 1
+        assert [n for n in names[:3] if not await _wait_gone(test_container, n)] == []
+        proc.stdin.close()
+        await asyncio.wait_for(proc.wait(), 10)
+        assert await _wait_gone(test_container, "sleep 3085")
+    finally:
+        await _stop(proc, test_container, *names)
+
+
+@pytest.mark.docker
+async def test_docker_job_forked_between_calls_dies_with_the_session(test_container):
+    proc = None
+    try:
+        await asyncio.to_thread(_docker, "exec", "-d", test_container, "sleep", "3092")  # before the session
+        assert await _until_alive(test_container, "sleep 3092")
+        proc, call = await _start(test_container)
+        assert b"hi" in await call("( sleep 2; setsid sleep 3087 & ) & echo hi")
+        await asyncio.sleep(4)
+        assert await _docker_alive(test_container, "sleep 3087") == 1
+        proc.stdin.close()
+        await asyncio.wait_for(proc.wait(), 10)
+        assert await _wait_gone(test_container, "sleep 3087")
+        assert await _docker_alive(test_container, "sleep 3092") == 1
+    finally:
+        await _stop(proc, test_container, "sleep 3087", "sleep 3092")
+
+
+@pytest.mark.docker
+async def test_docker_sigterm_during_close_still_exits_zero(test_container):
+    proc = None
+    try:
+        proc, call = await _start(test_container)
+        assert b"hi" in await call("bash -c \"trap '' TERM; sleep 3086\" & echo hi")
+        proc.stdin.close()
+        await asyncio.sleep(0.5)  # close() is now waiting out the job's 2 s TERM grace
+        proc.send_signal(signal.SIGTERM)
+        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await _wait_gone(test_container, "sleep 3086")
+    finally:
+        await _stop(proc, test_container, "sleep 3086")

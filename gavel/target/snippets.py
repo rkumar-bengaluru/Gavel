@@ -174,12 +174,12 @@ while [ "$__g_i" -lt 20 ]; do __g_pick 0 "$@"; [ "$__g_n" = 0 ] && break; sleep 
 
 # $1 call_id, $2 scratch. Prints the call's streams as the wrapper would, kills every process that is this call's
 # (`__g_ours`, against the call's `before` list) other than PID 1 and this snippet's ancestry, then removes the
-# folder. With no `before` file (the call died before writing it) it kills nothing.
+# folder. With no whole `before` file (no last line `end`: the call died before writing it) it kills nothing.
 REAP = PROC_STAT + EMIT_STREAM + r"""
 d=$2/.gavel-$1
 __g_emit out "$d/out"
 __g_emit err "$d/err"
-if [ -f "$d/before" ]; then
+if [ "$(tail -n 1 "$d/before" 2>/dev/null)" = end ]; then
   __g_b="
 $(cat "$d/before")
 "
@@ -229,6 +229,30 @@ $p $__g_t
       kill -"$__g_sig" "$1" 2>/dev/null && __g_n=$((__g_n + 1))
     fi
     shift 2
+  done
+}
+""" + _TERM_THEN_KILL
+
+# Arguments: pairs `pid start` (the session baseline). Kills every process not listed with its current start time,
+# other than PID 1 and this snippet's ancestry.
+KILL_ALL_BUT = PROC_STAT + r"""
+__g_b="
+"
+while [ $# -ge 2 ]; do __g_b="$__g_b$1 $2
+"; shift 2; done
+a=" 1 $$ "; p=$$
+while __g_st "$p" && [ "$__g_P" -gt 1 ]; do a="$a$__g_P "; p=$__g_P; done
+__g_pick() {
+  __g_n=0
+  for f in /proc/[0-9]*; do
+    p=${f#/proc/}
+    case $a in *" $p "*) continue ;; esac
+    __g_st "$p" || continue
+    [ "$__g_S" = Z ] && continue
+    case $__g_b in *"
+$p $__g_T
+"*) continue ;; esac
+    kill -"$1" "$p" 2>/dev/null && __g_n=$((__g_n + 1))
   done
 }
 """ + _TERM_THEN_KILL
