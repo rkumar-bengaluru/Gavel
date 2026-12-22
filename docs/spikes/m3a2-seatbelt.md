@@ -130,5 +130,14 @@ Readable beyond the plan's list, and why:
   the snapshot (Task 3):** a file with an ACL is reported in `restore`'s differences (the restore is then not
   ok and keeps everything); hard links come back as separate files; sockets, FIFOs and devices are listed in
   the manifest but not restored (`not_restored`).
+- **Known limits of the git inventory (Task 3, R10/R14):** it records every `.git`, every folder holding a
+  `HEAD`, their config/hooks/modules/worktrees hashes, every `.gitattributes`, and every symlink pointing
+  outside the roots (`symlink-out:`; owner git run through `root/vendor -> /private/tmp/evilrepo` would use
+  the outside repository's config). Special files (FIFO, device) are recorded as `o` and never opened;
+  symlinks are recorded as `l:<target>` and never followed. (a) It does not walk inside a `.git`, so a bare
+  repository built under `.git/x` is unseen; git uses it only when run inside it. (b) Owner hooks that live in
+  the working tree through `core.hooksPath` (husky's `.husky/`, for example) can be edited by the model and
+  run by the owner's next commit: the same class as a Makefile, so the owner reviews the diff before
+  committing.
 - `sandbox_check(getpid(), NULL, 0)` through `ctypes.CDLL(None)`: 0 in pytest, 1 inside (`in_sandbox()`).
 - `sandbox.sb` ships in the wheel without a package-data rule (hatch includes every file under `gavel/`).

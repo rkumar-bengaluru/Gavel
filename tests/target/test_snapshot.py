@@ -378,9 +378,10 @@ def test_inventory_symlink_named_git_not_followed(tmp_path, repo):
     (canary / ".gitattributes").write_text("* filter=x\n")
     before = _files(canary)
     (repo / "s").mkdir()
-    assert _changes(repo, lambda: (repo / "s" / ".git").symlink_to(canary)) == ("s/.git",)
+    out = f"symlink-out:s/.git -> {canary.resolve()}"  # R14: it points outside every root
+    assert _changes(repo, lambda: (repo / "s" / ".git").symlink_to(canary)) == ("s/.git", out)
     inv = git_inventory((str(repo),))
-    assert [k for k in inv.entries if k.startswith("s/")] == ["s/.git"]
+    assert sorted(k for k in inv.entries if "s/" in k) == sorted(["s/.git", out])
     assert inv.entries["s/.git"] == "l:" + str(canary)
     assert _files(canary) == before
 
@@ -412,3 +413,92 @@ def test_mtime_only_difference_passes_by_sha_at_restore(lay):
     assert sn._differences(want, lay["root"], clone=os.path.join(snap.snap_dir, "0")) == []
     _w(os.path.join(lay["root"], "plain"), "plaiN")
     assert sn._differences(want, lay["root"], clone=os.path.join(snap.snap_dir, "0")) == ["plain"]
+
+
+# --- review fixes: special files, outward symlinks (R14), take cleanup, restore timeout ---
+
+def _inv_prompt(roots):
+    import threading
+    out = {}
+    t = threading.Thread(target=lambda: out.update(inv=git_inventory(roots)), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive(), "git_inventory hung"
+    return out["inv"]
+
+
+def test_inventory_fifo_and_symlinked_files_not_read(tmp_path, repo):
+    canary = tmp_path / "gcanary2"
+    (canary / "info").mkdir(parents=True)
+    (canary / "secret").write_text("canary")
+    (canary / "info" / "attributes").write_text("* filter=x\n")
+    bare = tmp_path / "elsewhere" / "bare"
+    _git_init(bare, "--bare")
+    os.unlink(bare / "config")
+    os.mkfifo(bare / "config")
+    (bare / "commondir").symlink_to(canary / "secret")
+    shutil.rmtree(bare / "info")
+    (bare / "info").symlink_to(canary / "info")
+    os.mkfifo(bare / "hooks" / "pre-commit")
+    before = _inv_prompt((str(repo),))
+    os.rename(bare, repo / "pkg" / "bare")
+    os.mkfifo(repo / "pkg" / "sub.gitattributes")
+    os.mkfifo(repo / ".gitattributes")
+    after = _inv_prompt((str(repo),))
+    e = after.entries
+    assert e["pkg/bare/config"] == "o" and e["pkg/bare/commondir"] == "l:" + str(canary / "secret")
+    assert e["pkg/bare/info/attributes"] == "l:" + str(canary / "info") and e[".gitattributes"] == "o"
+    assert {"pkg/bare", "pkg/bare/config", ".gitattributes"} <= set(git_changes(before, after))
+    assert (canary / "secret").read_text() == "canary"
+
+
+def test_inventory_fifo_git_file_and_gitdir_tree(repo):
+    (repo / "w").mkdir()
+    os.mkfifo(repo / "w" / ".git")
+    os.mkfifo(repo / ".git" / "hooks" / "post-checkout")
+    assert _inv_prompt((str(repo),)).entries["w/.git"] == "o"
+
+
+def test_inventory_outward_symlinks(tmp_path, repo):
+    evil = tmp_path / "evilrepo"
+    evil.mkdir()
+    _git_init(evil)
+    before = git_inventory((str(repo),))
+    (repo / "vendor").symlink_to(evil)
+    (repo / "inward").symlink_to(repo / "pkg")
+    assert git_changes(before, git_inventory((str(repo),))) == (f"symlink-out:vendor -> {evil.resolve()}",)
+
+
+def test_take_removes_snap_dir_on_any_exception(lay, monkeypatch):
+    def boom(root):
+        raise ValueError("injected")
+
+    monkeypatch.setattr(sn, "manifest", boom)
+    with pytest.raises(ValueError, match="injected"):
+        _take(lay)
+    assert not os.path.lexists(os.path.join(lay["run_dir"], "snap", "1"))
+
+
+def test_restore_copy_back_timeout_keeps_everything(lay, monkeypatch):
+    snap = _take(lay)
+    _w(os.path.join(lay["root"], "plain"), "model edit")
+
+    def slow(src, dst, timeout):
+        raise subprocess.TimeoutExpired("cp", timeout)
+
+    monkeypatch.setattr(sn, "_clone", slow)
+    res = restore(snap)
+    assert not res.ok and lay["root"] in res.differences
+    aside = os.path.join(os.path.dirname(lay["root"]), ".root.gavel-aside-1")
+    assert pathlib.Path(aside, "plain").read_text() == "model edit" and os.path.isdir(snap.snap_dir)
+
+
+def test_acl_read_error_is_fail_safe(monkeypatch):
+    import ctypes
+
+    class FakeLibc:
+        def acl_get_link_np(self, path, kind):
+            ctypes.set_errno(13)
+
+    monkeypatch.setattr(sn, "_libc", FakeLibc())
+    assert sn._has_acl("/nonexistent-for-test") is True

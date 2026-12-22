@@ -9,6 +9,7 @@ restored. Symlinks are never followed: copied, compared and removed as links.
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -18,6 +19,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 from typing import Literal
+
+from gavel.target.roots import _inside
 
 _CP = ("/bin/cp", "-c", "-R", "-p")
 _libc = ctypes.CDLL(None, use_errno=True)
@@ -90,10 +93,13 @@ def _xattrs(path: str) -> list[str]:
 
 
 def _has_acl(path: str) -> bool:
+    """True when path has an ACL, or when it cannot be read (fail safe: reported at restore)."""
+    ctypes.set_errno(0)
     acl = _libc.acl_get_link_np(os.fsencode(path), _ACL_TYPE_EXTENDED)
     if acl:
         _libc.acl_free(acl)
-    return bool(acl)
+        return True
+    return ctypes.get_errno() != errno.ENOENT  # ENOENT: no ACL
 
 
 def _entry(path: str, rel: str) -> dict:
@@ -260,6 +266,9 @@ def take(roots: tuple[str, ...], *, run_dir: str, run_id: str, attempt: int, max
         reason = "too_slow"
     except OSError:
         reason = "clone_failed"
+    except BaseException:
+        _remove(snap_dir, run_dir)
+        raise
     if reason:
         _remove(snap_dir, run_dir)
         return NoSnapshot(reason)
@@ -291,7 +300,11 @@ def restore(snap: Snapshot) -> RestoreResult:
         not_restored += [os.path.normpath(os.path.join(root, e["path"])) for e in want if e["type"] == "o"]
         if os.path.lexists(root):
             os.rename(root, aside)
-        if not _clone(clone, root, timeout=3600):
+        try:
+            copied = _clone(clone, root, timeout=3600)
+        except subprocess.TimeoutExpired:
+            copied = False
+        if not copied:
             differences.append(root)
             continue
         bad = _differences(want, clone) + _differences(want, root, clone=clone)  # the copy must still match too
@@ -338,9 +351,31 @@ class GitInventory:
     entries: dict  # key (root-relative path, extra roots prefixed "<n>:") -> type, hash, "unreadable" or None
 
 
-def _file_sha(path: str) -> str | None:
+def _file_sha(base: str, rel: str) -> str | None:
+    """SHA-256 of base/rel if it is a regular file reached without any symlink: None if absent,
+    "l:<target>" for a symlink (on the file or a folder on the way), "o" for a FIFO, device or socket,
+    "unreadable" on any error. Never opens anything but a regular file, never blocks."""
+    p = base
     try:
-        return _sha(path)
+        for part in rel.split("/"):
+            p = os.path.join(p, part)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                return "l:" + os.readlink(p)
+            if p != os.path.join(base, rel) and not stat.S_ISDIR(st.st_mode):
+                return None  # git would not find the file under a non-folder
+        if not stat.S_ISREG(st.st_mode):
+            return "o"
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped between lstat and open
+                return "o"
+            h = hashlib.sha256()
+            for chunk in iter(lambda: os.read(fd, 1 << 20), b""):
+                h.update(chunk)
+            return h.hexdigest()
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return None
     except OSError:
@@ -373,12 +408,12 @@ def _tree_sha(top: str) -> str | None:
                 if de.name != "objects":
                     walk(de.path, r + "/")
             elif stat.S_ISREG(st.st_mode):
-                rows.append((r, "f", st.st_mode, _file_sha(de.path)))
+                rows.append((r, "f", st.st_mode, _file_sha(d, de.name)))
             else:
                 rows.append((r, "o", st.st_mode, ""))
 
     if os.path.islink(top) or not os.path.isdir(top):
-        rows.append(("", "l" if os.path.islink(top) else "f", 0, ""))
+        rows.append(("", "l:" + os.readlink(top) if os.path.islink(top) else "f", 0, ""))
     else:
         walk(top, "")
     return hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()
@@ -386,7 +421,7 @@ def _tree_sha(top: str) -> str | None:
 
 def _gitdir(entries: dict, d: str, key: str) -> None:
     for f in _GITDIR_FILES:
-        entries[f"{key}/{f}"] = _file_sha(os.path.join(d, f))
+        entries[f"{key}/{f}"] = _file_sha(d, f)
     for t in _GITDIR_TREES:
         entries[f"{key}/{t}"] = _tree_sha(os.path.join(d, t))
 
@@ -396,6 +431,7 @@ def git_inventory(roots: tuple[str, ...]) -> GitInventory:
     folder's config files and hooks/modules/worktrees trees, and of every .gitattributes. Reads files only:
     never runs git, never follows a symlink, never raises on an unreadable entry."""
     entries: dict = {}
+    real_roots = [os.path.realpath(r) for r in roots]
     for n, root in enumerate(roots):
         prefix = "" if n == 0 else f"{n}:"
 
@@ -417,6 +453,10 @@ def git_inventory(roots: tuple[str, ...]) -> GitInventory:
                 except OSError:
                     entries[key(r)] = "unreadable"
                     continue
+                if is_link:  # R14: owner git run through root/vendor -> outside uses the outside repo's config
+                    target = os.path.realpath(de.path)
+                    if not any(_inside(target, rr) for rr in real_roots):
+                        entries[f"symlink-out:{key(r)} -> {target}"] = "l"
                 if cf == ".git":
                     if is_link:
                         entries[key(r)] = "l:" + os.readlink(de.path)
@@ -424,17 +464,19 @@ def git_inventory(roots: tuple[str, ...]) -> GitInventory:
                         entries[key(r)] = "d"
                         _gitdir(entries, de.path, key(r))
                     elif is_file:
-                        entries[key(r)] = "f:" + str(_file_sha(de.path))
+                        entries[key(r)] = "f:" + str(_file_sha(d, de.name))
                     else:
                         entries[key(r)] = "o"
                     continue  # a .git is hashed, not walked
                 if cf == "head":
                     head = True
-                if cf == ".gitattributes" and is_file:
-                    entries[key(r)] = _file_sha(de.path)
+                if cf == ".gitattributes" and not is_dir:
+                    entries[key(r)] = _file_sha(d, de.name)
                 if is_dir:
                     walk(de.path, r + "/")
-            if head:  # git takes a folder holding HEAD for a repository (a bare one moved in)
+            # git takes a folder holding HEAD for a repository (a bare one moved in); a project file named HEAD
+            # is a false positive that fails safe (the attempt asks the owner)
+            if head:
                 entries[key(rel.rstrip("/"))] = "HEAD"
                 _gitdir(entries, d, key(rel.rstrip("/")))
 
