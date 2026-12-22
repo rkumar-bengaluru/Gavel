@@ -528,7 +528,7 @@ def test_guard_needs_a_tmp_config(tmp_path):
     from . import conftest
     before = list(conftest._BAD_ARGV)
     try:
-        for argv in (["/usr/bin/ssh", "-G", "h"], ["/usr/bin/ssh", "-F", os.path.expanduser("~/.ssh/config"), "-G", "h"],
+        for argv in (["/usr/bin/ssh", "-G", "h"], ["/usr/bin/ssh", "-F", "/nonexistent-home/.ssh/config", "-G", "h"],
                      ["/usr/bin/ssh", "-G", "h", "-F"], ["/usr/bin/ssh", "-F", "/dev/null", "-G", "h"],
                      ["/usr/bin/ssh-keygen", "-l", "-f", "/etc/ssh/x.pub"]):
             with pytest.raises(AssertionError, match="refused"):
