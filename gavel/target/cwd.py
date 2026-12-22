@@ -37,20 +37,26 @@ __g_report() {
     __g_emit out "$__g_d/out"
     __g_emit err "$__g_d/err"
 """
-_INNER_DOCKER = r"""
-    __g_b="
-$(cat "$__g_d/before" 2>/dev/null)
+# The docker survivor scan: with no `before` list it lists nothing (fail safe); PID 1 and INNER's own ancestry are
+# never listed, whatever `before` says.
+_SCAN = r"""
+    if [ -f "$__g_d/before" ]; then
+      __g_b="
+$(cat "$__g_d/before")
 "
-    __g_o=$PPID
-    for __g_f in /proc/[0-9]*; do
-      __g_p=${__g_f#/proc/}
-      [ "$__g_p" = "$$" ] || [ "$__g_p" = "$PPID" ] && continue
-      __g_st "$__g_p" || continue
-      [ "$__g_S" = Z ] && continue
-      __g_t=$__g_T __g_c=$__g_C
-      __g_ours "$__g_p" || continue
-      printf 's %s %s %s\n' "$__g_p" "$__g_t" "$__g_c"
-    done
+      __g_o=$PPID
+      __g_a=" 1 $$ "; __g_r=$$
+      while __g_st "$__g_r" && [ "$__g_P" -gt 1 ]; do __g_a="$__g_a$__g_P "; __g_r=$__g_P; done
+      for __g_f in /proc/[0-9]*; do
+        __g_p=${__g_f#/proc/}
+        case $__g_a in *" $__g_p "*) continue ;; esac
+        __g_st "$__g_p" || continue
+        [ "$__g_S" = Z ] && continue
+        __g_t=$__g_T __g_c=$__g_C
+        __g_ours "$__g_p" || continue
+        printf 's %s %s %s\n' "$__g_p" "$__g_t" "$__g_c"
+      done
+    fi
 """
 _INNER_LOCAL = r"""
     printf 'g %s\n' $(ps -o pgid= -p $$)
@@ -78,13 +84,14 @@ for f in /proc/[0-9]*; do
   p=${f#/proc/}
   [ "$p" = $$ ] && continue
   __g_st "$p" && printf '%s %s\n' "$p" "$__g_T"
-done >"$d/before.tmp" && mv -- "$d/before.tmp" "$d/before"
+done >"$d/before.tmp"
+mv -- "$d/before.tmp" "$d/before"
 """
 
 
 def _outer(kind: str) -> str:
     inner = snippets.PROC_STAT + snippets.EMIT_STREAM + _INNER_HEAD \
-        + (_INNER_DOCKER if kind == "docker" else _INNER_LOCAL) + _INNER_TAIL
+        + (_SCAN if kind == "docker" else _INNER_LOCAL) + _INNER_TAIL
     return (snippets.PROC_STAT + 'd=$4/.gavel-$3\nmkdir -m 700 -- "$d" || exit 125\n'
             + (('echo $$ >"$d/outer"\n' + _BEFORE) if kind == "docker" else 'echo $$ >"$d/pgid"\n')
             + f'/bin/bash --noprofile --norc -c {shlex.quote(inner)} gavel "$1" "$2" "$d" "$5" '

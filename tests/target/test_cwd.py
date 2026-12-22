@@ -1,10 +1,12 @@
 import asyncio
 import os
 import time
+import uuid
 
 import pytest
 
-from gavel.target.cwd import Folder, Survivor, kill_survivors, parse, run_shell
+from gavel.target.cwd import _SCAN, Folder, Survivor, kill_survivors, parse, run_shell
+from gavel.target.snippets import PROC_STAT
 
 from .helpers import _alive, _wrapper_output
 
@@ -196,16 +198,44 @@ async def test_user_exit_trap_keeps_the_report(target):
     assert await _alive(target, "sleep 3012") == 0
 
 
+_LOOP = 'while :; do sleep 1 || echo k >>"{f}"; done & echo hi'
+
+
 @pytest.mark.docker
 async def test_killed_call_spares_children_of_earlier_jobs(target):
     if target.kind != "docker":
         pytest.skip("docker")
-    first = await run_shell(target, _f(target), "while :; do sleep 1; done & echo hi", 20)
+    flag = f"/tmp/killed-{uuid.uuid4().hex}"
+    first = await run_shell(target, _f(target), _LOOP.format(f=flag), 20)
     try:
+        await asyncio.sleep(1.5)                        # the loop has started a `sleep 1` after call A ended
         await run_shell(target, _f(target), "sleep 60", 2)
-        (loop,) = [s for s in first.survivors if s.comm == "bash"]
-        r = await target.exec(["/bin/sh", "-c", f"kill -0 {loop.pid}"], cwd="/", timeout_s=5)
-        assert r.exit_code == 0       # the earlier call's loop and its later `sleep 1` children were not reaped
+        r = await target.exec(["test", "-e", flag], cwd="/", timeout_s=5)
+        assert r.exit_code == 1                         # B's REAP killed none of A's `sleep 1` children
     finally:
         await kill_survivors(target, first.survivors)
+        await target.exec(["rm", "-f", flag], cwd="/", timeout_s=5)
     assert await _alive(target, "sleep 1") == 0
+
+
+@pytest.mark.docker
+async def test_later_call_does_not_list_children_of_earlier_jobs(target):
+    if target.kind != "docker":
+        pytest.skip("docker")
+    flag = f"/tmp/killed-{uuid.uuid4().hex}"
+    first = await run_shell(target, _f(target), _LOOP.format(f=flag), 20)
+    try:
+        second = await run_shell(target, _f(target), "sleep 3", 10)
+        assert second.exit_code == 0 and second.survivors == []
+    finally:
+        await kill_survivors(target, first.survivors)
+        await target.exec(["rm", "-f", flag], cwd="/", timeout_s=5)
+
+
+@pytest.mark.docker
+async def test_scan_without_before_lists_nothing(target):
+    if target.kind != "docker":
+        pytest.skip("the survivor scan reads /proc")
+    script = (PROC_STAT + "sleep 3014 & __g_d=/nonexistent\n" + _SCAN + "kill $!\n")
+    r = await target.exec(["/bin/bash", "--noprofile", "--norc", "-c", script], cwd="/", timeout_s=10)
+    assert r.exit_code == 0 and r.stdout.total == 0     # no list: nothing is "ours", PID 1 least of all
