@@ -8,7 +8,6 @@ import hashlib
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -35,6 +34,7 @@ pytestmark = [pytest.mark.sandbox,
                                  reason="macOS Seatbelt only")]
 
 EPERM = "Operation not permitted"
+ENOENT = "No such file or directory"  # what a denied path lookup reports: the file exists host-side
 
 
 @pytest.fixture
@@ -112,18 +112,52 @@ def guarded(box):
     (root / ".git" / "hooks").mkdir(parents=True)
     (root / ".git" / "hooks" / "pre-commit").write_text("hook\n")
     (root / ".git" / "config").write_text("[core]\n")
+    (root / ".git" / "commondir").write_text("..\n")
+    (root / ".git" / "config.worktree").write_text("[core]\n")
+    (root / ".git" / "worktrees" / "w").mkdir(parents=True)
+    (root / ".git" / "modules" / "m").mkdir(parents=True)
     (root / ".zshrc").write_text("rc\n")
     return root
 
 
 @pytest.mark.parametrize("cmd", ["mv .git/hooks h2", "mv .git g2", "rm -rf .git/hooks", "echo > .git/config",
-                                 "mkdir -p .claude && echo > .claude/settings.json", "echo > .zshrc"])
+                                 "mkdir -p .claude && echo > .claude/settings.json", "echo > .zshrc",
+                                 "echo /private/tmp/x > .git/commondir", "echo > .git/config.worktree",
+                                 "rm -rf .git/worktrees", "echo x > .git/worktrees/w/gitdir", "mv .git/modules m2",
+                                 "echo x > .git/modules/m/config"])
 def test_protected_names_refused(box, guarded, cmd):
     refused(sh(box, cmd))
     assert (guarded / ".git" / "hooks" / "pre-commit").read_text() == "hook\n"
     assert (guarded / ".git" / "config").read_text() == "[core]\n"
     assert (guarded / ".zshrc").read_text() == "rc\n"
-    assert not any((guarded / n).exists() for n in ("h2", "g2", ".claude"))
+    assert (guarded / ".git" / "commondir").read_text() == "..\n"
+    assert (guarded / ".git" / "config.worktree").read_text() == "[core]\n"
+    assert sorted(os.listdir(guarded / ".git" / "worktrees" / "w")) == []
+    assert sorted(os.listdir(guarded / ".git" / "modules" / "m")) == []
+    assert not any((guarded / n).exists() for n in ("h2", "g2", "m2", ".claude"))
+
+
+@pytest.mark.parametrize("cmd", ["ln -s /private/tmp .git", "echo 'gitdir: /private/tmp/x' > .git", "mkdir .git"])
+def test_git_dir_cannot_be_created_in_a_root(box, cmd):
+    refused(sh(box, cmd))
+    assert not os.path.lexists(Path(box.root, ".git"))
+
+
+def test_commondir_plant_cannot_reach_a_host_side_commit(box):
+    """The reviewer's escape: point .git/commondir at a repo whose core.hooksPath runs a planted hook, then wait
+    for a host-side commit. The plant is refused, so the host-side commit (in tmp_path only) runs no hook."""
+    root, evil, pwned = box.root, f"{box.scratch}/evil", f"{box.scratch}/PWNED"
+    host = {"PATH": os.environ["PATH"], "HOME": box.home, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q", root], check=True, env=host)
+    plant = sh(box, f"git init -q --bare {evil} && mkdir {evil}/h && printf '#!/bin/sh\\ntouch {pwned}\\n' > "
+                    f"{evil}/h/pre-commit && chmod +x {evil}/h/pre-commit && "
+                    f"git --git-dir={evil} config core.hooksPath {evil}/h")
+    assert plant.returncode == 0, plant.stderr  # the bait is ready; only the pointer to it is refused
+    refused(sh(box, f"echo {evil} > .git/commondir"))
+    assert not Path(root, ".git", "commondir").exists()
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "y"],
+                   cwd=root, check=True, env=host)
+    assert not os.path.exists(pwned)
 
 
 @pytest.mark.parametrize("name", PROTECTED_NAMES)
@@ -138,10 +172,25 @@ def test_every_protected_name_in_an_extra_root(box, name):
 
 # --- the snapshot folder ---
 
-@pytest.mark.parametrize("cmd", ["ls {s}", "rm -rf {s}", "cat {s}/keep"])
+@pytest.mark.parametrize("cmd", ["ls {s}", "cat {s}/keep", "rm -r {s}", "stat {s}/keep"])
 def test_snapshot_folder_refused(box, cmd):
-    refused(sh(box, cmd.format(s=box.snap)))
+    r = sh(box, cmd.format(s=box.snap))
+    assert r.returncode != 0 and (EPERM in r.stderr or ENOENT in r.stderr), r.stderr
     assert Path(box.snap, "keep").read_text() == "snap\n"
+
+
+def test_snapshot_folder_survives_rm_rf(box):
+    """A denied lookup reads as ENOENT, so rm -f exits 0 having removed nothing."""
+    sh(box, f"rm -rf {box.snap}")
+    assert Path(box.snap, "keep").read_text() == "snap\n"
+
+
+@pytest.mark.parametrize("where", ["{home}/Documents/x", "{home}/.ssh/x", "/Volumes/x", "/Users/Shared",
+                                   "/private/var/db"])
+def test_stat_outside_the_allowed_paths_fails(box, where):
+    """Path lookups are allowed only for the folders above an allowed path: no stat of the rest of the laptop."""
+    r = sh(box, f"stat {where.format(home=box.home)}")
+    assert r.returncode != 0 and (EPERM in r.stderr or ENOENT in r.stderr), r.stderr
 
 
 # --- network and sockets ---
@@ -158,14 +207,16 @@ def test_loopback_connect_refused(box):
             lst.accept()
 
 
-def test_unix_socket_connect_refused(box, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # a relative name: tmp_path is longer than sun_path allows
+def test_unix_socket_connect_refused(box, monkeypatch):
+    # inside ROOT, where files are allowed, so the refusal is the network deny; a relative name, as the full
+    # path is longer than sun_path allows
+    monkeypatch.chdir(box.root)
     with socket.socket(socket.AF_UNIX) as lst:
         lst.bind("s.sock")
         lst.listen()
         lst.setblocking(False)
         refused(sandboxed(box, ["python3", "-c", "import socket; socket.socket(socket.AF_UNIX).connect('s.sock')"],
-                          str(tmp_path)))
+                          box.root))
         with pytest.raises(BlockingIOError):
             lst.accept()
 
@@ -180,9 +231,8 @@ def mach_text_problems(profile: str) -> list[str]:
     """What the rendered profile allows that the live probes must never meet: any problem skips them."""
     names = re.findall(r'\(global-name "([^"]+)"\)', profile)
     bad = [n for n in names if FORBIDDEN_MACH.search(n)]
-    bad += re.findall(r"\(allow (?:appleevent-send|mach-register|mach\*|mach-lookup\))[^\n]*", profile)
-    if re.search(r"\(allow mach-lookup[^)]*\(global-name-regex", profile):
-        bad.append("global-name-regex")
+    bad += re.findall(r"\(allow\s+(?:default|appleevent-send|mach-register|mach\*|mach-lookup\s*\))", profile)
+    bad += re.findall(r"global-name-(?:regex|prefix)|xpc-service-name", profile)
     if "(import " in profile:
         bad.append("import")
     return bad
@@ -204,11 +254,9 @@ def test_open_security_and_launchctl_refused_inside(box):
     if problems:
         pytest.fail(f"profile text allows {problems}: live probes not run")
     before = _pids("Calculator")
-    try:
-        assert sh(box, "open -a Calculator").returncode != 0
-    finally:
-        for pid in _pids("Calculator") - before:  # only a Calculator this test started
-            os.kill(pid, signal.SIGTERM)
+    assert sh(box, "open -a Calculator").returncode != 0
+    new = _pids("Calculator") - before  # kill nothing: a pid found by name may be the owner's
+    assert not new, f"a Calculator appeared after open -a (pid {sorted(new)}); quit it by hand"
     assert sh(box, "security list-keychains").returncode != 0
     label = f"gavel.test.{uuid.uuid4().hex}"
     accepted = False
@@ -237,10 +285,10 @@ def test_signal_outside_the_instance_refused(box):
 # --- working inside ---
 
 def test_git_init_is_a_known_limit(box):
-    """Protected .git/hooks and .git/config: git init cannot create them (docs/spikes/m3a2-seatbelt.md)."""
+    """A protected .git (and .git/hooks, .git/config): git init cannot create it (docs/spikes/m3a2-seatbelt.md)."""
     r = sh(box, "git init -q")
-    assert r.returncode != 0 and EPERM in r.stderr, r.stderr
-    assert not Path(box.root, ".git", "config").exists()
+    assert r.returncode != 0 and f"{box.root}/.git: {EPERM}" in r.stderr, r.stderr
+    assert not os.path.lexists(Path(box.root, ".git"))
 
 
 def test_git_status_and_commit_in_a_prepared_repo(box):
@@ -280,7 +328,7 @@ def test_writes_inside_the_roots(box):
 
 # --- rendering ---
 
-@pytest.mark.parametrize("bad", ['"', "\\", ",", "\n", "\x01", "\x7f"])
+@pytest.mark.parametrize("bad", ['"', "\\", ",", "\n", "\x01", "\x7f", "\x85", "{"])
 @pytest.mark.parametrize("field", ["root", "extra"])
 def test_render_refuses_unsafe_chars(box, bad, field):
     p = f"{box.root}/a{bad}b"
@@ -304,6 +352,7 @@ def test_real_home_profile_names_every_secret(box):
     for rel in SECRET_PATHS:
         assert f'(subpath "{home}/{rel}")' in text
     assert box.home not in text
+    assert "(allow file-read-metadata)" not in text
     assert "{{" not in text
     secrets_at = text.index(f'(subpath "{home}/.ssh")')
     assert all(m.start() < secrets_at for m in re.finditer(r"\(allow ", text))  # the secret deny comes last
@@ -314,3 +363,18 @@ def test_in_sandbox(box):
     r = sandboxed(box, [sys.executable, "-c", "from gavel.target.sandbox import in_sandbox; print(in_sandbox())"],
                   box.root)
     assert r.stdout.strip() == "True", r.stderr
+
+
+def test_a_symlinked_secret_is_denied_at_both_ends(box, tmp_path):
+    away = Path(os.path.realpath(tmp_path)) / "elsewhere"
+    away.mkdir()
+    (away / "x").write_text("canary away\n")
+    home = Path(box.home)
+    shutil.move(str(home / ".aws"), str(tmp_path / "aws-was"))
+    (home / ".aws").symlink_to(away)
+    text = render_profile(box)
+    assert f'(subpath "{home}/.aws")' in text and f'(subpath "{away}")' in text
+    paths = SandboxPaths(box.root, box.scratch, box.snap, box.home, (str(away),), box.reads)
+    r = sh(paths, f"cat {away}/x")
+    refused(r)
+    assert "canary" not in r.stdout

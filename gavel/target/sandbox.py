@@ -10,6 +10,7 @@ import ctypes
 import functools
 import hashlib
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -24,8 +25,11 @@ SECRET_PATHS: tuple[str, ...] = (".ssh", ".aws", ".azure", ".config/gcloud", ".g
 # At the top of every write root; a trailing "/" marks a folder protected with everything under it.
 PROTECTED_NAMES: tuple[str, ...] = (".git/hooks", ".git/config", ".gitconfig", ".bashrc", ".bash_profile",
                                     ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".mcp.json",
-                                    ".claude/", ".codex/", ".gavel/")
+                                    ".claude/", ".codex/", ".gavel/", ".git/commondir", ".git/config.worktree",
+                                    ".git/worktrees/", ".git/modules/")
 _FOLDERS = (".git/hooks",)  # protected names that are folders without a trailing "/"
+# Readable folders the template names itself; their ancestors need a path lookup (stat) too.
+_SYSTEM_READS = ("/opt/homebrew", "/private/etc", "/private/tmp", "/private/var/select/sh")
 
 
 @dataclass(frozen=True)
@@ -40,13 +44,44 @@ class SandboxPaths:
 
 
 def _lit(path: str) -> str:
-    if any(c in '"\\,' or ord(c) < 32 or ord(c) == 127 for c in path):
+    if any(c in '"\\,{}' or ord(c) < 32 or 127 <= ord(c) <= 159 for c in path):
         raise ValueError(f"root_unsafe_chars: {path}")
     return f'"{path}"'
 
 
 def _rules(kind: str, paths) -> str:
     return "\n  ".join(f"({kind} {_lit(p)})" for p in paths)
+
+
+def _ancestors(paths) -> list[str]:
+    """Every folder above an allowed path, for stat and path lookup only (no listing, no contents)."""
+    out = set()
+    for p in paths:
+        while (p := os.path.dirname(p)) not in out:
+            out.add(p)
+            if p == "/":
+                break
+    return sorted(out)
+
+
+def _link_hops(path: str) -> list[str]:
+    """The symlinks a lookup of `path` passes through (Gavel's .venv/bin/python -> uv's versionless link)."""
+    hops, p = [], os.path.abspath(path)
+    while len(hops) < 40:
+        parts = p.split("/")
+        pre = next((q for i in range(2, len(parts) + 1) if os.path.islink(q := "/".join(parts[:i]))), None)
+        if pre is None:
+            break
+        hops.append(pre)
+        rest = parts[len(pre.split("/")):]
+        p = os.path.normpath(os.path.join(os.path.dirname(pre), os.readlink(pre), *rest))
+    return hops
+
+
+def _secrets(home: str) -> list[str]:
+    # a secret folder that is a symlink is denied at both ends; realpath only, its contents are never read
+    paths = [f"{home}/{s}" for s in SECRET_PATHS]
+    return [*paths, *(r for p in paths if (r := os.path.realpath(p)) != p)]
 
 
 def render_profile(paths: SandboxPaths) -> str:
@@ -61,19 +96,20 @@ def render_profile(paths: SandboxPaths) -> str:
         for name in PROTECTED_NAMES:
             kind = "subpath" if name.endswith("/") or name in _FOLDERS else "literal"
             protected.append(f"({kind} {_lit(f'{r}/{name.rstrip("/")}')})")
+    home_reads = (f"{home}/.gitconfig", f"{home}/.config/git")
     fill = {
-        "HOME_READS": _rules("literal", [f"{home}/.gitconfig"]) + "\n  " + _rules("subpath", [f"{home}/.config/git"]),
+        "LOOKUPS": _rules("literal", sorted({*_ancestors([*_SYSTEM_READS, *home_reads, *paths.reads, *roots]),
+                                             *_link_hops(sys.executable)})),
+        "HOME_READS": _rules("literal", home_reads[:1]) + "\n  " + _rules("subpath", home_reads[1:]),
         "READS": "\n  ".join(reads),
         "WRITE_ROOTS": _rules("subpath", roots),
         "SNAP": _lit(paths.snap)[1:-1],
-        "ROOT_LITERALS": _rules("literal", [*roots, *(f"{r}/.git" for r in writable)]),
+        "ROOT_LITERALS": _rules("literal", roots),
+        "GIT_DIRS": _rules("literal", [f"{r}/.git" for r in writable]),
         "PROTECTED": "\n  ".join(protected),
-        "SECRETS": _rules("subpath", [f"{home}/{s}" for s in SECRET_PATHS]),
+        "SECRETS": _rules("subpath", _secrets(home)),
     }
-    text = TEMPLATE.read_text()
-    for key, value in fill.items():
-        text = text.replace("{{" + key + "}}", value)
-    return text
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: fill[m.group(1)], TEMPLATE.read_text())  # one pass
 
 
 def profile_hash() -> str:

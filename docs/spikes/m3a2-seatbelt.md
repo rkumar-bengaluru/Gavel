@@ -8,10 +8,10 @@ macOS 26 (Darwin 25.6.0), Apple silicon, 2026-12-22. The profile is `gavel/targe
 
 | Question (plan, "What the spike showed") | Answer | Test |
 |---|---|---|
-| Does `git init` work with `.git/hooks` write-protected? | **No — known limit.** `git init` exits 1 with `<ROOT>/.git/hooks/: Operation not permitted` and leaves an empty `.git` folder (no `config`). A repository must exist before the session (made host-side). In a prepared repository `git add`, `git commit`, `git status` and `git checkout -b` all work; hooks already in `.git/hooks` stay readable and run, the model cannot change them. | `test_git_init_is_a_known_limit`, `test_git_status_and_commit_in_a_prepared_repo` |
+| Does `git init` work with `.git/hooks` write-protected? | **No — known limit.** `<ROOT>/.git` itself is protected (review fix R4), so `git init` exits 1 with `<ROOT>/.git: Operation not permitted` and leaves nothing. A repository must exist before the session (made host-side). In a prepared repository `git add`, `git commit`, `git status` and `git checkout -b` all work; hooks already in `.git/hooks` stay readable and run, the model cannot change them. | `test_git_init_is_a_known_limit`, `test_git_status_and_commit_in_a_prepared_repo` |
 | Does Node run in the final profile? | Yes: `node -e 'console.log(2)'` (`/opt/homebrew/bin/node`) prints `2`. | `test_tools_run_inside` |
 | Is loopback refused in the final profile? | Yes: a TCP connect to a listener the test started on `127.0.0.1` fails `Operation not permitted`, and the listener sees no connection. A unix-socket connect is refused the same way (so the Docker socket too). | `test_loopback_connect_refused`, `test_unix_socket_connect_refused` |
-| Can `(import "system.sb")` be dropped? | **Yes, dropped.** Without it every process aborted (SIGABRT, exit -6) until `(allow file-read* (literal "/"))` was added (dyld reads the root folder). With that one rule, `(allow sysctl-read)` (Python's `ctypes` import fails without it) and `(allow file-read-metadata)` (path lookups; without it `execvp` of the venv interpreter is refused), `sh`, `git`, `python3`, `node` and Gavel's interpreter importing `gavel.target` and `mcp` all work. `file-map-executable`, `syscall*`, `mach-bootstrap` and `system-mac-syscall` are not needed under `(version 1)`. | the whole file |
+| Can `(import "system.sb")` be dropped? | **Yes, dropped.** Without it every process aborted (SIGABRT, exit -6) until `(allow file-read* (literal "/"))` was added (dyld reads the root folder). With that one rule, `(allow sysctl-read)` (Python's `ctypes` import fails without it) and `file-read-metadata` on the folders above each allowed path (without it `execvp` of the venv interpreter is refused), `sh`, `git`, `python3`, `node` and Gavel's interpreter importing `gavel.target` and `mcp` all work. `file-map-executable`, `syscall*`, `mach-bootstrap` and `system-mac-syscall` are not needed under `(version 1)`. | the whole file |
 
 ## The final Mach allow-list
 
@@ -32,16 +32,21 @@ later needs the user name, `com.apple.system.opendirectoryd.libinfo` is the entr
 
 ## Config files added to the read allow-list
 
-None beyond the plan's `~/.gitconfig` and `~/.config/git/`. Tried and found unneeded: `/private/var/select/sh`
-(the `/bin/sh` trampoline), `/private/var/db/timezone`, `file-ioctl` on `/dev/tty`, and explicit
+None beyond the plan's `~/.gitconfig` and `~/.config/git/`. Outside home: `/private/var/select/sh`, which
+the `/bin/sh` trampoline reads (it prints `Error opening /private/var/select/sh` on every `sh` without it, once
+metadata is restricted). Tried and found unneeded: `/private/var/db/timezone`, `file-ioctl` on `/dev/tty`, and explicit
 `process-info*` rules: `proc_listallpids`, `proc_pidinfo(PROC_PIDTBSDINFO)` on itself and on its own child work
 without them (`proc_pidinfo` on pid 1 returns 0).
 
 Readable beyond the plan's list, and why:
 
 - `(literal "/")`: dyld aborts every process without it (it gives a listing of `/`'s top-level names only).
-- `(allow file-read-metadata)` everywhere: `stat` and path lookups; contents and folder listings stay denied
-  (`ls /Volumes`, `cat ~/Documents/x` refused). The secret deny, last, covers metadata too.
+- `file-read-metadata` (stat, path lookup) only as `literal`s: every folder above an allowed path
+  (`/`, `/Users`, `/Users/<u>`, ... up to each root and read), `/tmp`, `/var`, `/etc`, and the symlinks Gavel's
+  interpreter path passes through (`.venv/bin/python` -> uv's versionless `cpython-3.13-macos-aarch64-none`).
+  Anything else cannot even be stat'ed: `stat ~/Documents/x` and `stat /Volumes/x` fail. A denied lookup reports
+  **ENOENT** (`No such file or directory`), not EPERM, so `rm -rf <snap>` exits 0 having removed nothing; `ls`
+  of a denied folder still reports EPERM.
 - `(literal <repo>)` for the `gavel` package folder's parent: the editable install puts the repo on `sys.path`
   and Python lists it to import `gavel`; the repo's files stay unreadable.
 
@@ -53,9 +58,18 @@ Readable beyond the plan's list, and why:
   profile are both refused.
 - The roots: `rmdir`, `mv` and replace-by-symlink of `ROOT`, scratch and an extra root are refused by
   `(deny file-write-unlink (literal <root>))`; `mv .git g2` by the same rule on `<root>/.git`.
+- `.git` itself is protected in every write root (`(deny file-write* (literal <root>/.git))`): it cannot be
+  created, renamed, removed, or replaced by a symlink or a `gitdir:` file; git still writes inside it.
+- `.git/commondir`, `.git/config.worktree` (files) and `.git/worktrees/`, `.git/modules/` (folders) are
+  protected (review fix R4). Without that, `echo /private/tmp/x > .git/commondir` from inside pointed git at a
+  repo whose `core.hooksPath` held a planted hook, and a later **host-side** `git commit` ran it outside the
+  sandbox (`test_commondir_plant_cannot_reach_a_host_side_commit`). **Known limit:** `git worktree add` and
+  submodule updates (`git submodule update`, which writes `.git/modules/`) cannot work from inside.
 - Protected names are written as `literal` (files) or `subpath` (`.git/hooks`, `.claude/`, `.codex/`, `.gavel/`)
   under every write root (`ROOT` and extra roots; not scratch). A `mkdir -p` of any of them, or a write to any, is
   refused in an extra root as well as in `ROOT`.
+- A secret folder that is a symlink is denied at both ends: the profile names `<home>/<rel>` and its
+  `os.path.realpath` (computed only; its contents are never read).
 - The secret deny wins over a granted root: rendered with `extra_roots=(<home>/.ssh,)`, a read and a write of the
   canary are still refused (Task 2 refuses such a root at start-up anyway).
 - `cp -c -R` does **not** keep ACLs (neither on files nor folders); `cp -c -R -p` keeps folder ACLs, file ACLs

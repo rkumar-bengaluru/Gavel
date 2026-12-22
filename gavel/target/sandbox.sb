@@ -12,14 +12,19 @@
 (allow signal (target same-sandbox))
 (allow sysctl-read)
 
-; Path lookups (stat) anywhere; contents and listings only where allowed below.
-(allow file-read-metadata)
+; Path lookups (stat) of the folders above each allowed path, and of the system's top-level links;
+; inside the allowed folders below, file-read* covers it.
+(allow file-read-metadata
+  (literal "/tmp") (literal "/var") (literal "/etc")
+  {{LOOKUPS}})
 
 (allow file-read*
   ; dyld aborts the process (SIGABRT) without a read of the root folder itself
   (literal "/")
   (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library")
   (subpath "/opt/homebrew") (subpath "/private/etc") (subpath "/dev")
+  ; the /bin/sh trampoline reads which shell to run (a noisy error on every sh without it)
+  (literal "/private/var/select/sh")
   {{HOME_READS}}
   {{READS}})
 
@@ -36,9 +41,14 @@
 ; The snapshot folder: neither readable nor writable.
 (deny file-read* file-write* (subpath "{{SNAP}}"))
 
-; Each write root, and its .git, cannot be renamed, removed or replaced.
+; Each write root cannot be renamed, removed or replaced.
 (deny file-write-unlink
   {{ROOT_LITERALS}})
+
+; Each write root's .git cannot be created, renamed, removed, or replaced by a symlink or a gitdir: file;
+; git still writes inside it.
+(deny file-write*
+  {{GIT_DIRS}})
 
 ; Protected names at the top of every write root: read-only, never created, renamed or deleted.
 (deny file-write*
