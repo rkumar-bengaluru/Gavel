@@ -1,15 +1,19 @@
 import dataclasses
+import inspect
+import os
 
 import pytest
 
 from gavel.target.base import (
     ERROR_CODES,
+    KEEP_BYTES,
     Captured,
     ReadResult,
     TargetError,
     check_env,
     check_timeout,
 )
+from gavel.target.local import LocalTarget
 
 
 def test_error_codes_are_fixed():
@@ -46,3 +50,106 @@ def test_check_env_refuses_bad_names():
 
 def test_captured_omitted():
     assert Captured(b"a" * 10, b"b" * 10, 100).omitted == 80
+
+
+async def test_exec_returns_exit_and_output(target):
+    r = await target.exec(["/bin/sh", "-c", "printf out; printf err >&2; exit 3"], cwd=target.home, timeout_s=10)
+    assert (r.exit_code, r.stdout.head, r.stderr.head, r.timed_out) == (3, b"out", b"err", False)
+
+
+async def test_exec_keeps_head_and_tail_only(target):
+    r = await target.exec(["/bin/sh", "-c", "head -c 1000000 /dev/zero | tr '\\0' a; printf END"],
+                          cwd=target.home, timeout_s=30)
+    assert r.stdout.total == 1000003 and len(r.stdout.head) == len(r.stdout.tail) == KEEP_BYTES
+    assert r.stdout.tail.endswith(b"END")
+
+
+async def test_exec_small_keep_bytes_and_whole_stream(target):
+    r = await target.exec(["/bin/sh", "-c", "printf 0123456789"], cwd=target.home, timeout_s=10, keep_bytes=5)
+    assert (r.stdout.head, r.stdout.tail, r.stdout.total) == (b"0123456789", b"", 10)
+    r = await target.exec(["/bin/sh", "-c", "printf 0123456789A"], cwd=target.home, timeout_s=10, keep_bytes=5)
+    assert (r.stdout.head, r.stdout.tail, r.stdout.total) == (b"01234", b"6789A", 11)
+
+
+async def test_exec_timeout_is_a_result(target):
+    r = await target.exec(["/bin/sh", "-c", "sleep 30"], cwd=target.home, timeout_s=1)
+    assert r.timed_out and r.exit_code == 124 and r.duration_s < 15
+
+
+async def test_exec_refuses_bad_timeout(target):
+    with pytest.raises(TargetError):
+        await target.exec(["true"], cwd=target.home, timeout_s=float("inf"))
+
+
+async def test_read_missing_directory_and_parent_file(target):
+    await target.write_bytes(f"{target.home}/f", b"x")
+    for path, code in [(f"{target.home}/nope", "not_found"), (target.home, "is_directory"),
+                       (f"{target.home}/f/g", "not_a_directory")]:
+        with pytest.raises(TargetError) as e:
+            await target.read_bytes(path, max_bytes=10)
+        assert e.value.code == code
+
+
+async def test_read_empty_and_cap(target):
+    await target.write_bytes(f"{target.home}/e", b"")
+    assert await target.read_bytes(f"{target.home}/e", max_bytes=10) == ReadResult(b"", 0, False)
+    await target.write_bytes(f"{target.home}/f", b"x" * 100)
+    assert await target.read_bytes(f"{target.home}/f", max_bytes=100) == ReadResult(b"x" * 100, 100, False)
+    assert await target.read_bytes(f"{target.home}/f", max_bytes=40) == ReadResult(b"x" * 40, 100, True)
+
+
+async def test_write_creates_parents(target):
+    w = await target.write_bytes(f"{target.home}/a/b/c.txt", b"one")
+    assert w.created
+    assert not (await target.write_bytes(f"{target.home}/a/b/c.txt", b"two")).created
+
+
+async def test_write_refusals(target):
+    await target.write_bytes(f"{target.home}/f", b"x")
+    victim = f"{target.scratch}/victim"                 # outside home, never a system file
+    await target.exec(["/bin/sh", "-c", f"printf keep > '{victim}'"], cwd="/", timeout_s=5)
+    await target.exec(["ln", "-s", victim, f"{target.home}/link"], cwd=target.home, timeout_s=5)
+    for path, code in [(f"{target.home}/link", "symlink_refused"), (target.home, "is_directory"),
+                       (f"{target.home}/f/g", "not_a_directory")]:
+        with pytest.raises(TargetError) as e:
+            await target.write_bytes(path, b"y")
+        assert e.value.code == code
+    assert (await target.read_bytes(victim, max_bytes=10)).content == b"keep"
+
+
+async def test_write_keeps_mode_and_new_file_mode(target):
+    p = f"{target.home}/run.sh"
+    await target.write_bytes(p, b"#!/bin/sh\n")
+    await target.exec(["chmod", "755", p], cwd=target.home, timeout_s=5)
+    await target.write_bytes(p, b"#!/bin/sh\necho hi\n")
+    await target.write_bytes(f"{target.home}/new", b"n")
+    r = await target.exec(["/bin/sh", "-c", "stat -c %a run.sh new 2>/dev/null || stat -f %Lp run.sh new"],
+                          cwd=target.home, timeout_s=5)
+    umask = os.umask(0)
+    os.umask(umask)
+    assert r.stdout.head.split() == [b"755", b"%o" % (0o666 & ~umask)]  # 644 under the usual umask 022
+
+
+async def test_write_reports_broken_hardlink(target):
+    await target.write_bytes(f"{target.home}/a", b"1")
+    await target.exec(["ln", f"{target.home}/a", f"{target.home}/b"], cwd=target.home, timeout_s=5)
+    w = await target.write_bytes(f"{target.home}/a", b"2")
+    assert "hardlink" in w.metadata_dropped
+    assert (await target.read_bytes(f"{target.home}/b", max_bytes=5)).content == b"1"
+
+
+async def test_write_is_atomic_and_leaves_no_temp(target):
+    await target.write_bytes(f"{target.home}/f", b"old")
+    await target.write_bytes(f"{target.home}/f", b"new")
+    names = (await target.exec(["ls", "-A", target.home], cwd=target.home, timeout_s=5)).stdout.head.split()
+    assert names == [b"f"]
+
+
+def test_local_refuses_without_the_test_switch(tmp_path):
+    with pytest.raises(RuntimeError, match="sandbox"):
+        LocalTarget(str(tmp_path), scratch=str(tmp_path))
+
+
+def test_no_env_or_config_reaches_the_test_switch():
+    src = inspect.getsource(LocalTarget.__init__)
+    assert "os.environ" not in src and "getenv" not in src
