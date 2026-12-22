@@ -11,7 +11,7 @@ import pytest
 
 from gavel.target import ssh
 from gavel.target.base import TargetError, TargetGone
-from gavel.target.snippets import WRITE
+from gavel.target.snippets import STAT, WRITE
 from gavel.target.ssh import SshTarget
 
 from .conftest import (
@@ -264,3 +264,15 @@ def test_control_dir_must_be_private(tmp_path):
     finally:
         shutil.rmtree(base)
 
+
+
+@docker
+async def test_ssh_exec_writes_nothing_to_tmp(ssh_target, sshd_host):
+    t = ssh_target
+    await t.write_bytes(f"{t.home}/f", b"x")
+    ls = lambda: _docker("exec", sshd_host.container_id, "ls", "-A", "/tmp")
+    before = await asyncio.to_thread(ls)
+    await t.read_bytes(f"{t.home}/f", max_bytes=10)
+    await t._snippet(STAT, f"{t.home}/f", n_fields=0)
+    r = await t.exec(["ls", "-A", "/tmp"], cwd=t.home, timeout_s=10)  # nothing in /tmp while it runs either
+    assert r.stdout.head.decode().strip() == before and await asyncio.to_thread(ls) == before

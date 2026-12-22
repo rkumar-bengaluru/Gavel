@@ -144,19 +144,12 @@ class SshTarget(RemoteTarget):
         return _known_key(g.stdout)
 
     def _argv(self, argv: list[str], cwd: str, secs: int, env: dict[str, str]) -> list[str]:
-        """Env values appear on the remote command line (visible in the host's process list): accepted.
-
-        The command writes to files that `tail --pid` streams back and stops reading once the command has exited
-        (after a last read to the end), so a job that escapes the call and keeps its output open cannot hold the
-        channel (sshd closes it only at EOF): the call returns when the command does, as `docker exec` does."""
+        """Env values appear on the remote command line (visible in the host's process list): accepted."""
         envp = f"env -- {' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())} " if env else ""
         remote = (f"cd -- {shlex.quote(cwd)} 2>/dev/null || {{ echo 'gavel: chdir to cwd failed' >&2; exit 127; }}; "
-                  "d=$(mktemp -d /tmp/.gavel-io.XXXXXXXX) || exit 125; : >\"$d/o\"; : >\"$d/e\"; exec 3<&0; "
-                  f"{envp}timeout -k 5s {secs}s {shlex.join(argv)} <&3 3<&- >\"$d/o\" 2>\"$d/e\" & p=$!; exec 3<&-; "
-                  "tail -s 0.05 -c +1 -f --pid=$p \"$d/o\" & a=$!; tail -s 0.05 -c +1 -f --pid=$p \"$d/e\" >&2; "
-                  "wait $p; r=$?; wait $a; rm -rf -- \"$d\"; exit $r")
-        # stdin through fd 3: a background job's own fd 0 is /dev/null in sh. Not exec'd (the trailing exit keeps
-        # it so): timeout SIGKILLs its own group after -k, and the waiting shell turns that into 137, not ssh's 255
+                  f"{envp}timeout -k 5s {secs}s {shlex.join(argv)}; exit $?")
+        # not exec'd (the trailing exit stops bash exec'ing it too): timeout SIGKILLs its own group after -k, and
+        # a session that dies by a signal is ssh's 255; the waiting shell turns it into 137 instead
         return self._ssh(self.host, "--", remote)
 
     def _client_env(self, env: dict[str, str]) -> dict:

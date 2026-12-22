@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import time
 
 import pytest
 
@@ -264,7 +265,8 @@ async def test_sudo_refused(session):
 
 
 @pytest.mark.docker
-async def test_close_on_ssh_spares_the_connection(ssh_target, sshd_host):
+async def test_close_on_ssh_kills_jobs_and_a_new_login_works(ssh_target, sshd_host):
+    # the sweep's own exec succeeding implies it spared the session's master and login
     s = ToolSession(ssh_target, None)
     await s.shell("sleep 3013 & echo a")
     await s.close()  # kills every new process of the login user: no other SshTarget may be open now
@@ -283,3 +285,21 @@ async def test_close_runs_ssh_exit(ssh_target, sshd_host):
     await s.close()
     assert _master_pid(ssh_target.control_dir, str(sshd_host.config)) is None
     assert not os.path.lexists(f"{ssh_target.control_dir}/m")
+
+
+async def test_shell_escapee_does_not_hold_ssh(session):
+    s = session
+    t0 = time.monotonic()
+    # `>>`: on Linux `>` reopens the call's out file with O_TRUNC and can wipe `started`
+    out = await s.shell("sleep 3094 >> /dev/stdout 2>&1 & echo started")  # the job's stdout is the call's
+    assert not out.is_error and "started" in out.text and time.monotonic() - t0 < 5
+    await s.close()
+    assert await _alive(s.target, "sleep 3094") == 0
+
+
+async def test_sigint_default_in_commands(session):
+    out = await session.shell("sh -c 'kill -INT $$; echo survived'")
+    assert "survived" not in out.text and facts(out)["exit_code"] == 130
+    if not isinstance(session, StdioSession):  # and a raw exec (the laptop leg has no in-process target)
+        r = await session.target.exec(["sh", "-c", "kill -INT $$; echo survived"], cwd="/", timeout_s=10)
+        assert b"survived" not in r.stdout.head and r.exit_code in (130, -2)  # local reports the signal as -2
