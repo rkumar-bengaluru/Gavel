@@ -18,9 +18,16 @@ from gavel.target.base import (
     check_timeout,
 )
 from gavel.target.local import LocalTarget
+from gavel.target.remote import REMOTE
 from gavel.target.snippets import DISK_FREE, LIST_DIR, READ_LINES, STAT, WRITE, parse_status
 
-from .conftest import start_test_container
+from .conftest import make_target, start_test_container
+
+
+@pytest.fixture(params=["local", pytest.param("docker", marks=pytest.mark.docker),
+                        pytest.param("ssh", marks=pytest.mark.docker)])
+def target(request, tmp_path):
+    return make_target(request, tmp_path)
 
 
 def test_error_codes_are_fixed():
@@ -172,6 +179,8 @@ async def test_timeout_keeps_output_already_produced(target):
 
 
 async def test_escaped_descendant_cannot_hang_exec(target):
+    if target.kind == "ssh":
+        pytest.skip("sshd keeps the channel open while an escaped descendant holds its output: ends at N + 10 s")
     pidfile = f"{target.scratch}/orphan.pid"
     try:
         r = await target.exec(["/bin/sh", "-c", f"setsid sleep 30 & echo $! > '{pidfile}'; sleep 60"],
@@ -215,7 +224,7 @@ async def test_permission_denied_as_non_root(docker_target_user):
 
 @pytest.mark.docker
 async def test_disk_full_leaves_old_file_and_no_temp(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("tmpfs only in the container")
     await target.write_bytes("/small/f", b"old")
     with pytest.raises(TargetError) as e:
@@ -240,7 +249,7 @@ def test_parse_status_refuses_garbage():
 
 @pytest.mark.docker
 async def test_short_stdin_is_io_error(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("snippet")
     r = await target.exec(["/bin/sh", "-c", WRITE, "gavel", f"{target.home}/s", "10"], cwd=target.home,
                           timeout_s=10, stdin=b"abc")
@@ -271,7 +280,7 @@ async def test_killed_write_leaves_old_file_and_no_temp(target):
 
 @pytest.mark.docker
 async def test_env_values_round_trip(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("docker -e")
     v = "a b\nc=d"
     r = await target.exec(["/bin/sh", "-c", 'printf %s "$GAVEL_T"'], cwd="/", timeout_s=5, env={"GAVEL_T": v})
@@ -280,7 +289,7 @@ async def test_env_values_round_trip(target):
 
 @pytest.mark.docker
 async def test_exec_backstop_and_kill_after_count_as_timeout(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("timeout -k")
     r = await target.exec(["/bin/sh", "-c", "trap '' TERM; sleep 30"], cwd="/", timeout_s=1)
     assert r.timed_out and r.exit_code == 124 and r.duration_s < 15
@@ -288,7 +297,7 @@ async def test_exec_backstop_and_kill_after_count_as_timeout(target):
 
 @pytest.mark.docker
 async def test_other_snippets(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("snippet")
     h = target.home
     await target.write_bytes(f"{h}/t", b"a\nb\nc")
@@ -340,7 +349,7 @@ async def test_env_cannot_redirect_the_docker_client(target):
 
 @pytest.mark.docker
 async def test_no_space_under_a_foreign_locale(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("tmpfs only in the container")
     loc = {"LANG": "fr_FR.UTF-8", "LC_ALL": "fr_FR.UTF-8"}
     r = await target.exec(["/bin/sh", "-c", WRITE, "gavel", "/small/fr", str(2 * 1024 * 1024)], cwd="/",

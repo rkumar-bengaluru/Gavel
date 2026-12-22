@@ -3,11 +3,15 @@ import json
 import os
 import pwd
 import re
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 # One id per pytest session; labels this session's test containers.
@@ -30,10 +34,11 @@ def _docker(*args: str) -> str:
     return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def start_test_container() -> str:
+def start_test_container(*, image: str = TEST_IMAGE, args: tuple[str, ...] = (),
+                         cmd: tuple[str, ...] = ("sleep", "3600")) -> str:
     """A throwaway container under this session's label: never privileged, no host mounts, network or socket."""
     return _docker("run", "-d", "--rm", "--init", "--label", f"gavel.test={SESSION}", "--cpus", "1",
-                   "--memory", "2g", "--pids-limit", "256", "--tmpfs", "/small:size=1m", TEST_IMAGE, "sleep", "3600")
+                   "--memory", "2g", "--pids-limit", "256", "--tmpfs", "/small:size=1m", *args, image, *cmd)
 
 
 def _session_containers() -> str:
@@ -118,6 +123,12 @@ def _docker_target(cid: str, user: str | None):
 
 @pytest.fixture(params=["local", pytest.param("docker", marks=pytest.mark.docker)])
 def target(request, tmp_path):
+    return make_target(request, tmp_path)
+
+
+def make_target(request, tmp_path):
+    if request.param == "ssh":
+        return request.getfixturevalue("ssh_target")
     if request.param == "docker":
         return _docker_target(request.getfixturevalue("test_container"), None)
     home, scratch = tmp_path / "home", tmp_path / "scratch"
@@ -345,3 +356,159 @@ async def laptop_server(tmp_path, fake_home, *, nocheck: bool = False) -> StdioS
     host = LocalTarget(paths.root, scratch=str(host_scratch), unsandboxed_for_tests=True)
     host.pids = []
     return await StdioSession(proc, host, paths, err).start()
+
+
+# --- the ssh target's throwaway sshd (M3 B Task 1) -----------------------------------------------------------------
+
+SSHD_IMAGE = "gavel-test-sshd:24.04"
+SSH = "/usr/bin/ssh"
+_SSH_RUNS: list[tuple[str, str]] = []  # (control folder, ssh config) of every SshTarget the session tried
+_SSH_MASTERS: list[tuple[int, int | None]] = []  # (pid, start time) of every master the session saw
+_BAD_ARGV: list[list[str]] = []
+
+
+def _check_argv(args) -> None:
+    """Every ssh carries -F <tmp config> and every ssh-keygen -f <tmp file>: the owner's own setup never runs."""
+    if not isinstance(args, (list, tuple)) or not args:
+        return
+    argv, name = [str(a) for a in args], os.path.basename(str(args[0]))
+    if (name == "ssh" and "-F" not in argv) or (name == "ssh-keygen" and "-f" not in argv):
+        _BAD_ARGV.append(argv)
+        raise AssertionError(f"refused, would use the owner's own ssh setup: {argv}")
+
+
+def _master_pid(control: str, config: str) -> int | None:
+    r = subprocess.run([SSH, "-F", config, "-o", f"ControlPath={control}/m", "-O", "check", "gavel-test"],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+    m = re.search(r"pid=(\d+)", r.stderr)
+    return int(m.group(1)) if r.returncode == 0 and m else None
+
+
+def record_master(control: str, config: str) -> None:
+    if (pid := _master_pid(control, config)) is not None:
+        _SSH_MASTERS.append((pid, procs.start_time(pid)))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ssh_safety():
+    """Every ssh/ssh-keygen the session starts is checked before it runs; at the end every control folder the
+    session made gets `ssh -O exit` and is removed, and no master the session saw is left (by recorded pid)."""
+    real = subprocess.Popen
+
+    class Guarded(real):
+        def __init__(self, args, *a, **kw):
+            _check_argv(args)
+            super().__init__(args, *a, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(subprocess, "Popen", Guarded)
+        yield
+        for control, config in _SSH_RUNS:
+            if os.path.isdir(control):
+                record_master(control, config)
+                subprocess.run([SSH, "-F", config, "-o", f"ControlPath={control}/m", "-O", "exit", "gavel-test"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+                shutil.rmtree(control)
+    left = [p for p, t in _SSH_MASTERS if t is not None and not _until(lambda p=p, t=t: procs.start_time(p) != t)]
+    assert not left, f"ssh masters left running: {left}"
+    assert not _BAD_ARGV, f"ssh or ssh-keygen without -F/-f: {_BAD_ARGV}"
+
+
+@dataclass(frozen=True)
+class SshHost:
+    port: int
+    config: Path
+    key: Path
+    known_hosts: Path
+    container_id: str
+
+
+def _wait_banner(port: int, secs: float = 10) -> None:
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1) as s:
+                if s.recv(64).startswith(b"SSH-2.0"):
+                    return
+        except OSError:
+            pass
+        time.sleep(0.2)
+    raise AssertionError(f"no SSH-2.0 banner on 127.0.0.1:{port}")
+
+
+def write_ssh_config(path: Path, port: int, key: Path, known_hosts: Path) -> Path:
+    path.write_text(f"Host gavel-test\n  HostName 127.0.0.1\n  Port {port}\n  User gavel\n  IdentityFile {key}\n"
+                    f"  IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile {known_hosts}\n"
+                    f"  GlobalKnownHostsFile /dev/null\n")
+    return path
+
+
+def start_sshd(tmp: Path, key: Path) -> SshHost:
+    """A throwaway sshd container on 127.0.0.1 only, with `key` authorised for user gavel; its host key in
+    <tmp>/known_hosts and a config in <tmp>/ssh_config. The caller removes it by id."""
+    if subprocess.run(["docker", "image", "inspect", SSHD_IMAGE], capture_output=True, check=False).returncode:
+        pytest.skip("gavel-test-sshd image missing (built once by the controller; see the plan)")
+    cid = start_test_container(image=SSHD_IMAGE, args=("-p", "127.0.0.1::22"), cmd=())
+    try:
+        port = int(_docker("port", cid, "22/tcp").splitlines()[0].rsplit(":", 1)[1])
+        _wait_banner(port)
+        # pam_umask's user-private-group rule gives gavel 002; the shared tests expect the usual 022
+        _docker("exec", "-u", "root", cid, "sed", "-i", "s/^USERGROUPS_ENAB yes/USERGROUPS_ENAB no/", "/etc/login.defs")
+        subprocess.run(["docker", "exec", "-i", "-u", "gavel", cid, "sh", "-c",
+                        "umask 077; mkdir -p ~/.ssh; cat > ~/.ssh/authorized_keys"],
+                       input=Path(f"{key}.pub").read_bytes(), check=True, capture_output=True)
+        host_pub = _docker("exec", cid, "cat", "/etc/ssh/ssh_host_ed25519_key.pub")  # trusted: the test made it
+        (tmp / "host_key.pub").write_text(host_pub + "\n")
+        known = tmp / "known_hosts"
+        known.write_text(f"[127.0.0.1]:{port} {host_pub}\n")
+        return SshHost(port, write_ssh_config(tmp / "ssh_config", port, key, known), key, known, cid)
+    except BaseException:
+        subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+        raise
+
+
+@pytest.fixture(scope="session")
+def sshd_host(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("sshd")
+    for name in ("key", "other_key"):
+        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "gavel-test",
+                        "-f", str(tmp / name)], check=True, capture_output=True)
+    host = start_sshd(tmp, tmp / "key")
+    try:
+        yield host
+    finally:
+        subprocess.run(["docker", "rm", "-f", host.container_id], capture_output=True, check=False)
+
+
+def control_dir(config: Path) -> str:
+    """A 0700 control folder in the user temp folder (short enough for the 104-byte socket limit), recorded."""
+    d = tempfile.mkdtemp(prefix="gt-")
+    _SSH_RUNS.append((d, str(config)))
+    return d
+
+
+def open_ssh(host: SshHost, home: str | None, *, config: Path | None = None, **kw):
+    from gavel.target.ssh import SshTarget
+    cfg = config or host.config
+    d = control_dir(cfg)
+    try:
+        t = SshTarget("gavel-test", home, control_dir=d, ssh_config=str(cfg), **kw)
+    finally:
+        record_master(d, str(cfg))
+    return t
+
+
+async def close_ssh(t) -> None:
+    await t.close()
+    shutil.rmtree(t.control_dir, ignore_errors=True)
+
+
+@pytest.fixture
+async def ssh_target(sshd_host):
+    home = f"/home/gavel/w/{uuid.uuid4().hex}"
+    _docker("exec", "-u", "gavel", sshd_host.container_id, "mkdir", "-p", home)
+    t = open_ssh(sshd_host, home, disposable=True)
+    try:
+        yield t
+    finally:
+        await close_ssh(t)
