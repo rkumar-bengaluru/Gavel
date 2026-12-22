@@ -61,14 +61,28 @@ def _ci(word: str) -> str:
 _GIT = _ci(".git")
 # inside any .git, at any depth: read-only
 _GIT_GUARDED = "|".join(_ci(n) for n in ("config", "config.worktree", "commondir"))
-_GIT_GUARDED_DIRS = "|".join(_ci(n) for n in ("hooks", "worktrees", "modules"))
+_GIT_GUARDED_DIRS = "|".join(_ci(n) for n in ("hooks", "worktrees", "modules",
+                                              # a todo list with exec lines runs on a host-side --continue
+                                              "rebase-merge", "rebase-apply", "sequencer"))
+_HEAD = _ci("HEAD")
+
+
+def _rx(root: str) -> str:
+    _lit(root)
+    return re.sub(r"([.+*?()\[\]|^$])", r"\\\1", root)  # every regex metacharacter a safe path can hold
+
+
+def _head_rules(root: str) -> tuple[str, str]:
+    """git takes a folder with a HEAD file for a repository (a bare one needs no .git): no HEAD anywhere, then
+    HEAD only inside an existing .git (.git/HEAD, .git/logs/HEAD). Rendered deny first, allow second."""
+    e = _rx(root)
+    return f'(regex #"^{e}/(.*/)?{_HEAD}$")', f'(regex #"^{e}(/.*)?/{_GIT}/(.*/)?{_HEAD}$")'
 
 
 def _git_anywhere(root: str) -> list[str]:
     """No .git entry (folder, gitdir: file or link) is created, replaced or removed at any depth, and no git
     config or hook of any repo changes: a host-side git in the root would otherwise run what the model planted."""
-    _lit(root)
-    e = re.sub(r"([.+*?()\[\]|^$])", r"\\\1", root)  # every regex metacharacter a safe path can hold
+    e = _rx(root)
     return [f'(regex #"^{e}(/.*)?/{_GIT}$")',
             f'(regex #"^{e}(/.*)?/{_GIT}/({_GIT_GUARDED})$")',
             f'(regex #"^{e}(/.*)?/{_GIT}/({_GIT_GUARDED_DIRS})(/.*)?$")']
@@ -126,6 +140,8 @@ def render_profile(paths: SandboxPaths) -> str:
         "WRITE_ROOTS": _rules("subpath", roots),
         "SNAP": _lit(paths.snap)[1:-1],
         "ROOT_LITERALS": _rules("literal", roots),
+        "HEAD_DENY": "\n  ".join(_head_rules(r)[0] for r in writable),
+        "HEAD_ALLOW": "\n  ".join(_head_rules(r)[1] for r in writable),
         "GIT_DIRS": "\n  ".join([_rules("literal", [f"{r}/.git" for r in writable]),
                                   *(g for r in writable for g in _git_anywhere(r))]),
         "PROTECTED": "\n  ".join(protected),

@@ -45,9 +45,18 @@
 (deny file-write-unlink
   {{ROOT_LITERALS}})
 
+; No new git directory anywhere in a write root: git needs a HEAD file to take a folder for one, so no
+; entry named HEAD (any case) is written, except inside an existing .git. The order matters: the deny,
+; then the re-allow, then the .git denies below, which outrank the re-allow (last match wins).
+(deny file-write*
+  {{HEAD_DENY}})
+(allow file-write*
+  {{HEAD_ALLOW}})
+
 ; In each write root, at any depth and in any letter case: no .git entry is created, renamed, removed or
 ; replaced (folder, symlink or gitdir: file), and no repo's config, commondir, hooks, worktrees or modules
-; change; git still writes inside an existing .git (index, HEAD, refs, objects).
+; change, nor any rebase-merge, rebase-apply or sequencer state; git still writes inside an existing .git
+; (index, HEAD, refs, objects).
 (deny file-write*
   {{GIT_DIRS}})
 

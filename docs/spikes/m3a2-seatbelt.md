@@ -79,6 +79,21 @@ Readable beyond the plan's list, and why:
   empty such a `.git` of its objects, but not of its config or hooks.
   **Known limit: the model cannot create git repositories inside its roots on the laptop** (nested `git init`
   fails `Operation not permitted` on `<dir>/.git`), nor change any repo's config or hooks.
+- **Repositories without a `.git` (review R9).** Escape found by the reviewer: inside the sandbox
+  `git init --bare sub4`, then `git -C sub4 config core.bare false`, `core.worktree ..` and
+  `core.fsmonitor 'touch PWNED'` all succeeded (no path named `.git`); a later **host-side** git status,
+  diff, add or commit with cwd in `ROOT/sub4` or below ran the command. Residual of the same class: a
+  `.git/rebase-merge/git-rebase-todo` (or `.git/sequencer/todo`) with an `exec` line runs on a host-side
+  `git rebase --continue` / `cherry-pick --continue`.
+  Rule: git takes a folder for a repository only if it holds a `HEAD`, so in every write root
+  `(deny file-write*)` any entry named `HEAD` (any case) at any depth, then `(allow file-write*)` it again
+  only inside an existing `.git` (`<root>(/.*)?/.git/(.*/)?HEAD`: `.git/HEAD`, `.git/logs/HEAD`), with R7's
+  `.git` denies after both, so `.git/hooks/HEAD` and `.git/modules/<m>/HEAD` stay refused (last match wins;
+  `test_head_rule_order_last_match_wins`). Writes under `.git/rebase-merge/`, `.git/rebase-apply/` and
+  `.git/sequencer/` at any depth are denied. `git init --bare` now fails `error: couldn't set 'HEAD'`.
+  Commit, `checkout -b`, `log` and the reflog still work in the top repo and in an existing nested repo.
+  **Known limits:** no file named `HEAD` can be created in the roots on the laptop (outside a `.git`), and
+  interactive rebase, cherry-pick and revert sequences cannot run inside the sandbox.
 - Protected names are written as `literal` (files) or `subpath` (`.git/hooks`, `.claude/`, `.codex/`, `.gavel/`)
   under every write root (`ROOT` and extra roots; not scratch). A `mkdir -p` of any of them, or a write to any, is
   refused in an extra root as well as in `ROOT`.

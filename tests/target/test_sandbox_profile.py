@@ -458,3 +458,57 @@ def test_a_root_with_regex_characters(tmp_path, fake_home):
     assert (root / "f").read_text() == "ok\n"
     refused(sandboxed(paths, ["/bin/sh", "-c", "mkdir -p d/.git"], str(root)))
     assert not (root / "d" / ".git").exists()
+
+
+# --- folders git takes for a repository without a .git (review R9) ---
+
+def test_bare_repo_chain_is_refused(box):
+    """The reviewer's escape: a bare repo turned into a worktree repo with core.fsmonitor needs no .git."""
+    pwned = f"{box.scratch}/PWNED"
+    _host_git(box, "init", "-q")
+    init = sh(box, "git init -q --bare sub4")
+    assert init.returncode != 0 and "couldn't set 'HEAD'" in init.stderr, init.stderr  # refused at the HEAD write
+    sh(box, f"git -C sub4 config core.bare false; git -C sub4 config core.worktree ..; "
+            f"git -C sub4 config core.fsmonitor 'touch {pwned}; false'")  # tried anyway: sub4 is no repository
+    assert not os.path.lexists(f"{box.root}/sub4/HEAD")
+    deep = Path(box.root, "sub4", "w")
+    deep.mkdir(parents=True, exist_ok=True)
+    for args in (["status"], ["diff"], ["add", "-A"], ["commit", "-q", "--allow-empty", "-m", "h"]):
+        _host_git(box, *args, cwd=str(deep))
+    assert not os.path.exists(pwned)
+
+
+@pytest.mark.parametrize("name", ["d/HEAD", "d/e/head", "HEAD", "d/.git-not/HEAD"])
+def test_head_outside_a_git_folder_refused(box, name):
+    refused(sh(box, f"mkdir -p {Path(name).parent} && echo ref: refs/heads/x > {name}"))
+    assert not os.path.lexists(Path(box.root, name))
+
+
+@pytest.mark.parametrize("rel", ["rebase-merge/git-rebase-todo", "rebase-apply/next", "sequencer/todo",
+                                 "REBASE-MERGE/git-rebase-todo"])
+@pytest.mark.parametrize("repo", [".", "sub"])
+def test_rebase_and_sequencer_state_refused(box, nested, rel, repo):
+    refused(sh(box, f"mkdir -p {repo}/.git/{Path(rel).parent} && echo 'exec touch x' > {repo}/.git/{rel}"))
+    assert not os.path.lexists(Path(box.root, repo, ".git", rel))
+
+
+def test_head_rule_order_last_match_wins(box, nested):
+    """The HEAD deny, then the re-allow inside .git, then the .git denies: so .git/HEAD is writable while
+    .git/hooks/HEAD and .git/modules/m/HEAD (a gitdir) stay refused."""
+    text = render_profile(box)
+    deny, allow = text.index("(deny file-write*\n  (regex #\"^"), text.index("(allow file-write*\n  (regex #\"^")
+    assert deny < allow < text.index("hooks", allow) and "[Hh][Ee][Aa][Dd]" in text
+    assert sh(box, "git checkout -q -b fresh && cd sub && git checkout -q -b fresh2").returncode == 0
+    refused(sh(box, "echo x > .git/hooks/HEAD"))
+    refused(sh(box, "mkdir -p .git/modules/m && echo x > .git/modules/m/HEAD"))
+    assert not os.path.lexists(Path(box.root, ".git", "modules", "m", "HEAD"))
+
+
+@pytest.mark.parametrize("repo", [".", "sub"])
+def test_commit_branch_and_reflog_still_work(box, nested, repo):
+    r = sh(box, f"cd {repo} && echo a > a && git add a && git -c user.name=t -c user.email=t@t commit -q -m c && "
+                "git checkout -q -b b2 && git log --oneline | wc -l && git branch --show-current && "
+                "git reflog | wc -l")
+    assert r.returncode == 0, r.stderr
+    commits, branch, reflog = r.stdout.split()
+    assert branch == "b2" and int(reflog) >= 2 and int(commits) >= 1
