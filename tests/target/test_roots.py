@@ -6,7 +6,7 @@ import uuid
 import pytest
 
 from gavel.target.roots import RootRefused, check_root, check_roots, git_warning, safe_git_argv
-from gavel.target.sandbox import gavel_reads
+from gavel.target.sandbox import _PKG, gavel_reads
 
 
 @pytest.fixture
@@ -28,11 +28,11 @@ def _cases(env, tmp_path):
     home = env["home"]
     (tmp_path / 'we"ird').mkdir()
     (tmp_path / "afile").write_text("x")
-    gavel_repo = os.path.dirname(os.path.dirname(gavel_reads()[2]))
+    gavel_repo = os.path.dirname(_PKG)
     return [
         (env["court_home"], "court_home"), (home + "/Library", "in_library"), (str(tmp_path), "is_home_or_ancestor"),
         (home + "/.ssh", "secret"), ("/", "is_filesystem_root"), (home, "is_home_or_ancestor"),
-        (gavel_reads()[2], "contains_gavel"), (gavel_repo, "contains_gavel"),
+        (_PKG, "contains_gavel"), (gavel_repo, "contains_gavel"),
         (os.path.dirname(gavel_repo), "contains_gavel"),
         (str(tmp_path / 'we"ird'), "root_unsafe_chars"), (str(tmp_path / "afile"), "not_a_directory"),
         (str(tmp_path / "missing"), "not_a_directory"), (home + "/Library/x", "not_a_directory"),
@@ -82,9 +82,13 @@ def test_check_roots_overlap(env, tmp_path):
         assert e.value.rule == "overlapping_roots"
 
 
+def _clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd), "-c", "user.email=a@b", "-c", "user.name=n", *args],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, env=_clean_env())
 
 
 def test_git_warning(tmp_path):
@@ -128,3 +132,42 @@ def test_git_warning_never_runs_fsmonitor(tmp_path, monkeypatch):
                        check=True, capture_output=True, env=clean)
     assert git_warning(str(repo)) in (None, "uncommitted changes")
     assert not marker.exists() and not inner_marker.exists()
+
+
+def test_git_warning_never_runs_clean_filter(tmp_path):
+    repo, marker = tmp_path / "repo", tmp_path / "filter-marker"
+    repo.mkdir()
+    _git(repo, "init")
+    (repo / "f").write_text("x")
+    (repo / ".gitattributes").write_text("* filter=x\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "m")
+    _git(repo, "config", "filter.x.clean", f"touch {marker}; cat")
+    (repo / "f").write_text("changed")
+    assert git_warning(str(repo)) == "uncommitted changes"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("kind", ["library", "secret", "court_home", "gavel", "tmp"])
+def test_case_insensitive_volume_spellings_refused(env, kind):
+    home = env["home"]
+    d = None
+    if kind == "library":
+        path, rule = home + "/LIBRARY", "in_library"
+    elif kind == "secret":
+        path, rule = home + "/.SSH", "secret"
+    elif kind == "court_home":
+        path, rule = env["court_home"][:-5] + "COURT", "court_home"
+    elif kind == "gavel":
+        path, rule = os.path.dirname(_PKG).upper(), "contains_gavel"
+    else:
+        d = "/private/tmp/gavel-test-" + uuid.uuid4().hex
+        os.mkdir(d)
+        path, rule = d.upper(), "inside_writable_area"
+    try:
+        if not os.path.isdir(path):
+            pytest.skip("case-sensitive volume")
+        _refused(path, rule, env)
+    finally:
+        if d:
+            shutil.rmtree(d)

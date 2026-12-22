@@ -8,6 +8,7 @@ import subprocess
 from gavel.target.sandbox import SECRET_PATHS
 
 _UNSAFE = re.compile(r'["\\,\x00-\x1f\x7f]')
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # so worktree .gitattributes are not read
 _WRITABLE_AREA = "/private/tmp"  # shared and writable: a root inside could be renamed away with its parent
 
 
@@ -18,6 +19,8 @@ class RootRefused(Exception):
 
 
 def _inside(p: str, base: str) -> bool:
+    # casefolded: macOS volumes are usually case-insensitive (over-refuses on case-sensitive ones)
+    p, base = p.casefold(), base.casefold()
     return p == base or p.startswith(base.rstrip("/") + "/")
 
 
@@ -45,7 +48,7 @@ def check_root(path: str, *, home: str, court_home: str, gavel_paths: tuple[str,
         sp = os.path.realpath(f"{home}/{s}")
         if _inside(p, sp) or _inside(sp, p):
             refuse("secret")
-    if _inside(p, _WRITABLE_AREA):
+    if _inside(p, _WRITABLE_AREA) or _inside(_WRITABLE_AREA, p):
         refuse("inside_writable_area")
     return p
 
@@ -62,14 +65,19 @@ def check_roots(root: str, extra_roots: tuple[str, ...], **same) -> tuple[str, t
 
 
 def safe_git_argv(root: str, *args: str) -> list[str]:
-    """Host-side git with the repository's own config unable to run anything (ruling R8)."""
-    return ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+    """Host-side git with the repository's own config unable to run anything (rulings R8, R11).
+
+    For the owner's trusted state only: Gavel runs host-side git over a root only BEFORE an attempt
+    (git_warning at prepare), never on what an attempt left behind; the end-of-attempt check reads files.
+    """
+    return ["git", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", "-c", "core.hooksPath=/dev/null",
             "-c", "safe.bareRepository=explicit", "-c", "diff.ignoreSubmodules=all",
             "-c", "submodule.recurse=false", "-C", root, *args]
 
 
 def git_warning(root: str) -> str | None:
-    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/var/empty"), "LANG": "en_US.UTF-8"}
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/var/empty"), "LANG": "en_US.UTF-8",
+           "GIT_ATTR_SOURCE": _EMPTY_TREE, "GIT_CONFIG_NOSYSTEM": "1"}
     r = subprocess.run(safe_git_argv(root, "status", "--porcelain"), check=False, env=env,
                        capture_output=True, text=True)
     if r.returncode != 0:
