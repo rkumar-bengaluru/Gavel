@@ -131,7 +131,7 @@ class GavelAgent(BaseAgent):
             res, log_dir = run_once(RunSpec(ms.profile.name, ms.overrides, instruction, [spec], str(runs_dir), None,
                                             lambda p: _Stoppable(ms.adapter_factory(p), stop), ms.budgets,
                                             profile=ms.profile, policy_deciders=ms.policy_deciders))
-            result.update(status=res.status, log_dir=log_dir, model=ms.profile.model)
+            result.update(status=res.status, log_dir=log_dir, model=ms.profile.model, steps=res.steps)
 
         fut = asyncio.get_running_loop().run_in_executor(None, work)
         try:
@@ -141,7 +141,10 @@ class GavelAgent(BaseAgent):
             await asyncio.wait([fut], timeout=STOP_GRACE_S)
             raise
         finally:
+            stop.set()  # any way out (not only a cancel) stops the thread at its next model call
             if "log_dir" in result:
+                context.metadata = {**(context.metadata or {}), "gavel_status": result["status"],
+                                    "gavel_steps": result.get("steps")}
                 self._export(Path(result["log_dir"]), context, result["model"], instruction)
 
     def _export(self, log_dir: Path, context: AgentContext, model: str, instruction: str) -> None:
@@ -163,7 +166,15 @@ class GavelAgent(BaseAgent):
                                           for c in calls] or None,
                               observation=Observation(results=obs) if obs else None))
         context.n_input_tokens, context.n_output_tokens, context.n_cache_tokens = tin, tout, tcache
-        context.metadata = {**(context.metadata or {}), "gavel_log": str(log_dir)}
+        fin = next((e.payload for e in events if e.kind == kinds.RUN_FINISHED), {})
+        context.metadata = {**(context.metadata or {}), "gavel_log": str(log_dir),
+                            "gavel_reason": fin.get("reason") or fin.get("error")}
+        try:  # an export problem must not hide the tokens or fail the trial
+            self._write_trajectory(log_dir, model, steps, tin, tout, tcache)
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning(f"gavel: trajectory.json not written ({type(e).__name__}: {e})")
+
+    def _write_trajectory(self, log_dir, model, steps, tin, tout, tcache) -> None:
         traj = Trajectory(agent=Agent(name="gavel", version=self.version() or "unknown", model_name=model), steps=steps,
                           final_metrics=FinalMetrics(total_prompt_tokens=tin, total_completion_tokens=tout,
                                                      total_cached_tokens=tcache, total_steps=len(steps)),

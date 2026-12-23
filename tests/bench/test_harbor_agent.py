@@ -76,6 +76,7 @@ def test_run_exports_atif_and_replays_with_the_container_gone(tmp_path, box):
     assert _docker("exec", box, "cat", "/work/x.txt") == "hi"
     traj = Trajectory.model_validate(json.loads((tmp_path / "agent" / "trajectory.json").read_text()))
     assert traj.agent.name == "gavel" and traj.steps[0].message == "write x.txt"
+    assert ctx.metadata["gavel_status"] == "completed" and ctx.metadata["gavel_steps"] == 3
     assert ctx.n_input_tokens == 30 and ctx.n_output_tokens == 15  # three replies of 10 in, 5 out
     log_dir = Path(ctx.metadata["gavel_log"])
     subprocess.run(["docker", "rm", "-f", box], capture_output=True)
