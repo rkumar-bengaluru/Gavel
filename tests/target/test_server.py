@@ -250,7 +250,8 @@ def test_target_spec_is_writable():
     spec = target_spec("docker", container_id="c1", home="/work/h", image_digest="sha256:ab")
     assert spec.read_only is False and spec.name == "gavel-target" and spec.impl == "target"
     assert spec.call_timeout_s == 1830 and spec.executable == sys.executable
-    assert dict(spec.launch) == {"kind": "docker", "container": "c1", "image_digest": "sha256:ab", "home": "/work/h"}
+    assert dict(spec.launch) == {"kind": "docker", "container": "c1", "image_digest": "sha256:ab", "home": "/work/h",
+                                 "isolation": "no:inspect"}  # M3 C: no container c1, so not isolated (fail closed)
 
 
 @pytest.mark.parametrize("change", [

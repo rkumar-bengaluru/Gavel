@@ -8,6 +8,7 @@ policy bundle for cut-point replay). Imports nothing from gavel.mcp (import cont
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -23,8 +24,10 @@ from gavel.core.events import Event, EventLog, read_events, verify_log
 from gavel.core.loop import run
 from gavel.core.render import RENDER_POLICY
 from gavel.core.ulid import new_ulid
+from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.bundle import REQUIRED_BUNDLE, WAM_REQUIRED, WAM_SERVER, required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Mode, Principal, ReplayDivergence
+from gavel.intercept.pdp import AuthzRequest, PolicyDecision, request_sha256, valid_decision
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
 from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
@@ -32,8 +35,8 @@ from gavel.tools.registry import ToolRegistry
 from gavel.tools.servers import REPLAY_IMPLS, ServerSpec
 
 __all__ = [
-    "ENVELOPE_IGNORED", "PreRunDivergence", "ReplayApprovalPort", "ReplayRefused", "Replayed", "Source", "comparable",
-    "prepare", "recorded_timeouts", "run_replay",
+    "ENVELOPE_IGNORED", "PreRunDivergence", "ReplayApprovalPort", "ReplayRefused", "Replayed", "ServedDecider",
+    "Source", "comparable", "prepare", "recorded_timeouts", "run_replay", "served_deciders",
 ]
 
 
@@ -281,8 +284,73 @@ def prepare(run_dir: Path) -> Source:
     overlay = port.get("overlay_profile")  # written only when a manifest declares an overlay for the profile (P2)
     if "overlay_profile" in port and not (isinstance(overlay, str) and overlay):
         raise ReplayRefused("malformed run: config.port.overlay_profile is not a profile name")
+    _policy_deciders(port)
     return Source(run_dir, recorded, warning, fp, config, task, profile_name, profile, servers, toy_on, artifacts,
                   _budgets(config, profile), overrides, "core_tools" in port, overlay, qualify)
+
+
+def _policy_deciders(port: dict) -> tuple[str, ...]:
+    """config.port.policy_deciders (M3 C): written only when non-empty, as a list of "<id>@<version>"."""
+    if "policy_deciders" not in port:
+        return ()
+    names = port["policy_deciders"]
+    if not isinstance(names, list) or not names or not all(
+            isinstance(n, str) and all(n.rpartition("@")[::2]) for n in names):
+        raise ReplayRefused("malformed run: config.port.policy_deciders is not a list of id@version")
+    return tuple(names)
+
+
+class ServedDecider:
+    """An external policy decider in exact replay (M3 C ruling 2): it answers each (step_id, call_id, occurrence)
+    with the recorded decision and is never called. A missing key or another request hash sets `divergence` and
+    denies replay_divergence."""
+
+    def __init__(self, id: str, version: str, entries: dict[tuple[str | None, str, int], tuple[int, dict]]) -> None:
+        self.id, self.version, self.entries = id, version, entries
+        self.divergence: ReplayDivergence | None = None
+
+    async def decide(self, req: AuthzRequest) -> PolicyDecision:  # the protocol's; PolicyGate calls decide_at
+        raise RuntimeError("a served decider is asked by decide_at")
+
+    async def decide_at(self, key: tuple[str | None, str, int], req: AuthzRequest) -> PolicyDecision | None:
+        """The recorded outcome: a decision, a re-raise under the recorded type name, or None for a recorded
+        invalid_decision (the gate denies it as it did live). Anything else is a divergence."""
+        got = request_sha256(req)
+        seq, entry = self.entries.get(key, (None, None))
+        if isinstance(entry, dict) and entry.get("request_sha256") == got:
+            if entry.get("error") == "invalid_decision":
+                return None
+            if entry.get("error") == "raised" and isinstance(name := entry.get("exception"), str) and name:
+                raise type(name, (Exception,), {})("recorded external decider error")
+            if "error" not in entry and {"effect", "rule_ids", "reason", "obligations"} <= entry.keys() and valid_decision(
+                    d := PolicyDecision(entry["effect"], entry["rule_ids"], entry["reason"], entry["obligations"])):
+                return dataclasses.replace(d, rule_ids=tuple(d.rule_ids), obligations=tuple(d.obligations))
+        self.divergence = self.divergence or ReplayDivergence(
+            0 if seq is None else seq,
+            f"a recorded decision of {self.id}@{self.version} at {key}" if entry is None
+            else (entry.get("request_sha256") if isinstance(entry, dict) else entry), got, at="event seq")
+        return PolicyDecision("deny", ("replay_divergence",))
+
+
+def served_deciders(recorded: Sequence[Event], names: Sequence[str]) -> list[ServedDecider]:
+    """One ServedDecider per recorded "<id>@<version>", from the policy gate's pre_tool_call decision.made events.
+    The occurrence counts every such event of its (step_id, call_id), as PolicyGate counts its evaluations; a served
+    timeout is counted here but never evaluated, so a later re-evaluation of that call diverges (fails closed).
+    Two entries of one decider in one event are malformed: that key diverges."""
+    gate = f"{PolicyGate.id}@{PolicyGate.version}"
+    counts: dict[tuple[str | None, str], int] = {}
+    entries: dict[str, dict] = {n: {} for n in names}
+    for e in recorded:
+        if e.kind != kinds.DECISION_MADE or e.payload.get("interceptor") != gate \
+                or e.payload.get("hook") != "pre_tool_call":
+            continue
+        call = (e.step_id, e.payload.get("call_id"))
+        n = counts[call] = counts.get(call, -1) + 1
+        for x in e.payload.get("external", ()):
+            if isinstance(x, dict) and x.get("decider") in entries:
+                at = entries[x["decider"]]
+                at[(*call, n)] = (e.seq, {} if (*call, n) in at else x)  # {}: no hash matches, so it diverges
+    return [ServedDecider(*name.rsplit("@", 1), entries[name]) for name in names]
 
 
 def recorded_timeouts(recorded: Sequence[Event]) -> dict[tuple[Any, ...], frozenset[int]]:
@@ -365,7 +433,8 @@ def run_replay(
     executor = executor_factory(registry, recorded, servers=src.servers, recorded_blobs=recorded_blobs)
     budgets = src.budgets
     state = BudgetState(wall_clock=False)  # the wall budget is the live run's, not the replay's
-    members = required_interceptors(registry, budgets, state, executor)
+    served = served_deciders(recorded, _policy_deciders(src.config["port"]))  # M3 C: never the live deciders
+    members = required_interceptors(registry, budgets, state, executor, deciders=served)
     _apply_recorded_modes(src.config, members, extra_interceptors, src.servers)
     log = EventLog.create(Path(out_dir), run_id=run_id or new_ulid())
     adapter = RecordedAdapter(recorded, recorded_blobs, src.profile)
@@ -414,9 +483,11 @@ def run_replay(
         log.close()
     # The clocks' first (a clock that cannot be served makes every later boundary differ), then the
     # transport's: a transport divergence lets the run go on (the call gets an error result), so the
-    # adapter's, if any, came after it; an adapter divergence ends the run.
+    # adapter's, if any, came after it; an adapter divergence ends the run. A served decider's comes first of all:
+    # its deny changes everything after it (M3 C).
     divergence: ReplayDivergence | None = None
     for d in (
+        *(s.divergence for s in served),
         *(getattr(c, "divergence", None) for c in (mint_clock, check_clock, executor.clock)),  # executor: settle, restore
         pipeline.replay_divergence,
         adapter.divergence,

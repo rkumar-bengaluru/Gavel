@@ -90,6 +90,7 @@ class RunReportMixin:
             for i in self.interceptors
             if i.id not in POLICY_NEUTRAL
         ]
+        ext = [f"{d.id}@{d.version}" for i in self.interceptors for d in getattr(i, "external", ())]  # policy_gate's
         return {
             "interceptors": sorted(rows, key=lambda r: (r["id"], r["version"])),
             "manifest_bundle_hash": self.registry.bundle_hash(),
@@ -103,6 +104,7 @@ class RunReportMixin:
             **({"core_tools": True} if self.core_tools else {}),  # M6 D5: only when on, so frontier runs keep theirs
             **({"overlay_profile": self.registry.overlay_profile} if self.registry.overlay_declared else {}),  # D14
             **({"qualify": True} if self.qualify else {}),  # M6 D16, F3c: only when on, so other runs keep theirs
+            **({"policy_deciders": ext} if ext else {}),  # M3 C: only with external deciders, likewise
         }
 
     def _with_artifacts(self, tools: Mapping[str, Callable[[dict], Any]] | None, on: bool, transport: Any) -> dict:

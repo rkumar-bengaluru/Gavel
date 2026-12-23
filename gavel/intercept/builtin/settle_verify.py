@@ -9,7 +9,8 @@ unknown outcome (the post-dispatch WrapFailed path) and the entry is abandoned t
 In shadow it observes only: the verify's probes and settle events are logged, the ledger entry is not closed, and
 the pipeline returns the inner outcome (no finding: the call's response is None and its entry stays open).
 A risk: read call is passed straight through and logs nothing (applies_to). A dispatched mutating call whose manifest
-has no settle spec gets no finding and its entry stays open; in enforce its response is planned as unknown (6.7).
+has no settle spec gets no finding and its entry stays open; in enforce its response is planned as unknown (6.7),
+except on a writable target (M3 C): a returned call there closes verified by its class, response allow.
 """
 
 from __future__ import annotations
@@ -56,6 +57,9 @@ class SettleVerifyWrap:
         shadow = ctx.attrs.get("interceptor_mode") == "shadow"
         m = call.manifest
         if m.settle is None:
+            if not shadow and d.transport.outcome == "returned" and await self.executor.close_by_class(
+                    call, d, step_id=ctx.step_id):  # M3 C: a writable target's write closes by its class
+                return dataclasses.replace(out, status="verified", response="allow")
             # No settle spec: no finding, and the entry stays open. In enforce the call's outcome is unknown, so 6.7
             # applies as for any unknown (a destructive or irreversible call escalates); shadow leaves it None.
             return out if shadow else dataclasses.replace(

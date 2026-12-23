@@ -34,6 +34,7 @@ ACTIONS_SERVER_NAME = "gavel-actions"
 TARGET_SERVER_NAME = "gavel-target"
 TARGET_ARGV = ("-m", "gavel.target", "--kind", "docker")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+DOCKER_FACTS = ("kind", "container", "image_digest", "home", "isolation")
 SSH_FACTS = ("kind", "host", "host_key", "home", "mode", "allowed_roots", "deny")
 SSH_MODES = ("disposable", "real")
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -123,11 +124,22 @@ def target_launch_ok(spec: ServerSpec) -> bool:
             return False
         return (spec.executable, spec.argv, spec.env, spec.launch) == (want.executable, want.argv, want.env,
                                                                        want.launch)
-    return (len(spec.launch) == 4 and set(launch) == {"kind", "container", "image_digest", "home"}
-            and launch["kind"] == "docker"
-            and all(isinstance(launch[k], str) and launch[k] for k in ("container", "image_digest", "home"))
+    return (len(spec.launch) == len(DOCKER_FACTS) and set(launch) == set(DOCKER_FACTS) and launch["kind"] == "docker"
+            and all(isinstance(launch[k], str) and launch[k] for k in DOCKER_FACTS)
+            and (launch["isolation"] == "ok" or launch["isolation"].startswith("no:"))  # only docker_isolation's
             and spec.executable == sys.executable
             and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
+
+
+def writable_target(spec: ServerSpec) -> bool:
+    """M3 C: a target proven disposable, whose writes pass unelevated and close by class: a docker container whose
+    `isolation` is ok (the rules are `gavel.target.docker.isolation_of`, run by `docker_isolation`), or an ssh host in
+    `disposable` mode. A replayed spec (argv ()) is judged by its recorded facts."""
+    if spec.impl != "target" or not (spec.replayed or target_launch_ok(spec)):
+        return False
+    launch = dict(spec.launch)
+    return ((launch.get("kind") == "docker" and launch.get("isolation") == "ok")
+            or (launch.get("kind") == "ssh" and launch.get("mode") == "disposable"))
 
 
 def _argv_value(argv: tuple[str, ...], flag: str) -> str:
@@ -256,7 +268,8 @@ def _local_spec(*, root: str, run_dir: str, extra_roots: tuple[str, ...] | str, 
 
 def _docker_spec(*, container_id: str, home: str, image_digest: str) -> ServerSpec:
     """On one docker container. The container is a launch fact, so the server fingerprint (which ledger inheritance
-    matches) changes with every container (design 4.5)."""
+    matches) changes with every container (design 4.5). So is its isolation (M3 C), read here by one inspect."""
+    from gavel.target.docker import docker_isolation  # here, as gavel.target.ssh is
     for label, value in (("container_id", container_id), ("home", home), ("image_digest", image_digest)):
         if not value:
             raise ValueError(f"target_spec needs a non-empty {label}")
@@ -267,7 +280,8 @@ def _docker_spec(*, container_id: str, home: str, image_digest: str) -> ServerSp
         argv=(*TARGET_ARGV, "--container", container_id, "--home", home),
         package="gavel.target",
         commit=None,
-        launch=(("kind", "docker"), ("container", container_id), ("image_digest", image_digest), ("home", home)),
+        launch=(("kind", "docker"), ("container", container_id), ("image_digest", image_digest), ("home", home),
+                ("isolation", docker_isolation(container_id))),
         call_timeout_s=1830,
     )
 

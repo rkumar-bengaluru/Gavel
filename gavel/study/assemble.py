@@ -64,6 +64,7 @@ class RunSpec:
     profile: ModelProfile | None = None
     overlay_profile: str | None = None  # M6b D6: the arm's overlay, selected in place of profile_name when set
     qualify: bool = field(default=False, kw_only=True)  # keyword only: never set by position
+    policy_deciders: tuple = field(default=(), kw_only=True)  # M3 C: the embedding app's PolicyDeciders, recorded
     registry_factory: Callable[..., Any] = field(init=False, default_factory=lambda: local_registry, repr=False)
 
 
@@ -95,7 +96,8 @@ def run_once(spec: RunSpec) -> tuple[RunResult, Path]:
             # One per run: the Pipeline and LedgerGate share it (C10).
             executor = InProcessChangeExecutor(registry, servers=spec.servers,
                                                store=LedgerStore(Path(spec.runs_dir) / "ledger.sqlite"))
-            interceptors: list[Interceptor] = required_interceptors(registry, spec.budgets, state, executor)
+            interceptors: list[Interceptor] = required_interceptors(registry, spec.budgets, state, executor,
+                                                                       deciders=spec.policy_deciders)
             if spec.cache:
                 interceptors.append(ModelCacheWrap(ModelCache(Path(".cache/models")), profile))
             pipeline = Pipeline(

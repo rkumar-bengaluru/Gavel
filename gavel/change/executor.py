@@ -42,7 +42,7 @@ from gavel.core import kinds
 from gavel.core.canon import sha256_hex
 from gavel.core.ledger import OPEN, Ledger, intent_key
 from gavel.intercept.contract import DispatchRefused, Hook, ToolCall
-from gavel.tools.servers import PROBES_SERVER_NAME
+from gavel.tools.servers import PROBES_SERVER_NAME, writable_target
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -115,11 +115,25 @@ class InProcessChangeExecutor(ReconcileMixin, InventoryMixin):
 
     def host_elevated(self, server: str) -> bool | None:
         """D25: the target's own host_info read, else gavel-probes'. No read, a failed read or a non-bool is None: not
-        elevated (fail closed). An impl `local` server (Gavel's own in-process tools) has no target machine: True."""
-        if self.registry.impls.get(server) == "local":
+        elevated (fail closed). An impl `local` server (Gavel's own in-process tools) has no target machine: True.
+        So is a writable target (M3 C): a disposable target runs unelevated; its writes are governed by its class
+        (design 4.5), not by elevation."""
+        if self.registry.impls.get(server) == "local" or self._writable(server):
             return True
         value = self._host.get(server, self._host.get(PROBES_SERVER_NAME, {})).get("elevated")
         return value if isinstance(value, bool) else None
+
+    def _writable(self, server: str) -> bool:
+        return any(s.name == server and writable_target(s) for s in self._servers)
+
+    async def close_by_class(self, call: ToolCall, d: DispatchResult, *, step_id: str | None) -> bool:
+        """M3 C: a returned call on a writable target closes verified by its class, not by a verify; False (nothing
+        closed) on any other server."""
+        if not self._writable(call.server):
+            return False
+        basis = "target_class:disposable" + (":error_result" if d.transport.is_error else "")
+        await self.ledger.close(d.intent_key, "verified", basis=basis)
+        return True
 
     async def on_server_restarted(self, server: str) -> None:
         """D16: the server was restarted, so its confirmation ids died with it and nothing they held ran: its

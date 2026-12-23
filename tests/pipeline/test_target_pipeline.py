@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from target.conftest import _docker
 from target.helpers import listed_definitions
 
 from gavel.change.executor import InProcessChangeExecutor
@@ -61,7 +63,7 @@ async def _run(run_dir: Path, home: Path, script: list, *, elevated: bool = Fals
     profile = load_profile(PROFILE)
     state = BudgetState()
     log = EventLog.create(run_dir, run_dir.name)
-    ex = InProcessChangeExecutor(reg)
+    ex = InProcessChangeExecutor(reg, servers=[spec])  # as run_once builds it
     if elevated:
         ex.set_host_facts(TARGET_SERVER_NAME, {"elevated": True})  # a stand-in for part C's host read
     approvals = ScriptedApprovalPort([])
@@ -345,7 +347,7 @@ async def _live(run_dir: Path, spec: ServerSpec, script: list):
     profile = load_profile(PROFILE)
     state = BudgetState()
     log = EventLog.create(run_dir, run_dir.name)
-    ex = InProcessChangeExecutor(reg)
+    ex = InProcessChangeExecutor(reg, servers=[spec])  # as run_once builds it
     approvals = ScriptedApprovalPort([])
     p = None
     try:  # the log closes on a refused Pipeline too (ReadOnlyHostViolation)
@@ -385,10 +387,10 @@ async def test_ssh_disposable_spec_through_streams(tmp_path, ssh_host, monkeypat
     result, log, _, defs = await _live(run_dir, spec, SSH_SCRIPT)
     ssh_host.gone(spec)
     assert result.status == "completed"
-    assert _pins(log)["read_file"] == "ok" and _dispatched(log) == ["c1"]
+    assert _pins(log)["read_file"] == "ok" and _dispatched(log) == ["c1", "c3"]  # M3 C: disposable, writes pass
     assert "hello" in _result(log, "c1")["text"] and not _result(log, "c1")["is_error"]
-    assert _gate(log, "write_file")["reason"] == "policy:not_elevated" and _result(log, "c3")["is_error"]
-    assert "b.txt" not in ssh_host.docker("exec", ssh_host.host.container_id, "ls", ssh_host.home).split()
+    assert not _result(log, "c3")["is_error"] and not [e for e in log.events if e.kind == kinds.APPROVAL_REQUESTED]
+    assert "b.txt" in ssh_host.docker("exec", ssh_host.host.container_id, "ls", ssh_host.home).split()
     ssh_host.docker("rm", "-f", ssh_host.host.container_id)  # the SSH container is gone: replay reaches no target
     launched: list[ServerSpec] = []
     real = dispatch._streams
@@ -447,3 +449,80 @@ async def test_ssh_wrong_host_key_is_server_exited(ssh_host):
         await t.open([spec])
     assert t.exited(TARGET_SERVER_NAME)
     ssh_host.gone(spec)
+
+
+# --- M3 C Task 1: a proven-disposable docker container takes writes, closed by class -------------------------------
+
+def _call(i: int, name: str, **args) -> object:
+    return make_response(tool_calls=[ToolCallReq(id=f"w{i}", name=name, args=args)])
+
+
+DOCKER_WRITES = [_call(1, "write_file", path="b.txt", content="x\n"),
+                 _call(2, "edit_file", path="b.txt", old_text="x", new_text="y"),
+                 _call(3, "shell", command="cat b.txt"), _call(4, "shell", command="false"),
+                 _call(5, "edit_file", path="b.txt", old_text="absent", new_text="z"), make_response("done")]
+
+
+@pytest.fixture
+def docker_box():
+    """A gavel.test container with a home in it (no mounts, never privileged unless asked), removed by id."""
+    from target.conftest import start_test_container
+    made: list[str] = []
+
+    def box(*args: str) -> tuple[str, ServerSpec]:
+        from gavel.tools.servers import target_spec
+        made.append(start_test_container(args=args))
+        cid, home = made[-1], "/work/pipe"
+        _docker("exec", cid, "mkdir", "-p", home)
+        digest = _docker("inspect", "--format", "{{.Image}}", cid)
+        return cid, target_spec("docker", container_id=cid, home=home, image_digest=digest)
+
+    try:
+        yield box
+    finally:
+        for cid in made:
+            subprocess.run(["docker", "rm", "-f", cid], check=False, capture_output=True)
+
+
+@pytest.mark.docker
+async def test_docker_writes_pass_and_replay_exact(tmp_path, docker_box, monkeypatch):
+    from gavel.mcp import dispatch
+    cid, spec = docker_box()
+    assert dict(spec.launch)["isolation"] == "ok"
+    run_dir = tmp_path / "01JDOCKERWRITE00000000000T1"
+    result, log, approvals, defs = await _live(run_dir, spec, DOCKER_WRITES)
+    assert result.status == "completed"
+    assert _dispatched(log) == ["w1", "w2", "w3", "w4", "w5"]
+    assert not [e for e in log.events if e.kind == kinds.APPROVAL_REQUESTED] and not approvals.cards
+    assert "y" in _result(log, "w3")["text"]
+    # a non-zero exit is a returned result, not an error one (tools.py); a refused edit is the error result
+    assert _result(log, "w4")["text"].startswith("exit 1\n") and not _result(log, "w4")["is_error"]
+    assert _result(log, "w5")["is_error"]
+    opened = [e.payload["intent_key"] for e in log.events if e.kind == kinds.LEDGER_OPENED]
+    closed = {e.payload["intent_key"]: e.payload for e in log.events if e.kind == kinds.LEDGER_RECONCILED}
+    assert len(opened) == 5 and set(closed) == set(opened)
+    assert [(closed[k]["outcome"], closed[k]["basis"]) for k in opened] == [
+        ("verified", "target_class:disposable")] * 4 + [("verified", "target_class:disposable:error_result")]
+    assert _docker("exec", cid, "cat", "/work/pipe/b.txt") == "y"  # _docker strips the output
+    _docker("rm", "-f", cid)  # gone: replay reaches no target
+    launched: list[ServerSpec] = []
+    real = dispatch._streams
+    monkeypatch.setattr(dispatch, "_streams", lambda s: launched.append(s) or real(s))
+    src = prepare(run_dir)
+    assert [(s.name, s.impl, s.replayed) for s in src.servers] == [(TARGET_SERVER_NAME, "target", True)]
+    out = await asyncio.to_thread(run_replay, src, tmp_path / "replay", _registry(src.servers, defs), run_id="R2")
+    assert out.divergence is None and launched == []
+    report = compare_events(log.events, out.events)
+    assert report.equal, report.first_diff
+
+
+@pytest.mark.docker
+async def test_privileged_docker_writes_refused(tmp_path, docker_box):
+    cid, spec = docker_box("--privileged")  # the one privileged container: no mounts, removed by id
+    assert dict(spec.launch)["isolation"] == "no:privileged"
+    result, log, approvals, _ = await _live(tmp_path / "01JDOCKERPRIV000000000000T1", spec,
+                                            [_call(1, "write_file", path="b.txt", content="x\n"),
+                                             make_response("done")])
+    assert result.status == "completed" and _dispatched(log) == [] and not approvals.cards
+    assert _gate(log, "write_file")["reason"] == "policy:not_elevated" and _result(log, "w1")["is_error"]
+    assert _docker("exec", cid, "ls", "/work/pipe") == ""
