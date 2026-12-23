@@ -247,10 +247,11 @@ class Ledger:
         if failure_phase is not None:
             entry.failure_phase = failure_phase
 
-    async def close(self, key: str, outcome: Outcome, *, late: bool = False) -> None:
+    async def close(self, key: str, outcome: Outcome, *, late: bool = False, basis: str | None = None) -> None:
         """Reconcile the entry with a verification outcome: ledger.reconciled{intent_key, outcome, late,
-        failure_phase}. `unknown` stays open. A late `verified` of an entry whose failure phase is mid_mutation
-        is the lost ack: its failure phase becomes post_commit_pre_ack (6.8)."""
+        failure_phase}, plus `basis` when given (M3 C: closed by target class, not by a verify). `unknown` stays
+        open. A late `verified` of an entry whose failure phase is mid_mutation is the lost ack: its failure phase
+        becomes post_commit_pre_ack (6.8)."""
         entry = self._get(key)
         if outcome not in ("verified", "mismatch", "rolled_back", "unknown"):
             raise LedgerError(f"not a reconcile outcome: {outcome!r}")
@@ -259,7 +260,7 @@ class Ledger:
         if outcome == "verified" and late and phase == "mid_mutation":
             phase = "post_commit_pre_ack"
         await self._append(kinds.LEDGER_RECONCILED, {"intent_key": key, "outcome": outcome, "late": late,
-                                                     "failure_phase": phase})
+                                                     "failure_phase": phase, **({"basis": basis} if basis else {})})
         entry.state, entry.failure_phase, entry.late = outcome, phase, late
         self._persist(entry)  # D18: after the reconcile
 

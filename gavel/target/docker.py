@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -22,6 +23,46 @@ def _client() -> tuple[str, str]:
     return exe, host
 
 
+_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
+
+
+def isolation_of(info: object) -> str:
+    """One `docker inspect` object judged: "ok", or the first failing rule. Anything malformed fails closed."""
+    try:
+        hc, mounts = info["HostConfig"], info["Mounts"]  # type: ignore[index]
+        if hc["Privileged"] is not False:
+            return "no:privileged"
+        if any(m["Type"] == "bind" for m in mounts):
+            return "no:bind_mount"
+        if any(m["Destination"] in _SOCKETS or str(m.get("Source", "")).endswith("docker.sock") for m in mounts):
+            return "no:docker_socket"
+        if hc["NetworkMode"] == "host":
+            return "no:host_network"
+        return "no:host_pid" if hc["PidMode"] == "host" else "ok"
+    except (KeyError, TypeError, AttributeError):
+        return "no:inspect"
+
+
+def _inspect(docker: list[str], container_id: str) -> tuple[dict | None, str]:
+    r = subprocess.run([*docker, "inspect", "--type", "container", container_id], check=False, capture_output=True,
+                       text=True)
+    try:
+        (info,) = json.loads(r.stdout) if r.returncode == 0 else ()
+    except ValueError:
+        return None, r.stderr.strip() or "malformed docker inspect output"
+    return (info, "") if isinstance(info, dict) else (None, "malformed docker inspect output")
+
+
+def docker_isolation(container_id: str) -> str:
+    """M3 C: whether the container is disposable enough to take writes (fail closed on any error)."""
+    try:
+        exe, host = _client()
+        info, _ = _inspect([exe, "-H", host], container_id)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return "no:inspect"
+    return isolation_of(info)
+
+
 class DockerTarget(RemoteTarget):
     kind = "docker"
 
@@ -29,11 +70,11 @@ class DockerTarget(RemoteTarget):
         self.home, self._id, self._user = home, container_id, user
         exe, host = _client()
         self._docker = [exe, "-H", host]
-        r = subprocess.run([*self._docker, "inspect", "--format", "{{.Image}}", container_id],
-                           check=False, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise TargetGone(f"container {container_id}: {r.stderr.strip()}")
-        self.identity = {"container_id": container_id, "image_digest": r.stdout.strip()}
+        info, err = _inspect(self._docker, container_id)
+        if info is None:
+            raise TargetGone(f"container {container_id}: {err}")
+        self.identity = {"container_id": container_id, "image_digest": str(info.get("Image", "")),
+                         "isolation": isolation_of(info)}
 
     async def _alive(self) -> bool:
         proc = await asyncio.create_subprocess_exec(
