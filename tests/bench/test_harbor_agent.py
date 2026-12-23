@@ -15,7 +15,7 @@ from target.conftest import _docker, start_test_container
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories.trajectory import Trajectory
 
-from gavel.bench import harbor_agent as H
+from gavel.study import harbor_agent as H
 from gavel.core.budgets import Budgets
 from gavel.models.base import ToolCallReq
 from gavel.models.profiles import load_profile
@@ -143,7 +143,7 @@ def test_only_the_harbor_agent_imports_harbor():
     """Core Gavel never depends on Harbor (the optional `harbor` extra)."""
     bad = []
     for f in GAVEL.rglob("*.py"):
-        if f == GAVEL / "bench" / "harbor_agent.py":
+        if f == GAVEL / "study" / "harbor_agent.py":
             continue
         for node in ast.walk(ast.parse(f.read_text())):
             names = ([a.name for a in node.names] if isinstance(node, ast.Import)

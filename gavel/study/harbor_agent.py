@@ -3,7 +3,8 @@
 Harbor 0.28.0 runs this class in-process (an `import_path` agent). It finds Harbor's Docker container and runs the
 normal Gavel loop on it through Gavel's own `docker` target, the one Court uses: the same tools, timeouts, isolation
 check and exact replay. Harbor bind-mounts nothing by default, so the container passes `isolation_of`; if it ever
-does not, the run is refused, never relaxed. The only module that imports Harbor (a static test pins it).
+does not, the run is refused, never relaxed. The only module that imports Harbor (a static test pins it). It lives in gavel.study, beside run_once, because
+gavel.bench may not import the core (import-linter contract).
 
 The model is the embedder's: `model_setup()` (called in the worker thread, never on Harbor's loop) returns the
 profile, adapter factory, overrides, policy deciders and budgets. Gavel never reads a key, and nothing here passes
