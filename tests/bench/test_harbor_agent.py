@@ -151,3 +151,15 @@ def test_only_the_harbor_agent_imports_harbor():
                      else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
             bad += [f"{f.relative_to(GAVEL)}: {n}" for n in names if n == "harbor" or n.startswith("harbor.")]
     assert bad == []
+
+
+@pytest.mark.docker
+def test_a_service_the_agent_started_is_still_running_after_the_run(tmp_path, box):
+    """M3 D: under Harbor the container is the boundary, so a server the agent started stays up for the grader."""
+    script = [_call(1, "shell", command="nohup sleep 4321 >/dev/null 2>&1 &"), make_response("done")]
+    agent, ctx = _agent(tmp_path, script), AgentContext()
+    asyncio.run(agent.run("start a service", FakeEnv(box), ctx))
+    procs = _docker("exec", box, "sh", "-c", 'for p in /proc/[0-9]*; do cat "$p/cmdline" 2>/dev/null; echo; done')
+    assert "sleep4321" in procs.replace("\x00", "")
+    assert '"services": "keep"' in (Path(ctx.metadata["gavel_log"]) / "events.jsonl").read_text() or \
+        "services" in (Path(ctx.metadata["gavel_log"]) / "events.jsonl").read_text()

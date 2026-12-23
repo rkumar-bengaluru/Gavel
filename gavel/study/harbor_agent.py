@@ -114,7 +114,10 @@ class GavelAgent(BaseAgent):
             raise RuntimeError("gavel: the task sets environment variables; the docker join does not support it yet")
         cid = (await environment.exec("hostname")).stdout.strip()
         home = (await environment.exec("pwd")).stdout.strip()
-        spec = target_spec("docker", container_id=cid, home=home, image_digest=await asyncio.to_thread(_image_of, cid))
+        # services=keep: a task may need a server the agent started (nginx) to be up when Harbor grades; Harbor
+        # removes the container after grading, so nothing outlives it
+        spec = target_spec("docker", container_id=cid, home=home, image_digest=await asyncio.to_thread(_image_of, cid),
+                           keep_services=True)
         isolation = dict(spec.launch)["isolation"]
         if isolation != "ok":  # Gavel would refuse every write: a worker that silently cannot work
             raise RuntimeError(f"gavel: Harbor's container is not disposable for Gavel ({isolation})")

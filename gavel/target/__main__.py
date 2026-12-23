@@ -104,8 +104,11 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument(name)
     p.add_argument("--extra-root", action="append", default=[])  # local
     p.add_argument("--env-reset", action="store_true")  # local: set by the CLI's own re-exec only
+    p.add_argument("--keep-services", action="store_true")  # docker: jobs outlive the session (M3 D, Harbor)
     a = p.parse_args(argv)
     ssh_only = (a.host_key, a.control_dir, a.mode, a.ssh_config, a.allowed_root, a.deny)
+    if a.keep_services and a.kind != "docker":
+        _refuse("--keep-services is for --kind docker only")
     if a.kind == "local":
         if not all((a.root, a.scratch, a.snap, a.host)) or a.home or a.container or any(ssh_only):
             _refuse("--kind local --root <path> --scratch <path> --snap <path> --host <fact> is required")
@@ -121,7 +124,7 @@ def main(argv: list[str] | None = None) -> None:
         _refuse("--kind docker --container <id> --home <path> is required")
     else:
         try:
-            session = ToolSession(DockerTarget(a.container, a.home), None)
+            session = ToolSession(DockerTarget(a.container, a.home), None, keep_services=a.keep_services)
         except TargetGone as exc:
             _die(exc)
     server = build_server(session, on_gone=_die)
