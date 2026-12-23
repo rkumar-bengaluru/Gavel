@@ -1,0 +1,10 @@
+name: glimmer-1.5-laptop
+provider: openai_compat
+model: glimmer-1.5
+base_url: http://127.0.0.1:8000/v1
+sampling: {}
+max_tokens: 8192
+num_ctx: null
+token_budget: 2000000
+tool_format: native
+fallbacks: null
