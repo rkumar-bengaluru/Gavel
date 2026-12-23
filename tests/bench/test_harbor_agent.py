@@ -27,9 +27,10 @@ GAVEL = Path(__file__).parents[2] / "gavel"
 class FakeEnv:
     """Harbor's BaseEnvironment as the agent uses it: type(), default_user, exec(command) on one container."""
 
-    def __init__(self, cid: str, kind: str = "docker", user=None, hostname: str | None = None):
+    def __init__(self, cid: str, kind: str = "docker", user=None, hostname: str | None = None, env=None):
         self.cid, self.kind, self.default_user, self.hostname = cid, kind, user, hostname
         self._persistent_env: dict = {}
+        self.task_env_config = SimpleNamespace(env=env or {})
 
     def type(self):
         return self.kind
@@ -123,6 +124,7 @@ def test_cancel_stops_the_model_calls(tmp_path, box):
 @pytest.mark.parametrize("env,match", [
     (dict(kind="modal"), "only Harbor's docker"),
     (dict(user="agent"), "agent user"),
+    (dict(env={"A": "1"}), "environment variables"),
 ])
 def test_unsupported_environments_are_refused(tmp_path, env, match):
     agent = _agent(tmp_path, [])

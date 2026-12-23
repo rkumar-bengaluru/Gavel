@@ -108,7 +108,8 @@ class GavelAgent(BaseAgent):
         # takes --user and env (upgrade when a task sets either).
         if getattr(environment, "default_user", None) is not None:
             raise RuntimeError("gavel: the task sets an agent user; the docker join does not support it yet")
-        if getattr(environment, "_persistent_env", None):
+        cfg = getattr(environment, "task_env_config", None)
+        if getattr(environment, "_persistent_env", None) or (cfg is not None and cfg.env):
             raise RuntimeError("gavel: the task sets environment variables; the docker join does not support it yet")
         cid = (await environment.exec("hostname")).stdout.strip()
         home = (await environment.exec("pwd")).stdout.strip()
