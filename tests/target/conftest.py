@@ -36,7 +36,8 @@ def _docker(*args: str) -> str:
 
 def start_test_container(*, image: str = TEST_IMAGE, args: tuple[str, ...] = (),
                          cmd: tuple[str, ...] = ("sleep", "3600")) -> str:
-    """A throwaway container under this session's label: never privileged, no host mounts, network or socket."""
+    """A throwaway container under this session's label. By default unprivileged, with no host mount, network or
+    socket; callers may add flags through `args` (the M3 C isolation tests do)."""
     return _docker("run", "-d", "--rm", "--init", "--label", f"gavel.test={SESSION}", "--cpus", "1",
                    "--memory", "2g", "--pids-limit", "256", "--tmpfs", "/small:size=1m", *args, image, *cmd)
 

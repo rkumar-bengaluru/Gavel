@@ -126,6 +126,7 @@ def target_launch_ok(spec: ServerSpec) -> bool:
                                                                        want.launch)
     return (len(spec.launch) == len(DOCKER_FACTS) and set(launch) == set(DOCKER_FACTS) and launch["kind"] == "docker"
             and all(isinstance(launch[k], str) and launch[k] for k in DOCKER_FACTS)
+            and (launch["isolation"] == "ok" or launch["isolation"].startswith("no:"))  # only docker_isolation's
             and spec.executable == sys.executable
             and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
 

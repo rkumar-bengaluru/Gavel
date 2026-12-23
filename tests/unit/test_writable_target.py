@@ -62,3 +62,18 @@ def test_local_is_not_writable(undo, snapshot):
 
 def test_impl_test_is_not_writable():
     assert not writable_target(_replayed({"kind": "docker", "isolation": "ok"}, impl="test"))
+
+
+def test_replayed_docker_record_without_isolation_is_not_writable():
+    """A run recorded before M3 C has the four old facts: not writable in replay, as it was not live."""
+    assert not writable_target(_replayed({"kind": "docker", "container": "c1", "image_digest": "sha256:ab",
+                                          "home": "/work/h"}))
+
+
+@pytest.mark.parametrize("isolation", ["", "maybe", "OK"])
+def test_docker_isolation_fact_must_be_ok_or_no(monkeypatch, isolation):
+    from gavel.tools.servers import target_launch_ok
+    spec = _docker(monkeypatch, "ok")
+    launch = tuple((k, isolation if k == "isolation" else v) for k, v in spec.launch)
+    assert not target_launch_ok(dataclasses.replace(spec, launch=launch))
+    assert target_launch_ok(spec) and target_launch_ok(_docker(monkeypatch, "no:privileged"))

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
+from target.conftest import _docker
 from target.helpers import listed_definitions
 
 from gavel.change.executor import InProcessChangeExecutor
@@ -465,7 +466,7 @@ DOCKER_WRITES = [_call(1, "write_file", path="b.txt", content="x\n"),
 @pytest.fixture
 def docker_box():
     """A gavel.test container with a home in it (no mounts, never privileged unless asked), removed by id."""
-    from target.conftest import _docker, start_test_container
+    from target.conftest import start_test_container
     made: list[str] = []
 
     def box(*args: str) -> tuple[str, ServerSpec]:
@@ -480,11 +481,7 @@ def docker_box():
         yield box
     finally:
         for cid in made:
-            subprocess_run(["docker", "rm", "-f", cid])
-
-
-def subprocess_run(argv: list[str]) -> str:
-    return subprocess.run(argv, check=False, capture_output=True, text=True).stdout
+            subprocess.run(["docker", "rm", "-f", cid], check=False, capture_output=True)
 
 
 @pytest.mark.docker
@@ -506,8 +503,8 @@ async def test_docker_writes_pass_and_replay_exact(tmp_path, docker_box, monkeyp
     assert len(opened) == 5 and set(closed) == set(opened)
     assert [(closed[k]["outcome"], closed[k]["basis"]) for k in opened] == [
         ("verified", "target_class:disposable")] * 4 + [("verified", "target_class:disposable:error_result")]
-    assert subprocess_run(["docker", "exec", cid, "cat", "/work/pipe/b.txt"]) == "y\n"
-    subprocess_run(["docker", "rm", "-f", cid])  # gone: replay reaches no target
+    assert _docker("exec", cid, "cat", "/work/pipe/b.txt") == "y"  # _docker strips the output
+    _docker("rm", "-f", cid)  # gone: replay reaches no target
     launched: list[ServerSpec] = []
     real = dispatch._streams
     monkeypatch.setattr(dispatch, "_streams", lambda s: launched.append(s) or real(s))
@@ -528,4 +525,4 @@ async def test_privileged_docker_writes_refused(tmp_path, docker_box):
                                              make_response("done")])
     assert result.status == "completed" and _dispatched(log) == [] and not approvals.cards
     assert _gate(log, "write_file")["reason"] == "policy:not_elevated" and _result(log, "w1")["is_error"]
-    assert subprocess_run(["docker", "exec", cid, "ls", "/work/pipe"]) == ""
+    assert _docker("exec", cid, "ls", "/work/pipe") == ""

@@ -27,7 +27,8 @@ _SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 
 
 def isolation_of(info: object) -> str:
-    """One `docker inspect` object judged: "ok", or the first failing rule. Anything malformed fails closed."""
+    """One `docker inspect` object judged: "ok", or the first failing rule. Anything malformed fails closed. Any
+    mount at all is refused (a local volume can bind a host folder); `--tmpfs` (HostConfig.Tmpfs) is memory only."""
     try:
         hc, mounts = info["HostConfig"], info["Mounts"]  # type: ignore[index]
         if hc["Privileged"] is not False:
@@ -36,9 +37,12 @@ def isolation_of(info: object) -> str:
             return "no:bind_mount"
         if any(m["Destination"] in _SOCKETS or str(m.get("Source", "")).endswith("docker.sock") for m in mounts):
             return "no:docker_socket"
-        if hc["NetworkMode"] == "host":
-            return "no:host_network"
-        return "no:host_pid" if hc["PidMode"] == "host" else "ok"
+        rules = (("no:mount", mounts), ("no:cap_add", hc.get("CapAdd")), ("no:device", hc.get("Devices")),
+                 ("no:host_network", hc["NetworkMode"] == "host"), ("no:host_pid", hc["PidMode"] == "host"),
+                 ("no:host_ipc", hc.get("IpcMode") == "host"), ("no:host_uts", hc.get("UTSMode") == "host"),
+                 ("no:host_userns", hc.get("UsernsMode") == "host"),
+                 ("no:unconfined", any("unconfined" in o for o in hc.get("SecurityOpt") or ())))
+        return next((code for code, bad in rules if bad), "ok")
     except (KeyError, TypeError, AttributeError):
         return "no:inspect"
 
