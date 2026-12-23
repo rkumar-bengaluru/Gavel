@@ -3,6 +3,7 @@
 Status: **draft for review, not final**. Date: 2026-12-08. Author: Claude (Claude Code) for the Gavel owner.
 
 Revisions:
+- **v0.2.6 (2026-12-23):** M3 C: external `PolicyDecider`s (`RunSpec.policy_deciders`, `config.port.policy_deciders`): their input is a blob and their decision is on the policy gate's `decision.made`; exact replay serves them by call and request hash and never calls them; a deny with obligation `halt` ends the run.
 - **v0.2.5 (2026-12-23):** M3 C: writes pass on a disposable target (a `docker` container that is not privileged and has no mount of any kind (bind, volume, Docker socket), no added capability or device, no host network, PID, IPC, UTS or user namespace, and no `unconfined` security option; ssh `disposable`) and close their ledger entry by class (`ledger.reconciled`, `basis`); any other container, and the laptop, stay refused.
 - **v0.2.4 (2026-12-22):** M3 B: the `ssh` target; real servers are read-only through four confined read tools; writes and `shell` only on a host proven disposable (marker file, loopback, test config).
 - **v0.2.3 (2026-12-22), M3 laptop target amendments (owner-approved in M3):** 15.2 amended: the laptop target may change files inside its OS-sandboxed write roots, running unelevated; read-only host mode amended: a `gavel-target` server of kind `local` launched in its sandbox (`target_launch_ok`) is not read-only.

@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from gavel.core.canon import sha256_hex
+
 if TYPE_CHECKING:
     from gavel.intercept.contract import InterceptContext, Principal, ToolCall
     from gavel.intercept.history import HistoryView
@@ -62,3 +64,14 @@ def authz_request(call: ToolCall, ctx: InterceptContext) -> AuthzRequest:
         context={"risk": m.risk, "reversibility": m.reversibility, "args_hash": call.args_hash, "run_mode": ctx.mode},
         history=ctx.history,
     )
+
+
+def decider_input(req: AuthzRequest) -> dict:
+    """What an external decider is recorded as seeing (M3 C ruling 2): no run_mode, host, elevation or session, so
+    live and replay hash alike."""
+    context = {k: v for k, v in req.context.items() if k != "run_mode"}
+    return {"principal": req.principal.user, "action": req.action, "resource": req.resource, "context": context}
+
+
+def request_sha256(req: AuthzRequest) -> str:
+    return sha256_hex(decider_input(req))

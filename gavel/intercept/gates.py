@@ -95,7 +95,9 @@ class GateChainMixin:
             verdict, fault, latency_ms, tb = await self._evaluate(i, ctx)
             applied: Verdict | None = Allow() if (i.mode == "shadow" and verdict is not None) else verdict
             applied = self._resolve_transform(i, applied, ctx)
-            blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else None
+            blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else {}
+            pop = getattr(i, "pop_external", None)  # M3 C: the policy gate's external deciders, this call's only
+            external, ext_blobs = pop(ctx.tool.id, self.log.blobs) if pop and ctx.tool else ({}, {})
             await self.append(
                 kinds.DECISION_MADE,
                 {
@@ -111,9 +113,10 @@ class GateChainMixin:
                     **({"call_id": ctx.tool.id} if ctx.tool else {}),
                     **({"interceptor_fault": True} if fault else {}),
                     **({"finding": f} if isinstance(verdict, Deny | Escalate) and (f := verdict.finding) else {}),
+                    **external,
                 },
                 ctx=ctx,
-                blobs=blobs,
+                blobs={**blobs, **ext_blobs} or None,
             )
             if applied is None:
                 continue

@@ -250,6 +250,8 @@ def replay_cut_point(run_dir: Path, out_dir: Path, policy: PolicyBundle, *, run_
         src = prepare(Path(run_dir))
     except ReplayDivergence as exc:
         raise ReplayRefused(str(exc)) from exc
+    if "policy_deciders" in src.config["port"]:  # M3 C ruling 2: only exact replay serves them
+        raise ReplayRefused("recorded with external policy deciders; cut-point replay cannot serve them")
     registry = local_registry(src.servers, policy=policy, artifacts=src.artifacts, **({"core": True} if src.core_tools else {}),
                               **({"profile_name": src.overlay_profile} if src.overlay_profile else {}),
                               **({"qualify": src.qualify} if src.qualify else {}))  # F3c: only when recorded

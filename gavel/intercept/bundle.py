@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from gavel.intercept.builtin.approval_gate import ApprovalGate
@@ -25,6 +25,7 @@ from gavel.policies.rules import YamlRulesDecider
 if TYPE_CHECKING:
     from gavel.change.types import ChangeExecutor
     from gavel.core.budgets import Budgets, BudgetState
+    from gavel.intercept.pdp import PolicyDecider
     from gavel.tools.registry import ToolRegistry
     from gavel.tools.servers import ServerSpec
 
@@ -75,12 +76,13 @@ def check_bundle(
 
 
 def required_interceptors(
-    registry: ToolRegistry, budgets: Budgets, state: BudgetState, executor: ChangeExecutor
+    registry: ToolRegistry, budgets: Budgets, state: BudgetState, executor: ChangeExecutor, *,
+    deciders: Sequence[PolicyDecider] = (),
 ) -> list[Interceptor]:
     """The required built-ins and WamConfigGate (it abstains unless windows-admin-mcp is configured), enforcing.
     Pass the Pipeline the same registry (every gate and the calls it resolves must agree), the same executor
     (LedgerGate reads its ledger, the safe-change wraps drive it; the Pipeline refuses another, C10) and the loop the same BudgetState (the loop
-    updates it)."""
+    updates it). `deciders` are the embedding app's external policy deciders (M3 C), after the built-ins."""
     return [
         ManifestGate(registry),
         ToolPin(registry),
@@ -88,7 +90,7 @@ def required_interceptors(
         TargetResolve(executor, registry),
         # D25: the elevation decider is third; a PolicyGate built elsewhere without it has the precheck's backstop.
         PolicyGate(registry, [ManifestArgsDecider(registry), YamlRulesDecider(registry.rules, registry.lists),
-                              ElevationDecider(executor)]),
+                              ElevationDecider(executor)], external=deciders),
         ApprovalGate(registry),
         BudgetGate(budgets, state),
         LedgerGate(executor),
