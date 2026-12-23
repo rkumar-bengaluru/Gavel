@@ -36,7 +36,8 @@ def test_embed_run_docker_then_replay(tmp_path, monkeypatch):
         script = [_call(1, "write_file", path="x.c", content="int main(){}\n"), _call(2, "shell", command="ls"),
                   _call(3, "shell", command="gcc x.c"), make_response("unreached")]
         stub = Stub()
-        result, run_dir = run_once(RunSpec("test-frontier", {}, "build it", [spec], str(tmp_path / "logs"),
+        ov = {"base_url": "http://endpoint.invalid/v1", "model": "deployment"}  # M3 C2: set at run time
+        result, run_dir = run_once(RunSpec("test-frontier", ov, "build it", [spec], str(tmp_path / "logs"),
                                            ScriptedApprovalPort([]), lambda p: FakeAdapter(p, script),
                                            Budgets(steps=5, tokens=2_000_000), policy_deciders=(stub,)))
         assert result.status == "halted"
@@ -53,6 +54,7 @@ def test_embed_run_docker_then_replay(tmp_path, monkeypatch):
     assert report.equal, report.first_diff
     assert launched == [] and stub.calls == calls
     assert prepare(run_dir).config["port"]["policy_deciders"] == ["stub@1"]
+    assert prepare(run_dir).config["profile_overrides"] == ov
 
 
 def test_glimmer_profile_loads():

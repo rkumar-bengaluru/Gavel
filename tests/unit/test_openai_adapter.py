@@ -180,3 +180,23 @@ def test_openai_compat_refuses_think(think):
     a = _adapter(lambda r: httpx.Response(200, json={}))
     with pytest.raises(ValueError):
         a.build_payload(_req().model_copy(update={"think": think}))
+
+
+async def test_api_key_kwarg_is_sent_and_beats_env(monkeypatch):
+    """M3 C2: the embedder's in-memory key goes on the request; OPENAI_API_KEY is only the fallback."""
+    monkeypatch.setenv("OPENAI_API_KEY", "from-env")
+    seen = []
+
+    def handler(r):
+        seen.append(r.headers["authorization"])
+        return httpx.Response(200, json=_body({"role": "assistant", "content": "ok"}, finish="stop"))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    await OpenAICompat(load_profile("openai-compat-local"), http_client=client, api_key="from-embedder").complete(_req())
+    assert seen == ["Bearer from-embedder"]
+
+
+def test_no_base_url_refuses():
+    """Never fall back to the client library's default host: the key would go there."""
+    with pytest.raises(ValueError, match="needs base_url"):
+        OpenAICompat(load_profile("kimi-k2.7-code-azure"), api_key="k")
