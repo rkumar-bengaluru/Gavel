@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 from gavel.core.canon import sha256_hex
 
@@ -38,6 +38,13 @@ class PolicyDecider(Protocol):
     version: str
 
     async def decide(self, req: AuthzRequest) -> PolicyDecision: ...
+
+
+def valid_decision(d: Any) -> bool:
+    """A PolicyDecision of a known effect with str rule ids and obligations (a sequence, never one str) and a str or
+    None reason: what an external decider must return, and a served entry must rebuild (M3 C, a trust boundary)."""
+    return isinstance(d, PolicyDecision) and d.effect in get_args(Effect) and isinstance(d.reason, str | None) \
+        and all(isinstance(x, tuple | list) and all(isinstance(v, str) for v in x) for x in (d.rule_ids, d.obligations))
 
 
 def combine(decisions: Sequence[PolicyDecision]) -> PolicyDecision:

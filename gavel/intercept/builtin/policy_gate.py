@@ -36,6 +36,7 @@ from gavel.intercept.pdp import (
     combine,
     decider_input,
     request_sha256,
+    valid_decision,
 )
 from gavel.policies.rules import YamlRulesDecider
 from gavel.tools.registry import ToolRegistry
@@ -76,17 +77,10 @@ class PolicyGate:
                 return Deny("host_error:invalid_decision")
             decisions.append(decision)
         if self.external:
-            key = (ctx.step_id, ctx.tool.id)
-            n = self._occurrences[key] = self._occurrences.get(key, -1) + 1
-            records = []
-            for d in self.external:
-                at = getattr(d, "decide_at", None)
-                decision = await (at((*key, n), req) if at is not None else d.decide(req))
-                if not isinstance(decision, PolicyDecision):
-                    return Deny("host_error:invalid_decision")
-                decisions.append(decision)
-                records.append(_record(d, req, decision))
-            self._external[ctx.tool.id] = records  # only once all decided: a timed-out evaluation leaves none
+            external = await self._decide_external(ctx, req)
+            if external is None:
+                return Deny("host_error:invalid_decision")
+            decisions.extend(external)
         result = combine(decisions)
         rules = f"policy:{','.join(result.rule_ids)}"
         if result.effect == "deny":
@@ -99,6 +93,29 @@ class PolicyGate:
             return Allow()
         return None
 
+    async def _decide_external(self, ctx: InterceptContext, req: AuthzRequest) -> list[PolicyDecision] | None:
+        """The external decisions, None if one is invalid. Each outcome, a raise or an invalid result included, is
+        recorded for decision.made, so replay reproduces it; a timed-out evaluation records nothing."""
+        assert ctx.tool is not None
+        key = (ctx.step_id, ctx.tool.id)
+        n = self._occurrences[key] = self._occurrences.get(key, -1) + 1
+        records: list[dict] = []  # stored at each exit, never on a timeout's cancel (replay serves that, never asks)
+        out = []
+        for d in self.external:
+            at = getattr(d, "decide_at", None)
+            try:
+                decision = await (at((*key, n), req) if at is not None else d.decide(req))
+            except Exception as exc:  # recorded, then re-raised: the pipeline makes it host_error (design 4.5)
+                self._external[ctx.tool.id] = [*records, _failure(d, req, "raised", exception=type(exc).__name__)]
+                raise
+            if not valid_decision(decision):
+                self._external[ctx.tool.id] = [*records, _failure(d, req, "invalid_decision")]
+                return None
+            out.append(decision)
+            records.append(_record(d, req, decision))
+        self._external[ctx.tool.id] = records
+        return out
+
     def pop_external(self, call_id: str, blobs: BlobStore) -> tuple[dict, dict]:
         """(payload, blobs) for this call's decision.made: the external records and each decider's input as a blob.
         Both empty with no external decider, so such a run logs what it always did."""
@@ -107,6 +124,11 @@ class PolicyGate:
             return {}, {}
         return ({"external": [{k: v for k, v in r.items() if k != "input"} for r in records]},
                 {f"policy_input:{r['decider']}": blobs.put_json(r["input"]) for r in records})
+
+
+def _failure(d: PolicyDecider, req: AuthzRequest, error: str, **extra: str) -> dict:
+    return {"decider": f"{d.id}@{d.version}", "request_sha256": request_sha256(req), "error": error, **extra,
+            "input": decider_input(req)}
 
 
 def _record(d: PolicyDecider, req: AuthzRequest, decision: PolicyDecision) -> dict:

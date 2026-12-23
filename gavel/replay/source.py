@@ -8,6 +8,7 @@ policy bundle for cut-point replay). Imports nothing from gavel.mcp (import cont
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -26,7 +27,7 @@ from gavel.core.ulid import new_ulid
 from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.bundle import REQUIRED_BUNDLE, WAM_REQUIRED, WAM_SERVER, required_interceptors
 from gavel.intercept.contract import ApprovalCard, Interceptor, Mode, Principal, ReplayDivergence
-from gavel.intercept.pdp import AuthzRequest, PolicyDecision, request_sha256
+from gavel.intercept.pdp import AuthzRequest, PolicyDecision, request_sha256, valid_decision
 from gavel.intercept.pipeline import Pipeline
 from gavel.models.profiles import ModelProfile, load_profile, profile_hash
 from gavel.replay.recorded import RecordedAdapter, recorded_token_clocks
@@ -311,21 +312,31 @@ class ServedDecider:
     async def decide(self, req: AuthzRequest) -> PolicyDecision:  # the protocol's; PolicyGate calls decide_at
         raise RuntimeError("a served decider is asked by decide_at")
 
-    async def decide_at(self, key: tuple[str | None, str, int], req: AuthzRequest) -> PolicyDecision:
+    async def decide_at(self, key: tuple[str | None, str, int], req: AuthzRequest) -> PolicyDecision | None:
+        """The recorded outcome: a decision, a re-raise under the recorded type name, or None for a recorded
+        invalid_decision (the gate denies it as it did live). Anything else is a divergence."""
         got = request_sha256(req)
         seq, entry = self.entries.get(key, (None, None))
-        if entry is None or entry.get("request_sha256") != got:
-            self.divergence = self.divergence or ReplayDivergence(
-                0 if seq is None else seq,
-                f"a recorded decision of {self.id}@{self.version} at {key}" if entry is None else entry.get("request_sha256"),
-                got)
-            return PolicyDecision("deny", ("replay_divergence",))
-        return PolicyDecision(entry["effect"], tuple(entry["rule_ids"]), entry["reason"], tuple(entry["obligations"]))
+        if isinstance(entry, dict) and entry.get("request_sha256") == got:
+            if entry.get("error") == "invalid_decision":
+                return None
+            if entry.get("error") == "raised" and isinstance(name := entry.get("exception"), str) and name:
+                raise type(name, (Exception,), {})("recorded external decider error")
+            if "error" not in entry and {"effect", "rule_ids", "reason", "obligations"} <= entry.keys() and valid_decision(
+                    d := PolicyDecision(entry["effect"], entry["rule_ids"], entry["reason"], entry["obligations"])):
+                return dataclasses.replace(d, rule_ids=tuple(d.rule_ids), obligations=tuple(d.obligations))
+        self.divergence = self.divergence or ReplayDivergence(
+            0 if seq is None else seq,
+            f"a recorded decision of {self.id}@{self.version} at {key}" if entry is None
+            else (entry.get("request_sha256") if isinstance(entry, dict) else entry), got)
+        return PolicyDecision("deny", ("replay_divergence",))
 
 
 def served_deciders(recorded: Sequence[Event], names: Sequence[str]) -> list[ServedDecider]:
     """One ServedDecider per recorded "<id>@<version>", from the policy gate's pre_tool_call decision.made events.
-    The occurrence counts every such event of its (step_id, call_id), as PolicyGate counts its evaluations."""
+    The occurrence counts every such event of its (step_id, call_id), as PolicyGate counts its evaluations; a served
+    timeout is counted here but never evaluated, so a later re-evaluation of that call diverges (fails closed).
+    Two entries of one decider in one event are malformed: that key diverges."""
     gate = f"{PolicyGate.id}@{PolicyGate.version}"
     counts: dict[tuple[str | None, str], int] = {}
     entries: dict[str, dict] = {n: {} for n in names}
@@ -337,7 +348,8 @@ def served_deciders(recorded: Sequence[Event], names: Sequence[str]) -> list[Ser
         n = counts[call] = counts.get(call, -1) + 1
         for x in e.payload.get("external", ()):
             if isinstance(x, dict) and x.get("decider") in entries:
-                entries[x["decider"]][(*call, n)] = (e.seq, x)
+                at = entries[x["decider"]]
+                at[(*call, n)] = (e.seq, {} if (*call, n) in at else x)  # {}: no hash matches, so it diverges
     return [ServedDecider(*name.rsplit("@", 1), entries[name]) for name in names]
 
 

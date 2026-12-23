@@ -7,6 +7,7 @@ import asyncio
 import dataclasses
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import FakeAdapter, ScriptedApprovalPort, make_response
@@ -193,8 +194,6 @@ async def test_no_external_fingerprint_unchanged(tmp_path):
     _, log, _ = await _run(tmp_path / "run", _home(tmp_path), [TWO_READS, make_response("done")], None)
     assert "policy_deciders" not in _port(log)
     assert all("external" not in g.payload and not g.blobs for g in _gates(log))
-    from unit.test_core_tools import test_frontier_bundle_hash_unchanged
-    test_frontier_bundle_hash_unchanged()
 
 
 async def test_cut_point_refuses_external(tmp_path):
@@ -210,3 +209,84 @@ def test_prepare_refuses_malformed_policy_deciders():
             source._policy_deciders({"policy_deciders": bad})
     assert source._policy_deciders({}) == ()
     assert source._policy_deciders({"policy_deciders": ["stub@1"]}) == ("stub@1",)
+
+
+# --- fix round 1: failing and invalid external deciders are recorded and replay equal; bad entries diverge ---------
+
+ONE_READ = make_response(tool_calls=[ToolCallReq(id="c1", name="read_file", args={"path": "a.txt"})])
+
+
+class Fixed(Stub):
+    """Answers every request with `answer`; an exception instance is raised."""
+
+    def __init__(self, answer) -> None:
+        super().__init__()
+        self.answer = answer
+
+    async def decide(self, req):
+        self.calls += 1
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class CharterDown(Exception):
+    pass
+
+
+async def _live_and_replay(tmp_path, decider):
+    run_dir = tmp_path / "01JREC0000000000000000000T"
+    result, log, defs = await _run(run_dir, _home(tmp_path), [ONE_READ, make_response("done")], decider)
+    src = prepare(run_dir)
+    out = await asyncio.to_thread(run_replay, src, tmp_path / "replay", _registry(src.servers, defs), run_id="R2")
+    assert out.divergence is None
+    report = compare_events(log.events, out.events)
+    assert report.equal, report.first_diff
+    (gate,) = _gates(log)
+    return result, gate.payload
+
+
+async def test_decider_raises_recorded_and_replays_equal(tmp_path):
+    decider = Fixed(CharterDown("unreachable"))
+    _, gate = await _live_and_replay(tmp_path, decider)
+    assert gate["reason"] == "host_error:CharterDown" and decider.calls == 1
+    (entry,) = gate["external"]
+    assert {k: entry[k] for k in ("decider", "error", "exception")} == {
+        "decider": "stub@1", "error": "raised", "exception": "CharterDown"}
+
+
+@pytest.mark.parametrize("answer", [
+    "allow",  # not a PolicyDecision
+    PolicyDecision("DENY", ("stub:x",)),  # an unknown effect must not fail open
+    PolicyDecision("deny", ("stub:x",), "", "halt"),  # obligations as one str
+    PolicyDecision("allow", "stub:x"),  # rule ids as one str
+])
+async def test_invalid_decision_denied_recorded_and_replays_equal(tmp_path, answer):
+    result, gate = await _live_and_replay(tmp_path, Fixed(answer))
+    assert result.status == "completed"  # denied, not halted
+    assert (gate["verdict"], gate["reason"]) == ("Deny", "host_error:invalid_decision")
+    assert [e.get("error") for e in gate["external"]] == ["invalid_decision"]
+
+
+async def test_malformed_served_entry_diverges():
+    req = _req("c1", {"name": "x"})
+    good = {"request_sha256": request_sha256(req), "effect": "allow", "rule_ids": [], "reason": "", "obligations": []}
+    for bad in ({**good, "effect": "DENY"}, {**good, "obligations": "halt"}, {**good, "rule_ids": [1]},
+                {k: v for k, v in good.items() if k != "effect"}, {**good, "error": "other"}, "not a dict"):
+        served = ServedDecider("stub", "1", {("s", "c1", 0): (5, bad)})
+        got = await served.decide_at(("s", "c1", 0), req)
+        assert got.effect == "deny" and got.rule_ids == ("replay_divergence",), bad
+        assert served.divergence is not None and served.divergence.step == 5, bad
+    ok = ServedDecider("stub", "1", {("s", "c1", 0): (5, good)})
+    assert (await ok.decide_at(("s", "c1", 0), req)).effect == "allow" and ok.divergence is None
+
+
+async def test_duplicate_entries_diverge():
+    req = _req("c1", {"name": "x"})
+    entry = {"decider": "stub@1", "request_sha256": request_sha256(req), "effect": "allow", "rule_ids": [],
+             "reason": "", "obligations": []}
+    event = SimpleNamespace(kind=kinds.DECISION_MADE, step_id="s", seq=9, payload={
+        "interceptor": "policy_gate@1", "hook": "pre_tool_call", "call_id": "c1", "external": [entry, entry]})
+    (served,) = source.served_deciders([event], ["stub@1"])
+    assert (await served.decide_at(("s", "c1", 0), req)).rule_ids == ("replay_divergence",)
+    assert served.divergence.step == 9
