@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from gavel.core.budgets import Budgets, BudgetState
 from gavel.core.canon import sha256_hex
 from gavel.core.events import EventLog
 from gavel.core.loop import run
+from gavel.intercept.builtin.policy_gate import PolicyGate
 from gavel.intercept.bundle import required_interceptors
 from gavel.intercept.contract import Hook, InterceptContext, Principal, ToolCall
 from gavel.intercept.pdp import PolicyDecision, authz_request, decider_input, request_sha256
@@ -255,6 +257,22 @@ async def test_decider_raises_recorded_and_replays_equal(tmp_path):
         "decider": "stub@1", "error": "raised", "exception": "CharterDown"}
 
 
+class Slow(Stub):
+    """Blocks the event loop past the gate's timeout, so the gate finishes late and is not cancelled."""
+
+    async def decide(self, req):
+        self.calls += 1
+        time.sleep(0.3)  # noqa: ASYNC251 - the overrun under test
+        return PolicyDecision("allow")
+
+
+async def test_overrun_logs_no_external_and_replays_equal(tmp_path, monkeypatch):
+    monkeypatch.setattr(PolicyGate, "timeout_s", 0.1)
+    decider = Slow()
+    _, gate = await _live_and_replay(tmp_path, decider)
+    assert gate["reason"] == "host_error:timeout" and decider.calls == 1 and "external" not in gate
+
+
 @pytest.mark.parametrize("answer", [
     "allow",  # not a PolicyDecision
     PolicyDecision("DENY", ("stub:x",)),  # an unknown effect must not fail open
@@ -277,6 +295,7 @@ async def test_malformed_served_entry_diverges():
         got = await served.decide_at(("s", "c1", 0), req)
         assert got.effect == "deny" and got.rule_ids == ("replay_divergence",), bad
         assert served.divergence is not None and served.divergence.step == 5, bad
+        assert "diverged at event seq 5" in str(served.divergence), bad
     ok = ServedDecider("stub", "1", {("s", "c1", 0): (5, good)})
     assert (await ok.decide_at(("s", "c1", 0), req)).effect == "allow" and ok.divergence is None
 

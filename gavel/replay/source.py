@@ -328,7 +328,7 @@ class ServedDecider:
         self.divergence = self.divergence or ReplayDivergence(
             0 if seq is None else seq,
             f"a recorded decision of {self.id}@{self.version} at {key}" if entry is None
-            else (entry.get("request_sha256") if isinstance(entry, dict) else entry), got)
+            else (entry.get("request_sha256") if isinstance(entry, dict) else entry), got, at="event seq")
         return PolicyDecision("deny", ("replay_divergence",))
 
 

@@ -10,7 +10,8 @@ from gavel.target.docker import DockerTarget, docker_isolation, isolation_of
 
 from .conftest import SESSION, _docker, start_test_container
 
-PLAIN = {"HostConfig": {"Privileged": False, "NetworkMode": "bridge", "PidMode": ""}, "Mounts": []}
+CID = "ab12cd34ef56"
+PLAIN = {"Id": CID + "0" * 52, "HostConfig": {"Privileged": False, "NetworkMode": "bridge", "PidMode": ""}, "Mounts": []}
 
 
 def _rm(cid: str) -> None:
@@ -58,11 +59,11 @@ def test_docker_isolation_gone_container_fails_closed():
 
 
 def test_isolation_of_parser():
-    assert isolation_of(PLAIN) == "ok"
+    assert isolation_of(PLAIN, CID) == "ok"
     bind = {**PLAIN, "Mounts": [{"Type": "bind", "Source": "/x", "Destination": "/y"}]}
-    assert isolation_of(bind) == "no:bind_mount"
+    assert isolation_of(bind, CID) == "no:bind_mount"
     sock = {**PLAIN, "Mounts": [{"Type": "volume", "Source": "/v/_data", "Destination": "/run/docker.sock"}]}
-    assert isolation_of(sock) == "no:docker_socket"
+    assert isolation_of(sock, CID) == "no:docker_socket"
     hc = PLAIN["HostConfig"]
     for change, code in (({"Mounts": [{"Type": "volume", "Source": "v", "Destination": "/d"}]}, "no:mount"),
                          ({"Mounts": [{"Type": "tmpfs", "Source": "", "Destination": "/x"}]}, "no:mount"),
@@ -72,9 +73,28 @@ def test_isolation_of_parser():
                          ({"HostConfig": {**hc, "UTSMode": "host"}}, "no:host_uts"),
                          ({"HostConfig": {**hc, "UsernsMode": "host"}}, "no:host_userns"),
                          ({"HostConfig": {**hc, "SecurityOpt": ["apparmor=unconfined"]}}, "no:unconfined"),
+                         ({"HostConfig": {**hc, "SecurityOpt": ["label=disable"]}}, "no:unconfined"),
+                         ({"HostConfig": {**hc, "SecurityOpt": ["label:disable"]}}, "no:unconfined"),
+                         ({"HostConfig": {**hc, "NetworkMode": "container:ab12"}}, "no:shared_namespace"),
+                         ({"HostConfig": {**hc, "PidMode": "container:ab12"}}, "no:shared_namespace"),
+                         ({"HostConfig": {**hc, "IpcMode": "container:ab12"}}, "no:shared_namespace"),
                          ({"HostConfig": {**hc, "CapAdd": None, "Devices": [], "SecurityOpt": None,
                                           "IpcMode": "private", "Tmpfs": {"/small": "size=1m"}}}, "ok")):
-        assert isolation_of({**PLAIN, **change}) == code, change
+        assert isolation_of({**PLAIN, **change}, CID) == code, change
     for bad in (None, {}, [], {"HostConfig": {}, "Mounts": []}, {**PLAIN, "Mounts": None},
                 {**PLAIN, "HostConfig": {**PLAIN["HostConfig"], "Privileged": None}}):
-        assert isolation_of(bad) != "ok", bad
+        assert isolation_of(bad, CID) != "ok", bad
+    for cid in ("gavel-box", "AB12CD34EF56", "", "cd34", CID + "0" * 53):  # a name, upper case, empty, not a prefix
+        assert isolation_of(PLAIN, cid) == "no:not_an_id", cid
+
+
+@pytest.mark.docker
+def test_docker_isolation_by_name_is_not_an_id():
+    """A name can be re-pointed at another container later: only the id is trusted."""
+    name = f"gavel-test-{uuid.uuid4().hex[:12]}"
+    cid = start_test_container(args=("--name", name))
+    try:
+        assert docker_isolation(name) == "no:not_an_id"
+        assert docker_isolation(cid[:12]) == "ok"
+    finally:
+        _rm(cid)

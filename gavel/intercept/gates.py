@@ -98,6 +98,8 @@ class GateChainMixin:
             blobs = {"traceback": self.log.blobs.put(tb.encode("utf-8"))} if tb else {}
             pop = getattr(i, "pop_external", None)  # M3 C: the policy gate's external deciders, this call's only
             external, ext_blobs = pop(ctx.tool.id, self.log.blobs) if pop and ctx.tool else ({}, {})
+            if getattr(verdict, "reason", "") == "host_error:timeout":  # an overrun: replay serves it, never asks
+                external, ext_blobs = {}, {}
             await self.append(
                 kinds.DECISION_MADE,
                 {

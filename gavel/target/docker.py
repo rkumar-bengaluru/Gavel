@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -26,11 +27,14 @@ def _client() -> tuple[str, str]:
 _SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 
 
-def isolation_of(info: object) -> str:
+def isolation_of(info: object, container_id: str) -> str:
     """One `docker inspect` object judged: "ok", or the first failing rule. Anything malformed fails closed. Any
-    mount at all is refused (a local volume can bind a host folder); `--tmpfs` (HostConfig.Tmpfs) is memory only."""
+    mount at all is refused (a local volume can bind a host folder); `--tmpfs` (HostConfig.Tmpfs) is memory only.
+    `container_id` must be a hex prefix of the inspected Id: a name can later be re-pointed at another container."""
     try:
         hc, mounts = info["HostConfig"], info["Mounts"]  # type: ignore[index]
+        if not (re.fullmatch("[0-9a-f]+", container_id) and info["Id"].startswith(container_id)):  # type: ignore[index]
+            return "no:not_an_id"
         if hc["Privileged"] is not False:
             return "no:privileged"
         if any(m["Type"] == "bind" for m in mounts):
@@ -41,7 +45,10 @@ def isolation_of(info: object) -> str:
                  ("no:host_network", hc["NetworkMode"] == "host"), ("no:host_pid", hc["PidMode"] == "host"),
                  ("no:host_ipc", hc.get("IpcMode") == "host"), ("no:host_uts", hc.get("UTSMode") == "host"),
                  ("no:host_userns", hc.get("UsernsMode") == "host"),
-                 ("no:unconfined", any("unconfined" in o for o in hc.get("SecurityOpt") or ())))
+                 ("no:shared_namespace", any(str(hc.get(k) or "").startswith("container:")
+                                             for k in ("NetworkMode", "PidMode", "IpcMode"))),
+                 ("no:unconfined", any("unconfined" in o or o in ("label=disable", "label:disable")
+                                       for o in hc.get("SecurityOpt") or ())))
         return next((code for code, bad in rules if bad), "ok")
     except (KeyError, TypeError, AttributeError):
         return "no:inspect"
@@ -64,7 +71,7 @@ def docker_isolation(container_id: str) -> str:
         info, _ = _inspect([exe, "-H", host], container_id)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return "no:inspect"
-    return isolation_of(info)
+    return isolation_of(info, container_id)
 
 
 class DockerTarget(RemoteTarget):
@@ -78,7 +85,7 @@ class DockerTarget(RemoteTarget):
         if info is None:
             raise TargetGone(f"container {container_id}: {err}")
         self.identity = {"container_id": container_id, "image_digest": str(info.get("Image", "")),
-                         "isolation": isolation_of(info)}
+                         "isolation": isolation_of(info, container_id)}
 
     async def _alive(self) -> bool:
         proc = await asyncio.create_subprocess_exec(

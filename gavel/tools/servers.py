@@ -132,8 +132,8 @@ def target_launch_ok(spec: ServerSpec) -> bool:
 
 
 def writable_target(spec: ServerSpec) -> bool:
-    """M3 C: a target proven disposable, whose writes pass unelevated and close by class: a docker container that is
-    not privileged and has no bind mount, docker socket, host network or PID (`isolation` ok), or an ssh host in
+    """M3 C: a target proven disposable, whose writes pass unelevated and close by class: a docker container whose
+    `isolation` is ok (the rules are `gavel.target.docker.isolation_of`, run by `docker_isolation`), or an ssh host in
     `disposable` mode. A replayed spec (argv ()) is judged by its recorded facts."""
     if spec.impl != "target" or not (spec.replayed or target_launch_ok(spec)):
         return False
