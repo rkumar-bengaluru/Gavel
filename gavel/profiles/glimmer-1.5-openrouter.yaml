@@ -1,0 +1,13 @@
+# Muse Glimmer 1.5 on OpenRouter (M3 D). The endpoint and model id come from Admin's Bailiff endpoint file at run
+# time, passed as recorded overrides; the key goes to the adapter in memory; none is here. The provider pin
+# (OpenRouter `provider.only`) is the embedder's adapter's: it changes where the call runs, not what is asked.
+name: glimmer-1.5-openrouter
+provider: openai_compat
+model: meta/muse-glimmer-1.5
+base_url: null
+sampling: {}
+max_tokens: 8192
+num_ctx: null
+token_budget: 2000000
+tool_format: native
+fallbacks: null
