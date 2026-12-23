@@ -152,3 +152,10 @@ def test_endpoint_overrides_apply_and_change_the_hash():
     assert (p.base_url, p.model) == ("https://acct.example/openai/v1/", "dep")
     assert load_profile("kimi-k2.7-code-azure").base_url is None
     assert profile_hash(p) != profile_hash(load_profile("kimi-k2.7-code-azure"))
+
+
+def test_max_tokens_override_applies_and_changes_the_hash():
+    """M3 D: a thinking model may need a larger reply limit on a hard task; recorded so replay re-applies it."""
+    p = load_profile("kimi-k2.7-code-azure", {"max_tokens": 32768})
+    assert p.max_tokens == 32768 and load_profile("kimi-k2.7-code-azure").max_tokens == 8192
+    assert profile_hash(p) != profile_hash(load_profile("kimi-k2.7-code-azure"))
