@@ -1,0 +1,12 @@
+# Kimi K2.7 Code on Azure AI Foundry, brought up by Admin's Bailiff (M3 C2). The endpoint and the deployment are
+# per account, so the embedder passes base_url and model as overrides and the key to the adapter; none is here.
+name: kimi-k2.7-code-azure
+provider: openai_compat
+model: kimi-k27-code
+base_url: null
+sampling: {}
+max_tokens: 8192
+num_ctx: null
+token_budget: 2000000
+tool_format: native
+fallbacks: null

@@ -20,11 +20,15 @@ STOP_REASONS = {"stop": "end_turn", "length": "max_tokens"}
 
 
 class OpenAICompat:
-    def __init__(self, profile: ModelProfile, *, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, profile: ModelProfile, *, http_client: httpx.AsyncClient | None = None,
+                 api_key: str | None = None) -> None:
+        """api_key (M3 C2): the embedder's key, held in memory; absent, OPENAI_API_KEY as before."""
+        if not profile.base_url:  # never fall back to the client's default host with someone's key
+            raise ValueError(f"profile {profile.name}: openai_compat needs base_url (a profile field or override)")
         self.profile = profile
         self.client = openai.AsyncOpenAI(
             base_url=profile.base_url,
-            api_key=os.environ.get("OPENAI_API_KEY", "not-needed"),
+            api_key=api_key or os.environ.get("OPENAI_API_KEY", "not-needed"),
             http_client=http_client,
             max_retries=2,
         )

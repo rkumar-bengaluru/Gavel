@@ -62,7 +62,8 @@ _DEFAULTS: dict[str, Any] = {
     "candidate_order": "fixed", "arg_mode": None, "arg_context": "full", "thinking": None, "think_budget": None,
     "context_policy": {"failed_call_render": "echo"},
 }
-_OVERRIDE_KEYS = frozenset(_DEFAULTS) - {"spill_tokens", "preview_lines"} | {"tool_format", "seed"}
+# base_url and model (M3 C2): the embedder's endpoint and deployment, known only at run time; recorded like any override.
+_OVERRIDE_KEYS = frozenset(_DEFAULTS) - {"spill_tokens", "preview_lines"} | {"tool_format", "seed", "base_url", "model"}
 # rotate:<n>:<tool> (qualify's position probe, D16): the target tool (its canonical name) at 0-based position n
 ROTATE = re.compile(r"rotate:([0-9]+):([A-Za-z0-9_]+)")
 _SCHEMA_MODES = ("schema_constrained", "think_then_constrain")

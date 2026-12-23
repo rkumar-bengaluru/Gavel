@@ -144,3 +144,11 @@ def test_tests_do_not_load_shipped_qwen3():
     assert load_profile("test-frontier").size_class == "frontier"
     assert name.search('load_profile("qwen3-8b")') and name.search("profile: qwen3-8b")
     assert not name.search("qwen3-8b-q8") and not name.search("qwen3:8b")
+
+
+def test_endpoint_overrides_apply_and_change_the_hash():
+    """M3 C2: the embedder sets base_url and model at run time; the hash records them, so replay re-applies them."""
+    p = load_profile("kimi-k2.7-code-azure", {"base_url": "https://acct.example/openai/v1/", "model": "dep"})
+    assert (p.base_url, p.model) == ("https://acct.example/openai/v1/", "dep")
+    assert load_profile("kimi-k2.7-code-azure").base_url is None
+    assert profile_hash(p) != profile_hash(load_profile("kimi-k2.7-code-azure"))
