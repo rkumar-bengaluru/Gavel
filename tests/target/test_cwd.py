@@ -7,9 +7,17 @@ import uuid
 import pytest
 
 from gavel.target.cwd import _SCAN, Folder, Survivor, kill_survivors, parse, run_shell
+from gavel.target.remote import REMOTE
 from gavel.target.snippets import PROC_STAT
 
+from .conftest import make_target
 from .helpers import _alive, _wrapper_output
+
+
+@pytest.fixture(params=["local", pytest.param("docker", marks=pytest.mark.docker),
+                        pytest.param("ssh", marks=pytest.mark.docker)])
+def target(request, tmp_path):
+    return make_target(request, tmp_path)
 
 
 def _f(target, roots=None):
@@ -129,7 +137,7 @@ async def test_both_streams_cut(target):
 
 @pytest.mark.docker
 async def test_kill_spares_a_pid_whose_start_time_differs(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("start times come from /proc")
     o = await run_shell(target, _f(target), "setsid sleep 3009 & echo hi", 20)
     (s,) = o.survivors
@@ -155,7 +163,7 @@ async def test_killed_call_leaves_no_process(target, cmd):
 
 @pytest.mark.docker
 async def test_killed_call_kills_setsid_escapees(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("local tracks the process group only in A1 (ruling 4)")
     o = await run_shell(target, _f(target), "setsid sleep 303 & sleep 60", 1)
     assert o.timed_out and await _alive(target, "sleep 303") == 0
@@ -163,7 +171,7 @@ async def test_killed_call_kills_setsid_escapees(target):
 
 @pytest.mark.docker
 async def test_killed_call_spares_earlier_jobs(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("docker")
     first = await run_shell(target, _f(target), "setsid sleep 304 & echo hi", 20)
     await run_shell(target, _f(target), "sleep 60", 1)
@@ -204,7 +212,7 @@ _LOOP = 'while :; do sleep 1 || echo k >>"{f}"; done & echo hi'
 
 @pytest.mark.docker
 async def test_killed_call_spares_children_of_earlier_jobs(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("docker")
     flag = f"/tmp/killed-{uuid.uuid4().hex}"
     first = await run_shell(target, _f(target), _LOOP.format(f=flag), 20)
@@ -221,7 +229,7 @@ async def test_killed_call_spares_children_of_earlier_jobs(target):
 
 @pytest.mark.docker
 async def test_later_call_does_not_list_children_of_earlier_jobs(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("docker")
     flag = f"/tmp/killed-{uuid.uuid4().hex}"
     first = await run_shell(target, _f(target), _LOOP.format(f=flag), 20)
@@ -235,7 +243,7 @@ async def test_later_call_does_not_list_children_of_earlier_jobs(target):
 
 @pytest.mark.docker
 async def test_scan_without_before_lists_nothing(target):
-    if target.kind != "docker":
+    if target.kind not in REMOTE:
         pytest.skip("the survivor scan reads /proc")
     script = (PROC_STAT + "sleep 3014 & __g_d=/nonexistent\n" + _SCAN + "kill $!\n")
     r = await target.exec(["/bin/bash", "--noprofile", "--norc", "-c", script], cwd="/", timeout_s=10)

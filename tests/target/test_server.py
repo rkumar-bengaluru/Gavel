@@ -511,3 +511,159 @@ async def test_close_sweep_returns_the_peers_left(monkeypatch):
     assert await cwd.kill_every_peer(0.2) == 1
     monkeypatch.setattr(procs, "sandbox_peers", list)
     assert await cwd.kill_every_peer(0.2) == 0
+
+
+# --- M3 B Task 4: the ssh spec and the --kind ssh server CLI -------------------------------------------------------
+
+HOST_KEY = "SHA256:" + "A" * 43
+
+
+def _ssh_cfg(tmp_path, extra: str = "", hostname: str = "127.0.0.1") -> Path:
+    from .conftest import write_ssh_config
+    cfg = write_ssh_config(tmp_path / "ssh_config", 2222, tmp_path / "key", tmp_path / "known_hosts")
+    cfg.write_text(cfg.read_text().replace("HostName 127.0.0.1", f"HostName {hostname}") + extra)
+    return cfg
+
+
+def _ssh_spec(cfg, **kw):
+    from gavel.tools.servers import target_spec
+    return target_spec("ssh", **{"host": "gavel-test", "host_key": HOST_KEY, "home": "/home/gavel/w",
+                                 "mode": "disposable", "control_dir": "/nonexistent/gt-x", "ssh_config": str(cfg),
+                                 **kw})
+
+
+@pytest.fixture
+def ssh_g(monkeypatch):
+    """Every subprocess.run of servers.py, recorded: the only one is `ssh -F <the spec's config> -G <host>`."""
+    from gavel.tools import servers
+    runs: list[list[str]] = []
+    real = servers.subprocess.run
+
+    def recording(argv, *a, **kw):
+        runs.append(list(argv))
+        return real(argv, *a, **kw)
+
+    monkeypatch.setattr(servers.subprocess, "run", recording)
+    return runs
+
+
+def test_ssh_disposable_spec_is_writable(tmp_path, ssh_g):
+    spec = _ssh_spec(_ssh_cfg(tmp_path))
+    assert spec.read_only is False and spec.read_only is False and spec.impl == "target"  # twice: the cache
+    assert ssh_g == [["/usr/bin/ssh", "-F", str(tmp_path / "ssh_config"), "-G", "gavel-test"]]  # cached per spec
+    assert spec.executable == sys.executable and spec.call_timeout_s == 1830 and spec.env == (("PYTHONUTF8", "1"),)
+    assert spec.launch == (("kind", "ssh"), ("host", "gavel-test"), ("host_key", HOST_KEY),
+                           ("home", "/home/gavel/w"), ("mode", "disposable"), ("allowed_roots", ""), ("deny", ""))
+    assert "/nonexistent/gt-x" in spec.argv and str(tmp_path / "ssh_config") in spec.argv  # argv only
+
+
+def test_ssh_real_spec_launches_read_only(tmp_path, ssh_g):
+    from gavel.tools.servers import target_launch_ok
+    spec = _ssh_spec(_ssh_cfg(tmp_path), mode="real", allowed_roots=("/srv/a", "/srv/b"), deny="/home/gavel/w/x")
+    assert target_launch_ok(spec) and spec.read_only is True
+    assert dict(spec.launch)["allowed_roots"] == "/srv/a,/srv/b" and dict(spec.launch)["deny"] == "/home/gavel/w/x"
+    assert spec.argv[-6:] == ("--allowed-root", "/srv/a", "--allowed-root", "/srv/b", "--deny", "/home/gavel/w/x")
+    assert ssh_g == []  # a real spec runs no ssh -G
+
+
+def test_ssh_spec_refuses_bad_inputs(tmp_path):
+    cfg = _ssh_cfg(tmp_path)
+    for kw in ({"allowed_roots": ("/srv/a,b",)}, {"mode": "disposable", "deny": "/x"}, {"ssh_config": ""},
+               {"mode": "sometimes"}, {"host": "-oProxyCommand=x"}, {"control_dir": ""}):
+        with pytest.raises(ValueError):
+            _ssh_spec(cfg, **kw)
+
+
+def _bad_ssh(tmp_path, how):
+    import dataclasses
+    if how in ("hostname", "proxycommand", "proxyjump"):
+        extra = {"hostname": "", "proxycommand": "  ProxyCommand nc %h %p\n", "proxyjump": "  ProxyJump x\n"}[how]
+        return _ssh_spec(_ssh_cfg(tmp_path, extra, "192.0.2.1" if how == "hostname" else "127.0.0.1"))
+    spec = _ssh_spec(_ssh_cfg(tmp_path))
+    launch = dict(spec.launch)
+    if how == "missing_fact":
+        return dataclasses.replace(spec, launch=tuple((k, v) for k, v in spec.launch if k != "deny"))
+    if how == "extra_fact":
+        return dataclasses.replace(spec, launch=(*spec.launch, ("port", "22")))
+    if how == "host_key_not_sha256":
+        key = "MD5:" + "a" * 32
+        return dataclasses.replace(spec, launch=tuple({**launch, "host_key": key}.items()),
+                                   argv=tuple(key if a == HOST_KEY else a for a in spec.argv))
+    if how == "unknown_mode":
+        return dataclasses.replace(spec, launch=tuple({**launch, "mode": "sometimes"}.items()),
+                                   argv=tuple("sometimes" if a == "disposable" else a for a in spec.argv))
+    if how == "edited_argv":
+        return dataclasses.replace(spec, argv=(*spec.argv, "--allowed-root", "/"))
+    if how == "no_ssh_config":
+        i = spec.argv.index("--ssh-config")
+        return dataclasses.replace(spec, argv=spec.argv[:i] + spec.argv[i + 2:])
+    raise AssertionError(how)
+
+
+BAD_SSH = ["missing_fact", "extra_fact", "host_key_not_sha256", "unknown_mode", "edited_argv", "no_ssh_config",
+           "hostname", "proxycommand", "proxyjump"]
+
+
+@pytest.mark.parametrize("how", BAD_SSH)
+async def test_other_ssh_specs_are_read_only_and_never_launch(tmp_path, ssh_g, how):
+    """Never connected: the only ssh any of them runs is `ssh -F <its config> -G` (which opens no connection)."""
+    from gavel.mcp.dispatch import ServerError, _streams
+    spec = _bad_ssh(tmp_path, how)
+    assert spec.read_only is True
+    with pytest.raises(ServerError, match="impl 'target'"):
+        async with _streams(spec):
+            pass
+    assert all(r == ["/usr/bin/ssh", "-F", str(tmp_path / "ssh_config"), "-G", "gavel-test"] for r in ssh_g)
+
+
+def _cli(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "gavel.target", "--kind", "ssh", *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=120, check=False)
+
+
+@pytest.mark.parametrize("kind, args, usage", [
+    ("docker", ("--container", "c", "--home", "/work", "--ssh-config", "/c"), "--kind docker --container"),
+    ("local", ("--root", "/r", "--scratch", "/s", "--snap", "/n", "--host", "mac:x", "--mode", "real"),
+     "--kind local --root"),
+])
+def test_cli_other_kinds_refuse_ssh_flags(kind, args, usage):
+    r = subprocess.run([sys.executable, "-m", "gavel.target", "--kind", kind, *args], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 2 and usage in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("args", [
+    (),
+    ("--host", "gavel-test", "--host-key", HOST_KEY, "--control-dir", "/x", "--mode", "disposable"),  # no config
+    ("--host", "gavel-test", "--host-key", HOST_KEY, "--control-dir", "/x", "--mode", "disposable",
+     "--ssh-config", "/c", "--allowed-root", "/srv"),
+    ("--host", "gavel-test", "--host-key", HOST_KEY, "--control-dir", "/x", "--mode", "disposable",
+     "--ssh-config", "/c", "--deny", "/srv"),
+    ("--host", "gavel-test", "--host-key", HOST_KEY, "--control-dir", "/x", "--mode", "other"),
+    ("--host", "gavel-test", "--control-dir", "/x", "--mode", "real"),  # no host key
+    ("--host", "gavel-test", "--host-key", HOST_KEY, "--control-dir", "/x", "--mode", "real", "--container", "c"),
+])
+def test_cli_ssh_usage(args):
+    r = _cli(*args)
+    assert r.returncode == 2 and "--kind ssh --host <alias> --host-key <SHA256:" in r.stderr, r.stderr
+
+
+def _host_key(host) -> str:
+    out = subprocess.run(["/usr/bin/ssh-keygen", "-l", "-f", str(host.config.parent / "host_key.pub")],
+                         capture_output=True, text=True, check=True).stdout
+    return out.split()[1]
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("extra, message", [
+    (("--host-key", HOST_KEY, "--mode", "disposable"), "host key does not match the launch fact"),
+    (("--mode", "real", "--deny", "nope"), "not found on the host: nope"),  # a ToolSession start-up refusal
+])
+def test_cli_ssh_startup_failure_exits_1_and_ends_the_master(sshd_host, extra, message):
+    from .conftest import _master_pid, control_dir
+    cfg = str(sshd_host.config)
+    d = control_dir(sshd_host.config)
+    key = () if "--host-key" in extra else ("--host-key", _host_key(sshd_host))
+    r = _cli("--host", "gavel-test", "--control-dir", d, "--home", "/home/gavel", "--ssh-config", cfg, *key, *extra)
+    assert r.returncode == 1 and r.stderr.strip() == f"gavel-target: {message}", r.stderr
+    assert _master_pid(d, cfg) is None and not os.path.lexists(f"{d}/m")

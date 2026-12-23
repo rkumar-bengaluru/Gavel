@@ -317,7 +317,7 @@ async def _streams(spec: ServerSpec) -> AsyncIterator[tuple[Any, Any]]:
             "-m", "gavel.windows.actions") and spec.argv[-1:] == ("--list-only",)):  # F11: here it only ever lists
         raise ServerError("impl 'actions' launches only as -m gavel.windows.actions ... --list-only")
     if spec.impl == "target" and not target_launch_ok(spec):
-        raise ServerError("impl 'target' launches only a well-formed docker spec or the exact sandboxed local spec")
+        raise ServerError("impl 'target' launches only a well-formed docker or ssh spec or the exact sandboxed local spec")
     params = StdioServerParameters(command=spec.executable, args=list(spec.argv), env=dict(spec.env))
     async with stdio_client(params, errlog=_errlog()) as streams:
         yield streams

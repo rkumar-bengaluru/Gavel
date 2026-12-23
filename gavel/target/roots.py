@@ -19,9 +19,10 @@ class RootRefused(Exception):
         self.rule, self.path = rule, path
 
 
-def inside(p: str, base: str) -> bool:
-    # casefolded: macOS volumes are usually case-insensitive (over-refuses on case-sensitive ones)
-    p, base = p.casefold(), base.casefold()
+def inside(p: str, base: str, *, fold: bool = True) -> bool:
+    # fold: macOS volumes are usually case-insensitive (over-refuses on case-sensitive ones); Linux hosts pass False
+    if fold:
+        p, base = p.casefold(), base.casefold()
     return p == base or p.startswith(base.rstrip("/") + "/")
 
 

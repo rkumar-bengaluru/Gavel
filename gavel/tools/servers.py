@@ -8,7 +8,9 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from os import path as _path  # `os` is also a launch fact name
@@ -32,6 +34,10 @@ ACTIONS_SERVER_NAME = "gavel-actions"
 TARGET_SERVER_NAME = "gavel-target"
 TARGET_ARGV = ("-m", "gavel.target", "--kind", "docker")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SSH_FACTS = ("kind", "host", "host_key", "home", "mode", "allowed_roots", "deny")
+SSH_MODES = ("disposable", "real")
+_LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
+_SSH_G: dict[int, bool] = {}  # id(spec) -> the `ssh -G` loopback check, dropped when the spec is collected
 LOCAL_FACTS = ("kind", "host", "root", "run_dir", "extra_roots", "os", "profile_hash", "undo", "snapshot")
 # A real machine behind them: read-only host mode (M4a C1). `actions` too (M4b-1 F11): gavel-actions changes the
 # machine it runs on, so any configuration with it on this laptop is read-only and refuses every one of its tools.
@@ -76,15 +82,17 @@ class ServerSpec:
             return False
         if self.impl == "winsim" and self.executable == sys.executable and self.argv[:2] == ("-m", WINSIM_MODULE):
             return False
-        if self.impl == "target":
-            return not target_launch_ok(self)
+        if self.impl == "target":  # M3 B: a real ssh server launches, read-only
+            return not target_launch_ok(self) or dict(self.launch).get("mode") == "real"
         python = (sys.executable, getattr(sys, "_base_executable", sys.executable))
         return not (self.impl == "test" and self.executable in python and self.argv[:1] != ()
                     and self.argv[0].endswith(".py"))
 
     def fingerprint(self) -> dict:
         """What run.started records about this server: no executable, argv or other absolute path, except a
-        `local` target's `root`, `run_dir` and `extra_roots` facts (laptop paths, carrying the user name)."""
+        `local` target's `root`, `run_dir` and `extra_roots` facts (laptop paths, carrying the user name) and an
+        `ssh` target's `home`, `allowed_roots` and `deny` facts (paths on the remote host; its control_dir and
+        ssh_config stay in argv)."""
         return {
             "name": self.name,
             "impl": self.impl,
@@ -97,8 +105,11 @@ class ServerSpec:
 def target_launch_ok(spec: ServerSpec) -> bool:
     """Impl `target` is writable, and launches, only as what target_spec builds: a well-formed docker spec, or the
     exact sandboxed local spec (M3 A2 amendment of read-only host mode): its nine facts, today's profile hash, and
-    the executable, argv and env that target_spec("local", **facts) builds from the same facts."""
+    the executable, argv and env that target_spec("local", **facts) builds from the same facts; or a well-formed,
+    launchable ssh spec (M3 B), a disposable one only on a loopback host its own test config names."""
     launch = dict(spec.launch)
+    if launch.get("kind") == "ssh":
+        return _ssh_launch_ok(spec, launch)
     if launch.get("kind") == "local":
         if len(spec.launch) != len(LOCAL_FACTS) or set(launch) != set(LOCAL_FACTS) \
                 or not all(isinstance(v, str) for v in launch.values()) or launch["profile_hash"] != profile_hash():
@@ -119,20 +130,101 @@ def target_launch_ok(spec: ServerSpec) -> bool:
             and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
 
 
+def _argv_value(argv: tuple[str, ...], flag: str) -> str:
+    i = argv.index(flag) if flag in argv else -1
+    return argv[i + 1] if 0 <= i < len(argv) - 1 else ""
+
+
+def _ssh_launch_ok(spec: ServerSpec, launch: dict) -> bool:
+    if len(spec.launch) != len(SSH_FACTS) or set(launch) != set(SSH_FACTS) \
+            or not all(isinstance(v, str) for v in launch.values()) or not launch["host_key"].startswith("SHA256:") \
+            or launch["mode"] not in SSH_MODES:
+        return False
+    config = _argv_value(spec.argv, "--ssh-config")
+    try:  # the local paths come from the argv itself; the comparison below catches any other edit
+        want = target_spec("ssh", **{k: v for k, v in spec.launch if k != "kind"},
+                           control_dir=_argv_value(spec.argv, "--control-dir"), ssh_config=config)
+    except ValueError:
+        return False
+    if (spec.executable, spec.argv, spec.env, spec.launch) != (want.executable, want.argv, want.env, want.launch):
+        return False
+    return launch["mode"] == "real" or _loopback_host(spec, config, launch["host"])
+
+
+def _loopback_host(spec: ServerSpec, config: str, host: str) -> bool:
+    """A second line behind SshTarget's marker check: `ssh -F <the spec's config> -G <host>` (never the owner's
+    config) names a loopback host and no proxy. Cached per spec object.
+    shortcut: checked when the spec is checked, not when ssh connects; the config is test-owned, so an edit in
+    between is the test's own. Upgrade (check at use, in SshTarget) before a config Gavel does not own is used."""
+    if id(spec) not in _SSH_G:
+        from gavel.target.ssh import SSH  # here: servers.py is imported on Windows too
+        try:
+            g = subprocess.run([SSH, "-F", config, "-G", host], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, errors="replace", timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        else:
+            opts: dict[str, str] = {}
+            for line in g.stdout.splitlines():
+                k, _, v = line.partition(" ")
+                opts.setdefault(k.lower(), v)
+            ok = (g.returncode == 0 and opts.get("hostname") in _LOOPBACK and "proxyjump" not in opts
+                  and "proxycommand" not in opts)
+        _SSH_G[id(spec)] = ok
+        weakref.finalize(spec, _SSH_G.pop, id(spec), None)
+    return _SSH_G[id(spec)]
+
+
 def real_home() -> str:
     import pwd  # here, not at the top: Windows has no pwd, and servers.py is imported there
     return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)  # the account's home, whatever HOME says
 
 
-def target_spec(kind: Literal["docker", "local"], **facts) -> ServerSpec:
+def target_spec(kind: Literal["docker", "local", "ssh"], **facts) -> ServerSpec:
     """The gavel-target server, launched as `python -m gavel.target`: on one docker container (container_id, home,
-    image_digest), or on this laptop in its sandbox (local: parameters named as its launch facts). The call
-    timeout is the shell maximum (1,800 s) plus the backstop and a margin."""
+    image_digest), on this laptop in its sandbox (local: parameters named as its launch facts), or on one host over
+    ssh (M3 B). The call timeout is the shell maximum (1,800 s) plus the backstop and a margin."""
     if kind == "local":
         return _local_spec(**facts)
+    if kind == "ssh":
+        return _ssh_spec(**facts)
     if kind != "docker":
-        raise ValueError(f"unknown target kind {kind!r}; expected docker or local")
+        raise ValueError(f"unknown target kind {kind!r}; expected docker, local or ssh")
     return _docker_spec(**facts)
+
+
+def _paths(label: str, value: tuple[str, ...] | str) -> tuple[str, ...]:
+    if isinstance(value, str):  # the launch fact is comma-joined
+        return tuple(p for p in value.split(",") if p)
+    if any("," in p for p in value):
+        raise ValueError(f"',' refused in {label}: {value!r}")
+    return tuple(value)
+
+
+def _ssh_spec(*, host: str, host_key: str, home: str, mode: str, control_dir: str, ssh_config: str = "",
+              allowed_roots: tuple[str, ...] | str = "", deny: tuple[str, ...] | str = "") -> ServerSpec:
+    """One host over ssh (M3 B). control_dir and ssh_config are local paths: in argv only, never launch facts. A real
+    server is read-only (four read tools); a disposable one needs the test config and never takes roots or deny."""
+    from gavel.target.ssh import _HOST  # here: servers.py is imported on Windows too
+    roots, denied = _paths("allowed_roots", allowed_roots), _paths("deny", deny)
+    if not _HOST.fullmatch(host) or mode not in SSH_MODES or not control_dir:
+        raise ValueError(f"target_spec ssh needs a host alias, a mode in {SSH_MODES} and a control_dir")
+    if mode == "disposable" and (roots or denied or not ssh_config):
+        raise ValueError("a disposable ssh spec needs ssh_config and takes no allowed_roots or deny")
+    return ServerSpec(
+        name=TARGET_SERVER_NAME,
+        impl="target",
+        executable=sys.executable,
+        argv=("-m", "gavel.target", "--kind", "ssh", "--host", host, "--host-key", host_key,
+              "--control-dir", control_dir, "--mode", mode, *(("--home", home) if home else ()),
+              *(("--ssh-config", ssh_config) if ssh_config else ()),
+              *(a for r in roots for a in ("--allowed-root", r)), *(a for d in denied for a in ("--deny", d))),
+        package="gavel.target",
+        commit=None,
+        launch=(("kind", "ssh"), ("host", host), ("host_key", host_key), ("home", home), ("mode", mode),
+                ("allowed_roots", ",".join(roots)), ("deny", ",".join(denied))),
+        call_timeout_s=1830,
+    )
 
 
 def _local_spec(*, root: str, run_dir: str, extra_roots: tuple[str, ...] | str, host: str, os: str,

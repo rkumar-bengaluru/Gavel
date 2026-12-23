@@ -24,7 +24,7 @@ from mcp.types import (
 )
 
 from gavel.target.base import TargetError, TargetGone
-from gavel.target.tools import ToolOutput, ToolSession, error_output
+from gavel.target.tools import REAL_TOOLS, ToolOutput, ToolSession, error_output
 
 SERVER_NAME = "gavel-target"
 SERVER_VERSION = "m3a1"
@@ -55,19 +55,21 @@ _SPECS: dict[str, tuple[str, dict[str, Any], list[str], bool]] = {
 assert tuple(_SPECS) == TOOLS
 
 
-def tools() -> list[Tool]:
+def tools(names: tuple[str, ...] = TOOLS) -> list[Tool]:
     return [Tool(name=n, description=d, input_schema=_schema(p, r), annotations=_READ_ONLY if ro else _WRITE)
-            for n, (d, p, r, ro) in _SPECS.items()]
+            for n, (d, p, r, ro) in _SPECS.items() if n in names]
 
 
 def build_server(session: ToolSession, on_gone: Callable[[TargetGone], None] | None = None) -> Server:
-    listed = ListToolsResult(tools=tools())
+    """A real-mode session lists (and serves) REAL_TOOLS only; any other name gets the schema error."""
+    names = REAL_TOOLS if session.real else TOOLS
+    listed = ListToolsResult(tools=tools(names))
 
     async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
         return listed
 
     async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
-        spec = _SPECS.get(params.name)
+        spec = _SPECS.get(params.name) if params.name in names else None
         args = params.arguments or {}
         out: ToolOutput
         if spec is None or not set(args) <= set(spec[1]) or not set(spec[2]) <= set(args):

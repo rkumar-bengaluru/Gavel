@@ -1,9 +1,10 @@
 """python -m gavel.target: serve the gavel-target MCP server over stdio, for one docker container or, inside the
-laptop sandbox, for this machine (`--kind local`, M3 A2)."""
+laptop sandbox, for this machine (`--kind local`, M3 A2), or for one host over ssh (`--kind ssh`, M3 B)."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import errno
 import os
 import secrets
@@ -18,6 +19,7 @@ from gavel.target.docker import DockerTarget
 from gavel.target.local import LocalTarget
 from gavel.target.sandbox import in_sandbox
 from gavel.target.server import build_server, init_options
+from gavel.target.ssh import SshTarget
 from gavel.target.tools import ToolSession
 
 
@@ -68,22 +70,54 @@ def _local_session(a: argparse.Namespace) -> ToolSession:
     return ToolSession(target, roots)
 
 
+SSH_USAGE = ("--kind ssh --host <alias> --host-key <SHA256:...> --control-dir <path> --mode disposable|real "
+             "[--home <path>] [--ssh-config <path>] [--allowed-root <path> ...] [--deny <path> ...] is required; "
+             "--allowed-root and --deny only with real, --ssh-config with disposable")
+
+
+def _ssh_session(a: argparse.Namespace) -> ToolSession:
+    try:
+        target = SshTarget(a.host, a.home, control_dir=a.control_dir, ssh_config=a.ssh_config,
+                           disposable=a.mode == "disposable")
+    except (TargetGone, ValueError) as exc:  # SshTarget ends its own master on a refused start-up
+        _die(exc)
+    try:  # from here the master is ours: every start-up failure ends it before exiting
+        if target.identity["host_key"] != a.host_key:  # a re-pointed alias never acts under the old identity
+            raise TargetGone("host key does not match the launch fact")
+        return ToolSession(target, None, real=a.mode == "real", allowed_roots=tuple(a.allowed_root),
+                           deny=tuple(a.deny))
+    except BaseException as exc:  # noqa: BLE001 - any start-up failure: end the master, then exit 1
+        asyncio.run(target.close())
+        _die(exc)
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="python -m gavel.target", description=__doc__)
     p.add_argument("--kind", required=True)
     p.add_argument("--container")  # docker
-    p.add_argument("--home")  # docker
+    p.add_argument("--home")  # docker, ssh
+    for name in ("--host-key", "--control-dir", "--mode", "--ssh-config"):  # ssh (--host too)
+        p.add_argument(name)
+    p.add_argument("--allowed-root", action="append", default=[])  # ssh real
+    p.add_argument("--deny", action="append", default=[])  # ssh real
     for name in ("--root", "--scratch", "--snap", "--host"):  # local
         p.add_argument(name)
     p.add_argument("--extra-root", action="append", default=[])  # local
     p.add_argument("--env-reset", action="store_true")  # local: set by the CLI's own re-exec only
     a = p.parse_args(argv)
+    ssh_only = (a.host_key, a.control_dir, a.mode, a.ssh_config, a.allowed_root, a.deny)
     if a.kind == "local":
-        if not all((a.root, a.scratch, a.snap, a.host)) or a.home or a.container:
+        if not all((a.root, a.scratch, a.snap, a.host)) or a.home or a.container or any(ssh_only):
             _refuse("--kind local --root <path> --scratch <path> --snap <path> --host <fact> is required")
         session = _local_session(a)
+    elif a.kind == "ssh":
+        if not all((a.host, a.host_key, a.control_dir)) or a.mode not in ("disposable", "real") \
+                or a.container or a.root or a.scratch or a.snap or a.extra_root or a.env_reset \
+                or (a.mode == "disposable" and (a.allowed_root or a.deny or not a.ssh_config)):
+            _refuse(SSH_USAGE)
+        session = _ssh_session(a)
     elif a.kind != "docker" or not a.container or not a.home or a.root or a.scratch or a.snap or a.host \
-            or a.extra_root or a.env_reset:
+            or a.extra_root or a.env_reset or any(ssh_only):
         _refuse("--kind docker --container <id> --home <path> is required")
     else:
         try:
