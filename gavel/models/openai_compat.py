@@ -21,13 +21,16 @@ STOP_REASONS = {"stop": "end_turn", "length": "max_tokens"}
 
 class OpenAICompat:
     def __init__(self, profile: ModelProfile, *, http_client: httpx.AsyncClient | None = None,
-                 api_key: str | None = None, route: dict | None = None, cutoff_retries: int = 0) -> None:
+                 api_key: str | None = None, route: dict | None = None, cutoff_retries: int = 0,
+                 max_retries: int = 2) -> None:
         """api_key (M3 C2): the embedder's key, held in memory; absent, OPENAI_API_KEY as before.
         route (M3 D): extra request-body fields that choose where the call runs, e.g. OpenRouter's
         {"provider": {"only": [...], "allow_fallbacks": False}}; not part of the payload, which is what is asked.
         cutoff_retries (M3 D, review C1): a reply cut off at max_tokens with no tool call (all of it spent thinking)
         is asked again, this many times at most; the usage of every try is counted. Inside one call, so the log
-        records one reply and replay is unchanged."""
+        records one reply and replay is unchanged.
+        max_retries (M3 D, 2026-12-24 Kimi run): the client library's own retries of a 429 or a 5xx, with backoff and
+        Retry-After honoured; a hosted endpoint's per-minute token limit needs more than the default 2."""
         if not profile.base_url:  # never fall back to the client's default host with someone's key
             raise ValueError(f"profile {profile.name}: openai_compat needs base_url (a profile field or override)")
         self.profile = profile
@@ -37,7 +40,7 @@ class OpenAICompat:
             base_url=profile.base_url,
             api_key=api_key or os.environ.get("OPENAI_API_KEY", "not-needed"),
             http_client=http_client,
-            max_retries=2,
+            max_retries=max_retries,
         )
 
     def build_payload(self, req: ModelRequest) -> dict:
