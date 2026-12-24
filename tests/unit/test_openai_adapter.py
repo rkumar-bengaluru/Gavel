@@ -216,3 +216,26 @@ async def test_route_rides_in_the_body_but_not_in_the_payload():
     a = OpenAICompat(load_profile("openai-compat-local"), http_client=client, route=route)
     await a.complete(_req())
     assert seen[0]["provider"] == route["provider"] and "provider" not in a.build_payload(_req())
+
+
+@pytest.mark.parametrize("retries,posts", [(0, 1), (2, 2)])
+async def test_a_reply_cut_off_with_no_call_is_asked_again_and_both_are_counted(retries, posts):
+    """Review C1 (moved down from Admin): all of max_tokens spent thinking is no answer; ask again, count both."""
+    seen = []
+    replies = [_body({"role": "assistant", "content": ""}, finish="length",
+                     usage={"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}),
+               _body({"role": "assistant", "content": None, "tool_calls": [_tc('{"text": "a"}')]},
+                     usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})]
+
+    def handler(r):
+        seen.append(1)
+        return httpx.Response(200, json=replies[len(seen) - 1])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    out = await OpenAICompat(load_profile("openai-compat-local"), http_client=client,
+                             cutoff_retries=retries).complete(_req())
+    assert len(seen) == posts
+    if retries:
+        assert out.tool_calls and (out.usage.input, out.usage.output) == (20, 105)
+    else:
+        assert out.stop_reason == "max_tokens" and not out.tool_calls

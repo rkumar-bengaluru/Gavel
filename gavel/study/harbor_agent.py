@@ -39,6 +39,43 @@ from gavel.tools.servers import target_spec
 
 STOP_GRACE_S = 60  # how long a cancelled run may take to notice the stop
 
+# Gavel's pinned system prompt is for a Windows assistant that asks when unsure; under Harbor nobody can answer, so
+# the task is wrapped (recorded in Gavel's log as the instruction, so replay holds). Moved down from Admin's
+# gavelport (M3 D); an embedder may set `GavelAgent.preamble`.
+#
+# v2 (2026-12-23): practices common to open-source coding agents, in our own words: keep going until the task is
+# fully solved; compute with code instead of guessing; test against every stated requirement before stopping.
+# References: opencode (github.com/sst/opencode, MIT; its "beast" agent prompt), OpenHands CodeAct agent
+# (github.com/All-Hands-AI/OpenHands, MIT), OpenAI Codex CLI (github.com/openai/codex, Apache-2.0), OpenClaw. The
+# files were not re-read on this date (their paths had moved); the lines below are paraphrase, not copied text.
+# Lessons from our own runs, in brackets: [constraints-scheduling: answer worked out in the head],
+# [openssl-selfsigned-cert: deliverable used a package the grader's Python lacks], [polyglot-c-py: build output
+# left in the checked folder].
+PREAMBLE_VERSION = "v2"
+PREAMBLE = (
+    "You are an autonomous coding agent working as root in a Linux container, not on Windows. The shell starts in "
+    "the task's working directory. Nobody can answer questions in this run: never ask; choose the sensible option "
+    "yourself.\n\n"
+    "Keep going until the task is completely solved before you end your turn. Ending your turn means you are done: "
+    "stop only when every requirement is met and you have checked it.\n\n"
+    "How to work:\n"
+    "- First read the task carefully and list every requirement, constraint and output it names (file paths, "
+    "formats, exact values). Then look at the files and tools you have.\n"
+    "- Do not guess when a tool can tell you. If the answer is computed (a search, an optimum, a count, a date, a "
+    "schedule), write a small program that computes it and run it; do not work it out in your head.\n"
+    "- Work in small steps and run something after each change that shows whether it worked.\n"
+    "- If a tool you need is missing, install it with the system package manager.\n"
+    "- What you deliver must work for whoever checks it later, possibly with a different Python: prefer the "
+    "standard library and tools already installed, and do not make a deliverable depend on packages you installed "
+    "only for your own checks. Services the task asks for must be left running.\n"
+    "- Before you stop, test your result against every requirement in the task, the way a strict grader would: run "
+    "the program, check outputs and formats, and the edge cases the task mentions. Fix anything that fails and "
+    "test again.\n"
+    "- Leave the task's folders holding only what the task asks for: remove build outputs and scratch files you "
+    "created there. Do not change input files the task says to keep.\n"
+    "- Keep your thinking short and act through the tools.\n\n"
+    "Task:\n")
+
 
 @dataclass(frozen=True)
 class ModelSetup:
@@ -123,7 +160,10 @@ class GavelAgent(BaseAgent):
             raise RuntimeError(f"gavel: Harbor's container is not disposable for Gavel ({isolation})")
         return spec
 
+    preamble: str = PREAMBLE  # prepended to every task; part of the recorded instruction
+
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
+        instruction = self.preamble + instruction
         spec = await self._target(environment)
         stop = threading.Event()
         runs_dir = Path(self.logs_dir) / "gavel"
