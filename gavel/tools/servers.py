@@ -124,11 +124,14 @@ def target_launch_ok(spec: ServerSpec) -> bool:
             return False
         return (spec.executable, spec.argv, spec.env, spec.launch) == (want.executable, want.argv, want.env,
                                                                        want.launch)
-    return (len(spec.launch) == len(DOCKER_FACTS) and set(launch) == set(DOCKER_FACTS) and launch["kind"] == "docker"
+    keep = launch.get("services") == "keep"  # M3 D: optional, and only with its flag
+    facts = (*DOCKER_FACTS, "services") if keep else DOCKER_FACTS
+    return (len(spec.launch) == len(facts) and set(launch) == set(facts) and launch["kind"] == "docker"
             and all(isinstance(launch[k], str) and launch[k] for k in DOCKER_FACTS)
             and (launch["isolation"] == "ok" or launch["isolation"].startswith("no:"))  # only docker_isolation's
             and spec.executable == sys.executable
-            and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"]))
+            and spec.argv == (*TARGET_ARGV, "--container", launch["container"], "--home", launch["home"],
+                              *(("--keep-services",) if keep else ())))
 
 
 def writable_target(spec: ServerSpec) -> bool:
@@ -266,22 +269,25 @@ def _local_spec(*, root: str, run_dir: str, extra_roots: tuple[str, ...] | str, 
     )
 
 
-def _docker_spec(*, container_id: str, home: str, image_digest: str) -> ServerSpec:
+def _docker_spec(*, container_id: str, home: str, image_digest: str, keep_services: bool = False) -> ServerSpec:
     """On one docker container. The container is a launch fact, so the server fingerprint (which ledger inheritance
-    matches) changes with every container (design 4.5). So is its isolation (M3 C), read here by one inspect."""
+    matches) changes with every container (design 4.5). So is its isolation (M3 C), read here by one inspect.
+    keep_services (M3 D): the session leaves the jobs the agent started running when it ends, for an embedder whose
+    container is the boundary and is removed after grading (Harbor); recorded as the launch fact services=keep."""
     from gavel.target.docker import docker_isolation  # here, as gavel.target.ssh is
     for label, value in (("container_id", container_id), ("home", home), ("image_digest", image_digest)):
         if not value:
             raise ValueError(f"target_spec needs a non-empty {label}")
+    keep = (("services", "keep"),) if keep_services else ()  # absent by default: old fingerprints are unchanged
     return ServerSpec(
         name=TARGET_SERVER_NAME,
         impl="target",
         executable=sys.executable,
-        argv=(*TARGET_ARGV, "--container", container_id, "--home", home),
+        argv=(*TARGET_ARGV, "--container", container_id, "--home", home, *(("--keep-services",) if keep_services else ())),
         package="gavel.target",
         commit=None,
         launch=(("kind", "docker"), ("container", container_id), ("image_digest", image_digest), ("home", home),
-                ("isolation", docker_isolation(container_id))),
+                ("isolation", docker_isolation(container_id)), *keep),
         call_timeout_s=1830,
     )
 

@@ -193,7 +193,10 @@ class ToolSession:
     `allowed_roots`, credential folders and `deny` refused; no shell, so close() makes no target exec."""
 
     def __init__(self, target: Target, roots: tuple[str, ...] | None, *, real: bool = False,
-                 allowed_roots: tuple[str, ...] = (), deny: tuple[str, ...] = ()):
+                 allowed_roots: tuple[str, ...] = (), deny: tuple[str, ...] = (), keep_services: bool = False):
+        if keep_services and target.kind != "docker":
+            raise ValueError("keep_services is for a docker target only")
+        self._keep_services = keep_services
         if real and target.kind != "ssh":
             raise ValueError("real=True is allowed only on an ssh target")
         if not real and (allowed_roots or deny):
@@ -482,6 +485,8 @@ class ToolSession:
                     return
                 self._prune()
                 survivors, self._survivors = self._survivors, []
+                if self._keep_services:  # the container is the boundary; its owner removes it after grading
+                    return
                 await kill_survivors(self.target, survivors)
                 # remote only (local keeps today's limit: process groups only, ruling R6 / ruling 4); on ssh only a
                 # disposable host is swept, since there it reaches every process of the login user
