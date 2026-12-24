@@ -205,7 +205,11 @@ LAPTOP_SCRIPT = [
 
 
 @pytest.mark.skipif(sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"), reason="macOS only")
-async def test_laptop_spec_through_streams(tmp_path, monkeypatch):
+@pytest.mark.parametrize("max_entries,undo", [(500_000, "snapshot"), (1, "none:too_large")])
+async def test_laptop_spec_through_streams(tmp_path, monkeypatch, max_entries, undo):
+    """Owner, 2026-12-24 ("clone with permission"): a root that cannot be snapshotted (undo none:*) never runs
+    `shell` or a write unasked. Today no laptop write runs at all, snapshot or not (not elevated, ruling 3); when
+    laptop writes come (M10b), the none:* case must ask the owner per call, and this test must say so."""
     from contextlib import asynccontextmanager
 
     from target.conftest import _stop_recorded, record, server_pid
@@ -215,8 +219,9 @@ async def test_laptop_spec_through_streams(tmp_path, monkeypatch):
     from gavel.target.laptop import prepare_laptop_attempt
     t = Path(os.path.realpath(tmp_path))
     root = _committed_repo(t / "work" / "root")
-    a = prepare_laptop_attempt(str(root), run_id="01JLAPTOPPIPE0000000000001", attempt=1, court_home=str(t / "court"))
-    assert a.spec.read_only is False and a.spec.impl == "target"
+    a = prepare_laptop_attempt(str(root), run_id="01JLAPTOPPIPE0000000000001", attempt=1, court_home=str(t / "court"),
+                               max_entries=max_entries)
+    assert a.spec.read_only is False and a.spec.impl == "target" and a.undo == undo
 
     seen: dict[str, object] = {}
     real = dispatch._streams
