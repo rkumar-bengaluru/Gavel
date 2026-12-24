@@ -200,3 +200,19 @@ def test_no_base_url_refuses():
     """Never fall back to the client library's default host: the key would go there."""
     with pytest.raises(ValueError, match="needs base_url"):
         OpenAICompat(load_profile("kimi-k2.7-code-azure"), api_key="k")
+
+
+async def test_route_rides_in_the_body_but_not_in_the_payload():
+    """M3 D: a provider pin chooses where the call runs; build_payload (what is asked, what replay compares) is
+    unchanged."""
+    seen = []
+
+    def handler(r):
+        seen.append(json.loads(r.content))
+        return httpx.Response(200, json=_body({"role": "assistant", "content": "ok"}, finish="stop"))
+
+    route = {"provider": {"only": ["deepinfra"], "allow_fallbacks": False}}
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    a = OpenAICompat(load_profile("openai-compat-local"), http_client=client, route=route)
+    await a.complete(_req())
+    assert seen[0]["provider"] == route["provider"] and "provider" not in a.build_payload(_req())
