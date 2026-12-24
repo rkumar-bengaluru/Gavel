@@ -159,3 +159,11 @@ def test_max_tokens_override_applies_and_changes_the_hash():
     p = load_profile("kimi-k2.7-code-azure", {"max_tokens": 32768})
     assert p.max_tokens == 32768 and load_profile("kimi-k2.7-code-azure").max_tokens == 8192
     assert profile_hash(p) != profile_hash(load_profile("kimi-k2.7-code-azure"))
+
+
+def test_overrides_of_round_trips_through_load_profile():
+    from gavel.models.profiles import overrides_of
+    ov = {"base_url": "http://127.0.0.1:9/v1", "model": "m", "max_tokens": 4096, "seed": 7}
+    p = load_profile("glimmer-1.5-openrouter", ov)
+    assert overrides_of(p) == ov and load_profile(p.name, overrides_of(p)) == p
+    assert overrides_of(load_profile("glimmer-1.5-openrouter")) == {}
