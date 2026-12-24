@@ -157,6 +157,16 @@ def load_profile(name: str, overrides: Mapping[str, Any] | None = None, *, allow
     return p
 
 
+def overrides_of(p: ModelProfile) -> dict[str, Any]:
+    """The overrides that turn p's shipped profile into p: what a RunSpec records so replay rebuilds p exactly
+    (load_profile(p.name, overrides_of(p)) == p). Moved down from Admin's gavelport (M3 D)."""
+    shipped = load_profile(p.name)
+    out = {k: getattr(p, k) for k in sorted(_OVERRIDE_KEYS - {"seed"}) if getattr(p, k) != getattr(shipped, k)}
+    if p.sampling.get("seed") != shipped.sampling.get("seed"):
+        out["seed"] = p.sampling.get("seed")
+    return out
+
+
 def profile_hash(p: ModelProfile) -> str:
     """sha256 of the profile; a field added after M3c whose value is its default is left out, so a shipped profile
     hashes as it did at M3c."""
