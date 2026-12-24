@@ -239,3 +239,24 @@ async def test_a_reply_cut_off_with_no_call_is_asked_again_and_both_are_counted(
         assert out.tool_calls and (out.usage.input, out.usage.output) == (20, 105)
     else:
         assert out.stop_reason == "max_tokens" and not out.tool_calls
+
+
+async def test_a_rate_limit_is_waited_out_up_to_max_retries(monkeypatch):
+    """2026-12-24 Kimi run: Azure's per-minute token limit (429) ended an attempt; the client waits and retries."""
+    import openai
+    monkeypatch.setattr(openai._base_client.AsyncAPIClient, "_calculate_retry_timeout", lambda *a, **k: 0)
+    seen = []
+
+    def handler(r):
+        seen.append(1)
+        if len(seen) <= 4:
+            return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"message": "rate limit"}})
+        return httpx.Response(200, json=_body({"role": "assistant", "content": "ok"}, finish="stop"))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    a = OpenAICompat(load_profile("openai-compat-local"), http_client=client, max_retries=6)
+    assert (await a.complete(_req())).text == "ok" and len(seen) == 5
+    seen.clear()
+    with pytest.raises(openai.RateLimitError):  # the default 2 retries give up after three tries
+        await OpenAICompat(load_profile("openai-compat-local"), http_client=client).complete(_req())
+    assert len(seen) == 3
