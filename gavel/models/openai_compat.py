@@ -21,14 +21,18 @@ STOP_REASONS = {"stop": "end_turn", "length": "max_tokens"}
 
 class OpenAICompat:
     def __init__(self, profile: ModelProfile, *, http_client: httpx.AsyncClient | None = None,
-                 api_key: str | None = None, route: dict | None = None) -> None:
+                 api_key: str | None = None, route: dict | None = None, cutoff_retries: int = 0) -> None:
         """api_key (M3 C2): the embedder's key, held in memory; absent, OPENAI_API_KEY as before.
         route (M3 D): extra request-body fields that choose where the call runs, e.g. OpenRouter's
-        {"provider": {"only": [...], "allow_fallbacks": False}}; not part of the payload, which is what is asked."""
+        {"provider": {"only": [...], "allow_fallbacks": False}}; not part of the payload, which is what is asked.
+        cutoff_retries (M3 D, review C1): a reply cut off at max_tokens with no tool call (all of it spent thinking)
+        is asked again, this many times at most; the usage of every try is counted. Inside one call, so the log
+        records one reply and replay is unchanged."""
         if not profile.base_url:  # never fall back to the client's default host with someone's key
             raise ValueError(f"profile {profile.name}: openai_compat needs base_url (a profile field or override)")
         self.profile = profile
         self.route = dict(route or {})
+        self.cutoff_retries = cutoff_retries
         self.client = openai.AsyncOpenAI(
             base_url=profile.base_url,
             api_key=api_key or os.environ.get("OPENAI_API_KEY", "not-needed"),
@@ -83,6 +87,18 @@ class OpenAICompat:
         return payload
 
     async def complete(self, req: ModelRequest) -> ModelResponse:
+        out = await self._complete_once(req)
+        for _ in range(self.cutoff_retries):
+            if out.stop_reason != "max_tokens" or out.tool_calls:
+                break
+            again = await self._complete_once(req)
+            u, a = out.usage, again.usage
+            out = again.model_copy(update={"usage": u.model_copy(update={
+                "input": u.input + a.input, "output": u.output + a.output,
+                "cached_input": u.cached_input + a.cached_input})})
+        return out
+
+    async def _complete_once(self, req: ModelRequest) -> ModelResponse:
         payload = self.build_payload(req)
         t0 = time.perf_counter()
         try:
