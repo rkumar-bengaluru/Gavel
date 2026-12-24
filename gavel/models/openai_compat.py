@@ -21,11 +21,14 @@ STOP_REASONS = {"stop": "end_turn", "length": "max_tokens"}
 
 class OpenAICompat:
     def __init__(self, profile: ModelProfile, *, http_client: httpx.AsyncClient | None = None,
-                 api_key: str | None = None) -> None:
-        """api_key (M3 C2): the embedder's key, held in memory; absent, OPENAI_API_KEY as before."""
+                 api_key: str | None = None, route: dict | None = None) -> None:
+        """api_key (M3 C2): the embedder's key, held in memory; absent, OPENAI_API_KEY as before.
+        route (M3 D): extra request-body fields that choose where the call runs, e.g. OpenRouter's
+        {"provider": {"only": [...], "allow_fallbacks": False}}; not part of the payload, which is what is asked."""
         if not profile.base_url:  # never fall back to the client's default host with someone's key
             raise ValueError(f"profile {profile.name}: openai_compat needs base_url (a profile field or override)")
         self.profile = profile
+        self.route = dict(route or {})
         self.client = openai.AsyncOpenAI(
             base_url=profile.base_url,
             api_key=api_key or os.environ.get("OPENAI_API_KEY", "not-needed"),
@@ -83,7 +86,7 @@ class OpenAICompat:
         payload = self.build_payload(req)
         t0 = time.perf_counter()
         try:
-            resp = await self.client.chat.completions.create(**payload)
+            resp = await self.client.chat.completions.create(**payload, **({"extra_body": self.route} if self.route else {}))
         except (openai.APIConnectionError, openai.NotFoundError, openai.APITimeoutError) as e:
             raise ModelUnavailable(
                 f"OpenAI-compatible server at {self.profile.base_url} unavailable "
