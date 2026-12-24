@@ -1,0 +1,52 @@
+# Tests that fail on a macOS host, by design or not yet fixed: Windows PowerShell and WAM tests, and a few host-
+# specific ones. A full-suite run on the Mac is green when its failures are exactly these ids (M3 audit, D4c).
+# Recorded 2026-12-24 on Gavel ef0da30: 49 failed, 3284 passed.
+tests/nobypass/test_read_only_host.py::test_bare_registry_pipeline_still_read_only
+tests/pipeline/test_restart.py::test_restart_run_replays_equal
+tests/unit/test_cli_run.py::test_impl_wam_servers_are_wam_and_probes
+tests/unit/test_cli_run.py::test_impl_wam_spec_refused_escaped
+tests/unit/test_ps_runner.py::test_argv_is_exactly_the_spec
+tests/unit/test_ps_runner.py::test_bad_output[[1] trailing]
+tests/unit/test_ps_runner.py::test_bad_output[]
+tests/unit/test_ps_runner.py::test_bad_output[{"a":1}]
+tests/unit/test_ps_runner.py::test_bad_output[\xff\xfe[]]
+tests/unit/test_ps_runner.py::test_bad_output[1]
+tests/unit/test_ps_runner.py::test_bad_output[not json]
+tests/unit/test_ps_runner.py::test_bad_output[null]
+tests/unit/test_ps_runner.py::test_command_line_over_the_windows_limit_is_refused
+tests/unit/test_ps_runner.py::test_error_line_wins_over_stdout
+tests/unit/test_ps_runner.py::test_fault_classes[Microsoft.PowerShell.Cmdletization.Cim.CimJobException-CmdletizationQuery_NotFound_TaskName,Get-ScheduledTask-not_found]
+tests/unit/test_ps_runner.py::test_fault_classes[Microsoft.PowerShell.Cmdletization.Cim.CimJobException-HRESULT 0x8004,x-script_error]
+tests/unit/test_ps_runner.py::test_fault_classes[Microsoft.PowerShell.Commands.ServiceCommandException-CouldNotStopService,x-script_error]
+tests/unit/test_ps_runner.py::test_fault_classes[Microsoft.PowerShell.Commands.ServiceCommandException-NoServiceFoundForGivenName,Microsoft.PowerShell.Commands.GetServiceCommand-not_found]
+tests/unit/test_ps_runner.py::test_fault_classes[System.Exception-HostFunctionNotImplemented.NonInteractive,z-blocked_on_input]
+tests/unit/test_ps_runner.py::test_fault_classes[System.Management.Automation.ItemNotFoundException-PathNotFound,Get-Item-not_found]
+tests/unit/test_ps_runner.py::test_fault_classes[System.Management.Automation.PSInvalidOperationException-x,y-blocked_on_input]
+tests/unit/test_ps_runner.py::test_fault_classes[System.UnauthorizedAccessException-x-script_error]
+tests/unit/test_ps_runner.py::test_malformed_error_line_is_script_error
+tests/unit/test_ps_runner.py::test_nonzero_exit_without_an_error_line_is_script_error
+tests/unit/test_ps_runner.py::test_pwsh_uses_the_resolved_path
+tests/unit/test_ps_runner.py::test_success_returns_the_array
+tests/unit/test_ps_runner.py::test_timeout_kills_the_tree
+tests/unit/test_servers.py::test_probes_spec_is_read_only_and_portable
+tests/unit/test_wam_launch.py::test_pin_wam_lists_the_pinned_spec
+tests/unit/test_wam_launch.py::test_pin_wam_spec_refusal_is_escaped_exit_2
+tests/unit/test_wam_launch.py::test_resolve_node_gives_path_and_major
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_failing_node[exc0]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_failing_node[exc1]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_failing_node[exc2]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_shim[C:\\x\\node.bat]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_shim[C:\\x\\node.cmd]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_shim[C:\\x\\node.CMD]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_a_shim[C:\\x\\node]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[24.11.1]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[v-1.0.0]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[v]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[v24.11.1 extra]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[v24]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[vv24.1.0]
+tests/unit/test_wam_launch.py::test_resolve_node_refuses_an_unparseable_version[vX]
+tests/unit/test_wam_launch.py::test_wam_config_has_absolute_audit_path_and_confirmation
+tests/unit/test_wam_launch.py::test_wam_spec_launch_facts_portable
+tests/unit/test_winsim_fixtures.py::test_fixtures_are_generic

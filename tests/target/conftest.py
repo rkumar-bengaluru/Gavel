@@ -221,10 +221,20 @@ def _stop_recorded(pids: list[tuple[int, int]]) -> list[int]:
     return [p for p, _ in live]
 
 
+def _court_state() -> tuple[bool, list[str] | None]:
+    """Whether the real ~/.court exists, and its entries with their sizes and times: Court keeps its real run logs
+    there (M3 C), so the folder may exist; a test may never create or change it."""
+    if not os.path.lexists(_REAL_COURT):
+        return False, None
+    return True, sorted(f"{p}:{p.lstat().st_size}:{p.lstat().st_mtime_ns}" for p in Path(_REAL_COURT).rglob("*"))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def laptop_safety():
-    """R3 and P3: at the end, ~/.court still absent (never removed here), no laptop server and no `sleep 309N`
-    of this session left; only recorded pids, or exact `sleep 309N` in a launched server's tree, are signalled."""
+    """R3 and P3: at the end, ~/.court as it was at the start (never removed or written here), no laptop server and
+    no `sleep 309N` of this session left; only recorded pids, or exact `sleep 309N` in a launched server's tree, are
+    signalled."""
+    before = _court_state()
     yield
     try:
         servers = _stop_recorded(_LAUNCHED)
@@ -234,7 +244,7 @@ def laptop_safety():
         assert not servers, f"laptop servers left running (killed by recorded pid): {servers}"
         assert not sleeps, f"sleep 309N left by laptop servers (killed by exact pid): {sleeps}"
     finally:
-        assert not os.path.lexists(_REAL_COURT), f"{_REAL_COURT} exists: left in place, find what created it"
+        assert _court_state() == before, f"{_REAL_COURT} changed during the tests: left in place, find what did it"
 
 
 def _facts(text: str) -> dict:
